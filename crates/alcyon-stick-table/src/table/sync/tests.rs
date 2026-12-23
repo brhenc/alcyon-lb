@@ -313,3 +313,35 @@ fn what_cannot_be_learned_is_refused() {
     assert_eq!(counts(&t, 1), Some((3, 0)), "the values before are kept");
     assert!(matches!(t.learn(Key::Bytes(b"abc"), None, []), Err(LearnError::Key)));
 }
+
+#[test]
+fn a_value_of_another_form_than_its_type_changes_nothing() {
+    let flags = TrackFlags { conn_cnt: true, ..Default::default() };
+    let config = StickTableConfig { key_type: KeyType::Integer, max_size: 10, expire: Duration::from_secs(60), flags, track_conn_rate_ms: Some(1000), ..Default::default() };
+    let t = StickTable::new(config).with_sync();
+    learn(&t, 1, None, 5);
+    let values = [(DataType::ConnCnt, 0, Value::Signed(9)), (DataType::ConnRate, 0, Value::Unsigned(9))];
+    t.learn(Key::Integer(1), None, values.map(Ok)).unwrap();
+    let (_, entry) = t.next_entry(0).expect("the entry");
+    let values = entry.read(|_, _, values| values.take(2).collect::<Vec<_>>()).expect("read");
+    assert_eq!(values, [Value::Unsigned(5), Value::Rate(Rate::default())]);
+}
+
+#[test]
+fn an_entry_that_expired_is_not_sent() {
+    let t = table_from(10, Duration::from_millis(40), 0, WINDOW);
+    bump(&t, 1);
+    let shard = (0..SHARDS).find(|&s| t.collect(s) > 0).expect("a change");
+    let (_, entry) = t.next_change(shard, 0).expect("offered");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(read(&entry), None);
+}
+
+#[test]
+fn a_server_is_sent_without_its_name() {
+    let t = table(10);
+    bump(&t, 1);
+    let (_, entry) = t.next_entry(0).expect("the entry");
+    assert_eq!(load(entry.pin.slot(), None, Instant::now(), DataType::ServerKey, 0), Value::Dict(None));
+    assert!(format!("{t:?}").contains("told"), "a table is shown with what peers have not heard of");
+}

@@ -189,17 +189,17 @@ impl Alcyon {
 }
 
 /// One QUIC connection to `alcyon`, driven by hand.
-struct Client {
+pub(crate) struct Client {
     sock: UdpSocket,
     ep: Endpoint,
     handle: ConnectionHandle,
-    conn: Connection,
+    pub(crate) conn: Connection,
     buf: Vec<u8>,
     lost: Option<String>,
 }
 
 impl Client {
-    fn connect(server: SocketAddr) -> Self {
+    pub(crate) fn connect(server: SocketAddr) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut ctls = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(Any)).with_no_client_auth();
         ctls.alpn_protocols = vec![b"h3".to_vec()];
@@ -213,7 +213,7 @@ impl Client {
         c
     }
 
-    fn step(&mut self) {
+    pub(crate) fn step(&mut self) {
         let now = Instant::now();
         let mut out = Vec::new();
         while let Some(t) = self.conn.poll_transmit(now, 1, &mut out) {
@@ -256,7 +256,7 @@ impl Client {
         false
     }
 
-    fn open(&mut self, bytes: &[u8], fin: bool) -> StreamId {
+    pub(crate) fn open(&mut self, bytes: &[u8], fin: bool) -> StreamId {
         let id = self.conn.streams().open(Dir::Bi).expect("open");
         self.write(id, bytes);
         if fin {
@@ -265,17 +265,17 @@ impl Client {
         id
     }
 
-    fn write(&mut self, id: StreamId, bytes: &[u8]) {
+    pub(crate) fn write(&mut self, id: StreamId, bytes: &[u8]) {
         assert_eq!(self.conn.send_stream(id).write(bytes).expect("write"), bytes.len());
     }
 
-    fn finish(&mut self, id: StreamId) {
+    pub(crate) fn finish(&mut self, id: StreamId) {
         self.conn.send_stream(id).finish().expect("finish");
     }
 
     /// The response of stream `id` until its FIN or reset (or `within`, if it never ends):
     /// the frames in order, as `Item`s.
-    fn response(&mut self, id: StreamId, within: Duration) -> Response {
+    pub(crate) fn response(&mut self, id: StreamId, within: Duration) -> Response {
         let mut all = Vec::new();
         let (mut fin, mut reset) = (false, None);
         self.run_until(within, |c| {
@@ -336,9 +336,9 @@ enum Item {
 }
 
 #[derive(Debug)]
-struct Response {
+pub(crate) struct Response {
     items: Vec<Item>,
-    fin: bool,
+    pub(crate) fin: bool,
     reset: Option<u64>,
     lost: Option<String>,
 }
@@ -394,14 +394,14 @@ fn headers_frame(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     out
 }
 
-fn data_frame(d: &[u8]) -> Vec<u8> {
+pub(crate) fn data_frame(d: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     alcyon_proto::mux_h3::encode_frame(&mut out, 0x00, d);
     out
 }
 
 /// A request head: `method path`, `extra` fields after the pseudo-headers.
-fn request(method: &[u8], path: &[u8], extra: &[(&[u8], &[u8])]) -> Vec<u8> {
+pub(crate) fn request(method: &[u8], path: &[u8], extra: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut f: Vec<(&[u8], &[u8])> = vec![(b":method", method), (b":scheme", b"https"), (b":path", path), (b":authority", b"localhost")];
     f.extend_from_slice(extra);
     headers_frame(&f)

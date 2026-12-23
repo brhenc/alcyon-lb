@@ -259,6 +259,12 @@ Different, and what to do instead:
 | a client that closes during the TLS handshake | session gone at once | counted in `scur` until its timeout (found, not fixed) |
 | `%fi`, `Connect from ... to` on a wildcard bind | the accepted socket's address | the listener's configured address |
 
+## `%U` of an HTTP/2 upload whose END_STREAM comes alone (T682)
+
+`HAProxy` (3.6-dev1) counts one byte more in `%U` when the frame that ends the request comes by
+itself after the body (its HTX end-of-trailers or empty data block): 69 for 68 here. The body the
+server gets, the status, the termination state and the timings are the same.
+
 ## TLS handshake failures: what is not matched (T272B)
 
 Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_handshake_log.rs`.

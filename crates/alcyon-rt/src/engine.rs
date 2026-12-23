@@ -15815,6 +15815,19 @@ impl EngineDispatcher<'_> {
             return None;
         }
 
+        // An HTTP/3 connection that ended under a stream whose request was still open behind
+        // its whole response (T682). Seen before the byte pass, which would pass the end on
+        // to the server as a FIN; an HTTP/2 one is `h2_client_left`'s.
+        if entry.sess.cli_state == ScState::Closed
+            && entry.sess.ending == Some(crate::proxy::Ending::ClientAbort)
+            && entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp.is_done())
+            && entry.sess.h2_child().is_some_and(|c| !c.stream.body.done)
+            && crate::h2_bridge::abort_on_client_left(&mut entry.sess.core, true)
+        {
+            close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
+            return None;
+        }
+
         let track_connect = step_emit.is_some_and(|e| e.any_connect);
         let mut admin = None;
         // A request in the queue goes on when a slot is free, or ends when its time is up;
@@ -15903,6 +15916,15 @@ impl EngineDispatcher<'_> {
             entry.sess.local.passes_ran_out = true;
         }
 
+        if entry.sess.upload_has_no_server() {
+            entry.sess.strm.log.term = Some(*b"SL");
+            if let Some(t) = entry.sess.strm.txn.as_mut() {
+                t.srv_reusable = false;
+            }
+            entry.sess.req.clear();
+            Self::end_txn(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid);
+            return admin;
+        }
         if Self::client_left(entry, proxies, fdtab, poller, idle_pool, step_emit) {
             return admin;
         }
@@ -16079,7 +16101,8 @@ impl EngineDispatcher<'_> {
         idle_pool: &mut IdlePool,
     ) -> bool {
         let cli_state = s.core().cli_state;
-        if cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(s.core_mut()) {
+        let open = s.child().is_some_and(|c| !c.stream.body.done);
+        if cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(s.core_mut(), open) {
             return false;
         }
         close_http_session(s, proxies, fdtab, poller, idle_pool, false);
@@ -16159,8 +16182,8 @@ impl EngineDispatcher<'_> {
     ) -> bool {
         let sess = &mut entry.sess;
         // The owner saw the reset (`h2_owner_pass`) and told the stream's entry.
-        let reset = sess.h2_child().is_some_and(|c| c.reset);
-        if !reset || !crate::h2_bridge::abort_reset_stream(&mut sess.core) {
+        let open = sess.h2_child().filter(|c| c.reset).map(|c| !c.stream.body.done);
+        if !open.is_some_and(|open| crate::h2_bridge::abort_reset_stream(&mut sess.core, open)) {
             return false;
         }
         Self::end_txn(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid);

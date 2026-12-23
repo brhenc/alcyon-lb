@@ -108,6 +108,7 @@ mod bind_options_per_bind;
 mod bind_nice;
 mod bind_socket_options;
 mod bind_all_first;
+mod late_request_end;
 mod listen_backlog;
 mod log_abort_during_connect;
 mod log_lens;
