@@ -1399,9 +1399,10 @@ Refused at load, by name: `shards` and `shard`, `table` lines (a table that belo
 addresses than `<ip>:<port>`. `weight`, `maxconn`, `backup`, `disabled`, `enabled`, `inter` and the like do
 nothing on a peer in HAProxy either: they load with a warning.
 
-- **Reload.** The process that takes over (`-sf`, `-st`) is not taught by the one it replaces yet. It
-  waits 5 seconds for it, as HAProxy does, then learns from another peer. With no other peer the
-  tables start empty.
+- **Reload.** The process that takes over (`-sf`, `-st`, or a reload through the master) is taught by the
+  one it replaces, as in HAProxy, and either of the two may be HAProxy. An old process that does not know
+  everything itself says so, and the new one then asks the other peers too; HAProxy's teaches nothing
+  in that case.
 - **A peer that refuses is tried again.** After most refusals (`300`, `501` to `504`) HAProxy does not
   connect again by itself. Alcyon does, every 5 seconds: a peer whose configuration is fixed joins
   without a restart of the others.

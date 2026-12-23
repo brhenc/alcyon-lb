@@ -57,12 +57,12 @@ fn send(from: &StickTable, entry: &SharedEntry<'_>, to: &StickTable, timed: bool
 fn follow(from: &StickTable, to: &StickTable) -> usize {
     let mut n = 0;
     for shard in 0..StickTable::SYNC_SHARDS {
-        from.collect(shard);
-        let mut at = 0;
-        while let Some((position, entry)) = from.next_change(shard, at) {
-            send(from, &entry, to, false);
-            (at, n) = (position, n + 1);
+        let mut changes = Vec::new();
+        assert!(from.changes(shard, 0, usize::MAX, &mut changes).is_some());
+        for change in &changes {
+            send(from, &from.changed(change).expect("there"), to, false);
         }
+        n += changes.len();
     }
     n
 }

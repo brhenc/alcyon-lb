@@ -71,7 +71,7 @@ impl<const N: usize> Progress<N> {
         self.last_id
     }
 
-    /// The entry at `position` of `shard` is gone: nothing was written for it.
+    /// Nothing is to be written for `shard` up to `position`: what was there is gone.
     pub fn skipped(&mut self, shard: usize, position: u64) {
         self.sent[shard] = position;
     }

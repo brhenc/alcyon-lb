@@ -2,11 +2,11 @@
 // Derived from HAProxy src/peers.c.
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! The thread of a remote peer: it connects, or takes the connection the peer made, and keeps
-//! the tables of both the same over it.
+//! The thread of a peer: it connects, or takes the connection the peer made, and keeps the
+//! tables of both the same over it. The one of the local peer is for the time of a reload.
 
 use super::link::{Event, Link, Sent};
-use super::{lock, resync, stopping, Incoming, Info, Remote, Section, STOP_POLL};
+use super::{lock, resync, stopping, Incoming, Info, Section, TO_HAND_OVER};
 use alcyon_peers::frame::{write_error, ErrorMessage};
 use alcyon_peers::handshake::{line, status_line, write_hello, write_status, Status, DOWNGRADED_MINOR, MINOR};
 use alcyon_peers::wire::Writer;
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 const RETRY: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const CONNECT: Duration = Duration::from_secs(1);
+/// The same as [`RETRY`] for the process that takes over, and how long it is tried.
+const RETRY_LOCAL: Duration = Duration::from_millis(500);
+const HAND_OVER: Duration = Duration::from_secs(5);
 const STATUS: Duration = Duration::from_secs(5);
 /// While entries change all the time they are looked for this often: one that changes a
 /// thousand times in between is sent once, and no worker has to wake the thread.
@@ -49,7 +52,7 @@ enum Next {
 
 struct Peer<'a> {
     section: &'a Section,
-    remote: &'a Remote,
+    peer: &'a super::Peer,
     /// Its place in the section.
     index: usize,
     state: State,
@@ -59,6 +62,8 @@ struct Peer<'a> {
     minor: u32,
     /// It came to the end of what it knows, which was not all: not to be asked again.
     partial: bool,
+    /// The process that takes over knows all this one taught it.
+    confirmed: bool,
     heartbeat: Instant,
     /// Something came since `at` was set.
     alive: bool,
@@ -94,13 +99,14 @@ impl<'a> Peer<'a> {
     fn new(section: &'a Section, index: usize, now: Instant) -> Self {
         Self {
             section,
-            remote: &section.remotes[index],
+            peer: section.peer(index),
             index,
             state: State::Idle,
             at: now,
             link: Link::new(section.tables.len()),
             minor: MINOR,
             partial: false,
+            confirmed: false,
             heartbeat: now,
             alive: false,
             rx: vec![0; section.bufsize + HEADER],
@@ -110,6 +116,15 @@ impl<'a> Peer<'a> {
             filled: 0,
             info: Info::default(),
         }
+    }
+
+    fn is_local(&self) -> bool {
+        self.index == self.section.remotes.len()
+    }
+
+    /// Whether it is this process that connects: to the process after it only when it stops.
+    fn connects(&self) -> bool {
+        !self.is_local() || stopping()
     }
 
     fn close(&mut self, next: Instant) {
@@ -153,6 +168,9 @@ impl<'a> Peer<'a> {
         self.rx[..self.got].copy_from_slice(&new.rest[..self.got]);
         let _ = new.sock.set_nodelay(true);
         self.running(new.sock, now);
+        if self.is_local() && self.section.resync().came(now) {
+            self.link.listen();
+        }
     }
 
     fn write(&mut self) -> io::Result<()> {
@@ -192,11 +210,11 @@ impl<'a> Peer<'a> {
     fn pass(&mut self, now: Instant) -> Next {
         match &self.state {
             State::Idle => {
-                if now >= self.at {
+                if now >= self.at && self.connects() {
                     self.info.connections += 1;
-                    match connect(self.remote.addr) {
+                    self.info.status = 100;
+                    match connect(self.peer.addr) {
                         Ok(sock) => {
-                            self.info.status = 100;
                             self.at = now + CONNECT;
                             self.state = State::Connecting(sock);
                         }
@@ -213,8 +231,8 @@ impl<'a> Peer<'a> {
                 } else if done {
                     let State::Connecting(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
                     let _ = sock.set_nodelay(true);
-                    let (minor, remote, local) = (self.minor, self.remote, self.section);
-                    self.fill(|w| write_hello(w, minor, &remote.name, &local.local, std::process::id()));
+                    let (minor, peer, local) = (self.minor, self.peer, &self.section.local);
+                    self.fill(|w| write_hello(w, minor, &peer.name, &local.name, std::process::id()));
                     self.info.status = 110;
                     self.at = now + STATUS;
                     self.state = State::Hello(sock);
@@ -243,6 +261,9 @@ impl<'a> Peer<'a> {
         if status == u32::from(Status::Success.code()) {
             let State::Hello(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
             self.running(sock, now);
+            if self.is_local() {
+                self.link.teach(&self.section.tables);
+            }
             return Next::Now;
         }
         if status == u32::from(Status::Version.code()) {
@@ -284,7 +305,8 @@ impl<'a> Peer<'a> {
                     self.section.resync().learned(self.index, complete, now);
                     self.section.wake_all();
                 }
-                Event::None | Event::Confirmed => {}
+                Event::Confirmed => self.confirmed = true,
+                Event::None => {}
             }
         }
         self.used(from);
@@ -321,10 +343,10 @@ impl<'a> Peer<'a> {
         }
         let (push, complete) = {
             let mut r = self.section.resync();
-            if !self.partial && r.ask(self.index, now) {
+            if !self.partial && !self.is_local() && r.ask(self.index, now) {
                 self.link.learn();
             }
-            (r.may_push(now), r.stage(now) == resync::Stage::Finished)
+            (!self.is_local() && r.may_push(now), r.stage(now) == resync::Stage::Finished)
         };
         if now >= self.heartbeat {
             self.link.beat();
@@ -354,11 +376,11 @@ impl<'a> Peer<'a> {
             Next::Sleep
         } else if wrote {
             Next::Gather
-        } else if self.remote.sleeps.load(Ordering::Acquire) {
+        } else if self.peer.sleeps.load(Ordering::Acquire) {
             Next::Sleep
         } else {
             // The next change wakes this thread; one that came before is found by another pass.
-            self.remote.sleeps.store(true, Ordering::Release);
+            self.peer.sleeps.store(true, Ordering::Release);
             self.section.tables.iter().for_each(|t| t.table.heard());
             Next::Now
         }
@@ -369,9 +391,9 @@ impl<'a> Peer<'a> {
         if self.info.connected {
             (self.info.learning, self.info.teaching) = (self.link.is_learning(), self.link.is_teaching());
         }
-        self.info.reconnect = Some(self.at);
+        self.info.reconnect = self.connects().then_some(self.at);
         self.info.heartbeat = self.info.connected.then_some(self.heartbeat);
-        let mut shown = lock(&self.remote.shown);
+        let mut shown = lock(&self.peer.shown);
         shown.info = self.info;
         shown.tables.clear();
         shown.tables.extend(self.link.numbers());
@@ -383,13 +405,14 @@ impl<'a> Peer<'a> {
             // Not cut short by the peer: it acknowledges each message, and one that wakes this
             // thread at once has it send the changes one by one.
             Next::Gather => return std::thread::sleep(GATHER),
+            Next::Sleep if matches!(self.state, State::Idle) && !self.connects() => None,
             Next::Sleep => {
                 let mut until = self.at;
                 if matches!(self.state, State::Running(_)) {
                     until = until.min(self.heartbeat);
                     until = self.section.resync().deadline().map_or(until, |d| until.min(d));
                 }
-                until.saturating_duration_since(now).min(STOP_POLL)
+                Some(until.saturating_duration_since(now))
             }
         };
         let mut fds = Vec::with_capacity(2);
@@ -401,14 +424,12 @@ impl<'a> Peer<'a> {
                 fds.push(PollFd::new(sock, PollFlags::IN | out));
             }
         }
-        if matches!(next, Next::Sleep) {
-            fds.push(PollFd::new(&self.remote.wake, PollFlags::IN));
-        }
+        fds.push(PollFd::new(&self.peer.wake, PollFlags::IN));
         // Rounded up: not in a spin until the time has come.
-        let ms = until.as_micros().div_ceil(1000);
-        let _ = poll(&mut fds, i32::try_from(ms).unwrap_or(1));
-        if matches!(next, Next::Sleep) && fds.last().is_some_and(|f| !f.revents().is_empty()) {
-            let _ = rustix::io::read(&self.remote.wake, &mut [0u8; 8]);
+        let ms = until.map_or(-1, |t| i32::try_from(t.as_micros().div_ceil(1000)).unwrap_or(1));
+        let _ = poll(&mut fds, ms);
+        if fds.last().is_some_and(|f| !f.revents().is_empty()) {
+            let _ = rustix::io::read(&self.peer.wake, &mut [0u8; 8]);
             // The request that changed an entry goes on to change it: a rule tracks it, then the
             // request is counted. Sent at once it would go out again a moment later, over what
             // the peer counted in between.
@@ -417,11 +438,56 @@ impl<'a> Peer<'a> {
     }
 }
 
+/// Waits until this process listens no more: until then whoever connects to the section reaches it.
+fn accepts_no_more(peer: &Peer<'_>) {
+    while peer.section.accepting.load(Ordering::Acquire) > 0 {
+        let _ = poll(&mut [PollFd::new(&peer.peer.wake, PollFlags::IN)], 10);
+        let _ = rustix::io::read(&peer.peer.wake, &mut [0u8; 8]);
+    }
+}
+
+/// Teaches the process that takes over, if there is one, all this one knows.
+fn hand_over(peer: &mut Peer<'_>) {
+    accepts_no_more(peer);
+    let now = Instant::now();
+    peer.close(now);
+    let mut until = now + HAND_OVER;
+    loop {
+        let now = Instant::now();
+        let waited = matches!(peer.state, State::Idle) && now < peer.at;
+        let ran = matches!(peer.state, State::Running(_));
+        let next = peer.pass(now);
+        if peer.confirmed {
+            return;
+        }
+        if matches!(peer.state, State::Idle) && !waited {
+            if ran {
+                until = now + HAND_OVER;
+            }
+            // Nobody listens there, or it is another one: only what may go better next time is
+            // tried again.
+            if now >= until || !matches!(peer.info.status, 110 | 200 | 300) {
+                return;
+            }
+            peer.at = now + RETRY_LOCAL;
+        }
+        peer.wait(&next, now);
+    }
+}
+
 pub(super) fn run(section: &Section, index: usize) {
     let mut peer = Peer::new(section, index, Instant::now());
+    keep(&mut peer);
+    if peer.is_local() {
+        hand_over(&mut peer);
+        TO_HAND_OVER.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn keep(peer: &mut Peer<'_>) {
     while !stopping() {
         let now = Instant::now();
-        let new = lock(&peer.remote.inbox).take();
+        let new = lock(&peer.peer.inbox).take();
         if let Some(new) = new {
             peer.take(new, now);
         }
