@@ -1587,7 +1587,7 @@ impl CliApplet {
         } else if cmd == "set ssl cert" || cmd.starts_with("set ssl cert ") {
             // The payload carries the certificate; without a `<<` marker there is no
             // payload and the command refuses at once (as the oracle's parse does).
-            if let Some((cmd, end)) = Self::payload_marker(cmd) {
+            if let Some((cmd, end)) = payload_marker(cmd) {
                 self.payload = Some(Payload {
                     cmd,
                     head: 0,
@@ -1600,7 +1600,7 @@ impl CliApplet {
             }
         } else if Self::is_patref_command(cmd) {
             if cmd.starts_with("add map ") {
-                if let Some((cmd, end)) = Self::payload_marker(cmd) {
+                if let Some((cmd, end)) = payload_marker(cmd) {
                     self.payload = Some(Payload {
                         cmd,
                         head: 0,
@@ -1650,18 +1650,6 @@ impl CliApplet {
         }
         matches!(w[1].as_str(), "map" | "acl")
             && matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear" | "prepare" | "commit" | "get")
-    }
-
-    /// The payload start marker at the end of an `add map` line, as `HAProxy`'s master
-    /// CLI takes it: the last word starts with `<<` (the word is the whole line's tail
-    /// after the last blank), and the pattern after `<<` is at most 64 characters (a
-    /// longer one is not a payload there either). `None` when the line carries no
-    /// marker; otherwise the command with the marker word cut off and the
-    /// end-of-payload pattern (empty for a bare `<<`).
-    fn payload_marker(cmd: &str) -> Option<(String, String)> {
-        let pos = cmd.rfind(|c| c == ' ' || c == '\t')?;
-        let pat = cmd[pos + 1..].strip_prefix("<<")?;
-        (pat.len() <= 64).then(|| (cmd[..pos].to_string(), pat.to_string()))
     }
 
     /// A line whose only word is a payload start marker: there is no command before it,
@@ -4016,7 +4004,7 @@ impl CliApplet {
             return;
         };
         match alcyon_tls::config::new_cert_file(std::path::Path::new(path)) {
-            Ok(()) => self.finish_msg(&format!("New empty certificate store '{path}'!")),
+            Ok(()) => self.finish_notice(&format!("New empty certificate store '{path}'!")),
             Err(()) => self.finish_err(&format!("Certificate '{path}' already exists!")),
         }
     }
@@ -4031,7 +4019,7 @@ impl CliApplet {
         };
         match alcyon_tls::config::del_cert_file(std::path::Path::new(path)) {
             alcyon_tls::config::DelCert::Deleted => {
-                self.finish_msg(&format!("Certificate '{path}' deleted!"));
+                self.finish_notice(&format!("Certificate '{path}' deleted!"));
             }
             alcyon_tls::config::DelCert::NotFound => {
                 self.finish_err(&format!(
@@ -4059,18 +4047,28 @@ impl CliApplet {
             self.finish_err("'commit ssl cert' expects a filename");
             return;
         };
+        use alcyon_tls::config::CommitCert;
         match alcyon_tls::config::commit_cert_file(std::path::Path::new(path)) {
-            alcyon_tls::config::CommitCert::Committed { dots } => {
-                let mut msg = format!("Committing {path}");
-                for _ in 0..dots {
-                    msg.push('.');  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                }
-                msg.push_str("\nSuccess!");
-                self.finish_msg(&msg);
+            // `cli_io_handler_commit_cert` writes its progress without a severity.
+            CommitCert::Committed { dots } => {
+                self.finish_raw(&format!("Committing {path}{}\nSuccess!", ".".repeat(dots)));
             }
-            alcyon_tls::config::CommitCert::NoTransaction => {
+            CommitCert::NoKey => self.finish_raw(&format!(
+                "Committing {path}\nunable to load SSL private key into SSL Context '{path}': passed a null parameter.\nFailed!"
+            )),
+            CommitCert::Failed(e) => {
+                self.finish_raw(&format!("Committing {path}\nunable to load SSL certificate from file '{path}': {e}.\nFailed!"));
+            }
+            CommitCert::NoTransaction => {
                 self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
             }
+            CommitCert::OtherTransaction(other) => self.finish_err(&format!(
+                "The ongoing transaction is about '{}' but you are trying to set '{path}'\nCan't commit {path}!",
+                other.display()
+            )),
+            CommitCert::Mismatch => self.finish_err(&format!(
+                "inconsistencies between private key and certificate loaded '{path}'.\nCan't commit {path}!"
+            )),
         }
     }
 
@@ -4081,10 +4079,14 @@ impl CliApplet {
             self.finish_err("'abort ssl cert' expects a filename");
             return;
         };
-        if alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
-            self.finish_msg(&format!("Transaction aborted for certificate '{path}'!"));
-        } else {
-            self.finish_err("No ongoing transaction!");
+        use alcyon_tls::config::AbortCert;
+        match alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
+            AbortCert::Aborted => self.finish_notice(&format!("Transaction aborted for certificate '{path}'!")),
+            AbortCert::NoTransaction => self.finish_err("No ongoing transaction!"),
+            AbortCert::OtherTransaction(other) => self.finish_err(&format!(
+                "The ongoing transaction is about '{}' but you are trying to abort a transaction for '{path}'",
+                other.display()
+            )),
         }
     }
 
@@ -4099,19 +4101,20 @@ impl CliApplet {
         };
         match alcyon_tls::config::set_cert_file(std::path::Path::new(path), payload) {
             alcyon_tls::config::SetCert::Created => {
-                self.finish_msg(&format!("Transaction created for certificate {path}!"));
+                self.finish_notice(&format!("Transaction created for certificate {path}!"));
             }
             alcyon_tls::config::SetCert::Updated => {
-                self.finish_msg(&format!("Transaction updated for certificate {path}!"));
+                self.finish_notice(&format!("Transaction updated for certificate {path}!"));
             }
             alcyon_tls::config::SetCert::NotReferenced => {
                 self.finish_err(&format!(
                     "Can't replace a certificate which is not referenced by the configuration!\nCan't update {path}!"
                 ));
             }
-            alcyon_tls::config::SetCert::InUse => {
+            alcyon_tls::config::SetCert::OtherTransaction(other) => {
                 self.finish_err(&format!(
-                    "replacing a certificate a bind uses is not implemented (the handshake would keep the old one)\nCan't update {path}!"
+                    "The ongoing transaction is about '{}' but you are trying to set '{path}'\nCan't update {path}!",
+                    other.display()
                 ));
             }
             alcyon_tls::config::SetCert::LoadError(e) => {
@@ -4123,44 +4126,57 @@ impl CliApplet {
     }
 
     fn handle_show_ssl_cert(&mut self, target: &str) {
+        use alcyon_tls::config::CertStatus;
+        let transaction = alcyon_tls::config::cert_transaction();
         if target.is_empty() {
-            // The list: a `# filename` header, then one line per entry, sorted by path.
-            let names = alcyon_tls::config::cert_file_names();
-            let mut out = String::from("# filename\n");
-            for name in &names {
+            // The transaction in flight, then a `# filename` header and one line per entry,
+            // sorted by path.
+            let mut out = String::new();
+            if let Some((path, _)) = &transaction {
+                out.push_str(&format!("# transaction\n*{}\n", path.display()));
+            }
+            out.push_str("# filename\n");
+            for name in &alcyon_tls::config::cert_file_names() {
                 out.push_str(&name.to_string_lossy());
                 out.push('\n');
             }
-            self.finish_raw(&out.trim_end_matches('\n'));
+            self.finish_raw(out.trim_end_matches('\n'));
             return;
         }
-        // The details of one certificate file, matched against the name used in the config.
-        let path = std::path::Path::new(target);
-        let Some((status, certs, chain_path)) = alcyon_tls::config::cert_file_entry(path) else {
+        // The details of one certificate file, matched against the name used in the config, or
+        // of the transaction on it (`*<file>`).
+        let entry = match target.strip_prefix('*') {
+            Some(name) => transaction.filter(|(p, _)| p == std::path::Path::new(name)).map(|(_, certs)| (None, certs, None)),
+            None => alcyon_tls::config::cert_file_entry(std::path::Path::new(target)).map(|(s, certs, chain)| (Some(s), certs, chain)),
+        };
+        let Some((status, certs, chain_path)) = entry else {
             self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
             return;
         };
-        let display = path.display().to_string();
-        let mut out = String::new();
-        out.push_str(&format!("Filename: {}\n", display));
-        if status == alcyon_tls::config::CertStatus::Used {
-            out.push_str(&format!("Crt filename: {}\n", display));
-            out.push_str(&format!("Key filename: {}\n", display));
-            out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
-            out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        let display = target.strip_prefix('*').unwrap_or(target);
+        let mut out = format!("Filename: {target}\n");
+        if status.is_none_or(|s| s == CertStatus::Used) {
+            out.push_str(&format!("Crt filename: {display}\n"));
+            out.push_str(&format!("Key filename: {display}\n"));
+            out.push_str(&format!("OCSP filename: {display}.ocsp\n"));
+            out.push_str(&format!("SCTL filename: {display}.sctl\n"));
         }
         out.push_str("Option: ocsp-update off\n");
         out.push_str("Option: jwt off\n");
         match status {
-            alcyon_tls::config::CertStatus::Empty => {
+            None => {
+                out.push_str("Status: Uncommitted\n");
+                Self::push_cert_details(&mut out, &certs);
+            }
+            Some(CertStatus::Empty) => {
                 // `new` made it and no `commit` filled it: no certificate detail at all.
                 out.push_str("Status: Empty\n");
             }
-            alcyon_tls::config::CertStatus::Unused => {
+            Some(CertStatus::Unused) => {
                 out.push_str("Status: Unused\n");
                 Self::push_cert_details(&mut out, &certs);
             }
-            alcyon_tls::config::CertStatus::Used => {
+            Some(CertStatus::Used) => {
                 // The certificate is loaded and bound to a listener, and no transaction
                 // or `jwt` option is in effect: it is `Used` (see `show_cert_detail`
                 // in the HAProxy source).
@@ -5891,6 +5907,18 @@ pub fn split_commands(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out
+}
+
+/// The payload start marker at the end of a command, as `HAProxy`'s CLIs take it (the process's
+/// and the master's): the last word starts with `<<` (the word is the whole line's tail after
+/// the last blank), and the pattern after `<<` is at most 64 characters (a longer one is not a
+/// payload there either). `None` when the line carries no marker; otherwise the command with the
+/// marker word cut off and the end-of-payload pattern (empty for a bare `<<`).
+#[must_use]
+pub fn payload_marker(cmd: &str) -> Option<(String, String)> {
+    let pos = cmd.rfind([' ', '\t'])?;
+    let pat = cmd[pos + 1..].strip_prefix("<<")?;
+    (pat.len() <= 64).then(|| (cmd[..pos].to_string(), pat.to_string()))
 }
 
 /// Parse a `wait` duration in milliseconds, as `parse_time_err` with the default unit of ms.

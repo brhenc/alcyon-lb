@@ -283,14 +283,17 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   own, not queued behind the data at `MSG_PEEK` time) and so can differ from HAProxy on a
   race between the two.
 
-## `set ssl cert` on a certificate a bind uses is refused (C0226, until C0225)
+## Replacing a certificate at runtime (`set ssl cert` / `commit ssl cert`, T685)
 
-`new ssl cert`, `set ssl cert` / `commit ssl cert` / `abort ssl cert` on an entry `new` made,
-`del ssl cert` and the `show ssl cert` states (`Empty`, `Unused`, `Used`) answer as HAProxy
-does. HAProxy's `commit` on a certificate a bind loaded rebuilds that bind's certificate.
-Alcyon cannot rebuild a bind's handshake certificate yet, so it refuses the `set` on such a
-file (`replacing a certificate a bind uses is not implemented ... Can't update <file>!`) rather
-than accept a commit that `show ssl cert` would report and no handshake would serve.
+A commit on a certificate that binds use reaches every one of them, HTTP/3 binds included, as in
+HAProxy: the next handshakes get the new certificate and are chosen by its names; open connections
+go on. What differs:
+
+- The payload is a certificate with its key in one PEM. The names HAProxy takes for one part of
+  an entry (`set ssl cert <file>.key`, `.ocsp`, `.sctl`, `.issuer`) are not known.
+- Two certificates for one name, one RSA and one ECDSA: HAProxy picks by what the client can
+  verify, Alcyon serves the first of the line.
+- A crypto provider swap (`set ssl crypto-provider`) keeps what was committed.
 
 ## An IP address as the SNI to a server is not sent (T538)
 

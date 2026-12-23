@@ -222,9 +222,7 @@ impl QuicConfig {
     /// Returns `QuicError::Tls` if the TLS configuration cannot serve QUIC.
     pub fn build_server_config(&self, bind: &Arc<BindTls>) -> Result<Arc<quinn_proto::ServerConfig>> {
         let bind = if bind.config.alpn_protocols.is_empty() {
-            let mut config = (*bind.config).clone();
-            config.alpn_protocols = self.alpn_protocols.iter().map(|p| p.clone().into()).collect();
-            Arc::new(BindTls::from_parts(Arc::new(config), Arc::clone(&bind.no_alpn), Arc::clone(&bind.resolver), bind.provider))
+            bind.with_alpn(&self.alpn_protocols)
         } else {
             Arc::clone(bind)
         };

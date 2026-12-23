@@ -47,6 +47,7 @@ fn master(sock: &Path, cmd: &str) -> String {
     if !cmd.ends_with('\n') {
         s.write_all(b"\n").unwrap();
     }
+    s.shutdown(std::net::Shutdown::Write).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     out

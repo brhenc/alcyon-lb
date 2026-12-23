@@ -721,6 +721,34 @@ struct Session {
     expert: bool,
     experimental: bool,
     severity: Severity,
+    /// The payload lines of the command being run, its end line included.
+    payload: Option<String>,
+}
+
+/// Reads the payload that `cmd` announces with a last word `<<[pattern]`: the lines up to the
+/// one that is the pattern (an empty line for a bare `<<`), that line included, as the worker
+/// has to see them (`pcli_parse_request`, `src/cli.c`). The outer `None`: the client left before
+/// the end.
+fn read_payload(reader: &mut impl BufRead, out: &mut UnixStream, cmd: &str, interactive: bool, reply: &mut String) -> Option<Option<String>> {
+    let Some((_, end)) = alcyon_rt::applet::payload_marker(cmd) else { return Some(None) };
+    // The answers to the commands before it on the line come before its prompts.
+    if out.write_all(std::mem::take(reply).as_bytes()).is_err() {
+        return None;
+    }
+    let mut body = String::new();
+    loop {
+        // HAProxy prompts for each line of a payload.
+        if interactive && out.write_all(b"+ ").is_err() {
+            return None;
+        }
+        let start = body.len();
+        if reader.read_line(&mut body).ok()? == 0 || !body.ends_with('\n') {
+            return None;
+        }
+        if body[start..].trim_end_matches('\n') == end {
+            return Some(Some(body));
+        }
+    }
 }
 
 fn session(shared: &Shared, stream: UnixStream, initial_level: Level) {
@@ -735,6 +763,7 @@ fn session(shared: &Shared, stream: UnixStream, initial_level: Level) {
         expert: false,
         experimental: false,
         severity: Severity::None,
+        payload: None,
     };
     let mut line = String::new();
     loop {
@@ -749,17 +778,22 @@ fn session(shared: &Shared, stream: UnixStream, initial_level: Level) {
         for cmd in alcyon_rt::applet::split_commands(text).into_iter().map(str::trim) {
             if cmd.is_empty() {
                 reply.push_str("\n");
-            } else if !command(shared, &mut s, cmd, &mut reply) {
-                break;
+                continue;
             }
-            if s.done {
+            // Only the last command of a line can have one: its marker ends the line.
+            match read_payload(&mut reader, &mut out, cmd, s.interactive, &mut reply) {
+                Some(p) => s.payload = p,
+                None => return,
+            }
+            if !command(shared, &mut s, cmd, &mut reply) || s.done {
                 break;
             }
         }
         if s.interactive && !s.done {
             reply.push_str(&prompt(shared, &s));
         }
-        if out.write_all(reply.as_bytes()).is_err() || s.done || !s.interactive {
+        // The session lasts until `quit` or the client's end, prompt or not.
+        if out.write_all(reply.as_bytes()).is_err() || s.done {
             return;
         }
     }
@@ -856,7 +890,7 @@ fn command(shared: &Shared, s: &mut Session, cmd: &str, reply: &mut String) -> b
                     s.target = Some(pid);
                     true
                 } else {
-                    forward(shared, pid, sub, s.level, s.expert, s.experimental, s.severity, reply);
+                    forward(shared, pid, sub, s.payload.take().as_deref(), s.level, s.expert, s.experimental, s.severity, reply);
                     true
                 }
             }
@@ -871,7 +905,7 @@ fn command(shared: &Shared, s: &mut Session, cmd: &str, reply: &mut String) -> b
         command_master(shared, s, cmd, reply)
     } else if let Some(pid) = s.target {
         // No `@` prefix: the command goes to the session's persistent target.
-        forward(shared, pid, cmd, s.level, s.expert, s.experimental, s.severity, reply);
+        forward(shared, pid, cmd, s.payload.take().as_deref(), s.level, s.expert, s.experimental, s.severity, reply);
         true
     } else {
         command_master(shared, s, cmd, reply)
@@ -889,6 +923,9 @@ fn is_session_op(cmd: &str) -> bool {
 /// The master's own commands (no `@` prefix and no persistent target). Returns `false` when the
 /// rest of the line must not run.
 fn command_master(shared: &Shared, s: &mut Session, cmd: &str, reply: &mut String) -> bool {
+    // None of the master's own commands takes a payload: it was read, and is dropped as there.
+    let marked = s.payload.take().and_then(|_| alcyon_rt::applet::payload_marker(cmd));
+    let cmd = marked.as_ref().map_or(cmd, |(c, _)| c.trim_end());
     let words: Vec<&str> = cmd.split_whitespace().collect();
     let mut stop = false;
     let output = match words.as_slice() {
@@ -1022,6 +1059,7 @@ fn forward(
     shared: &Shared,
     pid: u32,
     cmd: &str,
+    payload: Option<&str>,
     level: Level,
     expert: bool,
     experimental: bool,
@@ -1061,6 +1099,7 @@ fn forward(
         s.write_all(prefix.as_bytes())?;
         s.write_all(cmd.as_bytes())?;
         s.write_all(b"\n")?;
+        s.write_all(payload.unwrap_or_default().as_bytes())?;
         let mut out = Vec::new();
         s.read_to_end(&mut out).map(|_| out)
     });

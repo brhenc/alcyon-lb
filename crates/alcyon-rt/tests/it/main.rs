@@ -153,6 +153,7 @@ mod server_cc_tcp_ut;
 mod server_state_log;
 mod stats_file;
 mod guid_prefix;
+mod cert_commit_live;
 mod cli_ssl_cert_newdel;
 mod cli_dump_stats_file;
 mod cli_show_errors;

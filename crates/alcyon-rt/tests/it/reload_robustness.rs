@@ -111,6 +111,7 @@ fn master(sock: &Path, cmd: &str, within: Duration) -> String {
     let mut s = UnixStream::connect(sock).expect("connect master socket");
     s.set_read_timeout(Some(within)).unwrap();
     s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
     let mut out = String::new();
     let _ = s.read_to_string(&mut out);
     out
