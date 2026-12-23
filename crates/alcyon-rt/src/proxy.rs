@@ -2182,10 +2182,9 @@ impl StreamCore {
     fn bwlim_out_window(&mut self, window: usize) -> usize {
         match self.bwlim_as_mut() {
             Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
-                let now = p.now;
                 let l = p.out.as_mut().unwrap();
-                let allowed = l.allow(now, window);
-                p.cli_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
+                let allowed = l.allow(p.now, window);
+                p.cli_exp = if allowed < window { p.now.add(l.wait_ms(p.now)) } else { Tick::ETERNITY };
                 allowed
             }
             _ => window,
@@ -2199,10 +2198,9 @@ impl StreamCore {
     fn bwlim_in_window(&mut self, window: usize) -> usize {
         match self.bwlim_as_mut() {
             Some(p) if p.in_.as_ref().is_some_and(|l| !l.unlimited()) => {
-                let now = p.now;
                 let l = p.in_.as_mut().unwrap();  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                let allowed = l.allow(now, window);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                p.srv_exp = if allowed < window { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                let allowed = l.allow(p.now, window);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                p.srv_exp = if allowed < window { p.now.add(l.wait_ms(p.now)) } else { Tick::ETERNITY };  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 allowed  // covercheck: waived C-BATCH1221-challenge-defensive-residue
             }
             _ => window,
