@@ -1196,6 +1196,13 @@ accept path with HAProxy's accept-ring model. The keyword is therefore refused a
 `'shards' is not supported: shards are not implemented.` (all three forms, and any argument).
 `shards` on a server line is refused as an unknown keyword, as on HAProxy.
 
+## `server ... shard <n>`: refused at load
+
+HAProxy accepts the keyword on any `server` line and reads it in a `peers` section only, where it
+splits the keys of the tables over the peers. Alcyon has no `peers` section yet, so a line with it
+would load and not do what it says: `server` and `default-server` refuse it. Remove the keyword;
+outside `peers` it changes nothing in HAProxy.
+
 ## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
 
 HAProxy 3.5 dropped the built-in mail sender. A `mailers` section and a proxy's
