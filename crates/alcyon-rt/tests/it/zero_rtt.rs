@@ -121,13 +121,17 @@ fn spawn(cfg: &NamedTempFile, addr: SocketAddr) -> Child {
 
 /// `listen` with `bind` options after `ssl crt <pem>` and `rules` before the server.
 fn proxy(origin: &Origin, opts: &str, rules: &str) -> Proxy {
+    proxy_on(1, origin, opts, rules)
+}
+
+fn proxy_on(threads: u8, origin: &Origin, opts: &str, rules: &str) -> Proxy {
     let _ = ring::default_provider().install_default();
     let (crt, der) = cert();
     let addr = common::reserve_addr();
     let mut cfg = NamedTempFile::new().unwrap();
     write!(
         cfg,
-        "global\n  nbthread 1\n\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 1s\n  timeout server 4s\n\n\
+        "global\n  nbthread {threads}\n\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 1s\n  timeout server 4s\n\n\
          listen a\n  bind {addr} ssl crt {} {opts}\n  {rules}\n  server s {}\n",
         crt.path().display(),
         origin.addr
@@ -323,6 +327,100 @@ fn an_early_data_header_of_the_client_is_left_alone() {
     c.finish();
     c.response();
     drop(c);
+    p.stop();
+}
+
+/// Most of them are the first request of their thread.
+#[test]
+fn an_early_request_is_marked_without_any_rule() {
+    let o = Origin::start();
+    let p = proxy_on(8, &o, "allow-0rtt", "");
+    let cfg = p.client("http/1.1");
+    warm(&p, &cfg);
+    for n in 1..9 {
+        let mut c = early(&p, &cfg, &get("bare", ""));
+        assert!(c.finish());
+        let r = c.response();
+        assert!(r.starts_with("http/1.1 200"), "request {n}: {r}");
+        assert_eq!(line(&o.nth(n), "early-data"), Some("early-data: 1"));
+    }
+    p.stop();
+}
+
+/// Refused as it is parsed: nothing more is read of the client then, but its Finished.
+#[test]
+fn an_early_request_that_is_refused_is_answered_after_the_handshake() {
+    let o = Origin::start();
+    let p = proxy(&o, "allow-0rtt", "");
+    let cfg = p.client("http/1.1");
+    warm(&p, &cfg);
+    let large = get("large", &format!("X-Pad: {}\r\n", "p".repeat(15_285)));
+    for (req, status) in [(&large[..], "http/1.1 431"), (b"GET /bad HTTP/1.1\r\nHost: a\r\nX Y: 1\r\n\r\n", "http/1.1 400")] {
+        for wait in [0, 50] {
+            let mut c = early(&p, &p_client_again(&p), req);
+            std::thread::sleep(Duration::from_millis(wait));
+            assert!(c.finish());
+            let r = c.response();
+            assert!(r.starts_with(status), "{r}");
+        }
+        // Without it the connection ends with `timeout client`.
+        let mut never = early(&p, &p_client_again(&p), req);
+        let (t, before) = (Instant::now(), cpu(p.child.id()));
+        never.tcp.read_to_end(&mut Vec::new()).unwrap();
+        assert!((800..3000).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
+        let used = cpu(p.child.id()) - before;
+        assert!(used < 20, "{used} ticks of CPU while waiting");
+    }
+    p.stop();
+}
+
+/// A request with no room left for the mark is refused: it never gets to the server without it.
+#[test]
+fn an_early_request_without_room_for_the_mark_is_refused() {
+    if oracle().is_some() {
+        return;
+    }
+    let o = Origin::start();
+    let p = proxy(&o, "allow-0rtt", &format!("http-request set-header x-fill {}", "f".repeat(1000)));
+    let cfg = p.client("http/1.1");
+    warm(&p, &cfg);
+    let (mut served, mut refused) = (0, 0);
+    for pad in (15_200..15_240).step_by(4) {
+        let mut c = early(&p, &cfg, &get("full", &format!("X-Pad: {}\r\n", "p".repeat(pad))));
+        assert!(c.finish());
+        let r = c.response();
+        if r.starts_with("http/1.1 200") {
+            served += 1;
+        } else {
+            // A few bytes more and the head itself is too large.
+            assert!(r.starts_with("http/1.1 500") || r.starts_with("http/1.1 431"), "{r}");
+            refused += usize::from(r.starts_with("http/1.1 500"));
+        }
+    }
+    assert!(served > 0 && refused > 0, "served {served}, refused {refused}");
+    let seen = o.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1 + served);
+    assert!(seen[1..].iter().all(|r| line(r, "early-data") == Some("early-data: 1")));
+    drop(seen);
+    p.stop();
+}
+
+/// Only the answer of a refused request is still to be written: the write finds the handshake
+/// broken, and that is the end of the connection.
+#[test]
+fn an_answer_after_a_broken_handshake_goes_nowhere() {
+    let o = Origin::start();
+    let p = proxy(&o, "allow-0rtt", "");
+    let cfg = p.client("http/1.1");
+    warm(&p, &cfg);
+    let mut c = early(&p, &cfg, b"GET /bad HTTP/1.1\r\nHost: a\r\nX Y: 1\r\n\r\n");
+    std::thread::sleep(Duration::from_millis(100));
+    // A record no key opens.
+    c.tcp.write_all(&[&[23, 3, 3, 0, 40][..], &[0; 40]].concat()).unwrap();
+    let t = Instant::now();
+    let _ = c.tcp.read_to_end(&mut Vec::new());
+    assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
+    warm(&p, &cfg);
     p.stop();
 }
 

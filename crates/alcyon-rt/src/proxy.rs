@@ -4028,6 +4028,11 @@ impl TcpSession {
             return;
         }
         self.core.arm_client(&mut self.local, &self.facts, now);
+        // A refused request, of which nothing more is read, was early data: the client still
+        // owes its `Finished`.
+        if !self.local.cli_exp.is_set() && self.local.timeouts.client != 0 && self.cli_xprt.early_pending() {
+            self.local.cli_exp = now.add(self.local.timeouts.client);
+        }
     }
 
     /// Arms the client deadline for the pre-request handshake that is about to run:
@@ -6787,9 +6792,10 @@ impl TcpSession {
     fn cli_timer_live(&self) -> bool {
         let owner_busy = self.h2_owner().is_some_and(|o| !o.children.is_empty());
         self.core.cli_timer_live(&self.facts, owner_busy, self.mux_pending_output())
-            // A whole request held by `wait-for-handshake`: the client owes its `Finished`.
+            // A whole request held by `wait-for-handshake`, or the answer to a refused one: the
+            // client owes its `Finished`.
             || (self.cli_xprt.early_pending()
-                && self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)))
+                && (self.has_pending_output() || self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect))))
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
@@ -6844,7 +6850,9 @@ impl TcpSession {
         };
         // A response to a request in early data cannot be written before the client's `Finished`
         // is read: polling a writable socket for it would spin.
-        let writable = has_pending && !self.cli_xprt.early_pending();
+        // That is read by the write, also of an answer after which no request is (`fail_request`).
+        let finished_due = has_pending && self.cli_xprt.early_pending();
+        let writable = has_pending && !finished_due;
         // `cli_xprt.wants_write()` is the TLS term. A handshake is mostly the server
         // talking, and the condition below it -- "we have a response queued" -- is false
         // throughout one, so without this the connection is never polled for writability
@@ -6853,7 +6861,8 @@ impl TcpSession {
             // An HTTP/2 demux that is held reads nothing (`H2MuxContext::wants_input`): asked
             // for readability then, the level-triggered poller woke the session for the
             // bytes left in the socket over and over, a core spinning (T235).
-            read: self.cli_state.can_read() && !self.req.is_full() && self.h2_ctx.as_ref().is_none_or(|h| h.wants_input()),
+            read: (self.cli_state.can_read() && !self.req.is_full() && self.h2_ctx.as_ref().is_none_or(|h| h.wants_input()))
+                || (finished_due && self.cli_state.can_write()),
             write: self.cli_state.can_write() && (writable || self.cli_xprt.wants_write()),
         }
     }
