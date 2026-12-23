@@ -13,7 +13,7 @@ use alcyon_peers::handshake::{line, status_lanes, status_line, write_hello, writ
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ const HEADER: usize = 16;
 enum State {
     /// Nothing until `at`.
     Idle,
-    Connecting(TcpStream),
+    Connecting(TcpStream, SocketAddr),
     /// The hello is on its way, or the answer.
     Hello(Stream),
     Running(Stream),
@@ -64,6 +64,8 @@ struct Peer<'a> {
     state: State,
     /// When the state has lasted too long.
     at: Instant,
+    /// How many of the changes of the address are done with.
+    moves: usize,
     link: Link,
     minor: u32,
     /// How many lanes it asks for.
@@ -88,10 +90,10 @@ fn soon(now: Instant) -> Instant {
     now + Duration::from_millis(50 + u64::from(crate::check::random_u32() % 2000))
 }
 
-fn connect(peer: &super::Peer) -> io::Result<TcpStream> {
+fn connect(peer: &super::Peer, to: SocketAddr) -> io::Result<TcpStream> {
     let how = &peer.connect;
     let md5sig = how.md5sig.as_ref().map(String::as_bytes);
-    crate::raw::connect_opts(peer.addr, how.tfo, md5sig, how.source, how.cc.as_deref(), how.tcp_ut).map(|(fd, _)| fd.into())
+    crate::raw::connect_opts(to, how.tfo, md5sig, how.source, how.cc.as_deref(), how.tcp_ut).map(|(fd, _)| fd.into())
 }
 
 /// Tells a group from the ones before it.
@@ -113,6 +115,7 @@ impl<'a> Peer<'a> {
             epoch: 0,
             state: State::Idle,
             at: now,
+            moves: 0,
             link: Link::new(section.tables.len(), section.peer(index).part),
             minor: MINOR,
             asks: 1,
@@ -132,9 +135,10 @@ impl<'a> Peer<'a> {
         self.index == self.section.remotes.len()
     }
 
-    /// Whether it is this process that connects: to the process after it only when it stops.
+    /// Whether it is this process that connects: to the process after it only when it stops, and
+    /// not to a peer whose name has no address.
     fn connects(&self) -> bool {
-        !self.is_local() || stopping()
+        if self.is_local() { stopping() } else { self.peer.addr.get().is_some() }
     }
 
     fn group(&self) -> MutexGuard<'_, Group> {
@@ -220,6 +224,24 @@ impl<'a> Peer<'a> {
         }
     }
 
+    /// The peer may be somewhere else since the last look: what is connected to the address before
+    /// ends, and a new try is made at once. A session the peer made is with the right one, whatever
+    /// its address was then; and with no address at all the one there is goes on.
+    fn follow(&mut self, now: Instant) {
+        let moves = self.peer.addr.moves();
+        if self.lane > 0 || moves == self.moves {
+            return;
+        }
+        self.moves = moves;
+        let Some(new) = self.peer.addr.get() else { return };
+        let elsewhere = self.group().moved(new);
+        if matches!(self.state, State::Idle) {
+            self.at = now;
+        } else if elsewhere {
+            self.close(now);
+        }
+    }
+
     /// The group a new connection is for, and how many lanes it has; `None` when it is over.
     fn group_of(&self, new: &Incoming, now: Instant) -> Option<(u64, usize)> {
         let mut g = self.group();
@@ -228,7 +250,7 @@ impl<'a> Peer<'a> {
             return Some((epoch, g.count()));
         }
         let (epoch, count) = new.lanes.map_or_else(|| (epoch(), 1), |l| (l.epoch, l.count.min(self.peer.lanes.len())));
-        g.begin(epoch, false);
+        g.begin(epoch, None);
         g.agreed(count, now);
         Some((epoch, count))
     }
@@ -257,12 +279,12 @@ impl<'a> Peer<'a> {
         }
     }
 
-    /// The group this lane is to connect for, if there is one.
-    fn begin(&mut self, now: Instant) -> Option<Lanes> {
+    /// The group this lane is to connect for, if there is one, and to where.
+    fn begin(&mut self, now: Instant) -> Option<(Lanes, SocketAddr)> {
         let mut g = self.group();
         if self.lane > 0 {
-            let epoch = g.connects(self.lane)?;
-            return Some(Lanes { count: g.count(), lane: self.lane, epoch });
+            let (epoch, to) = g.connects(self.lane)?;
+            return Some((Lanes { count: g.count(), lane: self.lane, epoch }, to));
         }
         if now < self.at || !self.connects() {
             return None;
@@ -273,8 +295,9 @@ impl<'a> Peer<'a> {
             return None;
         }
         let lanes = Lanes { count: g.wanted(), lane: 0, epoch: epoch() };
-        g.begin(lanes.epoch, true);
-        Some(lanes)
+        let to = self.peer.addr.get()?;
+        g.begin(lanes.epoch, Some(to));
+        Some((lanes, to))
     }
 
     fn write(&mut self) -> io::Result<()> {
@@ -319,27 +342,27 @@ impl<'a> Peer<'a> {
         }
         match &self.state {
             State::Idle => {
-                if let Some(lanes) = self.begin(now) {
+                if let Some((lanes, to)) = self.begin(now) {
                     (self.epoch, self.asks) = (lanes.epoch, lanes.count);
                     self.info.connections += 1;
                     self.info.status = 100;
-                    match connect(self.peer) {
+                    match connect(self.peer, to) {
                         Ok(sock) => {
                             self.at = now + CONNECT;
-                            self.state = State::Connecting(sock);
+                            self.state = State::Connecting(sock, to);
                         }
                         Err(_) => self.fail(now + RETRY),
                     }
                 }
             }
-            State::Connecting(sock) => {
+            State::Connecting(sock, _) => {
                 let mut fds = [PollFd::new(sock, PollFlags::OUT)];
                 let done = poll(&mut fds, 0).is_ok_and(|n| n > 0);
                 let failed = !matches!(sock.take_error(), Ok(None));
                 if failed || (!done && now >= self.at) {
                     self.fail(now + RETRY);
                 } else if done {
-                    let State::Connecting(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
+                    let State::Connecting(sock, to) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
                     let _ = sock.set_nodelay(true);
                     // The process that takes over waits for a header (`accept-proxy`), and this
                     // one connects to it straight. A new socket takes that much.
@@ -347,7 +370,7 @@ impl<'a> Peer<'a> {
                         let _ = (&sock).write(b"PROXY UNKNOWN\r\n");
                     }
                     let sock = match &self.peer.tls {
-                        Some(tls) => Stream::connected(sock, tls.session(self.peer.addr.ip())),
+                        Some(tls) => Stream::connected(sock, tls.session(to.ip())),
                         None => Stream::new(sock),
                     };
                     let (minor, peer, local) = (self.minor, self.peer, &self.section.local);
@@ -587,7 +610,7 @@ impl<'a> Peer<'a> {
         let mut fds = Vec::with_capacity(2);
         match &self.state {
             State::Idle => {}
-            State::Connecting(sock) => fds.push(PollFd::new(sock, PollFlags::OUT)),
+            State::Connecting(sock, _) => fds.push(PollFd::new(sock, PollFlags::OUT)),
             State::Hello(sock) | State::Running(sock) => fds.push(sock.poll(self.sent < self.filled)),
         }
         fds.push(PollFd::new(&self.own().wake, PollFlags::IN));
@@ -668,6 +691,7 @@ pub(super) fn run(section: &Section, index: usize, lane: usize) {
 fn keep(peer: &mut Peer<'_>) {
     while !stopping() {
         let now = Instant::now();
+        peer.follow(now);
         peer.look(now);
         let next = peer.pass(now);
         peer.tell();

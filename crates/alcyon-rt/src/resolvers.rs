@@ -36,6 +36,7 @@ use alcyon_dns::{Answer, DnsError, Families, Family, NsTransport, Protocol, Quer
 
 use crate::check::{ServerCheckState, ServerStatus, DRAIN_DOWN};
 use crate::engine::Proxy;
+use crate::peers::Follower;
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
@@ -259,11 +260,13 @@ fn item_key(ip: IpAddr) -> u32 {
     }
 }
 
-/// A server that asks for a resolution (`struct resolv_requester`).
+/// A server, or a peer, that asks for a resolution (`struct resolv_requester`).
 #[derive(Debug)]
 struct Req {
+    /// Of a peer: a number no proxy has, the same for all peers of a section ([`peer_group`]).
     proxy: u32,
     server: u32,
+    peer: Option<Follower>,
     opts: ResolveOpts,
     /// The answer item the server took its address from (`srv->ip_rec_item`).
     attached: Option<IpAddr>,
@@ -623,7 +626,7 @@ pub fn build(
         .filter(|l| !l.disabled)
         .map(|l| (&l.servers, &l.server_extras))
         .chain(config.backends.iter().filter(|b| !b.disabled).map(|b| (&b.servers, &b.server_extras)));
-    let mut by_key: HashMap<(usize, Box<str>, u16), (usize, usize)> = HashMap::new();
+    let mut by_key = ByKey::new();
     // The sections a `do-resolve` names run even when no server uses them (T489).
     let dr_names = config
         .listens
@@ -668,14 +671,7 @@ pub fn build(
             if servers.get(s_idx).is_none() {
                 continue;
             }
-            let sec_idx = if let Some(i) = out.iter().position(|s| *s.name == *sec_name) {
-                i
-            } else {
-                let mut sec = Section::new(cfg, usize_to_u32(out.len()), scheduler, fdtab, poller, now)?;
-                sec.stats_idx = config.resolvers.iter().position(|r| r.name == sec_name).unwrap_or(0);
-                out.push(sec);
-                out.len() - 1
-            };
+            let sec_idx = section_at(&mut out, config, cfg, scheduler, fdtab, poller, now)?;
             // `resolv_link_resolution`: the type asked first, fixed now (A.t18).
             let srv = n.fqdn.starts_with('_');
             let prefer = if srv { TYPE_SRV } else { first_type(families, n.resolve.prefer_ipv4) };
@@ -701,19 +697,64 @@ pub fn build(
                 }
                 continue;
             }
-            let req = Req { proxy: usize_to_u32(p_idx), server: n.index, opts: n.resolve.clone(), attached: None };
-            let sec = &mut out[sec_idx];
-            if let Some(&(_, r)) = by_key.get(&key) {
-                sec.resolutions[r].reqs.push(req);
-            } else {
-                let mut res = new_resolution(&n.fqdn, prefer, t0);
-                res.reqs.push(req);
-                by_key.insert(key, (sec_idx, sec.resolutions.len()));
-                sec.resolutions.push(res);
+            let req = Req { proxy: usize_to_u32(p_idx), server: n.index, peer: None, opts: n.resolve.clone(), attached: None };
+            join(&mut out, &mut by_key, key, &n.fqdn, req, t0);
+        }
+    }
+    // Where the `resolvers` of a peer reaches the data path (T684).
+    for cfg in &config.resolvers {
+        for (group, peers) in crate::peers::followers(&cfg.name).into_iter().enumerate() {
+            for (peer, n) in peers {
+                let sec_idx = section_at(&mut out, config, cfg, scheduler, fdtab, poller, now)?;
+                let prefer = first_type(families, n.resolve.prefer_ipv4);
+                let req = Req { proxy: peer_group(group), server: usize_to_u32(peer.index()), peer: Some(peer), opts: n.resolve, attached: None };
+                join(&mut out, &mut by_key, (sec_idx, n.fqdn.to_ascii_lowercase().into_boxed_str(), prefer), &n.fqdn, req, t0);
             }
         }
     }
     Ok(out)
+}
+
+/// Where the resolution of a name is, by its section, the name in lower case and the type asked
+/// first: the section again, and the place there.
+type ByKey = HashMap<(usize, Box<str>, u16), (usize, usize)>;
+
+/// `req` asks for the resolution of `key`, made when it is the first one.
+fn join(out: &mut [Section], by_key: &mut ByKey, key: (usize, Box<str>, u16), name: &str, req: Req, now: Instant) {
+    let resolutions = &mut out[key.0].resolutions;
+    if let Some(&(_, r)) = by_key.get(&key) {
+        resolutions[r].reqs.push(req);
+    } else {
+        let mut res = new_resolution(name, key.2, now);
+        res.reqs.push(req);
+        let at = (key.0, resolutions.len());
+        by_key.insert(key, at);
+        resolutions.push(res);
+    }
+}
+
+/// The section of `cfg` among those at work, started when it is not there yet.
+fn section_at(
+    out: &mut Vec<Section>,
+    config: &alcyon_config::Config,
+    cfg: &alcyon_config::ast::ResolversSection,
+    scheduler: &mut alcyon_sched::Scheduler,
+    fdtab: &mut crate::fdtab::FdTab,
+    poller: &crate::poller::Poller,
+    now: alcyon_sched::Tick,
+) -> io::Result<usize> {
+    if let Some(i) = out.iter().position(|s| *s.name == *cfg.name) {
+        return Ok(i);
+    }
+    let mut sec = Section::new(cfg, usize_to_u32(out.len()), scheduler, fdtab, poller, now)?;
+    sec.stats_idx = config.resolvers.iter().position(|r| r.name == cfg.name).unwrap_or(0);
+    out.push(sec);
+    Ok(out.len() - 1)
+}
+
+/// What stands for the proxy in the requests of the peers of one section.
+fn peer_group(section: usize) -> u32 {
+    u32::MAX - usize_to_u32(section)
 }
 
 /// A non-blocking connect to a nameserver: the result is known when the socket is writable.
@@ -1137,7 +1178,7 @@ impl Section {
             return;
         }
         let prefer = first_type(active_families(now), opts.prefer_ipv4);
-        let req = Req { proxy: p, server: s, opts, attached: None };
+        let req = Req { proxy: p, server: s, peer: None, opts, attached: None };
         if let Some(r) = self.resolutions.iter_mut().find(|r| r.srv.is_none() && r.prefer == prefer && r.name.eq_ignore_ascii_case(target)) {
             r.reqs.push(req);
             return;
@@ -1259,7 +1300,7 @@ fn srv_answer(r: &mut Resolution, answers: &[Answer], holds: &Holds, now: Instan
         i += 1;
     }
     for (p, s) in leave {
-        let req = Req { proxy: p, server: s, opts: ResolveOpts::default(), attached: None };
+        let req = Req { proxy: p, server: s, peer: None, opts: ResolveOpts::default(), attached: None };
         // The slot's own name (`srv->hostname`), `(null)` when its target was refused.
         let name = proxies.get(p as usize).and_then(|px| px.server_srv_fqdn(s as usize));
         leave_rmaint(&req, name.as_deref().unwrap_or("(null)"), proxies, checks, log);
@@ -1328,7 +1369,7 @@ fn srv_cleanup(rqs: &mut [SrvRq], p: u32, s: u32, proxies: &crate::table::Table,
     acts.push(SrvAct::Unlink(p, s));
     let Some(px) = proxies.get(p as usize) else { return };
     if !px.server_rmaint(s as usize) {
-        let req = Req { proxy: p, server: s, opts: ResolveOpts::default(), attached: None };
+        let req = Req { proxy: p, server: s, peer: None, opts: ResolveOpts::default(), attached: None };
         enter_rmaint(&req, Cause::NoEnt, proxies, checks, log);
     }
     px.set_server_srv_fqdn(s as usize, None);
@@ -1445,6 +1486,9 @@ enum Pick {
 /// `snr_resolution_cb` for requester `k`.
 #[allow(clippy::too_many_arguments)]
 fn server_answer(r: &mut Resolution, k: usize, by: &str, holds: &Holds, now: Instant, proxies: &crate::table::Table, checks: &mut [ServerCheckState], log: &mut LogFn<'_>) -> bool {
+    if let Some(peer) = r.reqs[k].peer.clone() {
+        return peer_answer(r, k, &peer, by, holds, now);
+    }
     let (p, s) = (r.reqs[k].proxy as usize, r.reqs[k].server as usize);
     let Some(px) = proxies.get(p) else { return false };
     let me = px.srv_set().at(s);
@@ -1470,6 +1514,36 @@ fn server_answer(r: &mut Resolution, k: usize, by: &str, holds: &Holds, now: Ins
             false
         }
     }
+}
+
+/// The same for a peer, which has no state but its address.
+fn peer_answer(r: &mut Resolution, k: usize, peer: &Follower, by: &str, holds: &Holds, now: Instant) -> bool {
+    match pick(r, k, peer.ip(), active_families(now)) {
+        Pick::No => false,
+        Pick::New(ip) => {
+            peer.set(Some(ip), &format!("'{by}'"));
+            true
+        }
+        Pick::NoIp => {
+            peer_gone(r, peer, holds, now);
+            false
+        }
+    }
+}
+
+/// A peer loses its address when the nameservers say that there is none: no such name, for
+/// longer than `hold nx`, or none left for it. With no answer, or an error, it keeps the last one:
+/// nothing better is known, and a try there costs nothing. Whether it has none.
+fn peer_gone(r: &Resolution, peer: &Follower, holds: &Holds, now: Instant) -> bool {
+    let why = match down_cause(r, holds, now) {
+        Some(Cause::Nx) => "a nameserver that knows no such name",
+        Some(Cause::NoIp) => "an answer with none left for it",
+        _ => return false,
+    };
+    if peer.ip().is_some() {
+        peer.set(None, why);
+    }
+    true
 }
 
 /// `resolv_get_ip_from_response`: the score of each item for requester `k` (8 the preferred
@@ -1585,18 +1659,12 @@ fn on_error(r: &mut Resolution, e: &DnsError, holds: &Holds, now: Instant, proxi
     }
 }
 
-/// `snr_set_srv_down`: whether requester `k`'s server went into `SRV_ADMF_RMAINT` now (the
-/// hold of the status ran out since `last_valid`, which starts at the resolution's creation, T510).
-#[allow(clippy::many_single_char_names)] // HAProxy's names: r(esolution), k, p(roxy), s(erver)
-fn set_srv_down(r: &Resolution, k: usize, holds: &Holds, now: Instant, proxies: &crate::table::Table, checks: &mut [ServerCheckState], log: &mut LogFn<'_>) -> bool {
-    let req = &r.reqs[k];
-    let (p, s) = (req.proxy as usize, req.server as usize);
-    if proxies.get(p).is_none_or(|px| px.server_rmaint(s)) {
-        return false;
-    }
-    let cause = match r.status {
-        Status::None => return false,
-        Status::Valid => Cause::NoIp,
+/// Why the servers of a resolution can not keep their addresses, if so: the hold of its status
+/// ran out.
+fn down_cause(r: &Resolution, holds: &Holds, now: Instant) -> Option<Cause> {
+    match r.status {
+        Status::None => None,
+        Status::Valid => Some(Cause::NoIp),
         Status::Error(c) => {
             let hold = match c {
                 Cause::Nx => holds.nx,
@@ -1604,12 +1672,24 @@ fn set_srv_down(r: &Resolution, k: usize, holds: &Holds, now: Instant, proxies: 
                 Cause::Refused => holds.refused,
                 Cause::NoIp | Cause::Unspec | Cause::NoEnt => holds.other,
             };
-            if r.last_valid.is_some_and(|lv| now < lv + hold) {
-                return false;
-            }
-            c
+            r.last_valid.is_none_or(|lv| now >= lv + hold).then_some(c)
         }
-    };
+    }
+}
+
+/// `snr_set_srv_down`: whether requester `k`'s server went into `SRV_ADMF_RMAINT` now (the
+/// hold of the status ran out since `last_valid`, which starts at the resolution's creation, T510).
+#[allow(clippy::many_single_char_names)] // HAProxy's names: r(esolution), k, p(roxy), s(erver)
+fn set_srv_down(r: &Resolution, k: usize, holds: &Holds, now: Instant, proxies: &crate::table::Table, checks: &mut [ServerCheckState], log: &mut LogFn<'_>) -> bool {
+    let req = &r.reqs[k];
+    if let Some(peer) = &req.peer {
+        return peer_gone(r, peer, holds, now);
+    }
+    let (p, s) = (req.proxy as usize, req.server as usize);
+    if proxies.get(p).is_none_or(|px| px.server_rmaint(s)) {
+        return false;
+    }
+    let Some(cause) = down_cause(r, holds, now) else { return false };
     enter_rmaint(req, cause, proxies, checks, log);
     true
 }
@@ -1823,7 +1903,7 @@ mod tests {
     }
 
     fn req(proxy: u32, server: u32, opts: ResolveOpts) -> Req {
-        Req { proxy, server, opts, attached: None }
+        Req { proxy, server, peer: None, opts, attached: None }
     }
 
     fn ip(s: &str) -> IpAddr {

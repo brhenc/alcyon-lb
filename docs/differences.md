@@ -1446,6 +1446,28 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   HAProxy does not look: with HAProxy, or an Alcyon without the setting, there is one session as ever.
   When one connection breaks all are made anew, and when the further ones cannot be made (a firewall that
   counts them) the next session does without. `show peers` tells `lanes=<n>` and adds the counters up.
+- **`resolvers` on a remote peer** (Alcyon only; T684). HAProxy looks the name of a peer up once, at the
+  start, and ignores `resolvers` and `init-addr` with a warning: a pod that comes back with another address is
+  lost until a reload. In Alcyon `resolvers <id>` on a remote `peer` or `server` line whose address is a name,
+  or on the section's `default-server`, has the resolvers section look it up all the time, as for a server
+  (A and AAAA, every `timeout resolve`; `resolve-prefer`, `resolve-net`, `resolve-opts allow-dup-ip` and `hold
+  obsolete` as there; two peers with one name get two of its addresses). Without `resolvers`, with an IP
+  address, or on the local peer everything is as in HAProxy, the warning too.
+  - *At the start* `init-addr` counts, by default `libc,none`: a name that nobody has yet is waited for, with a
+    notice. `init-addr libc` alone refuses to start, as for a server. `last` finds nothing, and says so.
+  - *Another address*: a session that Alcyon had opened to the one before ends, all lanes of it, and the next
+    one is opened at once, whatever was left of the 5 seconds between two tries. A session never ends by itself
+    while both sides live, so it would stay with the wrong process for good; what was sent and not confirmed is
+    sent again. A session that the peer opened stays: a new pod may connect sooner than the DNS names it, and
+    where a connection comes from may not be where the peer listens.
+  - *No answer, `REFUSED`, `SERVFAIL`, an empty answer*: nothing changes, and the last address is tried
+    for as long as that lasts; `hold timeout`, `refused` and `other` do not matter for a peer. *No such name* for
+    longer than `hold nx`, or no address left for this peer: the session goes on, but no new one is
+    opened until there is an address. `show peers` shows `addr=-:<port>` and `reconnect=<NEVER>`.
+  - The resolvers use no search domains (nor do HAProxy's), libc does: write the full name
+    (`haproxy-0.haproxy.default.svc.cluster.local`), or it is found at the start and lost after `hold nx`. Two
+    processes at work under one name take the session from each other, as in HAProxy.
+  - An SRV name is refused, and so is an unknown resolvers section. Each change is said on stderr.
 - **A peer that refuses is tried again.** After most refusals (`300`, `501` to `504`) HAProxy does not
   connect again by itself. Alcyon does, every 5 seconds: a peer whose configuration is fixed joins
   without a restart of the others.

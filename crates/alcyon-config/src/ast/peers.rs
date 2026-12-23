@@ -3,14 +3,17 @@
 
 //! `peers` sections: who the stick tables are shared with.
 
-use super::{BindConfig, Server, SocketTuning, StickTableConfigAst};
+use super::{BindConfig, Server, ServerName, SocketTuning, StickTableConfigAst};
 use std::net::SocketAddr;
 
 /// Another process a `peers` section names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub name: String,
+    /// Of a name, what it was at the start; see [`ServerName::unresolved`].
     pub addr: SocketAddr,
+    /// `resolvers <section>`: the name it is looked up by all the time (Alcyon only).
+    pub follow: Option<Box<ServerName>>,
     pub line: usize,
     /// `shard <n>`: it is sent the keys of this part of [`PeersSection::parts`] only; all with 0.
     pub part: i32,

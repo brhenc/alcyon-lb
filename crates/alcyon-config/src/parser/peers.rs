@@ -6,15 +6,15 @@
 
 use super::address::{libc_resolve_family, parse_bind_addr, parse_server_addr};
 use super::bind_keywords::{is_bind_keyword, is_tls_keyword};
-use super::server::{is_server_keyword, parse_default_server, parse_server, ServerFrom};
+use super::server::{is_server_keyword, parse_default_server, parse_init_addr, parse_resolve_keyword, parse_server, ServerFrom};
 use super::{logging, proxy, warn};
 use crate::ast::global::WarnStyle;
 use crate::ast::{
-    BackendSection, BindConfig, GlobalSection, DefaultServerConfig, FrontendSection, ListenSection, Mode, NoCa, Peer, PeerConnect, PeersSection, SectionTable, ServerExtras, SocketTuning, StickTableConfigAst,
+    BackendSection, BindConfig, GlobalSection, DefaultServerConfig, FrontendSection, ListenSection, InitAddrMethod, Mode, NoCa, Peer, PeerConnect, PeersSection, ResolveOpts, SectionTable, ServerExtras, ServerName, SocketTuning, StickTableConfigAst,
 };
 use crate::error::ConfigError;
 use crate::lexer::Token;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// What an address is replaced with for the parsers of a proxy's lines: the section reads it itself.
 const NO_ADDRESS: &str = "127.0.0.1:1";
@@ -33,6 +33,11 @@ const SERVER_USED: &[&str] = &[
     "send-proxy-v2", "send-proxy-v2-ssl", "send-proxy-v2-ssl-cn", "no-send-proxy", "no-send-proxy-v2", "proxy-v2-options",
 ];
 const SERVER_REFUSED: &[&str] = &["socks4"];
+/// How an address is picked from an answer: for a peer with `resolvers`.
+const RESOLVE: &[&str] = &["resolve-prefer", "resolve-net", "resolve-opts"];
+
+/// The name of a host, and the family its address is to be of (`4` or `6`).
+type Name = (String, Option<u8>);
 
 /// A `peers` section as it is being read.
 #[derive(Debug)]
@@ -63,6 +68,8 @@ pub(crate) struct Reading {
     /// The `default-server` lines so far, and their words.
     default_server: Option<DefaultServerConfig>,
     default_words: Vec<Token>,
+    /// Those of [`RESOLVE`] on them, each with its line: of no use when no peer follows its name.
+    default_resolve: Vec<(usize, String)>,
     /// `bind` and `peer` lines exclude each other.
     bind_line: bool,
     peer_line: bool,
@@ -121,6 +128,7 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         sock: SocketTuning::default(),
         default_server: None,
         default_words: Vec::new(),
+        default_resolve: Vec::new(),
         bind_line: false,
         peer_line: false,
         disabled: false,
@@ -246,7 +254,8 @@ impl Reading {
     fn default_server(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
         let words = tokens.get(1..).unwrap_or_default();
         refuse(words, SERVER_REFUSED)?;
-        without_effect(words, "default-server", kw);
+        without_effect(words.iter().filter(|t| !RESOLVE.contains(&t.text.as_str())), "default-server", kw);
+        self.default_resolve.extend(words.iter().filter(|t| RESOLVE.contains(&t.text.as_str())).map(|t| (kw.line, t.text.clone())));
         // HAProxy does not hand a `shard` on.
         let (line, shard) = without_shard(tokens);
         if shard.is_some() {
@@ -257,11 +266,11 @@ impl Reading {
     }
 
     /// The options of a `peer` or `server` line from `tokens[from]` on, in `peer`; and its `shard`.
-    fn server_options(&mut self, tokens: &[Token], from: usize, kw: &Token, peer: &mut Peer) -> Result<i32, ConfigError> {
+    /// `name` is that of a remote one, with its family.
+    fn server_options(&mut self, tokens: &[Token], from: usize, kw: &Token, peer: &mut Peer, name: Option<Name>) -> Result<i32, ConfigError> {
         let words = tokens.get(from..).unwrap_or_default();
         let who = format!("{} {}", kw.text, peer.name);
         refuse(words, SERVER_REFUSED)?;
-        without_effect(words, &who, kw);
         let (words, shard) = without_shard(words);
         let shard = shard.map(|n| number(&n).0);
         if shard == Some(0) {
@@ -272,6 +281,14 @@ impl Reading {
         line.extend_from_slice(&words);
         let (mut servers, mut extras) = (Vec::new(), ServerExtras::default());
         parse_server(&mut servers, &mut extras, self.default_server.as_ref(), &ServerFrom::UnnamedDefault, &self.local, Mode::Tcp, &line, kw)?;
+        if let Some((name, family)) = name {
+            match extras.resolvers_refs.pop() {
+                Some((_, line, resolvers)) => peer.follow = Some(Box::new(self.follow(&who, name, family, line, resolvers, &words, kw)?)),
+                None => peer.addr.set_ip(look_up(&name, family, &tokens[2], &format!("server {}/{}", self.local, peer.name))?),
+            }
+        }
+        let follows = peer.follow.is_some();
+        without_effect(words.iter().filter(|t| !follows || !RESOLVE.contains(&t.text.as_str())), &who, kw);
         if let Some((_, s)) = extras.source.first() {
             if s.range_low != 0 {
                 return Err(err(kw, format!("'server {}/{}' : a range of ports for 'source' is not supported by Alcyon for a peer (see docs/differences.md)", self.local, peer.name)));
@@ -294,10 +311,56 @@ impl Reading {
         if on(&["send-proxy"], "no-send-proxy") || on(&["send-proxy-v2", "send-proxy-v2-ssl", "send-proxy-v2-ssl-cn", "proxy-v2-options"], "no-send-proxy-v2") {
             warn::push(kw.line, WarnStyle::Spaced, "'send-proxy*' server option is unsupported there, ignoring it");
         }
-        if on(&["check"], "no-check") || on(&["agent-check"], "no-agent-check") || on(&["init-addr", "resolvers"], "") {
+        // What a `default-server` says of names is for the remote peers.
+        let inherits = peer.name == self.local && self.default_server.as_ref().is_some_and(|d| d.resolvers.is_some());
+        let of_names = |t: &Token| ["init-addr", "resolvers"].contains(&t.text.as_str());
+        let checks = on(&["check"], "no-check") || on(&["agent-check"], "no-agent-check");
+        if follows {
+            if checks {
+                warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : check and agent are ignored for peers."));
+            }
+        } else if checks || words.iter().any(of_names) || (!inherits && self.default_words.iter().any(of_names)) {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : init_addr, resolvers, check and agent are ignored for peers."));
         }
         Ok(shard.unwrap_or(0))
+    }
+
+    /// The name of a peer whose line, or a `default-server` before it, has `resolvers`.
+    #[allow(clippy::too_many_arguments)]
+    fn follow(&self, who: &str, fqdn: String, family: Option<u8>, line: u32, resolvers: Box<str>, words: &[Token], kw: &Token) -> Result<ServerName, ConfigError> {
+        if fqdn.starts_with('_') {
+            return Err(err(kw, format!("'{who}' : 'resolvers' : the SRV name '{fqdn}' is not supported by Alcyon as the address of a peer (see docs/differences.md)")));
+        }
+        let default = self.default_server.as_ref();
+        let mut init_addr = default.and_then(|d| d.init_addr).unwrap_or_default();
+        let mut resolve = default.map_or_else(ResolveOpts::default, |d| d.resolve.clone());
+        for (i, t) in words.iter().enumerate() {
+            if t.text == "init-addr" {
+                init_addr = parse_init_addr(words, i, None)?;
+            } else if RESOLVE.contains(&t.text.as_str()) {
+                parse_resolve_keyword(&mut resolve, words, i, None)?;
+            }
+        }
+        let useless = |what: &str| warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : '{what}' has no effect on a peer."));
+        if init_addr.iter().any(|m| m == InitAddrMethod::Last) {
+            useless("init-addr last");
+        }
+        if resolve.ignore_weight {
+            useless("resolve-opts ignore-weight");
+        }
+        Ok(ServerName {
+            index: 0,
+            line,
+            fqdn: fqdn.into_boxed_str(),
+            init_addr,
+            unresolved: false,
+            resolvers: Some(resolvers),
+            resolve,
+            last_addr: None,
+            fqdn_changed: false,
+            template: None,
+            family,
+        })
     }
 
     fn peer(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
@@ -315,8 +378,8 @@ impl Reading {
         }
         let who = format!("server {}/{name}", self.local);
         // The local peer of a `server` line listens where `bind` says.
-        let mut params = 2;
-        let mut this = Peer { name: name.to_string(), addr: SocketAddr::from(([0; 4], 0)), line: kw.line, part: 0, connect: PeerConnect::default() };
+        let (mut params, mut called) = (2, None);
+        let mut this = Peer { name: name.to_string(), addr: SocketAddr::from(([0; 4], 0)), follow: None, line: kw.line, part: 0, connect: PeerConnect::default() };
         if is_peer || !local {
             let Some(addr) = tokens.get(2).filter(|t| !t.text.is_empty() && !name.is_empty()) else {
                 if is_peer {
@@ -331,13 +394,13 @@ impl Reading {
                 if let Some(first) = self.remotes.iter().find(|p| p.name == name) {
                     return Err(err(kw, format!("'{who}' : another server named '{name}' was already defined at line {}, please use a distinct name.", first.line)));
                 }
-                this.addr = remote_addr(addr, &who)?;
+                (this.addr, called) = remote_addr(addr, &who)?;
             }
         }
         if local {
             self.named = Some(kw.line);
         }
-        let mut part = self.server_options(tokens, params, kw, &mut this)?;
+        let mut part = self.server_options(tokens, params, kw, &mut this, called)?;
         if self.last_parts > 0 && part > self.last_parts {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{word} {name}' : {part} peer shard greater value than {} shards value is ignored.", self.last_parts));
             part = 0;
@@ -360,8 +423,8 @@ fn refuse(words: &[Token], refused: &[&str]) -> Result<(), ConfigError> {
 }
 
 /// Says which options of a server change nothing for a peer, as in `HAProxy`, which does not say it.
-fn without_effect(words: &[Token], who: &str, kw: &Token) {
-    for t in words.iter().filter(|t| t.text != "shard" && is_server_keyword(&t.text) && !SERVER_USED.contains(&t.text.as_str())) {
+fn without_effect<'a>(words: impl Iterator<Item = &'a Token>, who: &str, kw: &Token) {
+    for t in words.filter(|t| t.text != "shard" && is_server_keyword(&t.text) && !SERVER_USED.contains(&t.text.as_str())) {
         warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : '{}' has no effect on a peer.", t.text));
     }
 }
@@ -394,23 +457,22 @@ fn listen_addr(tok: &Token, label: &str) -> Result<SocketAddr, ConfigError> {
     }
 }
 
-/// Where a remote peer is: a name is looked up once, now.
-fn remote_addr(tok: &Token, who: &str) -> Result<SocketAddr, ConfigError> {
+/// Where a remote peer is, or its port and its name, with the family it is to be of.
+fn remote_addr(tok: &Token, who: &str) -> Result<(SocketAddr, Option<Name>), ConfigError> {
     let at = |e: ConfigError| err(tok, format!("'{who}' : {}", e.message));
-    let (mut addr, quic, name, offset, family, udp, unix) = parse_server_addr(tok, Some(0), false).map_err(at)?;
+    let (addr, quic, name, offset, family, udp, unix) = parse_server_addr(tok, Some(0), false).map_err(at)?;
     if quic || udp || unix.is_some() {
         return Err(err(tok, format!("'{who}' : only a TCP address is supported by Alcyon for a peer (see docs/differences.md)")));
     }
     if addr.port() == 0 || offset != 0 {
         return Err(err(tok, format!("'{who}' : missing port specification in '{}'", tok.text)));
     }
-    if let Some(name) = name {
-        let Some(ip) = libc_resolve_family(&name, family) else {
-            return Err(err(tok, format!("'{who}' : invalid address: '{name}' in '{}'", tok.text)));
-        };
-        addr.set_ip(ip);
-    }
-    Ok(addr)
+    Ok((addr, name.map(|n| (n, family))))
+}
+
+/// The address of a name that is looked up once, now.
+fn look_up(name: &str, family: Option<u8>, tok: &Token, who: &str) -> Result<IpAddr, ConfigError> {
+    libc_resolve_family(name, family).ok_or_else(|| err(tok, format!("'{who}' : invalid address: '{name}' in '{}'", tok.text)))
 }
 
 /// The tables of the sections, in the order written.
@@ -503,6 +565,11 @@ pub(crate) fn finish(
             };
             if s.local_part != 0 {
                 warn(&s.local, "");
+            }
+            if remotes.iter().all(|p| p.follow.is_none()) {
+                for (line, word) in s.default_resolve {
+                    warn::push(line, WarnStyle::Spaced, &format!("'default-server' : '{word}' has no effect on a peer."));
+                }
             }
             for p in remotes.iter_mut().filter(|p| p.part > s.parts) {
                 warn(&p.name, &format!(" because {} shard value is greater than the section number of shards ({})", p.part, s.parts));

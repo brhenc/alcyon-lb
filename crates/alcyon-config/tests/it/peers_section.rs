@@ -390,3 +390,69 @@ fn a_local_peer_in_tls_on_one_side_only_is_said() {
         assert_eq!(warnings(&c), [format!("Peers section 'A': local peer have a {listener} listener and a {client} server configured at line {{file}}:{line}.")]);
     }
 }
+
+const DNS: &str = "resolvers dns\n nameserver a 127.0.0.1:53\n";
+
+/// Alcyon only (T684): with `resolvers` the name is looked up all the time, and need not be known yet.
+#[test]
+fn resolvers_have_a_peer_follow_its_name() {
+    let one = |options: &str| {
+        let text = format!("{DNS}peers p\n peer A 127.0.0.1:21001\n peer B nosuch.invalid:21002 {options}\n{TABLE}");
+        let c = config(&text);
+        let said: Vec<String> = warnings(&c).iter().map(ToString::to_string).collect();
+        (c.peers[0].remotes[0].clone(), said)
+    };
+    let waits = "{at} : 'peer B' : could not resolve address 'nosuch.invalid', waiting for 'resolvers'.";
+    let (b, said) = one("resolvers dns");
+    let name = b.follow.expect("a name");
+    assert_eq!((&*name.fqdn, name.resolvers.as_deref(), name.unresolved, b.addr.port()), ("nosuch.invalid", Some("dns"), true, 21002));
+    assert_eq!(said, [waits]);
+    let (b, said) = one("resolvers dns init-addr none resolve-prefer ipv4 resolve-net 10.0.0.0/8 resolve-opts allow-dup-ip");
+    let name = b.follow.expect("a name");
+    assert!(name.unresolved && name.resolve.prefer_ipv4 && name.resolve.allow_dup_ip && name.resolve.nets.len() == 1);
+    assert!(said.is_empty(), "{said:?}");
+    let (b, said) = one("resolvers dns init-addr last,libc,127.0.0.9 resolve-opts ignore-weight check");
+    assert_eq!((b.addr.to_string().as_str(), b.follow.map(|n| n.unresolved)), ("127.0.0.9:21002", Some(false)));
+    assert_eq!(said, [
+        "'peer B' : 'init-addr last' has no effect on a peer.",
+        "'peer B' : 'resolve-opts ignore-weight' has no effect on a peer.",
+        "'peer B' : check and agent are ignored for peers.",
+        "{at} : 'peer B' : could not resolve address 'nosuch.invalid', falling back to configured address.",
+    ]);
+}
+
+#[test]
+fn a_default_server_has_all_peers_follow_their_names() {
+    let load = |default: &str, b: &str| config(&format!("{DNS}peers p\n default-server {default}\n peer A 127.0.0.1:21001\n peer B {b}\n{TABLE}"));
+    let c = load("resolvers dns resolve-prefer ipv4 init-addr none", "localhost:21002");
+    let name = c.peers[0].remotes[0].follow.as_ref().expect("a name");
+    assert!(name.resolve.prefer_ipv4 && name.unresolved && c.proxy_warnings.is_empty());
+    let c = load("resolve-prefer ipv4", "localhost:21002 resolvers dns");
+    let b = &c.peers[0].remotes[0];
+    assert!(b.follow.as_ref().is_some_and(|n| n.resolve.prefer_ipv4 && !n.unresolved) && b.addr.ip().is_loopback());
+    assert_eq!(warnings(&c), Vec::<&str>::new());
+    // There is no name to follow.
+    let ignored = "'peer B' : init_addr, resolvers, check and agent are ignored for peers.";
+    let c = load("resolvers dns resolve-prefer ipv4", "127.0.0.1:21002");
+    assert!(c.peers[0].remotes[0].follow.is_none());
+    assert_eq!(warnings(&c), ["'default-server' : 'resolve-prefer' has no effect on a peer.", ignored]);
+    let c = load("weight 1", "localhost:21002 resolve-prefer ipv4");
+    assert_eq!(warnings(&c), ["'default-server' : 'weight' has no effect on a peer.", "'peer B' : 'resolve-prefer' has no effect on a peer."]);
+    // The local peer listens at its address.
+    let c = config(&format!("{DNS}peers p\n default-server resolvers dns\n peer A 127.0.0.1:21001 init-addr none\n{TABLE}"));
+    assert_eq!(warnings(&c), [ignored.replace('B', "A")]);
+}
+
+#[test]
+fn what_is_refused_of_a_name_to_follow() {
+    for (b, why) in [
+        ("b.test:21002 resolvers nowhere", "peers 'p', peer 'B': unable to find required resolvers 'nowhere'"),
+        ("_peers._tcp.b.test:21002 resolvers dns", "'peer B' : 'resolvers' : the SRV name '_peers._tcp.b.test' is not supported by Alcyon"),
+        ("nosuch.invalid:21002 resolvers dns init-addr libc", "'peer B' : could not resolve address 'nosuch.invalid'."),
+        ("b.test:21002 resolvers dns resolve-prefer ipv5", "'resolve-prefer' expects either ipv4 or ipv6 as argument"),
+        ("b.test:21002 resolvers dns init-addr soon", "unknown init-addr method 'soon'"),
+        ("b.test:21002 resolvers", "'resolvers' expects <resolvers_id> as argument."),
+    ] {
+        refused(&format!("{DNS}peers p\n peer A 127.0.0.1:21001\n peer B {b}\n"), why);
+    }
+}
