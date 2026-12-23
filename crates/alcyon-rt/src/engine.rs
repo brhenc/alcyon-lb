@@ -18585,12 +18585,7 @@ impl EngineDispatcher<'_> {
         // `HAProxy` leaves the rules when the body fills its buffer (`tune.maxrewrite`, which
         // it caps at half the buffer, `src/haproxy.c`); a buffer the body filled grows for it.
         let body_in_buf = entry.sess.rep.readable().len().saturating_sub(total_hdr_len);
-        // A large buffer holds a larger body, so the reserve is capped at half of it.
-        let buf_size = match entry.sess.rep.class() {
-            crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(entry.sess.facts.bufsize),
-            _ => entry.sess.facts.bufsize,
-        };
-        let reserve = entry.sess.facts.maxrewrite.min(buf_size / 2);
+        let reserve = entry.sess.facts.maxrewrite.min(entry.sess.rep.size_or(entry.sess.facts.bufsize) / 2);
         let room = entry.sess.rep.len() + 8 * total_hdr_len + 64 + reserve;
         if entry.sess.rep.capacity() < room && !entry.sess.rep.grow_capacity(room) {
             // No memory for it: this stream fails (S5).
@@ -18641,22 +18636,9 @@ impl EngineDispatcher<'_> {
         };
 
         let order: &[usize] = if fe_idx == be_idx { &[be_idx] } else { &[be_idx, fe_idx] };
-        let mut has_wait = false;
-        let mut has_large = false;
-        for &px in order {
-            for r in &proxies[px].http_res_rules {
-                if let alcyon_config::HttpResAction::WaitForBody { large_buffer, .. } = r.action {
-                    has_wait = true;
-                    has_large |= large_buffer;
-                }
-            }
-        }
-        // `http-response wait-for-body use-large-buffer`: a full buffer is moved to the large
-        // buffer (`htx_move_to_large_buffer`), so a body bigger than the standard one can be
-        // waited for. Only when the standard limit is reached, and only when the flag is set.
-        if has_large && entry.sess.rep.len() >= entry.sess.facts.bufsize.saturating_sub(entry.sess.facts.maxrewrite) {
-            entry.sess.rep.promote_to_large();
-        }
+        let has_wait = order.iter().any(|&px| {
+            proxies[px].http_res_rules.iter().any(|r| matches!(r.action, alcyon_config::HttpResAction::WaitForBody { .. }))
+        });
         let htx_slice = if entry.sess.has_htx {
             Some(alcyon_proto::htx::HtxSliceRef::new(
                 entry.sess.core.htx_buf.raw_slice(),
@@ -18669,20 +18651,20 @@ impl EngineDispatcher<'_> {
         // The rules of a proxy that waits for the response body read what is in the buffer
         // as `res.body`, as `HAProxy` gives them: the rules after a `wait-for-body` the whole
         // of it (or what the wait settled for).
-        let limit = match entry.sess.rep.class() {
-            crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(entry.sess.facts.bufsize).saturating_sub(entry.sess.facts.maxrewrite),
-            _ => entry.sess.facts.bufsize.saturating_sub(entry.sess.facts.maxrewrite),
-        };
+        let limit = entry.sess.rep.size_or(entry.sess.facts.bufsize).saturating_sub(entry.sess.facts.maxrewrite);
         let mut res_body = Vec::new();
+        let mut body_here = 0;
         let body_progress = if has_wait {
             let data = entry.sess.rep.readable();
             let progress = crate::txn::read_body(framing, &data[total_hdr_len..], &mut res_body);
+            body_here = res_body.len();
             res_body.truncate(limit.saturating_sub(total_hdr_len));
             progress
         } else {
             crate::txn::BodyProgress::Complete
         };
         let rep_full = entry.sess.rep.len() >= limit;
+        let rep_fits_large = rep_full && entry.sess.rep.fits_large();
         let srv_ended = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
         let srv_timed_out = entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Server));
 
@@ -18792,6 +18774,9 @@ impl EngineDispatcher<'_> {
         let mut rejected_ttl: Option<u8> = None;
         // Where a `wait-for-body` holds the response: the list and the rule, and until when.
         let mut held: Option<crate::txn::RspWait> = None;
+        // `use-large-buffer`: the large buffer that takes the response buffer's place, once the
+        // rules, which read the head from it, are done.
+        let mut large_rep = None;
         let mut timed_out = false;
         let mut malformed = false;
         let res_uses_log_level = proxies[be_idx].rules.res_uses_log_level || proxies[fe_idx].rules.res_uses_log_level;
@@ -18954,7 +18939,7 @@ impl EngineDispatcher<'_> {
                 let start = resume.filter(|w| w.list == list).map_or(0, |w| w.rule);
                 let rules = proxies[px].http_res_rules.iter().zip(&proxies[px].rules.http_res).map(|(r, rc)| (ResOp::of_res(&r.action, rc), rc.cond.as_ref(), r.line.get()));
                 let caps = (!fe_res_slots.is_empty()).then_some((&mut res_caps, &fe_res_slots[..]));
-                let mut check = |rule: usize, time_ms: u32, at_least: u32, no_fail: bool| -> BodyWait {
+                let mut check = |rule: usize, time_ms: u32, at_least: u32, no_fail: bool, large_buffer: bool| -> BodyWait {
                     let here = resume.filter(|w| w.list == list && w.rule == rule);
                     if at_least == PAUSE_RULE {
                         // `pause`: the deadline is set once, and the body is not waited for.
@@ -18970,9 +18955,15 @@ impl EngineDispatcher<'_> {
                         |w| w.deadline,
                     );
                     let enough = at_least > 0 && res_body.len() >= at_least as usize;
+                    // The full buffer's bytes go on in a large one, when the rule has the flag
+                    // and there is one to be had (`http_wait_for_msg_body`).
+                    let more = at_least == 0 || body_here < at_least as usize;
+                    if large_buffer && more && rep_fits_large && body_progress == crate::txn::BodyProgress::Partial {
+                        large_rep = crate::buf::Buf::try_large();
+                    }
                     let outcome = if body_progress == crate::txn::BodyProgress::Error {
                         BodyWait::Malformed
-                    } else if body_progress == crate::txn::BodyProgress::Complete || enough || rep_full {
+                    } else if body_progress == crate::txn::BodyProgress::Complete || enough || (rep_full && large_rep.is_none()) {
                         BodyWait::Ready
                     } else if srv_timed_out || (!srv_ended && deadline.is_expired(now)) {
                         BodyWait::TimedOut
@@ -19196,6 +19187,9 @@ impl EngineDispatcher<'_> {
             note_response_head_write();
             let (out, end) = write_res_head(rh.htx.into_inner(), &proto_version, status, &status_msg);
             out.put(&mut entry.sess.rep, total_hdr_len, end);
+            if let Some(large) = large_rep {
+                entry.sess.rep.move_to(large);
+            }
             if !res_caps.is_empty() || !entry.sess.strm.log.res_captures.is_empty() {
                 note_res_caps_clone();
                 entry.sess.strm.log.res_captures.clone_from(&res_caps);
@@ -23888,12 +23882,6 @@ fn wait_for_request_body<S: StreamSlot>(
     large_buffer: bool,
     now: Tick,
 ) -> BodyWait {
-    // `http-request wait-for-body use-large-buffer`: a full buffer is moved to the large
-    // buffer (`htx_move_to_large_buffer`), so a body bigger than the standard one can be
-    // waited for. Only when the standard limit is reached, and only when the flag is set.
-    if large_buffer && s.core().req.len() >= s.facts().bufsize.saturating_sub(s.facts().maxrewrite) {
-        s.core_mut().req.promote_to_large();
-    }
     // The request is in `Head` until its rules are done, which is where this runs.
     let framing = s.core().strm.txn.as_ref().map_or(crate::txn::Framing::None, |t| {
         if let MsgState::Head { body, .. } = t.req { body } else { crate::txn::Framing::None }
@@ -23927,10 +23915,6 @@ fn wait_for_request_body<S: StreamSlot>(
     let head = req_head_len(s.core());
     // A `Content-Length` body is read where it is: its length so far, no copy (the pass runs
     // again at every read while it is incomplete). Other framings are un-framed into `body`.
-    let limit = match s.core().req.class() {
-        crate::buf::BufClass::Large => crate::buf::get_bufsize_large().unwrap_or(s.facts().bufsize).saturating_sub(s.facts().maxrewrite),
-        _ => s.facts().bufsize.saturating_sub(s.facts().maxrewrite),
-    };
     let mut body = Vec::new();
     let mut in_place = None;
     let progress = if let crate::txn::Framing::Length(n) = framing {
@@ -23944,7 +23928,22 @@ fn wait_for_request_body<S: StreamSlot>(
     };
     // The buffer is full when `tune.maxrewrite` is all that is left of it, and what a rule
     // sees of the body is what fits before that.
-    let full = s.core().req.len() >= limit;
+    let (bufsize, maxrewrite) = (s.facts().bufsize, s.facts().maxrewrite);
+    let limit_of = |req: &crate::buf::Buf| req.size_or(bufsize).saturating_sub(maxrewrite);
+    let mut limit = limit_of(&s.core().req);
+    let mut full = s.core().req.len() >= limit;
+    // `use-large-buffer`: a full buffer's bytes go on in a large one, unless the body, or what
+    // the rule asks of it, is here already, or there is no large one to be had
+    // (`http_wait_for_msg_body`).
+    if full && large_buffer && progress == crate::txn::BodyProgress::Partial {
+        // What fits before the reserve: a rule that asks for more than that sees it in the
+        // large buffer, though all of it is here.
+        let here = in_place.unwrap_or(body.len()).min(limit.saturating_sub(head));
+        if (at_least == 0 || here < at_least as usize) && s.core_mut().req.promote_to_large() {
+            limit = limit_of(&s.core().req);
+            full = s.core().req.len() >= limit;
+        }
+    }
     body.truncate(limit.saturating_sub(head));
     let body_len = in_place.map_or(body.len(), |n| n.min(limit.saturating_sub(head)));
     let enough = at_least > 0 && body_len >= at_least as usize;
@@ -24741,7 +24740,7 @@ enum ResOp<'a> {
 /// `wait-for-body` rule (its index in the list, `time` in ms, `at-least`) is put to.
 struct ResWait<'a> {
     start: usize,
-    check: &'a mut dyn FnMut(usize, u32, u32, bool) -> BodyWait,
+    check: &'a mut dyn FnMut(usize, u32, u32, bool, bool) -> BodyWait,
 }
 
 /// The stream's stick counters, for the `http-response` stick-counter actions (`sc-inc-gpc*`,
@@ -24764,8 +24763,8 @@ struct ScCtx<'a> {
 enum ResRule<'a> {
     Op(ResOp<'a>),
     Capture(Option<&'a Expr>, usize),
-    /// `wait-for-body time <ms> at-least <bytes> [no-fail]`.
-    Wait(u32, u32, bool),
+    /// `wait-for-body time <ms> at-least <bytes> [no-fail] [use-large-buffer]`.
+    Wait(u32, u32, bool, bool),
     /// `pause <time|expr>`: the time, the expression.
     Pause(u32, Option<&'a Expr>),
     /// `do-log`: the caller, which has the stream, sends the step's line when this fires.
@@ -24841,7 +24840,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::SilentDrop => return ResRule::SilentDrop(0),
             alcyon_config::HttpResAction::SilentDropTtl(ttl) => return ResRule::SilentDrop(*ttl),
             alcyon_config::HttpResAction::Capture { id, .. } => return ResRule::Capture(rc.expr.as_ref(), *id),
-            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail, .. } => return ResRule::Wait(*time_ms, *at_least, *no_fail),
+            alcyon_config::HttpResAction::WaitForBody { time_ms, at_least, no_fail, large_buffer } => return ResRule::Wait(*time_ms, *at_least, *no_fail, *large_buffer),
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
@@ -25869,7 +25868,7 @@ fn run_res_rules_in<'a>(
             ResRule::Pause(time_ms, expr) => {
                 let Some(w) = wait.as_mut() else { continue };
                 let ms = pause_ms(time_ms, expr, registry, ctx);
-                match (w.check)(idx, ms, PAUSE_RULE, false) {
+                match (w.check)(idx, ms, PAUSE_RULE, false, false) {
                     // Held: the pass resumes at this rule when the pause is over.
                     BodyWait::Pending => {
                         STRICT_MODE.set(true);
@@ -25878,9 +25877,9 @@ fn run_res_rules_in<'a>(
                     _ => continue,
                 }
             }
-            ResRule::Wait(time_ms, at_least, no_fail) => {
+            ResRule::Wait(time_ms, at_least, no_fail, large_buffer) => {
                 let Some(w) = wait.as_mut() else { continue };
-                match (w.check)(idx, time_ms, at_least, no_fail) {
+                match (w.check)(idx, time_ms, at_least, no_fail, large_buffer) {
                     BodyWait::Ready => continue,
                     // Held: the pass resumes at this rule.
                     BodyWait::Pending => {

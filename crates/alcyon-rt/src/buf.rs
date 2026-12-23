@@ -727,7 +727,9 @@ impl Buf {
     pub fn release(&mut self) {
         self.eoh.set(EOH_UNKNOWN);
         if self.len == 0 && !self.data.is_empty() && self.class != BufClass::Custom {
-            drop(std::mem::replace(self, Buf::unallocated(self.class)));
+            // A large buffer is lent for one message: the next one starts in a standard one.
+            let class = if self.class == BufClass::Large { BufClass::Standard } else { self.class };
+            drop(std::mem::replace(self, Buf::unallocated(class)));
         }
     }
 
@@ -825,39 +827,48 @@ impl Buf {
         true
     }
 
-    /// Promotes a [`BufClass::Small`] or [`BufClass::Standard`] buffer to the large class
-    /// (`tune.bufsize.large`), copying the readable bytes into the new buffer and recycling
-    /// the old memory back to its pool. Used by `http-request wait-for-body use-large-buffer`
-    /// when the standard buffer is full and the wait needs more room.
-    /// Returns `true` if promoted, or `false` if the large size is not configured, the data
-    /// does not fit in a large buffer, or no large buffer is available.
-    pub fn promote_to_large(&mut self) -> bool {
-        if self.class == BufClass::Large {
-            return true;
+    /// Whether the readable bytes can go on in a large buffer (`tune.bufsize.large`): these
+    /// are configured, this one is not large already, and the bytes fit.
+    #[must_use]
+    pub fn fits_large(&self) -> bool {
+        self.class != BufClass::Large && get_bufsize_large().is_some_and(|large| self.len <= large)
+    }
+
+    /// An empty large buffer, or `None` when there is no memory for one.
+    #[must_use]
+    pub fn try_large() -> Option<Self> {
+        Some(Self::large()).filter(Self::is_allocated)
+    }
+
+    /// Moves the readable bytes into `large`, which takes this buffer's place
+    /// (`htx_move_to_large_buffer`); the memory they were in goes back as a dropped buffer's
+    /// does. The buffer stays as it was when they do not fit.
+    pub fn move_to(&mut self, mut large: Self) {
+        if self.len > large.data.len() {
+            return;
         }
-        let Some(large) = get_bufsize_large() else { return false };
-        if self.len > large {
+        large.data[..self.len].copy_from_slice(&self.data[self.head..self.head + self.len]);
+        large.len = self.len;
+        large.hwm = to_mark(self.len);
+        *self = large;
+    }
+
+    /// Moves the readable bytes to a large buffer: `false`, the buffer as it was, when they do
+    /// not fit one ([`Self::fits_large`]) or there is no memory for it.
+    pub fn promote_to_large(&mut self) -> bool {
+        if !self.fits_large() {
             return false;
         }
-        let old_class = self.class;
-        let Some(mut new_data) = take_mem(&BUF_LARGE) else { return false };
-        if self.len > 0 {
-            let valid = &self.data[self.head..self.head + self.len];
-            new_data[..self.len].copy_from_slice(valid);
-        }
-        let mut old = std::mem::replace(&mut self.data, new_data);
-        wipe_marked(&mut old, self.hwm, self.lo);
-        self.lo = NO_LO;
-        self.hwm = to_mark(self.len);
-        self.head = 0;
-        self.class = BufClass::Large;
-        self.eoh.set(EOH_UNKNOWN);
-        match old_class {
-            BufClass::Small => give_mem(&BUF_SMALL, old),
-            BufClass::Standard => give_mem(&BUF_STD, old),
-            _ => {}
-        }
+        let Some(large) = Self::try_large() else { return false };
+        self.move_to(large);
         true
+    }
+
+    /// The size this buffer is filled to: `tune.bufsize.large` for a large one, else `bufsize`.
+    #[must_use]
+    #[inline]
+    pub fn size_or(&self, bufsize: usize) -> usize {
+        if self.class == BufClass::Large { get_bufsize_large().unwrap_or(bufsize) } else { bufsize }
     }
 
     /// Appends `bytes` to the buffer, automatically promoting from [`BufClass::Small`]
@@ -1247,14 +1258,29 @@ mod tests {
         assert_eq!(odd.class(), super::BufClass::Custom);
     }
 
+    /// Sets `tune.bufsize.large`, which is the process's, for one test at a time.
+    struct LargeSize(usize, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl LargeSize {
+        fn set(n: usize) -> Self {
+            static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self(super::BUFSIZE_LARGE.swap(n, std::sync::atomic::Ordering::SeqCst), turn)
+        }
+    }
+
+    impl Drop for LargeSize {
+        fn drop(&mut self) {
+            super::BUFSIZE_LARGE.store(self.0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// PL1: a body bigger than the large buffer cannot be promoted, and a buffer of no
     /// class is not recycled to any pool.
     #[test]
     fn promote_to_large_refuses_a_body_bigger_than_the_large_buffer_and_a_custom_buffer_is_not_recycled() {
-        use super::{BUFSIZE_LARGE, BufClass};
-        use std::sync::atomic::Ordering;
-        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
-        BUFSIZE_LARGE.store(1024, Ordering::SeqCst);
+        use super::BufClass;
+        let _large = LargeSize::set(1024);
         // A standard buffer holding more than the large buffer can hold: refused, unchanged.
         let mut b = Buf::standard();
         b.writable()[..1500].copy_from_slice(&[b'x'; 1500]);
@@ -1270,16 +1296,13 @@ mod tests {
         assert_eq!(c.class(), BufClass::Large);
         assert_eq!(c.readable(), &[b'y'; 50]);
         drop(c);
-        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
     /// PL2: a small buffer is promoted and its memory goes back to the small pool.
     #[test]
     fn promote_to_large_recycles_a_small_buffers_memory() {
-        use super::{BUFSIZE_LARGE, BufClass};
-        use std::sync::atomic::Ordering;
-        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
-        BUFSIZE_LARGE.store(65536, Ordering::SeqCst);
+        use super::BufClass;
+        let _large = LargeSize::set(65536);
         let mut b = Buf::small();
         b.writable()[..100].copy_from_slice(&[b'z'; 100]);
         b.commit(100);
@@ -1288,8 +1311,6 @@ mod tests {
         assert_eq!(b.readable(), &[b'z'; 100]);
         assert_eq!(b.capacity(), 65536);
         drop(b);
-        // The small pool is empty again: the memory went back.
-        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
     /// PL4: the large buffer is lent for one message (`htx_move_to_large_buffer`): once the
@@ -1297,10 +1318,8 @@ mod tests {
     /// a large one for every message the connection carries after.
     #[test]
     fn a_promoted_buffer_is_standard_again_once_released() {
-        use super::{BUFSIZE_LARGE, BufClass};
-        use std::sync::atomic::Ordering;
-        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
-        BUFSIZE_LARGE.store(65536, Ordering::SeqCst);
+        use super::BufClass;
+        let _large = LargeSize::set(65536);
         let mut b = Buf::standard();
         b.writable()[..10].copy_from_slice(&[b'v'; 10]);
         b.commit(10);
@@ -1308,17 +1327,14 @@ mod tests {
         b.consume(10);
         b.release();
         assert_eq!(b.class(), BufClass::Standard, "released, the buffer is standard again");
-        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
     /// PL5: the standard memory a promote lets go of goes back the way a dropped buffer's does
     /// (`Drop`): into the emergency reserve when it lacks one.
     #[test]
     fn a_promote_refills_the_emergency_reserve() {
-        use super::{BUF_STD, BUFSIZE_LARGE};
-        use std::sync::atomic::Ordering;
-        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
-        BUFSIZE_LARGE.store(65536, Ordering::SeqCst);
+        use super::BUF_STD;
+        let _large = LargeSize::set(65536);
         assert!(super::fill_emergency(1));
         let mut b = Buf::standard();
         b.writable()[..10].copy_from_slice(&[b'u'; 10]);
@@ -1329,23 +1345,19 @@ mod tests {
         assert!(b.promote_to_large());
         assert!(!BUF_STD.reserve_lacks(), "the promoted buffer's memory refilled the reserve");
         drop(b);
-        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
     /// PL3: with no large buffer configured, a promote is refused and the buffer is unchanged.
     #[test]
     fn promote_to_large_is_refused_when_no_large_buffer_is_configured() {
-        use super::{BUFSIZE_LARGE, BufClass};
-        use std::sync::atomic::Ordering;
-        let prev = BUFSIZE_LARGE.load(Ordering::SeqCst);
-        BUFSIZE_LARGE.store(0, Ordering::SeqCst);
+        use super::BufClass;
+        let _large = LargeSize::set(0);
         let mut b = Buf::standard();
         b.writable()[..10].copy_from_slice(&[b'w'; 10]);
         b.commit(10);
         assert!(!b.promote_to_large());
         assert_eq!(b.class(), BufClass::Standard);
         assert_eq!(b.readable().len(), 10);
-        BUFSIZE_LARGE.store(prev, Ordering::SeqCst);
     }
 
     /// X1: the head of the readable bytes indexed in place, its descriptors in the reserve at
@@ -1402,7 +1414,9 @@ mod tests {
             b.consume(2);
             b.release();
             assert!(!b.is_allocated());
-            assert_eq!(b.class(), class);
+            // A large buffer is lent for one message (C0347): released, it is standard again.
+            let next = if class == BufClass::Large { BufClass::Standard } else { class };
+            assert_eq!(b.class(), next);
         }
         // A small one with no memory yet is promoted without taking any.
         let mut b = Buf::unallocated(BufClass::Small);

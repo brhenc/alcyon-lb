@@ -2716,50 +2716,22 @@ pub(crate) fn validate_config(
     }
     // `http-request/response wait-for-body ... use-large-buffer` (`src/http_act.c`): the
     // large buffer is only usable when `tune.bufsize.large` is set.
-    let bufsize_large_set = global.and_then(|g| g.bufsize_large).is_some();
-    if !bufsize_large_set {
-        let mut large_alerts = Vec::new();
-        let mut check_rules = |rules: &[Located<crate::ast::HttpReqRule>], alerts: &mut Vec<(usize, String)>| {
-            for rule in rules {
-                if let crate::ast::HttpReqAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
-                    if *large_buffer {
-                        alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
-                    }
-                }
-            }
-        };
-        for f in frontends {
-            check_rules(&f.http_req_rules, &mut large_alerts);
-            for rule in &f.http_res_rules {
-                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
-                    if *large_buffer {
-                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
-                    }
-                }
-            }
-        }
-        for b in backends {
-            check_rules(&b.http_req_rules, &mut large_alerts);
-            for rule in &b.http_res_rules {
-                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
-                    if *large_buffer {
-                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
-                    }
-                }
-            }
-        }
-        for l in listens {
-            check_rules(&l.http_req_rules, &mut large_alerts);
-            for rule in &l.http_res_rules {
-                if let crate::ast::HttpResAction::WaitForBody { large_buffer, .. } = &rule.rule.action {
-                    if *large_buffer {
-                        large_alerts.push((rule.line.get() as usize, "unable to use large buffers at {at}, 'tune.bufsize.large' global parameter must be set".to_string()));
-                    }
-                }
-            }
-        }
-        if !large_alerts.is_empty() {
-            return Err(ConfigError::alerts(large_alerts));
+    // The load stops at the first proxy of the file that has such rules, and names each of them.
+    if global.and_then(|g| g.bufsize_large).is_none() {
+        let sections = frontends.iter().map(|f| (&f.name, &f.http_req_rules, &f.http_res_rules))
+            .chain(backends.iter().map(|b| (&b.name, &b.http_req_rules, &b.http_res_rules)))
+            .chain(listens.iter().map(|l| (&l.name, &l.http_req_rules, &l.http_res_rules)));
+        let first = sections
+            .filter_map(|(name, req, res)| {
+                let req = req.iter().filter(|r| matches!(r.rule.action, crate::ast::HttpReqAction::WaitForBody { large_buffer: true, .. })).map(|r| r.line.get());
+                let res = res.iter().filter(|r| matches!(r.rule.action, crate::ast::HttpResAction::WaitForBody { large_buffer: true, .. })).map(|r| r.line.get());
+                let lines: Vec<_> = req.chain(res).collect();
+                lines.iter().min().copied().map(|at| (at, name, lines))
+            })
+            .min_by_key(|(at, ..)| *at);
+        if let Some((_, name, lines)) = first {
+            let alert = |l: u32| (l as usize, format!("Proxy '{name}': unable to use large buffers at {{file}}:{l}, 'tune.bufsize.large' global parameter must be set."));
+            return Err(ConfigError::alerts(lines.into_iter().map(alert).collect()));
         }
     }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.

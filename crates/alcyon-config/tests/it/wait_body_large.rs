@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
-//! `http-request|http-response wait-for-body ... use-large-buffer`: the flag HAProxy
+//! `http-request|http-response wait-for-body ... use-large-buffer`: the flag `HAProxy`
 //! accepts (`src/http_act.c` `parse_http_wait_for_body`), and the load-time refusal it
 //! makes when `tune.bufsize.large` is not set (`check_http_wait_for_body`).
 //!
