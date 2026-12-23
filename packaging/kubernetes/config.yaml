@@ -11,6 +11,8 @@ data:
         maxconn 2000
         # Below terminationGracePeriodSeconds.
         hard-stop-after 20s
+        # For `kubectl port-forward`: show peers, show table.
+        stats socket ipv4@127.0.0.1:9999 level operator
 
     defaults
         mode http
@@ -34,8 +36,18 @@ data:
         hold obsolete 0s
         hold nx 1s
 
+    # The other Alcyon pods, whoever they are: a pod's name in the records is its host name,
+    # which is the name it has as a peer. Without TLS: networkpolicy.yaml lets only Alcyon pods
+    # reach the port. (Alcyon only: HAProxy knows no peer-template.)
+    peers mesh
+        bind :10000
+        peer-template 8 _peers._tcp.alcyon.alcyon-test.svc.cluster.local resolvers k8s
+        table clients type string len 32 size 100k expire 30m store http_req_cnt
+
     frontend web
         bind :8080
+        http-request track-sc0 req.hdr(x-client) table mesh/clients
+        http-response set-header x-count %[sc0_http_req_cnt(mesh/clients)]
         # Which Alcyon pod answered.
         http-response set-header x-alcyon %[hostname]
         default_backend echo
@@ -47,5 +59,9 @@ data:
 
     backend echo
         balance roundrobin
+        # A client stays with its pod, whichever Alcyon pod it comes through: the pods are in other
+        # slots there, so the entries name them by address.
+        stick-table type string len 32 size 100k expire 30m srvkey addr peers mesh
+        stick on req.hdr(x-client)
         # Ten slots: the most backend pods this backend takes.
         server-template echo- 10 echo.alcyon-test.svc.cluster.local:8080 resolvers k8s resolve-prefer ipv4 init-addr none check inter 500ms fall 2 rise 1

@@ -18,7 +18,7 @@ ssh "$node" mkdir -p /tmp/alcyon-k8s
 scp -q "$here"/*.yaml "$node:/tmp/alcyon-k8s/"
 ssh "$node" 'set -e; cd /tmp/alcyon-k8s
     kubectl apply -f namespace.yaml
-    kubectl apply -f config.yaml -f echo.yaml -f alcyon.yaml
+    kubectl apply -f config.yaml -f echo.yaml -f networkpolicy.yaml -f alcyon.yaml
     # The tag stays the same: new pods are what takes a new image or configuration.
     kubectl -n alcyon-test rollout restart sts/alcyon
     kubectl -n alcyon-test rollout status deploy/echo --timeout=120s

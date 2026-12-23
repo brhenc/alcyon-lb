@@ -1,0 +1,22 @@
+# Who may talk to the Alcyon pods: anybody to the proxy and its health check, only Alcyon pods to
+# the peers port, which believes whoever reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alcyon
+  namespace: alcyon-test
+spec:
+  podSelector:
+    matchLabels:
+      app: alcyon
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8080
+        - port: 8081
+    - from:
+        - podSelector:
+            matchLabels:
+              app: alcyon
+      ports:
+        - port: 10000
