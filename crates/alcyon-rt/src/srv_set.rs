@@ -23,7 +23,7 @@
 //! [`ServerCells::more`]'s doubling segments, so configured slots keep their exact fast path.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -61,28 +61,21 @@ struct Cell {
     /// Set by `purge server` on a server with active streams: it accepts no new requests and
     /// is deleted once its active stream count drops to zero (`hk::PURGE`).
     to_purge: std::sync::atomic::AtomicBool,
-    /// What the entries of a `stick` rule find the server by ([`ServerSet::key_at`]): its name
-    /// and its address. None until they are asked for, and after they changed.
-    keys: ServerKeys,
 }
 
+/// What the entries of a `stick` rule find a server by ([`ServerSet::key_at`]): its name and its
+/// address. None until they are asked for, and after they changed.
 #[derive(Debug, Default)]
 struct ServerKeys {
     name: KeyCell,
     addr: KeyCell,
 }
 
-impl ServerKeys {
-    fn forget(&self) {
-        self.name.forget();
-        self.addr.forget();
-    }
-}
-
 /// Shared runtime state of one server added after startup (`idx >= base.len()`).
 #[derive(Debug)]
 struct AddedCell {
     cell: Cell,
+    keys: ServerKeys,
     addr: crate::srv_rt::SeqAddr,
     weight: AtomicU32,
     maxconn: AtomicU32,
@@ -112,6 +105,7 @@ impl Default for AddedCell {
     fn default() -> Self {
         Self {
             cell: Cell::default(),
+            keys: ServerKeys::default(),
             addr: crate::srv_rt::SeqAddr::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
             weight: AtomicU32::new(crate::srv_rt::ServerWeights::pack(1)),
             maxconn: AtomicU32::new(crate::srv_rt::ServerMaxconns::NONE),
@@ -247,6 +241,9 @@ struct ServerCells {
     queue_max: OnceLock<Box<ServerQueueState>>,
     /// Per-base-slot rename cells, allocated lazily only when a re-used base slot is renamed.
     base_renames: OnceLock<Box<[BaseRename]>>,
+    /// The keys of the `base` slots, from the first time one is asked for: most backends have no
+    /// `stick` rule.
+    base_keys: OnceLock<Box<[ServerKeys]>>,
     /// Segments for servers added after startup (`idx >= base.len()`).
     more: OnceLock<Box<Added>>,
     /// The backend's `fullconn` (`srv_dynamic_maxconn`): the backend connection count at which
@@ -258,6 +255,21 @@ struct ServerCells {
 }
 
 impl ServerCells {
+    /// Slot `idx` finds itself by another name or address from now on. The caller wrote the new
+    /// one before, or the slot is not in use yet: whoever makes a key meanwhile ([`ServerSet::make_key`]) sees it, or is seen here.
+    #[cold]
+    fn forget_key(&self, idx: usize, which: fn(&ServerKeys) -> &KeyCell) {
+        fence(Ordering::SeqCst);
+        let keys = if idx < self.base.len() {
+            self.base_keys.get().map(|k| &k[idx])
+        } else {
+            self.added(idx).map(|a| &a.keys)
+        };
+        if let Some(keys) = keys {
+            which(keys).forget();
+        }
+    }
+
     #[cold]
     fn added(&self, idx: usize) -> Option<&AddedCell> {
         let off = idx.checked_sub(self.base.len())?;
@@ -778,6 +790,7 @@ impl ServerArrays {
                 up_since,
                 queue_max: queue_max.map(OnceLock::from).unwrap_or_default(),
                 base_renames: OnceLock::new(),
+                base_keys: OnceLock::new(),
                 more: OnceLock::new(),
                 fullconn,
             }),
@@ -832,7 +845,8 @@ impl ServerArrays {
             c.status.store(initial_status, Ordering::Relaxed);
             c.actconn.store(0, Ordering::Relaxed);
             c.rate.reset();
-            c.keys.forget();
+            self.cells.forget_key(slot, |k| &k.name);
+            self.cells.forget_key(slot, |k| &k.addr);
             // A re-added server restarts its `slowstart` warm-up from nothing.
             if let Some(arr) = &self.cells.slowstart {
                 if let Some(v) = arr.get(slot) {
@@ -871,7 +885,8 @@ impl ServerArrays {
             added.cell.actconn.store(0, Ordering::Relaxed);
             added.cell.rate.reset();
             added.addr.store(s.addr);
-            added.cell.keys.forget();
+            added.keys.name.forget();
+            added.keys.addr.forget();
             added.weight.store(crate::srv_rt::ServerWeights::pack(s.weight.unwrap_or(1)), Ordering::Relaxed);
             added.maxconn.store(s.maxconn.unwrap_or(crate::srv_rt::ServerMaxconns::NONE), Ordering::Relaxed);
             added.queue_max.store(maxqueue, Ordering::Relaxed);
@@ -2249,22 +2264,29 @@ impl<'a> ServerSet<'a> {
     /// every request that a `stick` rule stores.
     #[must_use]
     pub(crate) fn key_at(&self, i: usize, kind: ServerKeyType) -> Option<KeyId> {
-        let keys = &self.cell(i)?.keys;
+        let cells = &self.0.srv.cells;
+        let keys = if i < cells.base.len() {
+            let all = cells.base_keys.get_or_init(|| cells.base.iter().map(|_| ServerKeys::default()).collect());
+            &all[i]
+        } else {
+            &self.added_cell(i)?.keys
+        };
         let cell = match kind {
             ServerKeyType::Name => &keys.name,
             ServerKeyType::Addr => &keys.addr,
         };
-        cell.load().or_else(|| self.name_key(i, kind, cell))
+        cell.load().or_else(|| self.make_key(i, kind, cell))
     }
 
     #[cold]
-    fn name_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
+    fn make_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
         let text = || match kind {
             ServerKeyType::Name => self.name_at(i).map(str::to_owned),
             ServerKeyType::Addr => self.addr_key(i),
         };
         let now = text()?;
         cell.put(ServerKey::intern(&now));
+        fence(Ordering::SeqCst);
         // One that changes meanwhile is written first and forgotten next: either it is seen here,
         // or it is forgotten after this.
         if text().as_ref() != Some(&now) {
@@ -2292,7 +2314,7 @@ impl<'a> ServerSet<'a> {
     }
 
     fn forget_addr_key(&self, i: usize) {
-        self.cell(i).into_iter().for_each(|c| c.keys.addr.forget());
+        self.0.srv.cells.forget_key(i, |k| &k.addr);
     }
 
     /// The address of every slot, in order.
@@ -2742,7 +2764,7 @@ impl<'a> Srv<'a> {
         } else {
             self.px.srv_set().rename_slot(self.i, new);
         }
-        self.px.srv_set().cell(self.i).into_iter().for_each(|c| c.keys.name.forget());
+        self.px.srv.cells.forget_key(self.i, |k| &k.name);
     }
 
     /// Whether this server was added dynamically at runtime (`add server`).
