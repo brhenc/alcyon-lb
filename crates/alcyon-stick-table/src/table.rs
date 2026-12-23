@@ -639,7 +639,8 @@ impl SlotSlab {
                 Some(cur + 1)
             })
             .is_ok();
-        ok.then_some(EntryPin {
+        // Made only when it pins: dropping one gives a reference back.
+        ok.then(|| EntryPin {
             changed: None,
             slab: self,
             slot,
@@ -2496,6 +2497,22 @@ mod tests {
         assert!(table.get_entry(&k1).unwrap().is_some());
         assert!(table.get_entry(&k2).unwrap().is_none());
         assert!(table.get_entry(&k3).unwrap().is_some());
+    }
+
+    /// A request keeps the handle of an entry that is deleted meanwhile, and whose slot another
+    /// key has by then: that key's entry loses nothing.
+    #[test]
+    fn a_stale_handle_leaves_the_new_entry_of_its_slot_alone() {
+        let t = int_table(1, Duration::from_secs(60));
+        let (old, new) = (StickKey::Integer(1), StickKey::Integer(2));
+        let mut handle = None;
+        t.touch_h(&old, &mut handle).unwrap();
+        assert!(t.delete_entry(&old).unwrap());
+        assert_eq!(t.gpc_op_h(&new, true, Gpc::Zero, GpcOp::Inc, &mut None), Some(1));
+        assert_eq!(t.gpc_op_h(&old, false, Gpc::Zero, GpcOp::Inc, &mut handle), Some(0));
+        assert_eq!(t.gpc_op_h(&new, true, Gpc::Zero, GpcOp::Inc, &mut None), Some(2));
+        assert!(t.delete_entry(&new).unwrap());
+        t.touch(&old).unwrap();
     }
 
     #[test]
