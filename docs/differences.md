@@ -1250,6 +1250,32 @@ present, it loads the certificate without it and warns:
 there (`.sctl`) or a warning (`.ocsp`); Alcyon does not read it at all. To silence the warning,
 remove the file or list only what is used (`ssl-load-extra-files key`).
 
+## Passphrase-protected private keys and `ssl-passphrase-cmd` (C0370, C0360)
+
+The keyword works as in HAProxy: the command gets the file as its first argument, what it prints is
+the passphrase byte for byte, and it runs once per passphrase, at load. What differs:
+
+- **Nothing is decrypted at runtime.** For an encrypted key given to `set ssl cert`, HAProxy tries
+  to run the command (which its fork protection prevents, without `insecure-fork-wanted`: `could not
+  fork`) and then holds the certificate without its key. Alcyon would have to run it from a thread that serves traffic, and to keep the passphrases, which
+  it wipes once the configuration is loaded. `set ssl cert` refuses such a payload
+  (`passphrase-protected private keys can only be loaded with the configuration`), `add server ...
+  crt` finds no key, and `set ssl crypto-provider`, which reads the certificate files again, leaves
+  the provider unchanged when one holds an encrypted key: set `tune.alcyon.crypto-provider` and
+  reload instead.
+- **Two keys with different passphrases load.** HAProxy (3.5-dev11, 3.6-dev1) spins for ever on the
+  second: it tries the cached passphrase, then reads on from where that left the file instead of
+  from its start, and never gets to the command.
+- **Schemes.** PBES2 (PBKDF2 or scrypt; AES-CBC or DES-EDE3-CBC) and the legacy `DEK-Info` format
+  with the same ciphers. PBES1 (`openssl pkcs8 -v1`), which OpenSSL still reads, is refused with
+  `cannot decrypt the private key in '<file>': unsupported scheme PBE-SHA1-3DES.` before the command
+  is run. `openssl pkcs8 -topk8 -v2 aes-256-cbc` converts such a key.
+- **The cost a file may ask for is limited**: 10,000,000 PBKDF2 iterations (OpenSSL: no limit, 2048
+  by default) and a scrypt `N * r * p` of 2^24 (OpenSSL: no limit) within 32 MiB (OpenSSL's limit
+  too). Over it the key is refused with the reason.
+- **A command killed by a signal has failed** (`external tool error (137)` for `SIGKILL`); HAProxy
+  uses what it had printed.
+
 ## `tune.ssl.maxrecord`: the record size is a fixed cap, and not exact on TLS 1.2
 
 HAProxy starts a connection with small records and grows them up to `tune.ssl.maxrecord` once the

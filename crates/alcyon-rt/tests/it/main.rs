@@ -645,6 +645,7 @@ mod ssl_fc_random;
 mod ssl_bc_sni_alpn;
 mod ssl_extra_files;
 mod ssl_maxrecord;
+mod ssl_passphrase;
 mod startup_scaling;
 mod stat_econ;
 mod stat_wretr_wredis;

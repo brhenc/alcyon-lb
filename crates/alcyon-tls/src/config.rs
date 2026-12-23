@@ -3,6 +3,7 @@
 
 //! TLS configuration types and builders for `alcyon-tls`.
 
+use crate::enckey::EncKey;
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 /// What `show ssl cert <file>` prints for one certificate file: the certificates the bind
@@ -146,6 +147,11 @@ pub enum SetCert {
 /// Parse a `set ssl cert` payload (PEM bytes, not a file): the certificates it holds
 /// and its private key, if any (a certificate-only payload is accepted).
 fn parse_cert_payload(payload: &str) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+    // Nothing is decrypted at runtime (`crate::passphrase`); without this the payload would pass
+    // for one that has no key.
+    if matches!(crate::enckey::find_encrypted_key(payload.as_bytes()), EncKey::Encrypted(_)) {
+        return Err("passphrase-protected private keys can only be loaded with the configuration".to_string());
+    }
     let mut data = payload.as_bytes();
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data)
         .map(|c| c.map_err(|e| e.to_string()))
@@ -949,8 +955,11 @@ fn load_certs_from_path(
 /// # Errors
 /// Returns an error if the file cannot be opened or the PEM cannot be parsed.
 fn load_pem(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
-    let mut reader = std::io::BufReader::new(file);
+    let data = read_secret(path)?;
+    // `rustls_pemfile` reads the file without the encrypted key: it does not know the block, or
+    // stops at its headers.
+    let (block, encrypted_key) = open_encrypted(path, &data);
+    let mut reader = std::io::Read::chain(&data[..block.start], &data[block.end..]);
 
     let mut certs = Vec::new();
     let mut private_key = None;
@@ -966,7 +975,24 @@ fn load_pem(path: &std::path::Path) -> Result<(Vec<CertificateDer<'static>>, Opt
         }
     }
 
-    Ok((certs, private_key))
+    // An encrypted key is the first of the file, which is the one `HAProxy` loads: when it does
+    // not open, a later one does not stand in for it.
+    Ok((certs, if block.is_empty() { private_key } else { encrypted_key }))
+}
+
+/// Reads a file that may hold a private key.
+fn read_secret(path: &std::path::Path) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    std::fs::read(path).map(Into::into).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))
+}
+
+/// The key of a PEM file whose first private key is encrypted, decrypted with a passphrase of
+/// `ssl-passphrase-cmd` ([`crate::passphrase`]), and where its block is (an empty range without
+/// one). An encrypted key that does not open is a missing key: the alert has said why.
+fn open_encrypted(path: &std::path::Path, pem: &[u8]) -> (std::ops::Range<usize>, Option<PrivateKeyDer<'static>>) {
+    match crate::enckey::find_encrypted_key(pem) {
+        EncKey::Encrypted(key) => (key.block(), crate::passphrase::open_key(path, pem, &key)),
+        EncKey::NotEncrypted => (0..0, None),
+    }
 }
 
 /// Loads certificates and a private key from a PEM file.
@@ -1044,16 +1070,21 @@ fn warn_unloaded_extra_files(base: &std::path::Path, extra_files: &alcyon_config
 fn read_pem_items(
     path: &std::path::Path,
 ) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
-    let data = std::fs::read(path).map_err(|e| format!("Failed to open file {}: {}", path.display(), e))?;
+    let data = read_secret(path)?;
+    let (block, encrypted_key) = open_encrypted(path, &data);
+    let rest = || std::io::Read::chain(&data[..block.start], &data[block.end..]);
 
     // `certs` and `private_key` each skip the other kind of block, and each reads to the end of
     // its input: they get their own reader over the same bytes, or the key after the
     // certificates is never seen. `private_key` recognizes every PEM key encoding (PKCS#1,
     // PKCS#8, SEC1) and returns the first one found.
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut data.as_slice())
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut rest())
         .map(|c| c.map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e)))
         .collect::<Result<Vec<_>, String>>()?;
-    let private_key = rustls_pemfile::private_key(&mut data.as_slice())
+    if !block.is_empty() {
+        return Ok((certs, encrypted_key));
+    }
+    let private_key = rustls_pemfile::private_key(&mut rest())
         .map_err(|e| format!("Failed to read PEM from {}: {}", path.display(), e))?;
 
     Ok((certs, private_key))

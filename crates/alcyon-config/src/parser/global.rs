@@ -2599,6 +2599,20 @@ pub(crate) fn parse_global_directive(
             global.ssl_load_extra_del_ext = true;
             Ok(())
         }
+        "ssl-passphrase-cmd" => {
+            // `ssl_parse_global_passphrase_cmd` (`src/cfgparse-ssl.c`): the last one wins, and
+            // one without a command is a warning that changes nothing.
+            if tokens.len() < 2 {
+                warn::push(
+                    kw.line,
+                    crate::ast::global::WarnStyle::Spaced,
+                    "global statement 'ssl-passphrase-cmd' expects a command line to a passphrase-providing tool (script/binary...) and its arguments.",
+                );
+            } else {
+                global.ssl_passphrase_cmd = tokens[1..].iter().map(|t| t.text.clone()).collect();
+            }
+            Ok(())
+        }
         "crt-base" | "ca-base" => {
             let Some(dir) = tokens.get(1) else {
                 return Err(ConfigError::new(

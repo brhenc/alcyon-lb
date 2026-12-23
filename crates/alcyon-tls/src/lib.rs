@@ -23,6 +23,7 @@ pub mod conn;
 pub mod enckey;
 pub mod ja4;
 pub mod jws;
+pub mod passphrase;
 pub mod provider;
 pub mod resolver;
 pub mod tcp;

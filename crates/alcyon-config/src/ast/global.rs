@@ -772,6 +772,9 @@ pub struct GlobalSection {
     pub ssl_load_extra_files: SslExtraFiles,
     /// `ssl-load-extra-del-ext`: remove the `.crt` extension before looking for `<crt>.key`.
     pub ssl_load_extra_del_ext: bool,
+    /// `ssl-passphrase-cmd <cmd> [<args>...]`: the command that prints the passphrase of an
+    /// encrypted private key, then its arguments. Empty when it is not set.
+    pub ssl_passphrase_cmd: Vec<String>,
     /// `ssl-server-verify`: the `verify` of a `server` line that does not say; `None` is
     /// the keyword absent, which is `required`.
     pub ssl_server_verify: Option<crate::SslVerify>,
@@ -1056,6 +1059,7 @@ impl Default for GlobalSection {
             skip_self_issued_ca: Default::default(),
             ssl_load_extra_files: Default::default(),
             ssl_load_extra_del_ext: Default::default(),
+            ssl_passphrase_cmd: Vec::new(),
             ssl_server_verify: Default::default(),
             log_tag: Default::default(),
             log_send_hostname: Default::default(),
