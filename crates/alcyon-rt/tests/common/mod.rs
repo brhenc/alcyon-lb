@@ -88,7 +88,12 @@ pub fn bindable(addr: SocketAddr) -> bool {
     else {
         return false;
     };
-    rustix::net::bind(&udp, &addr).is_ok()
+    if rustix::net::bind(&udp, &addr).is_err() {
+        return false;
+    }
+    // A child forked meanwhile has a copy until it execs (see above). With the option set now, the
+    // copy does not stop a QUIC listener from binding the port.
+    rustix::net::sockopt::set_socket_reuseport(&udp, true).is_ok()
 }
 
 /// The port of [`reserve_addr`].

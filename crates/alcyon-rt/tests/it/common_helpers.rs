@@ -38,7 +38,14 @@ fn a_port_a_quic_listener_holds_is_not_bindable() {
 fn a_free_port_is_bindable() {
     let (held, addr) = hold_udp_reuseport();
     drop(held);
-    assert!(common::bindable(addr), "{addr} is free, yet reported not bindable");
+    // A child another test forked before the drop has a copy until it execs.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut free = common::bindable(addr);
+    while !free && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        free = common::bindable(addr);
+    }
+    assert!(free, "{addr} is free, yet reported not bindable");
 }
 
 /// Bound is not listening, for a port and for a socket file; and a socket renamed after its
@@ -55,6 +62,8 @@ fn wait_bound_tells_a_listening_socket_from_a_bound_one() {
     for (family, ip) in [(AddressFamily::INET, "127.0.0.1"), (AddressFamily::INET6, "::1")] {
         let addr = SocketAddr::new(ip.parse().unwrap(), common::reserve_port());
         let tcp = rustix::net::socket(family, SocketType::STREAM, None).unwrap();
+        // As the reservation's probe: a connection of the test before may be in TIME_WAIT there.
+        rustix::net::sockopt::set_socket_reuseaddr(&tcp, true).unwrap();
         rustix::net::bind(&tcp, &addr).unwrap();
         assert!(!common::tcp_listens(addr), "{addr} is bound only");
         rustix::net::listen(&tcp, 1).unwrap();
