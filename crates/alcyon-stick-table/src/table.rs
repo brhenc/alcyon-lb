@@ -686,9 +686,12 @@ impl SlotSlab {
     fn try_mark_unlinked_if_unused(&self, idx: u32, gen: u32, cfg: &StickTableConfig) -> bool {
         let slot = self.slot(idx, cfg);
         let live = (u64::from(gen) << GEN_SHIFT) | LIVE_BIT;
-        if slot.trackers.load(Ordering::Acquire) > 0
-            || slot.state.compare_exchange(live, live & !LIVE_BIT, Ordering::AcqRel, Ordering::Acquire).is_err()
-        {
+        if slot.trackers.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        #[cfg(test)]
+        tests::before_unlink();
+        if slot.state.compare_exchange(live, live & !LIVE_BIT, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
         // Nobody can pin the slot from here on. A session that pinned it, started tracking it and
@@ -1598,12 +1601,13 @@ impl StickTable {
     pub fn clear(&self) -> Result<(), StickTableError> {
         for shard in &self.shards {
             let mut guard = shard.lock.write().map_err(map_lock_err)?;
-            while let Some(exp_node) = guard.exps.first() {
-                let slot_idx = guard.exps.data_of(exp_node);
-                let gen = state_gen(self.slab.slot(slot_idx, &self.config).state.load(Ordering::Acquire));
-                if !self.unlink_and_free_locked(&mut guard, slot_idx, gen, false) {
-                    break;
-                }
+            let mut removed = true;
+            while removed {
+                removed = guard.exps.first().is_some_and(|exp_node| {
+                    let slot_idx = guard.exps.data_of(exp_node);
+                    let gen = state_gen(self.slab.slot(slot_idx, &self.config).state.load(Ordering::Acquire));
+                    self.unlink_and_free_locked(&mut guard, slot_idx, gen, false)
+                });
             }
         }
         Ok(())
@@ -2195,6 +2199,14 @@ mod tests {
     std::thread_local! {
         /// Run once by this thread between the unlinking of a slot and the removal of its nodes.
         static AFTER_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        /// Run once by this thread between finding an entry unused and unlinking it.
+        static BEFORE_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_unlink() {
+        if let Some(f) = BEFORE_UNLINK.take() {
+            f();
+        }
     }
 
     std::thread_local! {
@@ -2239,6 +2251,42 @@ mod tests {
         check_structure(t);
     }
 
+    /// A session starts tracking an entry, and lets go of its pin, just after the entry was found
+    /// unused: the entry stays.
+    #[test]
+    fn an_entry_tracked_while_it_is_being_removed_stays() {
+        let t: &'static StickTable = Box::leak(Box::new(int_table(4, Duration::ZERO)));
+        let k = StickKey::Integer(1);
+        // Only a session that has the entry's handle gets to it without the shard's lock.
+        let (tracked, mut handle) = (k.clone(), None);
+        t.touch_h(&k, &mut handle).unwrap();
+        BEFORE_UNLINK.set(Some(Box::new(move || t.track_entry_h(&tracked, false, &mut handle).unwrap())));
+        assert_eq!(t.remove_unused(&k), Some(false));
+        assert_eq!(t.get_entry(&k).unwrap().unwrap().trackers, 1);
+        t.untrack_entry(&k).unwrap();
+        assert_eq!(t.remove_unused(&k), Some(true));
+        check_structure(t);
+    }
+
+    /// The queue counts in milliseconds, an entry's life in nanoseconds: one that is due by the
+    /// first and not by the second stays until it is.
+    #[test]
+    fn an_entry_lives_its_last_fraction_of_a_millisecond() {
+        let t = int_table(4, Duration::from_millis(10));
+        let k = StickKey::Integer(1);
+        let at = |ns: u64| (t.epoch + Duration::from_nanos(ns), ns);
+        let (now, now_ns) = at(1_900_000);
+        drop(t.pin_or_insert_at(t.encode_key(&k).as_slice(), now, now_ns).unwrap());
+        let purge = |ns| {
+            let (now, now_ns) = at(ns);
+            let shard = &t.shards[shard_for(t.encode_key(&k).as_slice())];
+            t.purge_shard_locked(&mut shard.lock.write().unwrap(), now, now_ns, 10, false)
+        };
+        assert_eq!(purge(11_800_000), 0);
+        assert_eq!(purge(11_900_000), 1);
+        check_structure(&t);
+    }
+
     /// Deleting an entry another thread has just let go of: the slot may be reused before the
     /// delete is over, and the nodes it removes must still be the deleted entry's.
     #[test]
@@ -2276,9 +2324,8 @@ mod tests {
                     let k = StickKey::Integer(tid);
                     for _ in 0..60_000 {
                         if t.track_entry(&k, false).is_ok() {
-                            if t.get_entry(&k).unwrap().is_none_or(|e| e.trackers == 0) {
-                                lost.fetch_add(1, Ordering::Relaxed);
-                            }
+                            let gone = t.get_entry(&k).unwrap().is_none_or(|e| e.trackers == 0);
+                            lost.fetch_add(gone.into(), Ordering::Relaxed);
                             t.untrack_entry(&k).unwrap();
                         }
                     }

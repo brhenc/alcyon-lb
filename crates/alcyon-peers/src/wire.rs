@@ -142,13 +142,13 @@ impl<'b> Writer<'b> {
         }
         let end = body.at;
         let mut head = Body { buf: &mut self.buf[..data], at: start };
-        if head.bytes(&[class, kind]).is_none() || head.varint((end - data) as u64).is_none() {
-            return false;
+        let fits = head.bytes(&[class, kind]).is_some() && head.varint((end - data) as u64).is_some();
+        if fits {
+            let head_end = head.at;
+            self.buf.copy_within(data..end, head_end);
+            self.len = head_end + (end - data);
         }
-        let head_end = head.at;
-        self.buf.copy_within(data..end, head_end);
-        self.len = head_end + (end - data);
-        true
+        fits
     }
 }
 
