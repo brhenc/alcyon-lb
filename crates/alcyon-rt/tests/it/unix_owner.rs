@@ -242,7 +242,8 @@ fn master_socket(opts: &str) -> ((u32, u32), u32) {
     let mut child = start_master(dir.path(), opts);
     let sock = dir.path().join("m");
     let end = Instant::now() + Duration::from_secs(30);
-    while !sock.exists() {
+    // The worker's own socket too: HAProxy's master misses a stop that comes before it is up.
+    while !sock.exists() || !dir.path().join("fe.sock").exists() {
         let err = std::fs::read_to_string(dir.path().join("err")).unwrap_or_default();
         assert!(child.try_wait().expect("try_wait").is_none(), "-S m,{opts} did not start: {err}");
         assert!(Instant::now() < end, "socket {} never appeared: {err}", sock.display());

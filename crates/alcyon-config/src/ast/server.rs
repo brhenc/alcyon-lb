@@ -777,8 +777,8 @@ pub struct NoCa {
     /// Where its line was.
     pub line: usize,
     pub col: usize,
-    /// The alert's start as `HAProxy` writes it: `'server b/s' : 'ssl' : `.
-    pub prefix: String,
+    /// The server's name.
+    pub server: String,
     /// `verify required` was said on the server line (or its `default-server`).
     pub explicit: bool,
 }

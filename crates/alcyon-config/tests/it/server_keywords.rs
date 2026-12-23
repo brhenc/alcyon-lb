@@ -241,8 +241,11 @@ fn check(line: &str, expect: Alcyon, outcome: &Result<Config, ConfigError>, plac
             // The `agent-check` refusal names the missing port, not the keyword (as the
             // reference binary does: "server s1 does not have agent port.").
             let agent_port = line == "agent-check" && e.message.contains("agent port");
+            // Nor does the refusal of a server that verifies without a CA file, which is made
+            // once everything is read ("[<file>:<line>] : 'server b/s1' : verify is ...").
+            let no_ca = matches!(line, "ssl" | "check-ssl") && e.message.contains("'server b/s1' : verify is enabled by default but no CA file");
             assert!(
-                named || agent_port,
+                named || agent_port || no_ca,
                 "{place} `{line}` was refused, but the error does not name the keyword: {}",
                 e.message
             );

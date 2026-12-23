@@ -226,6 +226,8 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // numbering of the others (`Config::proxy_ids`) and for refusing a reused one.
     let mut proxy_order: Vec<(ProxyKind, usize)> = Vec::new();
     let mut proxy_lines: Vec<usize> = Vec::new();
+    // The line of each proxy's `guid`, by its place in `proxy_order`.
+    let mut guid_lines: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut explicit_ids: Vec<(u32, &'static str, String, usize)> = Vec::new();
     // Where each named defaults section starts, and what kind of section first inherited
     // from it, for [`check_inheritance`].
@@ -669,7 +671,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
                     return Err(ConfigError::new(kw.line, kw.col, "'userlist' expects <name> as arguments."));
                 };
-                cur_section = Some(CurrentSection::Userlist(Userlist { name: name.text.clone(), line: kw.line, ..Userlist::default() }));
+                cur_section = Some(CurrentSection::Userlist(Userlist { name: name.text.clone(), ..Userlist::default() }));
             }
             "http-errors" => {
                 flush_current_section(
@@ -763,6 +765,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     CurrentSection::Frontend(f) => warn::set_proxy(&f.name),
                     CurrentSection::Backend(b) => warn::set_proxy(&b.name),
                     _ => warn::set_proxy(""),
+                }
+                if kw.text == "guid" {
+                    guid_lines.insert(proxy_order.len(), kw.line);
                 }
                 // `tune.http.cookielen` is fixed by the global section, which is parsed before
                 // the proxies; carry the resolved length to `parse_capture` (default 63).
@@ -859,11 +864,12 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
 
     let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends)?;
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
-    validate_config(global.as_ref(), &listens, &frontends, &backends)?;
+    validate_config(global.as_ref(), &listens, &frontends, &backends, &proxy_order, &guid_lines)?;
     stats::finish_stats_auth(&mut listens, &mut frontends, &mut backends)?;
     let mut userlists = take_userlists();
-    for list in &mut userlists {
-        list.resolve().map_err(|(line, msg)| ConfigError::new(line, 1, msg))?;
+    // `HAProxy` puts each section at the head of its list, so the last one is checked first.
+    for list in userlists.iter_mut().rev() {
+        list.resolve().map_err(ConfigError::after_parse)?;
     }
 
     // The implicit `default` section (`resolvers_create_default`): before the checks
@@ -1534,30 +1540,17 @@ fn apply_ssl_server_verify(
     backends: &mut [BackendSection],
 ) -> Result<(), ConfigError> {
     let none = default == Some(SslVerify::None);
-    let mut sections: Vec<(&mut Vec<Server>, &ServerExtras)> = Vec::new();
+    let mut sections: Vec<(&str, &mut Vec<Server>, &ServerExtras)> = Vec::new();
     for l in listens.iter_mut() {
-        sections.push((&mut l.servers, &l.server_extras));
+        sections.push((&l.name, &mut l.servers, &l.server_extras));
     }
     for b in backends.iter_mut() {
-        sections.push((&mut b.servers, &b.server_extras));
+        sections.push((&b.name, &mut b.servers, &b.server_extras));
     }
-    for (servers, extras) in sections {
-        for e in &extras.no_ca {
-            if e.explicit && none {
-                return Err(ConfigError::new(e.line, e.col, format!("{}verify is enabled but no CA file specified.", e.prefix)));
-            }
-            if !none {
-                return Err(ConfigError::new(
-                    e.line,
-                    e.col,
-                    format!(
-                        "{}verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust \
-                         the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use \
-                         'ssl-server-verify none' in the global section to disable server-side verifications by default.",
-                        e.prefix
-                    ),
-                ));
-            }
+    let mut alerts = Vec::new();
+    for (px, servers, extras) in sections {
+        for e in extras.no_ca.iter().filter(|e| e.explicit || !none) {
+            alerts.push((e.line, format!("{{at}} : 'server {px}/{}' : {}", e.server, no_ca_text(none))));
         }
         if none {
             for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()).filter(|s| s.verify.is_none()) {
@@ -1565,7 +1558,19 @@ fn apply_ssl_server_verify(
             }
         }
     }
-    Ok(())
+    if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
+}
+
+/// What `HAProxy` says of a server that verifies and has no CA file, by whether
+/// `ssl-server-verify none` is set.
+fn no_ca_text(default_none: bool) -> &'static str {
+    if default_none {
+        "verify is enabled but no CA file specified."
+    } else {
+        "verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust \
+         the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use \
+         'ssl-server-verify none' in the global section to disable server-side verifications by default."
+    }
 }
 
 /// Validates a `ring` section's servers: a `verify required` server needs a `ca-file`
@@ -1583,20 +1588,8 @@ fn check_rings(rings: &mut [crate::ast::RingSection], global_ssl_server_verify_n
             }
             let who = format!("'server {}/{}'", ring.name, srv.name);
             let Some(path) = srv.ca_file.as_deref() else {
-                if global_ssl_server_verify_none {
-                    return Err(ConfigError::new(
-                        srv.line,
-                        1,
-                        format!("{who} : verify is enabled but no CA file specified."),
-                    ));
-                }
-                return Err(ConfigError::new(
-                    srv.line,
-                    1,
-                    format!(
-                        "{who} : verify is enabled by default but no CA file specified. If you're running on a LAN where you're certain to trust the server's certificate, please set an explicit 'verify none' statement on the 'server' line, or use 'ssl-server-verify none' in the global section to disable server-side verifications by default."
-                    ),
-                ));
+                let text = format!("{{at}} : {who} : {}", no_ca_text(global_ssl_server_verify_none));
+                return Err(ConfigError::alerts(vec![(srv.line, text)]));
             };
             if !pem_ca_file_is_loadable(path) {
                 return Err(ConfigError::new(
@@ -1625,11 +1618,16 @@ fn apply_ssl_default_versions(
 ) -> Result<(), ConfigError> {
     let default = global.ssl_default_bind_versions;
     let no_tls_tickets = global.no_tls_tickets;
-    let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
-    for bind in binds.filter(|b| b.ssl) {
+    let mut alerts = Vec::new();
+    let binds = listens
+        .iter_mut()
+        .flat_map(|l| l.binds.iter_mut().map(|b| (&l.name, b)))
+        .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut().map(|b| (&f.name, b))));
+    for (name, bind) in binds.filter(|(_, b)| b.ssl) {
         let range = crate::ast::TlsRange { min: bind.min_ver, max: bind.max_ver }.or(default);
         if range.is_empty() {
-            return Err(ConfigError::new(1, 1, format!("all SSL/TLS versions are disabled for bind '{}'.", bind.addr)));
+            alerts.push((bind.line, format!("Proxy '{name}': all SSL/TLS versions are disabled for bind '{}' at {{at}}.", bind.addr)));
+            continue;
         }
         bind.min_ver = range.min;
         bind.max_ver = range.max;
@@ -1637,6 +1635,9 @@ fn apply_ssl_default_versions(
         if bind.tls_tickets.is_none() {
             bind.tls_tickets = Some(!no_tls_tickets);
         }
+    }
+    if !alerts.is_empty() {
+        return Err(ConfigError::alerts(alerts));
     }
     let default = global.ssl_default_server_versions;
     let mut servers: Vec<&mut Server> = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut())).collect();
@@ -2627,6 +2628,8 @@ pub(crate) fn validate_config(
     listens: &[ListenSection],
     frontends: &[FrontendSection],
     backends: &[BackendSection],
+    proxy_order: &[(ProxyKind, usize)],
+    guid_lines: &std::collections::BTreeMap<usize, usize>,
 ) -> Result<(), ConfigError> {
     // `option allbackups` is implemented for `roundrobin`, `static-rr`, `leastconn`,
     // `first` and `random` (any `hash-type`): another algorithm would still send
@@ -2646,9 +2649,7 @@ pub(crate) fn validate_config(
                     | crate::ast::BalanceAlgorithm::Random(_)
             )
         {
-            return Err(ConfigError::new(
-                1,
-                1,
+            return Err(ConfigError::after_parse(
                 format!("'option allbackups' on proxy '{name}' is only implemented for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon"),
             ));
         }
@@ -2664,22 +2665,18 @@ pub(crate) fn validate_config(
                 .map(|b| b.mode)
                 .or_else(|| listens.iter().find(|l| &l.name == target).map(|l| l.mode));
             let Some(mode) = be_mode else {
-                return Err(ConfigError::new(
-                    1,
-                    1,
+                return Err(ConfigError::after_parse(
                     format!(
-                        "Proxy {} : unknown backend '{}' used by SPOE agent '{}'",
-                        f.name, target, filter.agent.id
+                        "Proxy {} : unknown backend '{}' used by SPOE agent '{}' declared at {}:{}.",
+                        f.name, target, filter.agent.id, filter.config, filter.agent.line
                     ),
                 ));
             };
             if mode != crate::ast::Mode::Spop {
-                return Err(ConfigError::new(
-                    1,
-                    1,
+                return Err(ConfigError::after_parse(
                     format!(
-                        "Proxy {} : backend '{}' used by SPOE agent '{}' must use SPOP mode.",
-                        f.name, target, filter.agent.id
+                        "Proxy {} : backend '{}' used by SPOE agent '{}' declared at {}:{} must use SPOP mode.",
+                        f.name, target, filter.agent.id, filter.config, filter.agent.line
                     ),
                 ));
             }
@@ -2693,59 +2690,56 @@ pub(crate) fn validate_config(
     // The run time resolves the engine by name across proxies, so an engine
     // id two frontends define is refused for `send-spoe-group`
     // (docs/differences.md).
-    let check_spoe_group = |own: &[crate::ast::SpoeFilter], px: &str, engine: &str, group: &str| -> Result<(), ConfigError> {
+    let check_spoe_group = |own: &[crate::ast::SpoeFilter], px: &str, engine: &str, group: &str| -> Option<String> {
         let id = |filter: &crate::ast::SpoeFilter| filter.engine.clone().unwrap_or_else(|| filter.agent.id.clone());
         let Some(filter) = own.iter().find(|filter| id(filter) == engine) else {
-            return Err(ConfigError::new(
-                1,
-                1,
-                format!("Proxy '{px}': unable to find SPOE engine '{engine}' used by the send-spoe-group '{group}'."),
-            ));
+            return Some(format!("Proxy '{px}': unable to find SPOE engine '{engine}' used by the send-spoe-group '{group}'."));
         };
         if !filter.groups.iter().any(|g| g.name == group) {
-            return Err(ConfigError::new(
-                1,
-                1,
-                format!("Proxy '{px}': unable to find SPOE group '{group}' into SPOE engine '{engine}' configuration."),
-            ));
+            return Some(format!("Proxy '{px}': unable to find SPOE group '{group}' into SPOE engine '{engine}' configuration."));
         }
         let defined_by = frontends.iter().filter(|f| f.spoe_filters.iter().any(|filter| id(filter) == engine)).count();
         if defined_by > 1 {
-            return Err(ConfigError::new(
-                1,
-                1,
-                format!(
+            return Some(format!(
                     "Proxy '{px}': send-spoe-group '{group}': SPOE engine '{engine}' is defined by more than one frontend, \
                      which is not implemented (give each frontend's engine its own id)."
-                ),
-            ));
+                ));
         }
-        Ok(())
+        None
     };
-    let no_filters: &[crate::ast::SpoeFilter] = &[];
-    for (own, px, req, res, tcp) in frontends
-        .iter()
-        .map(|f| (&f.spoe_filters[..], &f.name, &f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules))
-        .chain(backends.iter().map(|b| (no_filters, &b.name, &b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules)))
-        .chain(listens.iter().map(|l| (no_filters, &l.name, &l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules)))
-    {
-        for rule in req.iter().filter_map(|r| match &r.action {
-            crate::ast::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
-            _ => None,
-        }) {
-            check_spoe_group(own, px, rule.0, rule.1)?;
-        }
-        for rule in res.iter().filter_map(|r| match &r.action {
-            crate::ast::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
-            _ => None,
-        }) {
-            check_spoe_group(own, px, rule.0, rule.1)?;
-        }
-        for rule in tcp.iter().filter_map(|r| match &r.action {
+    // Every rule of the first proxy of the file in error is reported, in the order `HAProxy`
+    // checks the rule sets.
+    for &(kind, i) in proxy_order {
+        let no_filters: &[crate::ast::SpoeFilter] = &[];
+        let (own, px, req, res, tcp) = match kind {
+            ProxyKind::Frontend => {
+                let f = &frontends[i];
+                (&f.spoe_filters[..], &f.name, &f.http_req_rules, &f.http_res_rules, &f.tcp_req_content_rules)
+            }
+            ProxyKind::Backend => {
+                let b = &backends[i];
+                (no_filters, &b.name, &b.http_req_rules, &b.http_res_rules, &b.tcp_req_content_rules)
+            }
+            ProxyKind::Listen => {
+                let l = &listens[i];
+                (no_filters, &l.name, &l.http_req_rules, &l.http_res_rules, &l.tcp_req_content_rules)
+            }
+        };
+        let tcp = tcp.iter().filter_map(|r| match &r.action {
             crate::ast::TcpReqContentAction::SendSpoeGroup { engine, group } => Some((engine, group)),
             _ => None,
-        }) {
-            check_spoe_group(own, px, rule.0, rule.1)?;
+        });
+        let req = req.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpReqAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        });
+        let res = res.iter().filter_map(|r| match &r.action {
+            crate::ast::HttpResAction::SendSpoeGroup { engine, group } => Some((engine, group)),
+            _ => None,
+        });
+        let alerts: Vec<_> = tcp.chain(req).chain(res).filter_map(|(engine, group)| check_spoe_group(own, px, engine, group)).map(|text| (0, text)).collect();
+        if !alerts.is_empty() {
+            return Err(ConfigError::alerts(alerts));
         }
     }
     // `mode http`: `HAProxy` applies `client-fin`/`server-fin` in its HTTP multiplexers, which
@@ -2761,9 +2755,7 @@ pub(crate) fn validate_config(
         }
         if timeouts.client_fin.is_some() || timeouts.server_fin.is_some() {
             let which = if timeouts.client_fin.is_some() { "client-fin" } else { "server-fin" };
-            return Err(ConfigError::new(
-                1,
-                1,
+            return Err(ConfigError::after_parse(
                 format!("'timeout {which}' is implemented for 'mode tcp' only in Alcyon"),
             ));
         }
@@ -2833,24 +2825,16 @@ pub(crate) fn validate_config(
     }
     // `server ... redir <prefix>` is an HTTP-only feature (`src/proxy.c`): refuse it in any
     // non-HTTP proxy. The proxy is named as `HAProxy` names it (`proxy` for a listen).
-    let check_redir = |type_str: &str, name: &str, servers: &[crate::ast::Server], extras: &ServerExtras| -> Result<(), ConfigError> {
-        for &(i, _) in &extras.redir {
-            if let Some(s) = servers.get(i as usize) {
-                let line = extras.name_lines.get(s.id.as_str()).copied().unwrap_or(1) as usize;
-                return Err(ConfigError::new(
-                    line,
-                    1,
-                    format!("{type_str} '{name}' : server cannot have cookie or redirect prefix in non-HTTP mode."),
-                ));
-            }
-        }
-        Ok(())
+    let check_redir = |type_str: &str, name: &str, extras: &ServerExtras| -> Result<(), ConfigError> {
+        let alert = |_| (0, format!("{type_str} '{name}' : server cannot have cookie or redirect prefix in non-HTTP mode."));
+        let alerts: Vec<_> = extras.redir.iter().map(alert).collect();
+        if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
     };
     for l in listens.iter().filter(|l| l.mode != Mode::Http) {
-        check_redir("proxy", &l.name, &l.servers, &l.server_extras)?;
+        check_redir("proxy", &l.name, &l.server_extras)?;
     }
     for b in backends.iter().filter(|b| b.mode != Mode::Http) {
-        check_redir("backend", &b.name, &b.servers, &b.server_extras)?;
+        check_redir("backend", &b.name, &b.server_extras)?;
     }
     let bufsize = global.and_then(|g| g.bufsize).unwrap_or(16384);
     if bufsize < 16384 {
@@ -2882,9 +2866,7 @@ pub(crate) fn validate_config(
         let cleartext = listens.iter().any(|l| l.binds.iter().any(|b| b.proto.as_deref() == Some("h2")) || switch_h2(&l.tcp_req_content_rules))
             || frontends.iter().any(|f| f.binds.iter().any(|b| b.proto.as_deref() == Some("h2")) || switch_h2(&f.tcp_req_content_rules));
         if cleartext {
-            return Err(ConfigError::new(
-                1,
-                1,
+            return Err(ConfigError::after_parse(
                 format!("'tune.bufsize' must be at least 16384 bytes when HTTP/2 is configured (got {bufsize})"),
             ));
         }
@@ -2968,32 +2950,8 @@ pub(crate) fn validate_config(
         return Err(ConfigError::alerts(check_port_alerts));
     }
     validate_tracking(listens, backends)?;
-    validate_guids(listens, frontends, backends)?;
+    validate_guids(listens, frontends, backends, proxy_order, guid_lines)?;
     stick::validate_stick_rules(listens, frontends, backends)?;
-    for proxy in listens {
-        if proxy.mode == Mode::Http && proxy.cookie.is_some() && proxy.servers.is_empty() {
-            return Err(ConfigError::new(
-                1,
-                1,
-                format!(
-                    "HTTP proxy {} has a cookie but no server list !",
-                    proxy.name
-                ),
-            ));
-        }
-    }
-    for proxy in backends {
-        if proxy.mode == Mode::Http && proxy.cookie.is_some() && proxy.servers.is_empty() {
-            return Err(ConfigError::new(
-                1,
-                1,
-                format!(
-                    "HTTP backend {} has a cookie but no server list !",
-                    proxy.name
-                ),
-            ));
-        }
-    }
     // `log backend@<name>`: the target must name a `mode log` backend (`src/log.c`,
     // `resolve_logger`). One alert per broken reference, named with the section that
     // declared the line, as HAProxy prints it.
@@ -3032,50 +2990,45 @@ pub(crate) fn validate_config(
     Ok(())
 }
 
+/// Every GUID of the configuration is one name: those of the proxies and of the servers in the
+/// order they were written, as `HAProxy` enters them while it parses, then the listeners'.
 fn validate_guids(
     listens: &[ListenSection],
     frontends: &[FrontendSection],
     backends: &[BackendSection],
+    proxy_order: &[(ProxyKind, usize)],
+    guid_lines: &std::collections::BTreeMap<usize, usize>,
 ) -> Result<(), ConfigError> {
-    let any = listens.iter().any(|l| l.guid.is_some() || !l.server_extras.guid.is_empty())
-        || frontends.iter().any(|f| f.guid.is_some())
-        || backends.iter().any(|b| b.guid.is_some() || !b.server_extras.guid.is_empty())
-        || listens.iter().any(|l| l.binds.iter().any(|b| b.guid.is_some()))
-        || frontends.iter().any(|f| f.binds.iter().any(|b| b.guid.is_some()));
-    if !any {
-        return Ok(());
-    }
+    let no_servers: (&[Server], &ServerExtras) = (&[], &ServerExtras::default());
     let mut seen: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
-    fn insert<'a>(seen: &mut std::collections::BTreeMap<&'a str, String>, guid: &'a str, desc: String) -> Result<(), ConfigError> {
-        if let Some(prev) = seen.get(guid) {
-            return Err(ConfigError::new(1, 1, format!("'guid': duplicate entry with {prev}")));
+    for (n, &(kind, i)) in proxy_order.iter().enumerate() {
+        let (what, name, guid, (servers, extras)) = match kind {
+            ProxyKind::Listen => ("proxy", &listens[i].name, &listens[i].guid, (&listens[i].servers[..], &listens[i].server_extras)),
+            ProxyKind::Frontend => ("frontend", &frontends[i].name, &frontends[i].guid, no_servers),
+            ProxyKind::Backend => ("backend", &backends[i].name, &backends[i].guid, (&backends[i].servers[..], &backends[i].server_extras)),
+        };
+        // (line, GUID, the server's name): the section's own GUID has no server. `guid_lines`
+        // counts the sections from 1.
+        let own = guid.as_deref().zip(guid_lines.get(&(n + 1))).map(|(g, &line)| (line, g, None));
+        let mut entries: Vec<(usize, &str, Option<&str>)> = own.into_iter().collect();
+        for (idx, g) in &extras.guid {
+            let id = servers[*idx as usize].id.as_str();
+            entries.push((extras.name_lines.get(id).map_or(0, |&l| l as usize), g, Some(id)));
         }
-        seen.insert(guid, desc);
-        Ok(())
-    }
-    for l in listens {
-        if let Some(ref g) = l.guid {
-            insert(&mut seen, g, format!("proxy {}", l.name))?;
-        }
-        for &(idx, ref g) in &l.server_extras.guid {
-            if let Some(s) = l.servers.get(idx as usize) {
-                insert(&mut seen, g, format!("server {}/{}", l.name, s.id))?;
+        entries.sort_by_key(|e| e.0);
+        for (line, g, server) in entries {
+            if let Some(prev) = seen.get(g) {
+                let Some(id) = server else {
+                    return Err(ConfigError::new(line, 1, format!("'guid': duplicate entry with {prev}")));
+                };
+                // A server's alert is worded by the server parser, with its own place.
+                return Err(ConfigError::alerts(vec![
+                    (line, format!("config : {{at}} : 'server {name}/{id}' : 'guid': duplicate entry with {prev}.")),
+                    (line, "config : Error(s) found in configuration file : {file}".to_string()),
+                    (line, "config : Fatal errors found in configuration.".to_string()),
+                ]));
             }
-        }
-    }
-    for f in frontends {
-        if let Some(ref g) = f.guid {
-            insert(&mut seen, g, format!("frontend {}", f.name))?;
-        }
-    }
-    for b in backends {
-        if let Some(ref g) = b.guid {
-            insert(&mut seen, g, format!("backend {}", b.name))?;
-        }
-        for &(idx, ref g) in &b.server_extras.guid {
-            if let Some(s) = b.servers.get(idx as usize) {
-                insert(&mut seen, g, format!("server {}/{}", b.name, s.id))?;
-            }
+            seen.insert(g, server.map_or_else(|| format!("{what} {name}"), |id| format!("server {name}/{id}")));
         }
     }
     // Listener GUIDs are generated last (`bind_generate_guid` runs at proxy setup), so
@@ -3117,15 +3070,6 @@ fn insert_listener<'a>(
     seen.insert(guid, format!("listener {proxy_name} ({file}:{line})"));
     Ok(())
 }
-
-
-
-
-
-
-
-
-
 
 #[cfg(test)]
 mod tests {
@@ -3482,10 +3426,11 @@ frontend fe_rate
     }
 
     #[test]
-    fn test_parse_http_cookie_without_servers_error() {
+    fn test_parse_http_cookie_without_servers() {
+        // HAProxy 1.x refused it ("has a cookie but no server list"); the oracle loads it.
         let sample = "listen proxy1\n    bind 0.0.0.0:3128\nmode http\ncookie SERVERID\n";
-        let err = parse_str(sample).unwrap_err();
-        assert!(err.message.contains("has a cookie but no server list"));
+        let config = parse_str(sample).unwrap();
+        assert!(config.listens[0].cookie.is_some());
     }
 
     #[test]

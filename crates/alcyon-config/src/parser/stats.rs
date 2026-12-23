@@ -196,9 +196,7 @@ pub(crate) fn finish_stats_auth(
             continue;
         }
         if !auth.http_req_rules.is_empty() {
-            return Err(ConfigError::new(
-                0,
-                0,
+            return Err(ConfigError::after_parse(
                 format!("proxy '{name}': stats 'auth'/'realm' and 'http-request' can't be used at the same time."),
             ));
         }

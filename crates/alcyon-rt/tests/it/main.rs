@@ -46,6 +46,7 @@ mod idle_h2c_preface;
 mod disable_h2_upgrade;
 mod idle_wakeups;
 mod post_during_connect;
+mod post_parse_alerts;
 mod stalled_upload_linger;
 mod absolute_uri;
 mod http_use_proxy_header;
