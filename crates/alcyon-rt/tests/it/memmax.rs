@@ -333,6 +333,21 @@ fn many_threads_under_m_serve_or_refuse_cleanly() {
     }
 }
 
+/// The budget is the process's, so each worker presizes its session arenas for its share of it
+/// (VV-36). Every worker took the whole budget's worth: 16 threads were refused below `-m 3072`
+/// with 11 MB resident. `HAProxy` 3.6-dev1 starts at every one of these.
+#[test]
+fn many_threads_start_under_a_budget_that_holds_them() {
+    for (nbthread, megs) in [(16usize, 512u32), (16, 1024), (32, 1024), (64, 2048)] {
+        let port = common::reserve_port();
+        let (cfg, sock) = config_threads(&format!("share{nbthread}m{megs}"), port, false, "", nbthread);
+        let run = spawn(&megs.to_string(), &cfg, sock, port);
+        let info = show_info(&run.sock);
+        assert_eq!(field(&info, "Nbthread"), nbthread.to_string(), "{info}");
+        assert_eq!(field(&info, "Memmax_MB"), megs.to_string(), "{info}");
+    }
+}
+
 /// A worker thread that cannot be created (`RLIMIT_NPROC` 1: the user already runs more than
 /// one task, so every `clone` fails with EAGAIN, whatever the host's memory) fails the start
 /// with the alert and exit 1, never a panic (T508; the path `-m` only reaches by chance).

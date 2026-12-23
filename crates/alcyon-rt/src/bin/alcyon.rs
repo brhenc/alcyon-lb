@@ -1164,8 +1164,10 @@ fn main() {
     // Under `-m` the session arenas are presized for the cleartext sessions the budget holds
     // (as `maxconn` without one is sized), not for 65536 (100 MiB a worker, past a 64 MB
     // `RLIMIT_DATA` before the first accept; T465). Past the presize they grow fallibly.
+    // The budget is the process's and the arenas are each worker's: a worker takes its share, as
+    // `tune.memory.prealloc` gives it (VV-36: 16 threads needed `-m 3072`).
     let capacity = match opts.memory_limit_mb {
-        Some(megs) => capacity.min(alcyon_rt::globalconn::memmax_maxconn(u32::try_from(megs).unwrap_or(u32::MAX), None, 0, 16384, 0).map_or(1, |n| n as usize)),
+        Some(megs) => capacity.min(alcyon_rt::globalconn::memmax_maxconn(u32::try_from(megs).unwrap_or(u32::MAX), None, 0, 16384, 0).map_or(1, |n| (n as usize).div_ceil(nbthread.max(1)))),
         None => capacity,
     };
     alcyon_rt::engine::configure_maxconn(&config);

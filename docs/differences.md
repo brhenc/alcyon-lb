@@ -771,7 +771,8 @@ TLS is refused, exit 1). Past the limit its pools fail allocations and the strea
 them, and the process goes on. Alcyon does the same sizing and reporting and, since T465b, sets `RLIMIT_DATA` the same way.
 Past the limit its buffers, sessions, timers and idle lists fail one stream or connection;
 an allocation that is still infallible (rustls, h2, std) aborts the process (tradeoff.md 6.23,
-6.25). Under `-m` the session arenas are presized for the budget rather than 65536 slots.
+6.25). Under `-m` the session arenas are presized for the budget rather than 65536 slots, each worker
+for its share (`budget / nbthread`).
 Differences left: Alcyon's per-connection cost is a constant calibrated on
 HAProxy's results (`sizeof(struct stream)` has no Alcyon counterpart), `maxsslconn` and
 `tune.ssl.cachesize` are not configurable, so `MaxSslConns` stays 0 and the
@@ -783,6 +784,11 @@ under `RLIMIT_DATA`. When one cannot be created, Alcyon refuses the start with a
 `[ALERT] ... Failed to create thread N` or `Failed to start the watchdog thread` line and exit 1,
 instead of a panic or running without lockup detection. Measured here: `-m 1` and `-m 2`
 refuse (worker), `-m 3` refuses (watchdog), `-m 4` and up serve (`nbthread 1`).
+More threads need more: measured on 2026-12-23 (debug build), the smallest `-m` that starts, of
+4, 8, 16, 32, 64, 96, 128, 192, 256 and up, is 16 for 4 threads, 64 for 16, 96 for 32 and 192 for
+64. HAProxy 3.6-dev1 starts at all of them, but at `-m 96` with 16 threads it answered none of
+10,000 HTTP/2 requests. Under such a load Alcyon can abort (the infallible allocations above): it
+did with 4 threads at `-m 96`, and did not with 16 threads at `-m 512`.
 
 ## `tune.memory.prealloc on|off`: an Alcyon-only global keyword (T468)
 
