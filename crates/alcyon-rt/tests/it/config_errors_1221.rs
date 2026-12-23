@@ -10,9 +10,8 @@
 //! * R4 the master CLI socket (`-S <path>,uid|gid|user|group,<v>`) with a bad owner;
 //! * R5 a `stats socket` path whose temporary name does not fit `sun_path`.
 //!
-//! Every test passes on Alcyon. Set `T281_ORACLE=/path/to/haproxy` to run them against
-//! `HAProxy`: it passes all but `r5_a_regular_file_at_the_socket_path_is_kept`, where
-//! `HAProxy` replaces the file with the socket and Alcyon refuses (see that test).
+//! Every test passes on Alcyon, and on `HAProxy` with `T281_ORACLE=/path/to/haproxy`. A
+//! regular file at the socket path is in `unix_replace_file.rs` (C0413).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -316,40 +315,6 @@ fn r5_a_stats_socket_whose_temporary_name_is_too_long_does_not_start() {
         sock.display()
     );
     assert!(err.contains(&want), "R5: want {want:?}\n{err}");
-}
-
-/// R5. A regular file where the `stats socket` goes. 3.6-dev1 renames the socket over it
-/// (the file is lost, the start succeeds). Alcyon keeps the file and does not start:
-/// `cannot replace non-socket at '<path>'` -- a deliberate divergence (UNIXOWNER), so this
-/// test is Alcyon's alone.
-#[test]
-fn r5_a_regular_file_at_the_socket_path_is_kept() {
-    if std::env::var_os("T281_ORACLE").is_some() {
-        return; // HAProxy replaces the file; see the doc comment
-    }
-    let dir = tmpdir("r5f");
-    let port = crate::common::reserve_port();
-    let file = dir.path().join("plain.file");
-    std::fs::write(&file, "data\n").unwrap();
-    let cfg = format!(
-        "global\n  stats socket {}\n{DEFAULTS}{}",
-        file.display(),
-        listen(port)
-    );
-    let (code, err) = start(dir.path(), &cfg, &[]);
-    assert_eq!(code, 1, "R5 file: {err}");
-    assert!(
-        err.contains(&format!(
-            "cannot replace non-socket at '{}'",
-            file.display()
-        )),
-        "R5 file: {err}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "data\n",
-        "R5 file: the file was touched"
-    );
 }
 
 /// R5, the same on a proxy `bind unix@<path>` of 97 bytes. 3.6-dev1 (exit 1):

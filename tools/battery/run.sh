@@ -8,7 +8,8 @@
 # Copies the battery and the binary to devtest7, runs Alcyon and HAProxy one after the
 # other (same config), prints the table, leaves results in tools/battery/results/.
 set -eu
-ALCYON=$1; SECS=${2:-60}; shift 2 || true
+ALCYON=$1; SECS=${2:-60}; shift
+if [ $# -gt 0 ]; then shift; fi  # `shift 2` with one argument shifts nothing
 HOST=${BATTERY_HOST:-root@192.168.122.139}
 # VM ssh without the host's YubiKey agent (user rule 2026-10-12): the VMs accept ~/.ssh/id_ed25519.
 SSH="ssh -o IdentityAgent=none -i $HOME/.ssh/id_ed25519"; SCP="scp -o IdentityAgent=none -i $HOME/.ssh/id_ed25519"

@@ -27,9 +27,8 @@
 //!   column on the frontend row.
 //! * Existing-path handling: fresh path gets `0777 & ~umask`; stale and live sockets are
 //!   replaced atomically via tempname+rename; directories, missing parents, and overlong paths
-//!   are refused on both binaries. For non-sockets (regular file, symlink to file elsewhere,
-//!   dangling symlink, FIFO), Alcyon fails closed and refuses without modifying the path
-//!   (stricter than `HAProxy`, which renames over them — documented in `docs/differences.md`).
+//!   are refused; a regular file, a symlink (dangling or not) or a FIFO is replaced, the
+//!   symlink's target untouched (more rows in `unix_replace_file.rs`).
 //! * Stop & reload: `SIGUSR1` and `SIGTERM` leave the socket file on disk (matching `HAProxy`);
 //!   `SIGTTOU`/`SIGTTIN` pause and resume accepting; `-sf` reload atomically replaces the
 //!   socket and keeps serving; `-x -sf` preserves the socket inode across reload.
@@ -673,9 +672,8 @@ fn existing_path_permissions_and_hostile_filesystem_cases() {
     let (ok, _err) = probe_bind_path(dir.path(), &missing_parent, None);
     assert!(!ok, "nonexistent parent dir must be refused");
 
-    // 5. Hostile non-socket cases: regular file, symlink to regular file elsewhere,
-    //    dangling symlink, symlink to stale socket, FIFO.
-    //    Alcyon fails closed and refuses all of them, leaving every path & target untouched.
+    // 5. Non-sockets: regular file, symlink to regular file elsewhere, dangling symlink,
+    //    FIFO. Each is replaced by the socket, never followed.
     let reg = dir.path().join("regfile");
     std::fs::write(&reg, b"SECRET_DATA").expect("write reg");
     let (ok_reg, err_reg) = probe_bind_path(dir.path(), &reg, None);
@@ -691,32 +689,15 @@ fn existing_path_permissions_and_hostile_filesystem_cases() {
     let (ok_dang, err_dang) = probe_bind_path(dir.path(), &sym_dang, None);
 
     let fifo = dir.path().join("myfifo");
-    let mkfifo_ok = Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
-    let (ok_fifo, err_fifo) = if mkfifo_ok {
-        probe_bind_path(dir.path(), &fifo, None)
-    } else {
-        (false, String::new())
-    };
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("mkfifo");
+    let (ok_fifo, err_fifo) = probe_bind_path(dir.path(), &fifo, None);
 
-    // In BOTH binaries, the symlink's target file MUST remain intact.
-    assert_eq!(std::fs::read(&sym_target).expect("read target"), b"TARGET_INTACT");
-
-    if is_oracle() {
-        // HAProxy's `link`+`rename` overwrites regular files, symlinks, and FIFOs (target intact).
-        assert!(ok_reg && ok_sym && ok_dang, "oracle replaces non-dir entries: {err_reg} {err_sym} {err_dang}");
-    } else {
-        // Alcyon fails closed: refuses every non-socket and leaves it untouched.
-        assert!(!ok_reg, "Alcyon must refuse regular file: {err_reg}");
-        assert_eq!(std::fs::read(&reg).expect("read reg"), b"SECRET_DATA");
-        assert!(!ok_sym, "Alcyon must refuse symlink to file: {err_sym}");
-        assert!(std::fs::symlink_metadata(&sym_reg).expect("lstat").file_type().is_symlink());
-        assert!(!ok_dang, "Alcyon must refuse dangling symlink: {err_dang}");
-        assert!(std::fs::symlink_metadata(&sym_dang).expect("lstat").file_type().is_symlink());
-        if mkfifo_ok {
-            assert!(!ok_fifo, "Alcyon must refuse FIFO: {err_fifo}");
-            assert!(std::fs::symlink_metadata(&fifo).expect("lstat").file_type().is_fifo());
-        }
+    assert!(ok_reg && ok_sym && ok_dang && ok_fifo, "{err_reg} {err_sym} {err_dang} {err_fifo}");
+    for p in [&reg, &sym_reg, &sym_dang, &fifo] {
+        assert!(std::fs::symlink_metadata(p).expect("lstat").file_type().is_socket(), "{}", p.display());
     }
+    assert_eq!(std::fs::read(&sym_target).expect("read target"), b"TARGET_INTACT");
+    assert!(!dir.path().join("nowhere").exists(), "the dangling symlink must not be followed");
 
     // 6. Overlong path (> 97 bytes): refused by `-c` on both binaries.
     let over98 = PathBuf::from(format!("/{}", "a".repeat(97)));

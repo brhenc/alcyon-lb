@@ -301,11 +301,19 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
             if bound.is_err() {
                 let _ = std::fs::remove_dir_all(&dir);
             }
-            bound.map(|l| (dir, Some(l)))
+            bound.map(|l| (dir, Some(l))).map_err(|e| {
+                let failure = alcyon_rt::engine::BindFailure {
+                    line: 0,
+                    proxy_type: "proxy",
+                    proxy: "MASTER".to_string(),
+                    proto: "unix_stream",
+                    errmsg: alcyon_rt::listener::unix_bind_errmsg(&e, &sock.path),
+                };
+                io::Error::new(e.kind(), failure.sentence("master-socket", 0))
+            })
         });
     let (dir, listener) = setup.unwrap_or_else(|e| {
-        let path = sock.map(|s| s.path.display().to_string()).unwrap_or_default();
-        let _ = writeln!(io::stderr(), "[ALERT]    ({}) : cannot bind '{path}': {e}", process::id());
+        let _ = writeln!(io::stderr(), "[ALERT]    ({}) : {e}", process::id());
         let _ = writeln!(io::stderr(), "[ALERT]    ({}) : Can't create the master's CLI.", process::id());
         process::exit(1);
     });

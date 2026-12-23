@@ -742,6 +742,7 @@ mod tune_maxaccept;
 mod tune_h2_numeric;
 mod unsafe_request_h1;
 mod unix_bind;
+mod unix_replace_file;
 mod unix_bind_perms;
 mod unix_owner;
 mod transport_edges;
