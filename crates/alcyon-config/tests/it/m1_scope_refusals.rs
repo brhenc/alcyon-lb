@@ -61,12 +61,10 @@ fn spoe_compression_and_filters_are_refused() {
 }
 
 #[test]
-fn peers_cache_fcgi_are_refused() {
-    refused(&format!("peers p\n  peer a 127.0.0.1:1234\n{FE}"), "peers");
+fn cache_fcgi_are_refused() {
     refused(&format!("cache c\n  total-max-size 4\n{FE}"), "cache");
     refused(&format!("fcgi-app fa\n  docroot /tmp\n{FE}"), "fcgi-app");
     refused(&format!("{BE}  use-fcgi-app fa\n"), "use-fcgi-app");
-    refused(&format!("{BE}  stick-table type ip size 1k peers p\n"), "stick-table ... peers");
     refused(&format!("{FE}  http-request cache-use c\n"), "cache-use");
     refused(&format!("{FE}  http-response cache-store c\n"), "cache-store");
 }

@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from HAProxy src/peers.c.
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! Who a process that has just started learns the tables of a section from: the process it
+//! replaces, else one of the other peers, one at a time, else nobody.
+
+use std::time::{Duration, Instant};
+
+/// How long each of them is waited for.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    FromLocal,
+    FromRemote,
+    Finished,
+}
+
+#[derive(Debug)]
+pub(super) struct Resync {
+    stage: Stage,
+    /// When to give the stage up, unless a peer is teaching.
+    deadline: Instant,
+    /// The peer that is teaching.
+    teacher: Option<usize>,
+    /// This process replaces another one.
+    replaces: bool,
+    remotes: usize,
+}
+
+impl Resync {
+    pub(super) fn new(now: Instant, replaces: bool, remotes: usize) -> Self {
+        Self { stage: Stage::FromLocal, deadline: now + PATIENCE, teacher: None, replaces, remotes }
+    }
+
+    /// Where it has come to.
+    pub(super) fn stage(&mut self, now: Instant) -> Stage {
+        if self.teacher.is_none() {
+            if self.stage == Stage::FromLocal && (!self.replaces || now >= self.deadline) {
+                self.stage = Stage::FromRemote;
+                self.deadline = now + PATIENCE;
+            }
+            if self.stage == Stage::FromRemote && (self.remotes == 0 || now >= self.deadline) {
+                self.stage = Stage::Finished;
+            }
+        }
+        self.stage
+    }
+
+    /// When [`Self::stage`] may change by itself.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        (self.stage != Stage::Finished && self.teacher.is_none()).then_some(self.deadline)
+    }
+
+    /// Whether the changes made here may go out. What a new process counted before it learned
+    /// the tables would replace what the others have counted; one that replaces no other has
+    /// nothing better to wait for.
+    pub(super) fn may_push(&mut self, now: Instant) -> bool {
+        !self.replaces || self.stage(now) == Stage::Finished
+    }
+
+    /// Has remote peer `peer` teach, if one is wanted.
+    pub(super) fn ask(&mut self, peer: usize, now: Instant) -> bool {
+        let wanted = self.stage(now) == Stage::FromRemote && self.teacher.is_none();
+        if wanted {
+            self.teacher = Some(peer);
+        }
+        wanted
+    }
+
+    /// `peer` has taught all it knows, which is everything if `complete`.
+    pub(super) fn learned(&mut self, peer: usize, complete: bool, now: Instant) {
+        if self.teacher != Some(peer) {
+            return;
+        }
+        self.teacher = None;
+        self.deadline = now + PATIENCE;
+        if complete {
+            self.stage = Stage::Finished;
+        }
+    }
+
+    /// The session with `peer` is over.
+    pub(super) fn left(&mut self, peer: usize, now: Instant) {
+        self.learned(peer, false, now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_that_replaces_none_asks_a_remote_peer_at_once_and_pushes_meanwhile() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, false, 2);
+        assert!(r.may_push(t) && r.ask(1, t));
+        assert!(!r.ask(0, t), "one at a time");
+        assert_eq!((r.stage(t + PATIENCE * 9), r.deadline()), (Stage::FromRemote, None), "a teacher is not hurried");
+        r.learned(0, true, t);
+        assert_eq!(r.stage(t), Stage::FromRemote, "not the teacher");
+        r.learned(1, true, t);
+        assert_eq!((r.stage(t), r.deadline()), (Stage::Finished, None));
+        assert!(!r.ask(0, t));
+    }
+
+    #[test]
+    fn the_next_peer_is_asked_when_one_leaves_or_knows_a_part() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, false, 2);
+        assert!(r.ask(0, t));
+        r.left(0, t + PATIENCE);
+        assert!(r.ask(1, t + PATIENCE));
+        r.learned(1, false, t + PATIENCE * 2);
+        assert_eq!(r.deadline(), Some(t + PATIENCE * 3));
+        assert_eq!(r.stage(t + PATIENCE * 3), Stage::Finished);
+    }
+
+    #[test]
+    fn a_process_that_replaces_another_waits_for_it_and_pushes_when_it_knows() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, true, 1);
+        assert!(!r.may_push(t) && !r.ask(0, t));
+        let later = t + PATIENCE;
+        assert!(r.ask(0, later) && !r.may_push(later));
+        r.learned(0, true, later);
+        assert!(r.may_push(later));
+    }
+
+    #[test]
+    fn alone_it_has_nobody_to_ask() {
+        let t = Instant::now();
+        assert_eq!(Resync::new(t, false, 0).stage(t), Stage::Finished);
+        let mut r = Resync::new(t, true, 0);
+        assert_eq!((r.stage(t), r.stage(t + PATIENCE)), (Stage::FromLocal, Stage::Finished));
+    }
+}

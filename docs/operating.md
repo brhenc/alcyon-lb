@@ -231,5 +231,5 @@ no command (HAProxy's worker interactive mode) prints nothing.
   where HAProxy answers 503 at once): T170.
 - Unix-socket syslog target: not verified (above).
 - Reload under load repeated 100 times, RSS and fd stability: not measured.
-- Everything the parser refuses (HTTP/3, Lua, SPOE, peers, cache, FastCGI, compression, ...):
+- Everything the parser refuses (HTTP/3, Lua, SPOE, cache, FastCGI, compression, ...):
   [differences.md](differences.md).

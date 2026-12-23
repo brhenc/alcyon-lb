@@ -3,6 +3,7 @@
 
 use crate::lexer::{lex_line_expanding, Line, LineEnv};
 use crate::env::{self, EnvOp};
+use crate::local_peer;
 use crate::error::ConfigError;
 use crate::ast::DirectiveMessage;
 
@@ -75,11 +76,15 @@ pub fn preprocess(lines: Vec<Line>) -> Result<Vec<Line>, ConfigError> {
 /// As [`preprocess`], and for an `.alert` or a message directive with too many arguments.
 pub fn preprocess_with_messages(lines: Vec<Line>) -> Result<(Vec<Line>, Vec<DirectiveMessage>), ConfigError> {
     env::begin();
+    local_peer::begin();
     // `HAProxy` reads the configuration twice. The first pass, "discovery", runs only the
     // keywords that must act before anything else, the environment ones among them
     // (`KWF_DISCOVERY`): a `${VAR}` above a `setenv` sees it, and the second pass runs it
     // again in its place. Whatever is wrong with the file is reported by the second pass.
     let _ = pass(lines.clone(), true);
+    if let Some(name) = local_peer::keyword() {
+        env::apply_to_overlay(EnvOp::Set { name: "HAPROXY_LOCALPEER".to_owned(), value: name, overwrite: true });
+    }
     pass(lines, false)
 }
 
@@ -202,6 +207,9 @@ fn pass(lines: Vec<Line>, discovery: bool) -> Result<(Vec<Line>, Vec<DirectiveMe
                     opts.global_line(&words);
                     if let Some(op) = env_op(&words) {
                         env::apply_to_overlay(op);
+                    }
+                    if let (true, ["localpeer", name]) = (discovery && !local_peer::is_from_command_line(), words.as_slice()) {
+                        local_peer::set_from_keyword(name);
                     }
                 }
                 if !discovery {

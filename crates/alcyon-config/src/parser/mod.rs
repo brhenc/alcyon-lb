@@ -73,6 +73,8 @@ pub(crate) enum CurrentSection {
     CrtStore(crate::ast::CrtStoreSection),
     /// `mailers <name>`.
     Mailers(MailersSection),
+    /// `peers <name>`.
+    Peers(peers::Reading),
     /// `http-hardening <name>`: a named profile of request-side checks (NEW-IN-3.5). The
     /// profile's mask is updated by the section's directives; it is registered when the
     /// section is flushed.
@@ -110,6 +112,7 @@ pub(crate) mod ring;
 pub(crate) mod resolvers;
 pub(crate) mod crt_store;
 pub(crate) mod mailers;
+pub(crate) mod peers;
 pub(crate) mod http_hardening;
 pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
@@ -215,6 +218,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut resolvers: Vec<crate::ast::ResolversSection> = Vec::new();
     let mut crt_stores: Vec<crate::ast::CrtStoreSection> = Vec::new();
     let mut mailers: Vec<MailersSection> = Vec::new();
+    let mut peers: Vec<peers::Reading> = Vec::new();
     let mut healthchecks: Vec<crate::ast::HealthcheckSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
@@ -259,6 +263,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -283,6 +288,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -363,6 +369,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -394,6 +401,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -425,6 +433,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -461,6 +470,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -483,6 +493,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -505,6 +516,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -527,6 +539,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -549,6 +562,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -573,11 +587,35 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
                 cur_section = Some(CurrentSection::Mailers(mailers::parse_mailers_header(tokens, kw, &mailers)?));
+            }
+            "peers" => {
+                flush_current_section(
+                    &mut cur_section,
+                    &mut global,
+                    &mut defaults,
+                    &mut named_defaults,
+                    &mut defaults_sections,
+                    &mut listens,
+                    &mut frontends,
+                    &mut backends,
+                    &mut rings,
+                    &mut log_forwards,
+                    &mut resolvers,
+                    &mut crt_stores,
+                    &mut log_profiles,
+                    &mut mailers,
+                    &mut peers,
+                    &mut healthchecks,
+                    &current_email_alert,
+                    &mut named_email_alerts,
+                );
+                cur_section = Some(CurrentSection::Peers(peers::parse_header(tokens, kw, &peers)?));
             }
             "healthcheck" => {
                 flush_current_section(
@@ -595,6 +633,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -618,6 +657,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -643,6 +683,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -675,6 +716,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &mut crt_stores,
                     &mut log_profiles,
                     &mut mailers,
+                    &mut peers,
                     &mut healthchecks,
                     &current_email_alert,
                     &mut named_email_alerts,
@@ -756,6 +798,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         &mut crt_stores,
         &mut log_profiles,
         &mut mailers,
+        &mut peers,
         &mut healthchecks,
         &current_email_alert,
         &mut named_email_alerts,
@@ -810,6 +853,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         apply_ssl_extra_files(g, &mut listens, &mut frontends, &mut backends);
     }
 
+    let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends)?;
     stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
     validate_config(global.as_ref(), &listens, &frontends, &backends)?;
     stats::finish_stats_auth(&mut listens, &mut frontends, &mut backends)?;
@@ -842,6 +886,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         resolvers,
         crt_stores,
         mailers,
+        peers,
         sample_refs,
         userlists,
         proxy_order,
@@ -1756,6 +1801,7 @@ pub(crate) fn flush_current_section(
     crt_stores: &mut Vec<crate::ast::CrtStoreSection>,
     log_profiles: &mut Vec<LogProfileSection>,
     mailers: &mut Vec<MailersSection>,
+    peers: &mut Vec<peers::Reading>,
     healthchecks: &mut Vec<crate::ast::HealthcheckSection>,
     email_alert: &EmailAlert,
     named_email_alerts: &mut std::collections::HashMap<String, EmailAlert>,
@@ -1786,6 +1832,7 @@ pub(crate) fn flush_current_section(
             CurrentSection::Resolvers(r) => resolvers.push(r),
             CurrentSection::CrtStore(c) => crt_stores.push(c),
             CurrentSection::Mailers(m) => mailers.push(m),
+            CurrentSection::Peers(p) => peers.push(p),
             // NEW-IN-3.5: register the profile now that its section (and mask) is complete.
             // A duplicate name was already rejected at declaration time, so this cannot
             // fail here.
@@ -1822,6 +1869,7 @@ pub(crate) fn parse_section_directive(
         CurrentSection::Resolvers(r) => resolvers::parse_resolvers_directive(r, tokens, kw),
         CurrentSection::CrtStore(c) => crt_store::parse_crtstore_directive(c, tokens, kw),
         CurrentSection::Mailers(m) => mailers::parse_mailers_directive(m, tokens, kw),
+        CurrentSection::Peers(p) => peers::parse_directive(p, tokens, kw),
         // NEW-IN-3.5: `http-hardening` section directives toggle checks in the profile mask.
         CurrentSection::HttpHardening(p) => parse_http_hardening_directive(p, tokens, kw),
         CurrentSection::Healthcheck(h) => healthcheck::parse_healthcheck_directive(h, tokens, kw),

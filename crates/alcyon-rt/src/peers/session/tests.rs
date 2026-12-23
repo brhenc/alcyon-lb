@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! The passes of a session over a real connection, one at a time (T681).
+
+use super::*;
+use crate::peers::link::Shared;
+use alcyon_stick_table::table::TrackFlags;
+use alcyon_stick_table::{KeyType, StickKey, StickTable, StickTableConfig};
+use rustix::event::{eventfd, EventfdFlags};
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+const BUFSIZE: usize = 1024;
+const AT_ONCE: usize = 200;
+
+/// `a`, whose only peer is `b`, with a table of `entries`.
+fn section(entries: u64) -> Section {
+    let config = StickTableConfig {
+        name: "t".into(),
+        key_type: KeyType::Integer,
+        max_size: 100_000,
+        expire: Duration::from_secs(60),
+        flags: TrackFlags { http_req_cnt: true, ..TrackFlags::default() },
+        ..Default::default()
+    };
+    let table = Arc::new(StickTable::new(config).with_sync());
+    for k in 0..entries {
+        table.record_request(&StickKey::Integer(k), 0, 0).unwrap();
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
+    let remote = Remote { name: "b".into(), addr, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() };
+    Section {
+        name: "p".into(),
+        local: "a".into(),
+        listen: addr,
+        tables: vec![Shared { table, name: "t".into() }],
+        remotes: vec![remote],
+        resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
+        updates_at_once: AT_ONCE,
+        bufsize: BUFSIZE,
+    }
+}
+
+/// A session `b` asked for, with `rest` sent right after its hello, and the end `b` has.
+fn session(section: &Section, rest: Vec<u8>) -> (Peer<'_>, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let b = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (sock, _) = listener.accept().unwrap();
+    sock.set_nonblocking(true).unwrap();
+    rustix::net::sockopt::set_socket_send_buffer_size(&sock, 4096).unwrap();
+    let now = Instant::now();
+    let mut peer = Peer::new(section, 0, now);
+    peer.take(Incoming { sock, minor: MINOR, rest }, now);
+    (peer, b)
+}
+
+fn runs(peer: &Peer<'_>) -> bool {
+    matches!(peer.state, State::Running(_))
+}
+
+/// Passes until the connection takes no more.
+fn fill_the_connection(peer: &mut Peer<'_>) {
+    for _ in 0..100_000 {
+        let next = peer.pass(Instant::now());
+        assert!(runs(peer));
+        if peer.sent < peer.filled {
+            assert!(matches!(next, Next::Sleep), "no spin while the peer reads nothing");
+            return;
+        }
+    }
+    panic!("the connection took everything");
+}
+
+#[test]
+fn what_came_before_the_end_counts() {
+    let s = section(0);
+    // More than one pass takes, in a buffer with room for nothing else.
+    let beats = (BUFSIZE + HEADER) / 2;
+    let (mut peer, b) = session(&s, [0, 4].repeat(beats));
+    b.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut passes = 0;
+    while runs(&peer) {
+        passes += 1;
+        assert!(passes < 100);
+        let left = passes * AT_ONCE < beats;
+        assert_eq!(matches!(peer.pass(Instant::now()), Next::Now), left, "pass {passes}");
+    }
+    assert_eq!(usize::try_from(peer.info.heartbeats_received), Ok(beats));
+    assert_eq!(peer.info.protocol_errors, 0);
+}
+
+#[test]
+fn a_connection_that_is_full_or_breaks_does_not_hold_the_thread() {
+    let s = section(50_000);
+    // It asks for all there is and reads none of it.
+    let (mut peer, _b) = session(&s, vec![0, 0]);
+    fill_the_connection(&mut peer);
+    // Broken between the read and the write of a pass.
+    let State::Running(sock) = &peer.state else { panic!("runs") };
+    sock.shutdown(std::net::Shutdown::Write).unwrap();
+    let now = Instant::now();
+    assert!(matches!(peer.pass(now), Next::Sleep));
+    assert!(!runs(&peer) && !peer.info.connected);
+    assert!(peer.at > now, "not tried again at once");
+}

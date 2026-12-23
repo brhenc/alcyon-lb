@@ -990,6 +990,23 @@ impl StickTable {
         pin.slot
     }
 
+    /// [`Self::change`] when the table stores what is counted. As in `HAProxy`, an entry is
+    /// neither kept longer nor sent for a value that is not there.
+    #[inline]
+    fn change_stored<'a>(&'a self, pin: &mut EntryPin<'a>, now_ns: u64, stored: bool) -> &'a StickSlot {
+        if stored {
+            self.change(pin, now_ns)
+        } else {
+            pin.slot
+        }
+    }
+
+    fn stores_bytes(&self, bytes_in: u64, bytes_out: u64) -> bool {
+        let (f, x) = (&self.config.flags, &self.config.extra);
+        (bytes_in > 0 && (f.bytes_in_cnt || x.bytes_in_rate_ms.is_some()))
+            || (bytes_out > 0 && (f.bytes_out_cnt || x.bytes_out_rate_ms.is_some()))
+    }
+
     /// Gives back a slot whose entry was never in a tree.
     fn cancel_alloc(&self, pin: EntryPin<'_>) {
         if let Some(sync) = &self.sync {
@@ -1216,7 +1233,8 @@ impl StickTable {
         mut handle: Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
         let (mut pin, _, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.config.flags.conn_cur;
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         atomic_sat_dec_u32(&slot.conn_cur);
         atomic_sat_dec_u32(&slot.trackers);
         Ok(())
@@ -1244,7 +1262,10 @@ impl StickTable {
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
         let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.config.flags.http_req_cnt
+            || self.config.track_http_req_rate_ms.is_some()
+            || self.stores_bytes(bytes_in, bytes_out);
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         slot.http_req_cnt.fetch_add(1, Ordering::Relaxed);
         if bytes_in > 0 {
             slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
@@ -1295,7 +1316,8 @@ impl StickTable {
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
         let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.stores_bytes(bytes_in, bytes_out);
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         if bytes_in > 0 {
             slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
         }
@@ -1320,7 +1342,9 @@ impl StickTable {
     pub fn record_err(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
         let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.config.flags.http_err_cnt
+            || self.config.track_http_err_rate_ms.is_some();
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         slot.http_err_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.track_http_err_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1337,7 +1361,9 @@ impl StickTable {
     pub fn record_fail(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
         let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.config.flags.http_fail_cnt
+            || self.config.extra.http_fail_rate_ms.is_some();
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         slot.http_fail_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.extra.http_fail_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1354,7 +1380,9 @@ impl StickTable {
     pub fn record_glitches(&self, key: &StickKey, n: u64) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
         let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = self.change(&mut pin, now_ns);
+        let stored = self.config.flags.glitch_cnt
+            || self.config.extra.glitch_rate_ms.is_some();
+        let slot = self.change_stored(&mut pin, now_ns, stored);
         slot.glitch_cnt.fetch_add(n, Ordering::Relaxed);
         if self.config.extra.glitch_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1381,13 +1409,33 @@ impl StickTable {
     ///
     /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails, or
     /// [`StickTableError::CapacityExceeded`] if max size is exceeded and no entries can be evicted.
-    pub fn update_entry<F>(&self, key: &StickKey, mut f: F) -> Result<(), StickTableError>
+    pub fn update_entry<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    where
+        F: FnMut(&mut StickEntryData),
+    {
+        self.update(key, true, f)
+    }
+
+    /// [`Self::update_entry`] for what a connection or a request counts: the entry is touched
+    /// only if the table stores one of the counters `f` changed ([`Self::change_stored`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::update_entry`].
+    pub fn count<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    where
+        F: FnMut(&mut StickEntryData),
+    {
+        self.update(key, false, f)
+    }
+
+    fn update<F>(&self, key: &StickKey, always: bool, mut f: F) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
         let enc = self.encode_key(key);
         let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = self.change(&mut pin, now_ns);
+        let slot = pin.slot;
 
         let mut fine = slot.fine.lock().map_err(map_lock_err)?;
 
@@ -1445,6 +1493,16 @@ impl StickTable {
         let mut pg = PoisonGuard(&self.poisoned, false);
         f(&mut data);
         pg.1 = true;
+
+        let (c, x) = (&self.config, &self.config.extra);
+        let stored = always
+            || (data.conn_cur != prev_conn_cur && c.flags.conn_cur)
+            || (data.http_req_cnt != prev_http_req_cnt && (c.flags.http_req_cnt || c.track_http_req_rate_ms.is_some()))
+            || (data.http_err_cnt != prev_http_err_cnt && (c.flags.http_err_cnt || c.track_http_err_rate_ms.is_some()))
+            || (data.http_fail_cnt != prev_http_fail_cnt && (c.flags.http_fail_cnt || x.http_fail_rate_ms.is_some()))
+            || (data.glitch_cnt != prev_glitch_cnt && (c.flags.glitch_cnt || x.glitch_rate_ms.is_some()))
+            || self.stores_bytes(data.bytes_in_cnt.wrapping_sub(prev_bytes_in_cnt), data.bytes_out_cnt.wrapping_sub(prev_bytes_out_cnt));
+        self.change_stored(&mut pin, now_ns, stored);
 
         if data.server_id != prev_server_id {
             slot.server_id.store(

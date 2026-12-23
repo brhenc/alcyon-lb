@@ -428,6 +428,9 @@ pub struct GlobalSection {
     pub stats_calculate_max_counters: bool,
     /// The `stats socket` lines after the first, in order: `HAProxy` binds every one.
     pub extra_stats_sockets: Vec<StatsSocket>,
+    /// `tune.peers.max-updates-at-once <n>`: how many updates of a table are sent to a peer in
+    /// one go; `None` is 200.
+    pub peers_updates_at_once: Option<usize>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
     /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
@@ -1027,6 +1030,7 @@ impl Default for GlobalSection {
             stats_maxconn: Default::default(),
             stats_calculate_max_counters: true,
             extra_stats_sockets: Default::default(),
+            peers_updates_at_once: Default::default(),
             maxrewrite: Default::default(),
             logurilen: Default::default(),
             cookielen: Default::default(),

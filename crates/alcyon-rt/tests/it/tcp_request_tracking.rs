@@ -74,6 +74,7 @@ fn start_dummy_backend(
 
 fn table_config() -> StickTableConfigAst {
     StickTableConfigAst {
+        peers: None,
         key_type: "ip".into(),
         key_len: None,
         size: 1000,

@@ -85,7 +85,7 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("namespace", Arg::Word, ROUTE),
     // `HAProxy` takes it anywhere and reads it in a `peers` section only.
-    kw!("shard", Arg::Word, Refuse("it only has an effect in a `peers` section, which Alcyon does not implement yet; remove it")),
+    kw!("shard", Arg::Word, Refuse("it only has an effect in a `peers` section, where Alcyon does not implement it yet; remove it")),
     // `slowstart` is implemented in `server.rs` (C0247).
     // `source` is implemented in `server.rs` (T281); `usesrc` and `interface` stay refused here.
     kw!("strict-maxconn", Arg::None, Ignore("whether idle connections count against maxconn")),

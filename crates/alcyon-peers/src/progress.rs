@@ -31,6 +31,8 @@ pub struct Progress<const N: usize> {
     lesson: Option<[u64; N]>,
     /// The last id of the session, 0 before the first.
     last_id: u32,
+    /// The last id the peer acknowledged.
+    acked_id: u32,
     runs: [Run; RUNS],
     /// The oldest run, and how many there are.
     first: usize,
@@ -39,7 +41,7 @@ pub struct Progress<const N: usize> {
 
 impl<const N: usize> Default for Progress<N> {
     fn default() -> Self {
-        Self { sent: [0; N], acked: [0; N], lesson: None, last_id: 0, runs: [Run::default(); RUNS], first: 0, len: 0 }
+        Self { sent: [0; N], acked: [0; N], lesson: None, last_id: 0, acked_id: 0, runs: [Run::default(); RUNS], first: 0, len: 0 }
     }
 }
 
@@ -56,6 +58,12 @@ impl<const N: usize> Progress<N> {
     pub fn next_id(&self) -> u32 {
         // 0 is what a peer that has received nothing acknowledges.
         self.last_id.checked_add(1).unwrap_or(1)
+    }
+
+    /// The id of the last update of the session and of the last one acknowledged, 0 for none.
+    #[must_use]
+    pub fn last_ids(&self) -> (u32, u32) {
+        (self.last_id, self.acked_id)
     }
 
     fn count_id(&mut self) -> u32 {
@@ -97,6 +105,7 @@ impl<const N: usize> Progress<N> {
         if !up_to(id, self.last_id) {
             return;
         }
+        self.acked_id = id;
         while self.len > 0 && up_to(self.runs[self.first].last_id, id) {
             let run = self.runs[self.first];
             self.acked[run.shard] = run.position;
@@ -108,7 +117,7 @@ impl<const N: usize> Progress<N> {
     pub fn restart(&mut self) {
         self.sent = self.acked;
         self.lesson = None;
-        self.last_id = 0;
+        (self.last_id, self.acked_id) = (0, 0);
         (self.first, self.len) = (0, 0);
     }
 

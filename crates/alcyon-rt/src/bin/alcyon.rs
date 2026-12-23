@@ -73,6 +73,7 @@ fn print_help(program: &str) {
     println!("        -d enters debug mode ; -db only disables background mode.");
     println!("        -V enters verbose mode (disables quiet mode)");
     println!("        -D goes daemon ; -C changes to <dir> before loading files.");
+    println!("        -L set local peer name (default to hostname)");
     println!("        -W reload on SIGUSR2, handing listening sockets to the new process.");
     println!("        -Ws as -W, with systemd notify support (Type=notify).");
     println!("        -x <unix_socket> get listening sockets from a unix socket");
@@ -351,6 +352,14 @@ fn parse_cli_args(args: &[String]) -> (String, CliOptions) {
                     process::exit(1);
                 }
                 opts.pid_file = Some(PathBuf::from(&args[i]));
+            }
+            "-L" => {
+                i += 1;
+                if i >= args.len() {
+                    alcyon_rt::stderr_line!("Option -L requires a peer name");
+                    process::exit(1);
+                }
+                alcyon_config::local_peer::set_from_command_line(&args[i]);
             }
             "-x" => {
                 i += 1;
@@ -677,10 +686,8 @@ fn main() {
 
     // `HAProxy` exports the local peer name (the host name) as HAPROXY_LOCALPEER before it
     // reads the configuration, replacing any inherited value. Still single-threaded here: no
-    // worker exists yet. (`-L` and the `localpeer` keyword, which override it, are not parsed.)
-    if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-        std::env::set_var("HAPROXY_LOCALPEER", host.trim());
-    }
+    // worker exists yet. (The `localpeer` keyword changes it while the configuration is read.)
+    std::env::set_var("HAPROXY_LOCALPEER", alcyon_config::local_peer::name());
 
     // 1. Change working directory if requested via -C <dir>
     if let Some(ref dir) = opts.change_dir {
@@ -1241,6 +1248,9 @@ fn main() {
         }
     }
 
+    if !(opts.sf_pids.is_empty() && opts.st_pids.is_empty()) {
+        alcyon_rt::peers::replaces_another();
+    }
     // After 12b: `build_shared_state` binds the `log-forward` sockets, which take the ones
     // handed over by `-x` and are exposed for the next reload only once 12b has run.
     let shared_proxies = match Engine::build_shared_state(&config) {

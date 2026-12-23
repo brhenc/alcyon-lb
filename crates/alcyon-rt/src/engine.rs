@@ -4229,8 +4229,15 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
         extra,
     };
 
-    // `len` of a `string` or `binary` table, 32 where the configuration does not say.
-    StickTable::new(config).with_key_len(ast.key_len.unwrap_or(32))
+    // `len` of a `string` or `binary` table. Where the configuration does not say a key has 32
+    // bytes, of which the last one ends a string (`stktable_parse_type`).
+    let default_len = if key_type == KeyType::String { 31 } else { 32 };
+    let table = StickTable::new(config).with_key_len(ast.key_len.unwrap_or(default_len));
+    if ast.peers.is_some() {
+        table.with_sync()
+    } else {
+        table
+    }
 }
 
 
@@ -8365,6 +8372,7 @@ impl Engine {
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
     let _ = resolve_log_targets(config, &mut proxies, None).targets;
+    crate::peers::start(config, &proxies)?;
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
@@ -11154,6 +11162,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // is gone. By now the new process has taken what it needs.
         crate::handover::withdraw_all();
         crate::logfwd::soft_stop();
+        crate::peers::soft_stop();
         for ql in &mut self.quic_listeners {
             ql.begin_soft_stop();
             // Handed over: the socket stays open (this process still sends on it) but is the
@@ -25860,7 +25869,7 @@ fn run_res_rules_in<'a>(
                         track_http_slot(c.proxies, c.tracked, slot, t_idx, k.clone(), &mut None);
                         c.stick.track(slot, t_idx, &k);
                         let (is_err, is_fail) = response_class(*status);
-                        let _ = t.update_entry(&k, |data| {
+                        let _ = t.count(&k, |data| {
                             data.count_request();
                             if is_err {
                                 data.count_err();
@@ -26036,7 +26045,7 @@ fn sc_gpc_rule(
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
     let apply = |t_idx: usize, key: &StickKey| {
         proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
-            let _ = table.update_entry(key, |data| f(data));
+            let _ = table.count(key, |data| f(data));
         });
     };
     sess.tracked_sc.for_each(|_, (t_idx, key, _)| apply(*t_idx, key));

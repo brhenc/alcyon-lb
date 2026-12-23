@@ -2011,6 +2011,30 @@ pub(crate) fn parse_global_directive(
             kw.col,
             "'maxcomprate' is not supported: Alcyon does not implement HTTP compression.",
         )),
+        // Read before everything else (`crate::preproc`), as `HAProxy` does; looked at again here.
+        "localpeer" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'localpeer' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            if tokens.get(1).is_none_or(|t| t.text.is_empty()) {
+                return Err(ConfigError::new(kw.line, kw.col, "'localpeer' expects a name as an argument."));
+            }
+            if crate::local_peer::is_from_command_line() {
+                warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, "'localpeer' ignored since it is already set by using the '-L' command line argument.");
+            }
+            Ok(())
+        }
+        "tune.peers.max-updates-at-once" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.peers.max-updates-at-once' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let n = tokens.get(1).map_or(0, |t| super::server_keywords::atol(&t.text));
+            let Some(n) = usize::try_from(n).ok().filter(|n| *n > 0) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.peers.max-updates-at-once' expects an integer argument greater than 0."));
+            };
+            global.peers_updates_at_once = Some(n);
+            Ok(())
+        }
         // `cfg_parse_global` (src/cfgparse-global.c); reaches `show info` and the stats page
         // through `GlobalSection::node` / `description` (`alcyon-rt` `stats.rs`).
         "node" => {

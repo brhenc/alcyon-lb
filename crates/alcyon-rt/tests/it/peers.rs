@@ -1,0 +1,576 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+//! T681: a `peers` section at work. Tables kept the same between two processes, `HAProxy` or
+//! not, from the start, live and after a restart; and what a peer played by the test is
+//! answered. The session rules are those of `$ALCYON_REFERENCE/haproxy/haproxy` (3.6-dev1).
+
+use crate::common;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+const HEARTBEAT: [u8; 2] = [0, 4];
+const RESYNC_REQUEST: [u8; 2] = [0, 0];
+const RESYNC_FINISHED: [u8; 2] = [0, 1];
+const RESYNC_CONFIRM: [u8; 2] = [0, 3];
+
+/// A process with a table `t` that `http-request` counts in by the header `x-key`.
+struct Node {
+    process: Option<common::Alcyon>,
+    binary: PathBuf,
+    dir: tempfile::TempDir,
+    http: SocketAddr,
+}
+
+impl Node {
+    /// The peer `me` of a section of `peers`, not started.
+    fn new(binary: &Path, me: &str, peers: &[(&str, SocketAddr)]) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let http = common::reserve_addr();
+        let peers: String = peers.iter().map(|(name, addr)| format!("  peer {name} {addr}\n")).collect();
+        let cfg = format!(
+            "global\n  stats socket {}/cli level operator\n  stats socket {}/user level user\n  localpeer {me}\n\
+             defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 1s\n\
+             peers mesh\n{peers}\
+             frontend fe\n  bind {http}\n  http-request track-sc0 hdr(x-key) table t\n  http-request return status 200\n\
+             backend t\n  stick-table type string len 32 size 10k expire 5m peers mesh store http_req_cnt,http_req_rate(1m)\n",
+            dir.path().display(),
+            dir.path().display()
+        );
+        std::fs::write(dir.path().join("cfg"), cfg).expect("cfg");
+        Self { process: None, binary: binary.to_owned(), dir, http }
+    }
+
+    fn start(&mut self, args: &[&str]) {
+        let mut command = common::alcyon_command(&self.binary);
+        command.arg("-db").arg("-f").arg(self.dir.path().join("cfg")).args(args);
+        self.process = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn"));
+        assert!(common::wait_listening(self.http), "not started");
+    }
+
+    fn started(binary: &Path, me: &str, peers: &[(&str, SocketAddr)]) -> Self {
+        let mut node = Self::new(binary, me, peers);
+        node.start(&[]);
+        node
+    }
+
+    fn count(&self, key: &str) {
+        let mut s = TcpStream::connect(self.http).expect("connect");
+        write!(s, "GET / HTTP/1.1\r\nhost: h\r\nx-key: {key}\r\nconnection: close\r\n\r\n").expect("request");
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).expect("answer");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    fn cli(&self, command: &str) -> String {
+        // Any level may see the peers, not the entries of a table.
+        let socket = if command.starts_with("show peers") { "user" } else { "cli" };
+        let mut s = UnixStream::connect(self.dir.path().join(socket)).expect("cli");
+        writeln!(s, "{command}").expect("command");
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).expect("answer");
+        answer
+    }
+
+    /// The requests counted for `key` and their rate.
+    fn counted(&self, key: &str) -> Option<(u32, u32)> {
+        let table = self.cli("show table t");
+        let line = table.lines().find(|l| l.contains(&format!("key={key} ")))?;
+        let value = |name: &str| line.split_whitespace().find_map(|w| w.strip_prefix(name)?.parse().ok());
+        Some((value("http_req_cnt=")?, value("http_req_rate(60000)=")?))
+    }
+
+    fn has(&self, key: &str, count: u32) {
+        let shown = until(|| self.counted(key) == Some((count, count)));
+        assert!(shown, "{key}: {:?}, not {count}\n{}", self.counted(key), self.cli("show peers"));
+    }
+
+    /// Waits for `show peers` to say each of `words`.
+    fn shows(&self, words: &[&str]) {
+        let shown = until(|| {
+            let peers = self.cli("show peers");
+            words.iter().all(|w| peers.contains(w))
+        });
+        assert!(shown, "not {words:?}:\n{}", self.cli("show peers"));
+    }
+}
+
+fn until(mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    done()
+}
+
+fn alcyon() -> PathBuf {
+    env!("CARGO_BIN_EXE_alcyon").into()
+}
+
+fn both_ways(a: &Path, b: &Path) {
+    let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+    let mut a = Node::started(a, "a", &peers);
+    a.count("before");
+    let mut b = Node::started(b, "b", &peers);
+    b.has("before", 1);
+    b.count("before");
+    a.has("before", 2);
+    a.count("before");
+    a.count("other");
+    b.has("before", 3);
+    b.has("other", 1);
+    // Whoever restarts learns all from the other, also what changed meanwhile.
+    b.process = None;
+    a.count("meanwhile");
+    b.start(&[]);
+    b.has("meanwhile", 1);
+    b.has("before", 3);
+    a.process = None;
+    b.count("meanwhile");
+    a.start(&[]);
+    a.has("meanwhile", 2);
+    a.has("other", 1);
+    b.count("other");
+    a.has("other", 2);
+}
+
+#[test]
+fn two_processes_keep_a_table_the_same() {
+    both_ways(&alcyon(), &alcyon());
+}
+
+#[test]
+fn a_table_is_the_same_as_haproxys_that_started_last() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        both_ways(&alcyon(), &haproxy);
+    }
+}
+
+#[test]
+fn a_table_is_the_same_as_haproxys_that_started_first() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        both_ways(&haproxy, &alcyon());
+    }
+}
+
+/// Without `len` a string key has 31 characters, the 32nd byte is its end. With one more on
+/// either side the two take the table for another one, and exchange nothing.
+#[test]
+fn keys_are_as_long_as_haproxys_when_nothing_says_how_long() {
+    let Some(haproxy) = common::reference("haproxy/haproxy") else { return };
+    let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+    let [a, b] = [(alcyon(), "a"), (haproxy, "b")].map(|(binary, me)| {
+        let mut node = Node::new(&binary, me, &peers);
+        let cfg = node.dir.path().join("cfg");
+        let text = std::fs::read_to_string(&cfg).expect("cfg").replace(" len 32", "").replace(" expire 5m", "");
+        std::fs::write(&cfg, text).expect("cfg");
+        node.start(&[]);
+        node
+    });
+    let long = "0123456789".repeat(4);
+    a.count(&long);
+    for node in [&a, &b] {
+        node.has(&long[..31], 1);
+    }
+    b.count(&long);
+    b.count("short");
+    a.has(&long[..31], 2);
+    a.has("short", 1);
+}
+
+fn is_update(m: &[u8]) -> bool {
+    m[0] == 10 && matches!(m[1], 128 | 129 | 133 | 134)
+}
+
+/// The test's end of a session.
+struct Played {
+    sock: TcpStream,
+    got: Vec<u8>,
+}
+
+impl Played {
+    fn new(sock: TcpStream) -> Self {
+        sock.set_read_timeout(Some(Duration::from_secs(20))).expect("timeout");
+        Self { sock, got: Vec::new() }
+    }
+
+    fn connect(to: SocketAddr, hello: &str) -> Self {
+        assert!(common::wait_listening(to));
+        let mut p = Self::new(TcpStream::connect(to).expect("connect"));
+        p.sock.write_all(hello.as_bytes()).expect("hello");
+        p
+    }
+
+    /// Waits for the process to connect and to say hello.
+    fn accept(listener: &TcpListener) -> (Self, String) {
+        let mut p = Self::new(listener.accept().expect("accept").0);
+        let hello = [p.line(), p.line(), p.line()].join("|");
+        (p, hello)
+    }
+
+    fn more(&mut self) -> bool {
+        let mut buf = [0; 4096];
+        let n = self.sock.read(&mut buf).unwrap_or(0);
+        self.got.extend(&buf[..n]);
+        n > 0
+    }
+
+    fn line(&mut self) -> String {
+        loop {
+            if let Some(end) = self.got.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8(self.got.drain(..=end).collect()).expect("text");
+                return line.trim_end().to_owned();
+            }
+            if !self.more() {
+                return "<closed>".to_owned();
+            }
+        }
+    }
+
+    /// The next message: class and type of a control message, all of another.
+    fn message(&mut self) -> Option<Vec<u8>> {
+        loop {
+            match *self.got {
+                [class, _, ..] if class < 10 => return Some(self.got.drain(..2).collect()),
+                // The lengths here are all below 240: one byte.
+                [_, _, n, ..] if self.got.len() >= 3 + usize::from(n) => return Some(self.got.drain(..3 + usize::from(n)).collect()),
+                _ => {}
+            }
+            if !self.more() {
+                return None;
+            }
+        }
+    }
+
+    fn wait_for(&mut self, wanted: &[u8]) {
+        while let Some(m) = self.message() {
+            if m == wanted {
+                return;
+            }
+        }
+        panic!("closed before {wanted:?}");
+    }
+
+    fn is_closed(&mut self) -> bool {
+        while self.more() {}
+        true
+    }
+}
+
+/// A process that is `a`, and where its peer `b` is.
+fn against_the_test() -> (Node, SocketAddr, TcpListener) {
+    let (at, b) = (common::reserve_addr(), common::reserve_addr());
+    let listener = TcpListener::bind(b).expect("bind");
+    (Node::started(&alcyon(), "a", &[("a", at), ("b", b)]), at, listener)
+}
+
+#[test]
+fn a_hello_is_answered_as_haproxy_does() {
+    let (_a, at, _b) = against_the_test();
+    for (hello, status) in [
+        ("GET / HTTP/1.1\n", "501"),
+        ("HAProxyS 3.0\n", "502"),
+        ("HAProxyS 2.1\nc\n", "503"),
+        ("HAProxyS 2.1\na\nc 1 1\n", "504"),
+        ("HAProxyS 2.1\na\na 1 1\n", "300"),
+        ("HAProxyS 2.1\na\nb 1 1\n", "200"),
+    ] {
+        assert_eq!(Played::connect(at, hello).line(), status, "{hello:?}");
+    }
+    // In pieces, with a first message right behind it.
+    let mut p = Played::connect(at, "HAProxyS 2");
+    for piece in [&b".1\na"[..], b"\nb 1", b" 1\n\0\0"] {
+        std::thread::sleep(Duration::from_millis(30));
+        p.sock.write_all(piece).expect("piece");
+    }
+    assert_eq!(p.line(), "200");
+    // `resync partial`: this process was not taught either.
+    p.wait_for(&[0, 2]);
+    // One that never ends, and one that ends before it is whole.
+    assert_eq!(Played::connect(at, &"x".repeat(4096)).line(), "<closed>");
+    let p = Played::connect(at, "HAProxyS 2.1\n");
+    p.sock.shutdown(std::net::Shutdown::Write).expect("shutdown");
+    assert_eq!({ p }.line(), "<closed>");
+}
+
+#[test]
+fn the_process_connects_learns_and_teaches() {
+    let (a, _, b) = against_the_test();
+    let (mut p, hello) = Played::accept(&b);
+    let pid = a.process.as_ref().expect("started").0.id();
+    assert_eq!(hello, format!("HAProxyS 2.1|b|a {pid} 1"));
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+    a.shows(&["id=b(remote,active)", "learn_state=PROCESSING", "last_status=ESTA", "resync=FROMREMOTE"]);
+    p.sock.write_all(&RESYNC_FINISHED).expect("lesson");
+    p.wait_for(&RESYNC_CONFIRM);
+    a.shows(&["resync=FINISHED resync_timeout=<NEVER>", "learn_state=NOTASSIGNED"]);
+    a.count("k");
+    // The definition of the table, then the entry.
+    while p.message().expect("open")[..2] != [10, 128] {}
+    // The table's number, as its sender gave it, and the update's.
+    p.sock.write_all(&[10, 132, 5, 1, 0, 0, 0, 1]).expect("ack");
+    a.shows(&["last_acked=1 last_pushed="]);
+    p.sock.write_all(&RESYNC_REQUEST).expect("request");
+    p.wait_for(&RESYNC_FINISHED);
+    a.shows(&["teach_state=PROCESSING"]);
+    p.sock.write_all(&RESYNC_CONFIRM).expect("confirm");
+    a.shows(&["teach_state=NONE"]);
+    p.sock.write_all(&HEARTBEAT).expect("heartbeat");
+    p.wait_for(&HEARTBEAT);
+    a.shows(&["tx_hbt=1 rx_hbt=1"]);
+    // Nonsense ends the session, and the process says so.
+    p.sock.write_all(&[255, 0]).expect("nonsense");
+    p.wait_for(&[1, 0]);
+    assert!(p.is_closed());
+    a.shows(&["proto_err=1"]);
+}
+
+#[test]
+fn a_peer_that_is_not_there_or_refuses_is_tried_again() {
+    let (a, _, b) = against_the_test();
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"502\n").expect("status");
+    assert!(p.is_closed());
+    a.shows(&["last_status=VERS"]);
+    let (mut p, hello) = Played::accept(&b);
+    assert!(hello.starts_with("HAProxyS 2.0|"), "{hello}");
+    drop(b);
+    // Closed without an answer, then nobody listens.
+    p.sock.shutdown(std::net::Shutdown::Both).expect("shutdown");
+    a.shows(&["new_conn=3", "last_status=CONN", "id=b(remote,inactive)"]);
+}
+
+#[test]
+fn the_last_session_counts_and_a_silent_one_ends() {
+    let (a, at, b) = against_the_test();
+    let (mut first, _) = Played::accept(&b);
+    first.sock.write_all(b"200\n").expect("status");
+    first.wait_for(&RESYNC_REQUEST);
+    let mut second = Played::connect(at, "HAProxyS 2.1\na\nb 1 1\n");
+    assert_eq!(second.line(), "200");
+    assert!(first.is_closed());
+    second.wait_for(&RESYNC_REQUEST);
+    a.shows(&["coll=1", "id=b(remote,active)"]);
+    // Nothing is said for more than 5 seconds.
+    let since = Instant::now();
+    assert!(second.is_closed());
+    assert!(since.elapsed() > Duration::from_secs(5), "{:?}", since.elapsed());
+    a.shows(&["no_hbt=1"]);
+}
+
+#[test]
+fn a_process_that_takes_over_learns_before_it_sends() {
+    let (at, addr) = (common::reserve_addr(), common::reserve_addr());
+    let b = TcpListener::bind(addr).expect("bind");
+    let mut a = Node::new(&alcyon(), "a", &[("a", at), ("b", addr)]);
+    // The process it replaces is already gone.
+    let mut gone = std::process::Command::new("true").spawn().expect("true");
+    gone.wait().expect("true");
+    let since = Instant::now();
+    a.start(&["-sf", &gone.id().to_string()]);
+    a.shows(&["resync=FROMLOCAL"]);
+    a.count("k");
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    loop {
+        let m = p.message().expect("open");
+        assert!(m[0] < 10, "sent before it learned: {m:?}");
+        if m == RESYNC_REQUEST {
+            break;
+        }
+        // Not to be taken for dead meanwhile.
+        p.sock.write_all(&HEARTBEAT).expect("heartbeat");
+    }
+    assert!(since.elapsed() > Duration::from_secs(4), "the one before was not waited for");
+    p.sock.write_all(&RESYNC_FINISHED).expect("lesson");
+    while p.message().expect("open")[..2] != [10, 128] {}
+}
+
+#[test]
+fn show_peers_shows_one_section_or_all() {
+    let (a, _, _b) = against_the_test();
+    let all = a.cli("show peers");
+    assert!(all.starts_with("id=mesh disabled=0 resync="), "{all}");
+    for args in ["mesh", "dict", "dict mesh", "- mesh"] {
+        assert_eq!(a.cli(&format!("show peers {args}")).lines().count(), all.lines().count(), "{args}");
+    }
+    for args in ["none", "- dict", "dict none"] {
+        assert_eq!(a.cli(&format!("show peers {args}")).trim_end(), "No such peers", "{args}");
+    }
+}
+
+#[test]
+fn the_command_line_says_which_peer_the_process_is() {
+    let (at, addr) = (common::reserve_addr(), common::reserve_addr());
+    let b = TcpListener::bind(addr).expect("bind");
+    // `-L` wins over `localpeer`, which is another one here.
+    let mut a = Node::new(&alcyon(), "z", &[("a", at), ("b", addr)]);
+    a.start(&["-L", "a"]);
+    let (_p, hello) = Played::accept(&b);
+    assert!(hello.starts_with("HAProxyS 2.1|b|a "), "{hello}");
+    let run = |args: &[&str]| common::alcyon_command(&alcyon()).arg("-f").arg(a.dir.path().join("cfg")).args(args).output().expect("run");
+    let checked = run(&["-c", "-L", "a"]);
+    let text = String::from_utf8_lossy(&checked.stderr).into_owned();
+    assert!(checked.status.success() && text.contains("'localpeer' ignored since it is already set by using the '-L'"), "{text}");
+    let bare = run(&["-L"]);
+    assert_eq!(bare.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("-L requires a peer name"));
+    // The address of `b` is taken by the test: `b` does not start without its peers.
+    let taken = run(&["-db", "-L", "b"]);
+    let text = String::from_utf8_lossy(&taken.stderr).into_owned();
+    assert!(!taken.status.success() && text.contains("peers 'mesh': cannot bind"), "{text}");
+}
+
+#[test]
+fn what_a_peer_answers_is_shown() {
+    for (answer, shown) in [("300", "RETR"), ("501", "PROT"), ("503", "NAME"), ("504", "UNKN")] {
+        let (a, _, b) = against_the_test();
+        let (mut p, _) = Played::accept(&b);
+        p.sock.write_all(format!("{answer}\n").as_bytes()).expect("status");
+        a.shows(&[&format!("last_status={shown}")]);
+    }
+    // An answer without an end is none.
+    let (a, _, b) = against_the_test();
+    let (mut p, _) = Played::accept(&b);
+    let _ = p.sock.write_all(&[b'2'; 40_000]);
+    assert!(p.is_closed());
+    a.shows(&["id=b(remote,inactive)"]);
+}
+
+#[test]
+fn sections_are_apart_and_one_cannot_reach_its_peer() {
+    let mut a = Node::new(&alcyon(), "a", &[("a", common::reserve_addr()), ("b", common::reserve_addr())]);
+    let path = a.dir.path().join("cfg");
+    let more = format!(
+        "peers other\n  peer a {}\n  peer c 255.255.255.255:9\nbackend u\n  stick-table type ip size 10 peers other store gpc0\n",
+        common::reserve_addr()
+    );
+    let text = std::fs::read_to_string(&path).expect("cfg") + &more;
+    std::fs::write(&path, text).expect("cfg");
+    a.start(&[]);
+    // Refused by the system at once, and tried again later.
+    a.shows(&["id=mesh ", "\n\nid=other ", "id=c(remote,inactive)", "new_conn=1"]);
+    assert!(!a.cli("show peers other").contains("mesh"));
+}
+
+/// A rule tracks an entry, then the request is counted in it. The peer gets both at once: a
+/// second update with the same count would undo what the peer counted after the first.
+#[test]
+fn a_request_after_a_quiet_time_is_one_update() {
+    let (a, _, b) = against_the_test();
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+    p.sock.write_all(&RESYNC_FINISHED).expect("finished");
+    p.wait_for(&RESYNC_CONFIRM);
+    for _ in 0..40 {
+        a.count("key");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    a.count("last");
+    let mut updates = 0;
+    loop {
+        let m = p.message().expect("open");
+        updates += usize::from(is_update(&m));
+        if m.windows(4).any(|w| w == b"last") {
+            break;
+        }
+    }
+    // Some room for a thread that had to wait between the two.
+    assert!((41..=44).contains(&updates), "{updates} updates for 41 requests");
+}
+
+/// A table far larger than the buffers of the connection, for a peer that reads late.
+#[test]
+fn a_slow_peer_gets_all_and_one_that_goes_is_left() {
+    use alcyon_peers::data::Value;
+    use alcyon_peers::table::{write_update, Key, KeyType};
+    use alcyon_peers::wire::Writer;
+    let (a, _, b) = against_the_test();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&b, 4096).expect("buffer");
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+    // It sends nothing of its own before it has learned.
+    p.sock.write_all(&RESYNC_FINISHED).expect("finished");
+    p.wait_for(&RESYNC_CONFIRM);
+    // The definition the process gives of its table serves for the lesson too.
+    a.count("own");
+    let define = loop {
+        let m = p.message().expect("open");
+        if m[..2] == [10, 130] {
+            break m;
+        }
+    };
+    let mut lesson = define;
+    for n in 0..9000 {
+        let mut buf = [0; 100];
+        let mut w = Writer::new(&mut buf);
+        let rate = Value::Rate(alcyon_peers::data::Rate { age_ms: 1, current: 1, previous: 0 });
+        assert!(write_update(&mut w, Some(n + 1), None, KeyType::String, Key::Bytes(format!("{n:030}").as_bytes()), [Value::Unsigned(1), rate]));
+        lesson.extend(w.written());
+    }
+    p.sock.write_all(&lesson).expect("lesson");
+    a.has(&format!("{:030}", 8999), 1);
+    for _ in 0..3 {
+        p.sock.write_all(&RESYNC_REQUEST).expect("request");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    p.sock.write_all(&HEARTBEAT).expect("heartbeat");
+    let mut taught = 0;
+    loop {
+        let m = p.message().expect("open");
+        if m == RESYNC_FINISHED {
+            break;
+        }
+        taught += usize::from(is_update(&m));
+    }
+    assert!(taught >= 9001, "{taught}");
+    // Gone in the middle of another.
+    p.sock.write_all(&RESYNC_REQUEST).expect("request");
+    std::thread::sleep(Duration::from_millis(300));
+    drop(p);
+    a.shows(&["id=b(remote,"]);
+    let (_again, hello) = Played::accept(&b);
+    assert!(hello.contains("|b|a "), "{hello}");
+}
+
+#[test]
+fn the_address_of_a_section_withstands_strangers() {
+    let (a, at, _b) = against_the_test();
+    // Reset before it said anything.
+    let s = TcpStream::connect(at).expect("connect");
+    rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO)).expect("linger");
+    drop(s);
+    // Many that say nothing: the first makes room.
+    let mut silent: Vec<Played> = (0..65).map(|_| Played::connect(at, "")).collect();
+    assert!(silent[0].is_closed());
+    drop(silent);
+    // Out of descriptors for a while, once all threads have theirs: one that starts without
+    // ends the process.
+    let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero())).expect("fds").count();
+    let mut before = 0;
+    assert!(until(|| {
+        std::thread::sleep(Duration::from_millis(200));
+        std::mem::replace(&mut before, open()) == before
+    }));
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    let limit = |soft| {
+        let new = rustix::process::Rlimit { current: Some(soft), maximum: hard };
+        rustix::process::prlimit(Some(pid), rustix::process::Resource::Nofile, new)
+    };
+    limit(3).expect("limit");
+    let mut p = Played::connect(at, "HAProxyS 2.1\na\nb 1 1\n");
+    std::thread::sleep(Duration::from_millis(100));
+    limit(1000).expect("limit");
+    assert_eq!(p.line(), "200");
+}

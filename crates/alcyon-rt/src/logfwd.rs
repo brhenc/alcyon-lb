@@ -175,7 +175,7 @@ fn accept_failed(e: &io::Error) {
 /// process handed over, or one bound here with `SO_REUSEPORT`, so that a process started
 /// without `-x` (`-sf` alone) can bind beside the old one. Each is exposed for the next
 /// reload.
-fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
+pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
     use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     let mut out: Vec<OwnedFd> = crate::handover::take_inherited_all(kind, addr)
