@@ -960,6 +960,10 @@ fn main() {
         process::exit(1);
     }
 
+    // From here until every worker has built its binds, encrypted private keys may be decrypted
+    // with what `ssl-passphrase-cmd` prints.
+    alcyon_tls::passphrase::begin_load(config.global.as_ref().map_or(&[], |g| &g.ssl_passphrase_cmd));
+
     // 9. Handle check-only syntax validation (-c)
     if opts.check_only {
         // A ring's backing file must be openable, as `HAProxy` checks at parse time. This
@@ -1583,6 +1587,7 @@ fn main() {
     //     worker that fails to start says so (or, if it panicked, closes its end), and the
     //     start is abandoned with every worker's sockets closed first.
     // Every worker has reported ready, one at a time, in the spawn loop above.
+    alcyon_tls::passphrase::end_load();
     let mut started = true;
     // HAProxy arms its watchdog per thread at thread init (src/wdt.c:246) and does not fail
     // to start without it.

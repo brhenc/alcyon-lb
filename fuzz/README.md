@@ -116,6 +116,7 @@ Alcyon workspace); libFuzzer links only into those binaries, never into Alcyon. 
 | `syslog` | log-forward stream framing (`logfwd::read_frame`), RFC 5424/3164 parse, header rebuild |
 | `cli` | stats socket command lines at user/operator level (`CliApplet::process_commands`) |
 | `h2_mux` | server `MuxH2` fed a client byte stream; asserts it holds at most 2 MiB |
+| `enckey_decrypt` | encrypted PEM private keys: `enckey::find_encrypted_key` and `decrypt` (first byte: passphrase length) |
 
 ## One-time setup (needs internet, once)
 

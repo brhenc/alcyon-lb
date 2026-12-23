@@ -22,6 +22,7 @@ mod cert_validation;
 mod config;
 mod crypto_provider;
 mod dependency_graph;
+mod enckey;
 mod e2e_tls_nginx_proxy;
 mod handshake;
 mod resolver;

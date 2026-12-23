@@ -899,6 +899,13 @@ pub fn scrub_stack() {
     }
 }
 
+/// [`scrub_stack`] whatever `tune.alcyon.ssl-zero-buffers` says: for work done only while the
+/// configuration is loaded, where the cost does not matter (decrypting a private key, C0370).
+#[inline(never)]
+pub fn scrub_stack_always() {
+    scrub_stack_now();
+}
+
 /// The scrub itself. The zeroes are a plain `memset` of a local array that is then handed to
 /// `black_box` (an opaque read), so the stores cannot be dropped as dead; `zeroize`'s
 /// byte-at-a-time volatile stores would cost about 3 instructions a byte, ~200,000 per call.
