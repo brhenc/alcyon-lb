@@ -2,7 +2,7 @@
 
 Status: implemented on 2026-12-23 (`crates/alcyon-rt/src/peers/{template,members}.rs`, tests in
 `crates/alcyon-rt/tests/it/peers_template.rs`), and tried on a cluster (`packaging/kubernetes/README.md`). What came out differently
-from the design is under "Changed while building". The points under "To decide" are the user's. Alcyon only: HAProxy refuses
+from the design is under "Changed while building". The two decisions at the end were taken the same day. Alcyon only: HAProxy refuses
 `server-template` in a `peers` section ("unknown keyword", measured on 3.6-dev1) and has nothing in its place.
 What goes over the wire does not change.
 
@@ -124,9 +124,9 @@ larger number is measured.
 5. Three processes and the fake DNS server of the tests: joins, leaves, comes back with another address, DNS
    down, more than `<max>`, a stock HAProxy as a fixed member, all of it over TLS once.
 
-## To decide
+## Decided (2026-12-23)
 
-1. **TLS.** Refuse a template without `ssl` and `verify required`, or warn? Proposed: warn. Without TLS a
-   section is as open as every plain `peers` section already is, and many clusters close the port by policy.
-2. **The word.** `peer-template <max> <name>`, or `server-template` as in a backend, with its prefix (which
-   would mean nothing here)? Proposed: `peer-template`, which cannot be taken for HAProxy's.
+1. **TLS.** A template without `ssl` and `verify required` gets a warning and is not refused: what peers
+   exchange is usually not sensitive. Without TLS a section is as open as every plain `peers` section already is, and many clusters close the port by policy.
+2. **The word.** `peer-template <max> <name>`, not `server-template` as in a backend: its prefix would mean nothing
+   here, and the word cannot be taken for HAProxy's.
