@@ -16,6 +16,37 @@ pub const MAX_NODES: u32 = ROOT - 1;
 /// Sentinel `bit` value marking the head of a duplicate subtree.
 const DUP: i32 = -1;
 
+#[derive(Clone, Debug)]
+enum EbKey {
+    Inline { len: u8, bytes: [u8; 23] },
+    Heap(Box<[u8]>),
+}
+
+impl EbKey {
+    #[inline]
+    fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= 23 {
+            let mut bytes = [0u8; 23];
+            bytes[..s.len()].copy_from_slice(s);
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Inline {
+                len: s.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(b) => b,
+        }
+    }
+}
+
 #[allow(clippy::struct_field_names)]
 #[derive(Clone, Debug)]
 struct Node {
@@ -23,7 +54,7 @@ struct Node {
     node_p: Parent,
     leaf_p: Parent,
     bit: i32,
-    key: Box<[u8]>,
+    key: EbKey,
     data: u32,
 }
 
@@ -131,7 +162,7 @@ impl EbMbTree {
     #[must_use]
     #[inline]
     pub fn key_of(&self, idx: u32) -> &[u8] {
-        &self.nodes[idx as usize].key
+        self.nodes[idx as usize].key.as_slice()
     }
 
     #[must_use]
@@ -151,7 +182,7 @@ impl EbMbTree {
             node_p: Parent::NONE,
             leaf_p: Parent::NONE,
             bit: 0,
-            key: key.into(),
+            key: EbKey::from_slice(key),
             data,
         };
         if let Some(idx) = self.free.pop() {
@@ -208,7 +239,7 @@ impl EbMbTree {
 
             let o = troot.index();
             let old_bit = self.nodes[o as usize].bit;
-            let okey = &self.nodes[o as usize].key;
+            let okey = self.nodes[o as usize].key.as_slice();
 
             if old_bit < 0 {
                 old = o;
@@ -229,15 +260,14 @@ impl EbMbTree {
                 break;
             }
 
-            let old_bit_u32 = u32::try_from(old_bit).unwrap_or(0);
-            let side = usize::from(get_bit(key, old_bit_u32) != 0);
+            let side = usize::from(get_bit(key, old_bit.cast_unsigned()) != 0);
             slot = Parent::new(o, if side == 0 { Side::Left } else { Side::Right });
             troot = self.nodes[o as usize].branches[side];
         }
 
-        let okey = &self.nodes[old as usize].key;
+        let okey = self.nodes[old as usize].key.as_slice();
 
-        if &**okey == key {
+        if okey == key {
             if self.unique {
                 return old;
             }
@@ -253,10 +283,10 @@ impl EbMbTree {
             Up::Link(n) => self.nodes[n as usize].node_p,
         };
 
-        let is_equal = &self.nodes[old as usize].key[..] == key;
+        let is_equal = self.nodes[old as usize].key.as_slice() == key;
         let bit = if is_equal {
             DUP
-        } else if let Some(div_bit) = diverge_bit(key, &self.nodes[old as usize].key) {
+        } else if let Some(div_bit) = diverge_bit(key, self.nodes[old as usize].key.as_slice()) {
             i32::try_from(div_bit).unwrap_or(i32::MAX)
         } else {
             DUP
@@ -422,15 +452,14 @@ impl EbMbTree {
             let idx = troot.index();
             let node = &self.nodes[idx as usize];
             if node.bit < 0 {
-                if &*node.key == key {
+                if node.key.as_slice() == key {
                     return Some(idx);
                 }
                 troot = node.branches[Side::Left.idx()];
                 continue;
             }
 
-            let bit_u32 = u32::try_from(node.bit).unwrap_or(0);
-            let side = if get_bit(key, bit_u32) == 0 {
+            let side = if get_bit(key, node.bit.cast_unsigned()) == 0 {
                 Side::Left.idx()
             } else {
                 Side::Right.idx()
@@ -442,7 +471,7 @@ impl EbMbTree {
         }
 
         let leaf_idx = troot.index();
-        if &*self.nodes[leaf_idx as usize].key == key {
+        if self.nodes[leaf_idx as usize].key.as_slice() == key {
             Some(leaf_idx)
         } else {
             None
@@ -665,5 +694,11 @@ mod tests {
         assert_eq!(tree.lookup(b"abc"), Some(1));
         assert_eq!(tree.lookup(b"abcd"), Some(2));
         assert_eq!(tree.lookup(b"abce"), Some(3));
+
+        let mut dup = EbMbTree::new();
+        dup.insert(b"dup", 10);
+        dup.insert(b"dup", 20);
+        assert!(dup.lookup(b"dup").is_some());
+        assert_eq!(dup.lookup(b"other"), None);
     }
 }
