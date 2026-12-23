@@ -2082,6 +2082,13 @@ impl<'a> ServerSet<'a> {
         if mc == 0 {
             return None;
         }
+        self.dynamic_maxconn_of(i, mc)
+    }
+
+    /// [`Self::dynamic_maxconn`] of a slot whose `maxconn` is `mc`, out of line: most servers
+    /// have none.
+    #[inline(never)]
+    fn dynamic_maxconn_of(&self, i: usize, mc: u32) -> Option<u32> {
         let max = match self.dyn_minconns() {
             None => mc,
             Some(mins) => {

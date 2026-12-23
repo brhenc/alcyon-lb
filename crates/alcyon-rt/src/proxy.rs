@@ -2209,11 +2209,23 @@ impl StreamCore {
         }
     }
 
-    /// When a throttled side may go again: the client's, the server's.
+    /// The client's timer, no later than when its throttled side may go again. The last call
+    /// of `arm_client`, so the common pass saves no register for it.
     #[cold]
     #[inline(never)]
-    fn bwlim_wakes(&self) -> (Tick, Tick) {
-        self.bwlim_as_ref().map_or((Tick::ETERNITY, Tick::ETERNITY), |b| (b.cli_exp, b.srv_exp))
+    fn bwlim_wake_client(&self, local: &mut StreamLocal) {
+        if let Some(b) = self.bwlim_as_ref() {
+            local.cli_exp = local.cli_exp.earliest(b.cli_exp);
+        }
+    }
+
+    /// The server's, as [`Self::bwlim_wake_client`].
+    #[cold]
+    #[inline(never)]
+    fn bwlim_wake_server(&mut self) {
+        if let Some(e) = self.bwlim_as_ref().map(|b| b.srv_exp) {
+            self.srv_exp = self.srv_exp.earliest(e);
+        }
     }
 
     /// What the request in flight asked for of a websocket upgrade; `None` when no
@@ -2496,7 +2508,7 @@ impl StreamCore {
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
         if self.rare.is_some() {
-            local.cli_exp = local.cli_exp.earliest(self.bwlim_wakes().0);
+            self.bwlim_wake_client(local);
         }
     }
 
@@ -2523,7 +2535,7 @@ impl StreamCore {
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
         if self.rare.is_some() {
-            self.srv_exp = self.srv_exp.earliest(self.bwlim_wakes().1);
+            self.bwlim_wake_server();
         }
     }
 

@@ -1781,7 +1781,7 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLi
     use ReqLineScan::{Complete, Incomplete, Invalid};
     let len = buf.len();
     let spht = |b: u8| b == b' ' || b == b'\t';
-    let mut i = buf.iter().position(|&b| !is_tchar(b)).unwrap_or(len);
+    let mut i = buf.iter().position(|&b| !tchar(b)).unwrap_or(len);
     if i == len {
         return Incomplete;
     }
@@ -1851,10 +1851,7 @@ pub fn scan_request_line(buf: &[u8], accept_unsafe: bool, acc_vio: u32) -> ReqLi
         i += 1;
     }
     let start = i;
-    // `HTTP_IS_VER_TOKEN`: upper-case letters, digits, `.` and `/`.
-    while i < len && matches!(buf[i], b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/') {
-        i += 1;
-    }
+    i = version_end(buf, i);
     if i == len {
         return Incomplete;
     }
@@ -1900,7 +1897,7 @@ pub fn header_lines_invalid(buf: &[u8], mut at: usize, accept_unsafe: bool, acc_
             b' ' | b'\t' if first => return !accept_unsafe,
             b' ' | b'\t' => {}
             _ => {
-                let name = buf[at..].iter().position(|&b| !is_tchar(b)).map_or(len, |p| at + p);
+                let name = buf[at..].iter().position(|&b| !tchar(b)).map_or(len, |p| at + p);
                 if name == len {
                     return false;
                 }
@@ -2011,7 +2008,7 @@ const fn inv(pos: usize, state_name: &'static str, state_num: u8) -> InvalidByte
 pub fn first_invalid_byte(buf: &[u8], accept_unsafe: bool) -> Option<InvalidByte> {
     let len = buf.len();
     let spht = |b: u8| b == b' ' || b == b'\t';
-    let mut i = buf.iter().position(|&b| !is_tchar(b)).unwrap_or(len);
+    let mut i = buf.iter().position(|&b| !tchar(b)).unwrap_or(len);
     if i == len {
         return None;
     }
@@ -2181,7 +2178,7 @@ fn first_invalid_header_byte(buf: &[u8], mut at: usize, accept_unsafe: bool) -> 
             }
             b' ' | b'\t' => {}
             _ => {
-                let name = buf[at..].iter().position(|&b| !is_tchar(b)).map_or(len, |p| at + p);
+                let name = buf[at..].iter().position(|&b| !tchar(b)).map_or(len, |p| at + p);
                 if name == len {
                     return None;
                 }
@@ -2233,7 +2230,7 @@ fn parse_request_line_borrowed(line: &str) -> io::Result<(&str, &str, &str)> {
 /// `InvalidData` where the parser refuses the line.
 pub fn check_request_line(method: &str, uri: &str) -> io::Result<()> {
     let target_ok = |b: &u8| (0x21..=0x7e).contains(b) && *b != b'#';
-    if method.is_empty() || !method.bytes().all(is_tchar) || uri.is_empty() || !uri.as_bytes().iter().all(target_ok) {
+    if method.is_empty() || !method.bytes().all(tchar) || uri.is_empty() || !uri.as_bytes().iter().all(target_ok) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid request line"));
     }
     check_request_target(method, uri, 0)
@@ -2366,6 +2363,42 @@ pub(crate) const fn is_tchar(b: u8) -> bool {
         | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
 }
 
+/// [`is_tchar`] of every byte: the name loops ask it once per byte.
+static TCHAR: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = is_tchar(b as u8);
+        b += 1;
+    }
+    t
+};
+
+/// [`is_tchar`], read from its table.
+#[inline]
+pub(crate) fn tchar(b: u8) -> bool {
+    TCHAR[usize::from(b)]
+}
+
+/// `HTTP_IS_VER_TOKEN`: upper-case letters, digits, `.` and `/`.
+const fn is_ver(c: u8) -> bool {
+    matches!(c, b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/')
+}
+
+/// Where the version token that starts at `at` ends. The usual one is passed in one
+/// comparison (every byte of it is a token byte); the loop reads what follows, or another.
+#[inline]
+pub(crate) fn version_end(buf: &[u8], at: usize) -> usize {
+    let mut i = at;
+    if buf[at..].starts_with(b"HTTP/1.1") {
+        i += 8;
+    }
+    while i < buf.len() && is_ver(buf[i]) {
+        i += 1;
+    }
+    i
+}
+
 /// [`parse_header_field`] of a line that is text.
 fn parse_header_field_borrowed(line: &str) -> io::Result<(&str, &str)> {
     // A strict header field is never dropped (the option does not apply to trailers).
@@ -2379,7 +2412,7 @@ fn parse_header_field_borrowed(line: &str) -> io::Result<(&str, &str)> {
 /// is a token (ASCII); the value is bytes, any but NUL, CR and LF. A violation is an error.
 fn parse_header_field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let (name, val) = header_field_parts(line)?;
-    if !name.iter().copied().all(is_tchar) {
+    if !name.iter().copied().all(tchar) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid character in header field name",
@@ -2401,7 +2434,7 @@ fn parse_header_field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
 /// its violation's bit of `global acceptable-http-request-violations`.
 fn parse_header_field_relaxed(line: &[u8], name_ok: bool, nul_ok: bool) -> io::Result<Option<(&[u8], &[u8])>> {
     let (name, val) = header_field_parts(line)?;
-    if !name.iter().copied().all(is_tchar) {
+    if !name.iter().copied().all(tchar) {
         if name_ok {
             return Ok(None);
         }
@@ -2445,6 +2478,27 @@ fn header_field_value(val: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     /// CP2a-b: the writer's scan keeps a length only when it is one field in canonical digits.
+    /// The table answers as the RFC 9110 list does, for every byte.
+    #[test]
+    fn the_tchar_table_is_the_rfc_list() {
+        let list = b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        for b in 0..=u8::MAX {
+            assert_eq!(tchar(b), list.contains(&b), "byte {b:#x}");
+        }
+    }
+
+    /// The usual version passed in one comparison ends where a walk over its bytes does.
+    #[test]
+    fn version_end_is_the_first_byte_past_the_token() {
+        for (buf, end) in [
+            (&b"HTTP/1.1\r\n"[..], 8), (b"HTTP/1.1", 8), (b"HTTP/1.10 200", 9), (b"HTTP/1.1A/", 10),
+            (b"HTTP/1.0 200", 8), (b"HTTP/1.", 7), (b"HTTp/1.1", 3), (b"FOO\r\n", 3), (b" HTTP/1.1", 0), (b"", 0),
+        ] {
+            assert_eq!(version_end(buf, 0), end, "{}", buf.escape_ascii());
+            assert_eq!(version_end(&[b" ", buf].concat(), 1), end + 1, "{}", buf.escape_ascii());
+        }
+    }
+
     #[test]
     fn a_scan_keeps_only_a_canonical_length() {
         let mut s = super::HeadScan::new(crate::authority::Target { fragment: false, origin: true });

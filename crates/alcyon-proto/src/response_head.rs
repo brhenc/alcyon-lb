@@ -17,6 +17,8 @@
 
 use std::borrow::Cow;
 
+use crate::h1::tchar;
+
 /// What the response head is.
 // `Valid` carries the index on the stack (E2): a box would be an allocation a response.
 #[allow(clippy::large_enum_variant)]
@@ -236,17 +238,6 @@ pub struct Rewrite {
     pub held: Vec<u8>,
 }
 
-/// `HTTP_IS_TOKEN`: RFC 7230 tchar.
-pub(crate) const fn is_token(c: u8) -> bool {
-    matches!(c, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
-        || c.is_ascii_alphanumeric()
-}
-
-/// `HTTP_IS_VER_TOKEN`: upper-case letters, digits, `.` and `/`.
-const fn is_ver(c: u8) -> bool {
-    matches!(c, b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/')
-}
-
 const fn is_spht(c: u8) -> bool {
     c == b' ' || c == b'\t'
 }
@@ -289,8 +280,13 @@ fn parse_value<'a>(h: &'a [u8], i: &mut usize, acc: u32) -> Option<(Cow<'a, [u8]
     let mut owned: Option<Vec<u8>> = None;
     let mut seg = start;
     loop {
-        while *i < h.len() && !is_crlf(h[*i]) {
-            if h[*i] == 0 && acc & crate::vio::VIO_HDR_VALUE_NUL == 0 {
+        loop {
+            // The line's end or a NUL, whichever is first; neither: the head is cut short.
+            *i += h[*i..].iter().position(|&b| b <= b'\r' && (is_crlf(b) || b == 0))?;
+            if h[*i] != 0 {
+                break;
+            }
+            if acc & crate::vio::VIO_HDR_VALUE_NUL == 0 {
                 return None;
             }
             *i += 1;
@@ -348,12 +344,10 @@ fn parse<'a>(h: &'a [u8], acc: u32, mut header: impl FnMut(Option<Header<'a>>)) 
     }
     // The version: `HTTP_IS_TOKEN` for its first character, `HTTP_IS_VER_TOKEN` after.
     let v0 = i;
-    if !h.get(i).copied().is_some_and(is_token) {
+    if !h.get(i).copied().is_some_and(tchar) {
         return None;
     }
-    while h.get(i).copied().is_some_and(is_ver) {
-        i += 1;
-    }
+    i = crate::h1::version_end(h, i);
     if i == v0 || !h.get(i).copied().is_some_and(is_spht) {
         return None;
     }
@@ -437,7 +431,7 @@ fn parse<'a>(h: &'a [u8], acc: u32, mut header: impl FnMut(Option<Header<'a>>)) 
         let mut bad_name = false;
         loop {
             let c = *h.get(i)?;
-            if is_token(c) {
+            if tchar(c) {
                 i += 1;
             } else if c == b':' {
                 break;

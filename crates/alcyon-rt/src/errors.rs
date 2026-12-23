@@ -64,6 +64,8 @@ pub struct ErrorSlots {
 
 thread_local! {
     static PENDING: std::cell::RefCell<Option<RawCapture>> = const { std::cell::RefCell::new(None) };
+    /// Whether `PENDING` holds one: all a pass that refused nothing reads.
+    static STASHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Stashes a request capture until the engine's `advance_entry` pass drains
@@ -72,12 +74,23 @@ thread_local! {
 #[inline(never)]
 pub(crate) fn stash(raw: RawCapture) {
     PENDING.with(|p| *p.borrow_mut() = Some(raw));
+    STASHED.set(true);
 }
 
 /// Drains a request capture stashed by `TcpSession::fail_request` and stores
-/// it on the frontend of `proxy_idx`. One thread-local take per pass; when
-/// nothing was refused the take is empty and nothing is allocated.
+/// it on the frontend of `proxy_idx`. One thread-local flag is read per pass when
+/// nothing was refused.
+#[inline]
 pub fn capture_request(proxies: &crate::table::Table, proxy_idx: usize) {
+    if STASHED.get() {
+        publish_stashed(proxies, proxy_idx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn publish_stashed(proxies: &crate::table::Table, proxy_idx: usize) {
+    STASHED.set(false);
     let Some(raw) = PENDING.with(|p| p.borrow_mut().take()) else { return };
     let Some(proxy) = proxies.get(proxy_idx) else { return };
     publish(proxy, raw, None, None, false);

@@ -1293,7 +1293,7 @@ impl H2SrvCodec {
 fn written_field_canonical(n: &str, v: &str) -> bool {
     let v = v.as_bytes();
     !n.is_empty()
-        && n.bytes().all(crate::response_head::is_token)
+        && n.bytes().all(crate::h1::tchar)
         && v.iter().all(|&c| c == b'\t' || (b' '..=b'~').contains(&c))
         && v.first().is_none_or(|&c| c != b' ' && c != b'\t')
         && v.last().is_none_or(|&c| c != b' ' && c != b'\t')
