@@ -1470,10 +1470,10 @@ impl CliApplet {
             self.handle_set_agent_enabled(target.trim(), false, ctx);
         } else if cmd == "disable agent" {
             self.finish_msg("Require 'backend/server'.");
-        } else if let Some(target) = cmd.strip_prefix("enable health ") {
-            self.handle_enable_health(target.trim(), ctx);
-        } else if let Some(target) = cmd.strip_prefix("disable health ") {
-            self.handle_disable_health(target.trim(), ctx);
+        } else if let Some(target) = cmd.strip_prefix("enable health").filter(|t| t.is_empty() || t.starts_with(' ')) {
+            self.handle_set_health_enabled(target, true, ctx);
+        } else if let Some(target) = cmd.strip_prefix("disable health").filter(|t| t.is_empty() || t.starts_with(' ')) {
+            self.handle_set_health_enabled(target, false, ctx);
         } else if let Some(target) = cmd.strip_prefix("enable server ") {
             self.handle_enable_server(target.trim(), ctx);
         } else if let Some(target) = cmd.strip_prefix("disable server ") {
@@ -4837,54 +4837,22 @@ impl CliApplet {
         self.finish_msg("");
     }
 
-    fn handle_enable_health(&mut self, target: &str, ctx: &mut AppletContext) {
-        self.handle_set_health_enabled(target, true, ctx);
-    }
-
-    fn handle_disable_health(&mut self, target: &str, ctx: &mut AppletContext) {
-        self.handle_set_health_enabled(target, false, ctx);
-    }
-
-    fn handle_set_health_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
-        let (px_name, sv_name) = match target.split_once('/') {
-            Some(pair) => pair,
-            None => ("", target),
+    /// `enable health` and `disable health` (`cli_parse_enable_health`, src/server.c). Words
+    /// after the server are ignored.
+    fn handle_set_health_enabled(&mut self, args: &str, enabled: bool, ctx: &mut AppletContext) {
+        let (p, s) = match Self::find_server(args.split_whitespace().next().unwrap_or(""), ctx) {
+            Ok(found) => found,
+            Err(e) => return self.finish_msg(e),
         };
-        let found_px = px_name.is_empty() || ctx.proxies.iter().any(|p| p.name == px_name);
-        if !found_px {
-            self.finish_msg("No such backend.");
-            return;
-        }
-        if px_name.is_empty()
-            || !crate::engine::set_health_check_enabled(
-                ctx.checks,
-                ctx.proxies,
-                px_name,
-                sv_name,
-                enabled,
-                ctx.now,
-            )
-        {
-            self.finish_msg("No such server.");
-            return;
+        // Without a check there is nothing to stop, and nothing to start.
+        if !crate::track::set_check_enabled(ctx.proxies, ctx.checks, p, s, enabled, ctx.now) && enabled {
+            return self.finish_msg("Health check was not configured on this server, cannot enable.");
         }
         if enabled {
-            if let Some((p_idx, s_idx)) = ctx
-                .proxies
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.name == px_name)
-                .and_then(|(pi, p)| p.srv_set().find(sv_name).map(|sv| (pi, sv.index())))
-            {
-                if let Some(check) = ctx
-                    .check_index
-                    .get(p_idx, s_idx, ctx.checks)
-                    .and_then(|ci| ctx.checks.get(ci))
-                {
-                    if check.task != TaskRef::NONE {
-                        if let Some(tu) = ctx.timer_updates.as_deref_mut() {
-                            tu.push((check.task, ctx.now));
-                        }
+            if let Some(check) = ctx.check_index.get(p, s, ctx.checks).and_then(|ci| ctx.checks.get(ci)) {
+                if check.task != TaskRef::NONE {
+                    if let Some(tu) = ctx.timer_updates.as_deref_mut() {
+                        tu.push((check.task, ctx.now));
                     }
                 }
             }

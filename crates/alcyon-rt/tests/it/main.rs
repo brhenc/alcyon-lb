@@ -813,6 +813,7 @@ mod size_map;
 mod server_observe;
 mod server_unix_addr;
 mod del_server_gaps;
+mod cli_health_unchecked;
 mod cli_purge;
 mod cli_del_backend;
 mod cli_add_backend;
