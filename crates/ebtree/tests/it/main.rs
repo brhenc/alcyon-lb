@@ -12,5 +12,6 @@
 
 mod delete_and_ge;
 mod differential;
+mod ebmb_stateful;
 mod proptest_diff;
 mod proptest_stateful;

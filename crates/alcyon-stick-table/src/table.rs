@@ -1057,7 +1057,8 @@ impl StickTable {
         now_ns: u64,
         pin: EntryPin<'a>,
     ) -> EntryPin<'a> {
-        if let Some(node_idx) = guard.keys.lookup_node(enc_key) {
+        let key_node = guard.keys.insert_new(enc_key, new_idx);
+        if let Err(node_idx) = key_node {
             let existing_idx = guard.keys.data_of(node_idx);
             if let Some(existing_pin) = self.slab.pin_under_lock(existing_idx, &self.config) {
                 drop(guard);
@@ -1065,7 +1066,8 @@ impl StickTable {
                 return existing_pin;
             }
         }
-        let key_node = guard.keys.insert(enc_key, new_idx);
+        // One that cannot be pinned any more makes way for the new one.
+        let key_node = key_node.unwrap_or_else(|_| guard.keys.insert(enc_key, new_idx));
         let exp_node = guard.exps.insert(ns_to_ms_u32(now_ns), new_idx);
         let slot = self.slab.slot(new_idx, &self.config);
         slot.key_node.store(key_node, Ordering::Relaxed);
