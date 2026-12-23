@@ -247,9 +247,12 @@ fn updates_are_for_the_table_defined_or_switched_to() {
     let short = [10, 0x80, 8, 0, 0, 0, 1, 0, 0, 0, 1];
     assert_eq!(a.link.receive(&a.shared, &short, MAX), Err(ErrorMessage::Protocol));
     let mut cut = definition(1, "t", Integer, &Node::new(&["t"]));
-    cut.truncate(6);
-    cut[2] = 3;
-    assert_eq!(a.link.receive(&a.shared, &cut, MAX), Err(ErrorMessage::Protocol));
+    // In the name, and after it.
+    for len in [4, 3] {
+        cut.truncate(3 + len);
+        cut[2] = u8::try_from(len).unwrap();
+        assert_eq!(a.link.receive(&a.shared, &cut, MAX), Err(ErrorMessage::Protocol));
+    }
 }
 
 /// A message for which there is no room is sent by the next pass that has some.
@@ -261,15 +264,18 @@ fn no_message_is_lost_when_the_buffer_is_full() {
     a.link.beat();
     let mut events = Vec::new();
     let mut by_turns = |a: &mut Node, b: &mut Node| {
-        for size in [0, 1, 100].repeat(8) {
-            let (x, _) = a.send(size);
+        // Two bytes: one control message. Each size here meets each size there.
+        let sizes = [0, 1, 2, 100];
+        for (to_a, to_b) in sizes.repeat(3).into_iter().flat_map(|x| sizes.map(|y| (x, y))) {
+            let (x, _) = a.send(to_b);
             events.extend(b.receive(&x));
-            let (y, _) = b.send(size);
+            let (y, _) = b.send(to_a);
             events.extend(a.receive(&y));
         }
     };
     by_turns(&mut a, &mut b);
     a.count(0, 0..20);
+    assert_eq!(a.send(10), (vec![], Sent::Full), "no room for the definition");
     let (x, sent) = a.send(MAX);
     assert_eq!(sent, Sent::All);
     b.receive(&x);

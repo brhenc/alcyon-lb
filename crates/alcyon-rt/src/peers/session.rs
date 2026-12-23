@@ -90,7 +90,28 @@ fn not_now(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
 
-impl Peer<'_> {
+impl<'a> Peer<'a> {
+    fn new(section: &'a Section, index: usize, now: Instant) -> Self {
+        Self {
+            section,
+            remote: &section.remotes[index],
+            index,
+            state: State::Idle,
+            at: now,
+            link: Link::new(section.tables.len()),
+            minor: MINOR,
+            partial: false,
+            heartbeat: now,
+            alive: false,
+            rx: vec![0; section.bufsize + HEADER],
+            got: 0,
+            tx: vec![0; section.bufsize],
+            sent: 0,
+            filled: 0,
+            info: Info::default(),
+        }
+    }
+
     fn close(&mut self, next: Instant) {
         if matches!(self.state, State::Running(_)) {
             self.section.resync().left(self.index, Instant::now());
@@ -397,25 +418,7 @@ impl Peer<'_> {
 }
 
 pub(super) fn run(section: &Section, index: usize) {
-    let now = Instant::now();
-    let mut peer = Peer {
-        section,
-        remote: &section.remotes[index],
-        index,
-        state: State::Idle,
-        at: now,
-        link: Link::new(section.tables.len()),
-        minor: MINOR,
-        partial: false,
-        heartbeat: now,
-        alive: false,
-        rx: vec![0; section.bufsize + HEADER],
-        got: 0,
-        tx: vec![0; section.bufsize],
-        sent: 0,
-        filled: 0,
-        info: Info::default(),
-    };
+    let mut peer = Peer::new(section, index, Instant::now());
     while !stopping() {
         let now = Instant::now();
         let new = lock(&peer.remote.inbox).take();
@@ -427,3 +430,6 @@ pub(super) fn run(section: &Section, index: usize) {
         peer.wait(&next, now);
     }
 }
+
+#[cfg(test)]
+mod tests;

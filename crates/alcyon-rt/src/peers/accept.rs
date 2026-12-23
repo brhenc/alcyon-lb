@@ -95,15 +95,15 @@ pub(super) fn run(section: &Section, listener: &TcpListener) {
         });
         if ready.last() == Some(&true) {
             match listener.accept() {
-                Ok((sock, _)) if sock.set_nonblocking(true).is_ok() => {
+                Ok((sock, _)) => {
+                    let _ = sock.set_nonblocking(true);
                     if pending.len() == PENDING {
                         pending.remove(0);
                     }
                     pending.push(Pending { sock, since: now, got: Vec::new() });
                 }
                 // Out of descriptors, for one: not in a spin.
-                Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => std::thread::sleep(Duration::from_millis(10)),
-                _ => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
             }
         }
     }
