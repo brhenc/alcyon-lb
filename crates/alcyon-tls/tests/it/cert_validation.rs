@@ -38,6 +38,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
+        ssl_keylog: false,
         unix_mode: None,
         unix_uid: None,
         unix_gid: None,

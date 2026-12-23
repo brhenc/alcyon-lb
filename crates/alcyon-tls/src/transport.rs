@@ -47,6 +47,8 @@ pub struct RustlsTlsInfo {
     /// the resolver picked for the `ClientHello`), for the `ssl_fc_crtname` fetch. A shared
     /// handle into the bind's resolver: nothing is copied per connection.
     pub crt_name: Option<std::sync::Arc<str>>,
+    /// The connection's secrets (`tune.ssl.keylog on`, server side); `None` without the key log.
+    pub keylog: Option<Box<crate::keylog::Secrets>>,
 }
 
 /// The certificate a connection presented: a shared handle into its bind's resolver
@@ -89,6 +91,7 @@ impl Default for RustlsTlsInfo {
             local_cert: None,
             capture: None,
             crt_name: None,
+            keylog: None,
         }
     }
 }

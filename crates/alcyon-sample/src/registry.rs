@@ -4875,6 +4875,42 @@ impl Registry {
             out_type: SampleType::Bool,
             func: |ctx, _args| Some(Sample::Bool(ctx.ssl_fc().sni.is_some())),
         });
+        // `smp_fetch_ssl_x_keylog`: the TLS 1.3 secrets, only under `tune.ssl.keylog on`.
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_client_early_traffic_secret",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::ClientEarlyTraffic),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_client_handshake_traffic_secret",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::ClientHandshakeTraffic),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_server_handshake_traffic_secret",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::ServerHandshakeTraffic),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_client_traffic_secret_0",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::ClientTraffic0),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_server_traffic_secret_0",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::ServerTraffic0),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_exporter_secret",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::Exporter),
+        });
+        self.register_fetch(FetchDesc {
+            name: "ssl_fc_early_exporter_secret",
+            out_type: SampleType::Str,
+            func: |ctx, _args| tls_secret(ctx, alcyon_tls::keylog::Secret::EarlyExporter),
+        });
         // `ssl_fc_has_early`: no 0-RTT in Alcyon/rustls, so a TLS connection reports `0`;
         // a plaintext one yields no sample (`ssl_fc`'s `used` is the TLS test).
         self.register_fetch(FetchDesc {
@@ -10013,6 +10049,18 @@ fn format_time_ns(epoch: i64, nanos: u32, format: &str, local: bool) -> String {
 }
 
 // --- Encoding Internals ---
+
+/// A TLS secret of the front connection in lower-case hex, as the key log file has it; no
+/// sample without `tune.ssl.keylog on` or when the handshake had none.
+fn tls_secret(ctx: &SampleContext, which: alcyon_tls::keylog::Secret) -> Option<Sample> {
+    use std::fmt::Write as _;
+    let secret = ctx.ssl_fc().tls_info?.keylog.as_ref()?.get(which)?;
+    let mut hex = String::with_capacity(2 * secret.len());
+    for b in secret {
+        let _ = write!(hex, "{b:02x}");
+    }
+    Some(Sample::Str(hex))
+}
 
 /// One captured list for the `ssl_fc_*list_bin` fetches: the bytes as captured, or with
 /// `GREASE` removed when the integer argument is not 0; no sample without a capture.

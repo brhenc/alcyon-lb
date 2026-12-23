@@ -1627,6 +1627,7 @@ fn apply_ssl_maxrecord(
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
     for bind in binds.filter(|b| b.ssl) {
         bind.ssl_maxrecord = limit;
+        bind.ssl_keylog = global.tune_ssl_keylog;
     }
     let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
     for ssl in servers.filter_map(|s| s.ssl.as_mut()) {

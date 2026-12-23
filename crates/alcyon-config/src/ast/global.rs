@@ -747,6 +747,9 @@ pub struct GlobalSection {
     /// `tune.ssl.hard-maxrecord` (`global_ssl.hard_max_record`): the maximum number of bytes of
     /// plaintext in a TLS record that is never exceeded; 0 means no limit.
     pub tune_ssl_hard_maxrecord: usize,
+    /// `tune.ssl.keylog` (`global_ssl.keylog`): each front TLS connection keeps its secrets for
+    /// the `ssl_fc_*_secret*` fetches. Off by default.
+    pub tune_ssl_keylog: bool,
     /// `tune.ssl.keyupdate-rate-limit` (`global_ssl.keyupdate_rate_limit`): the number of TLS 1.3
     /// KeyUpdate messages a connection may send per second; 0 disables the limit. Default 100.
     /// Alcyon's TLS layer (rustls) exposes no KeyUpdate event, so the value is accepted and
@@ -1134,6 +1137,7 @@ impl Default for GlobalSection {
             no_tls_tickets: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),
+            tune_ssl_keylog: false,
             tune_ssl_keyupdate_rate_limit: 100,
             logs: Default::default(),
             set_vars: Default::default(),

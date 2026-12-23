@@ -2324,6 +2324,19 @@ pub(crate) fn parse_global_directive(
             global.tune_ssl_capture_configured = true;
             Ok(())
         }
+        // `ssl_parse_global_keylog` (src/cfgparse-ssl.c): the last one wins.
+        "tune.ssl.keylog" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.ssl.keylog' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let arg = tokens.get(1).map_or("", |t| t.text.as_str());
+            global.tune_ssl_keylog = match arg {
+                "on" => true,
+                "off" => false,
+                _ => return Err(ConfigError::new(kw.line, kw.col, format!("'tune.ssl.keylog' expects either 'on' or 'off' but got '{arg}'."))),
+            };
+            Ok(())
+        }
         // `ssl_parse_global_int` (src/cfgparse-ssl.c): both keywords share one parser. An extra
         // argument is refused, an empty argument is refused, and a negative value is refused.
         // Unlike the capture size there is no "already configured" check: a second occurrence

@@ -37,6 +37,7 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         tls_tickets: None,
         no_alpn: false,
         ssl_maxrecord: 0,
+        ssl_keylog: false,
         unix_mode: None,
         unix_uid: None,
         unix_gid: None,

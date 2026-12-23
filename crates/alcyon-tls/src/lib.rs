@@ -24,6 +24,7 @@ pub mod enckey;
 pub mod ja4;
 pub mod jwe;
 pub mod jws;
+pub mod keylog;
 pub mod passphrase;
 pub mod provider;
 pub mod resolver;

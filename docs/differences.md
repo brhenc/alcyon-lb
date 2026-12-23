@@ -1277,6 +1277,19 @@ plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records car
 nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
 smallest rustls makes.
 
+## `tune.ssl.keylog`: the front connection over TCP only
+
+`tune.ssl.keylog on` gives the seven `ssl_fc_*_secret*` fetches the front connection's TLS 1.3
+secrets, as HAProxy does; off, the default, they load and give no sample. These secrets decrypt
+the connection: whoever can read the log or header they are written to can read its traffic.
+
+- `ssl_fc_client_early_traffic_secret` and `ssl_fc_early_exporter_secret` never give a sample:
+  Alcyon has no 0-RTT.
+- **A QUIC connection gives no sample.**
+- The `ssl_bc_*` fetches of the same names (towards the server) are refused.
+- `HAPROXY_KEYLOG_FC_LOG_FMT` cannot be used as a `log-format`: it also needs
+  `ssl_fc_client_random` and `ssl_fc_session_key`, which are refused.
+
 ## `stats-file`: only some counters are preloaded (STATSFILE-LOAD, until C0197)
 
 HAProxy preloads every generic counter column its `dump stats-file` writes (about 40 per
