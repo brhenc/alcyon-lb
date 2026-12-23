@@ -50,20 +50,22 @@ impl<const N: usize> Progress<N> {
         self.sent[shard]
     }
 
-    /// The id to write in the next update: `None` when it follows the one before, which the
-    /// peer counts by itself.
+    /// The id of the next update. A peer counts by itself those that follow one another, but
+    /// not from the last one back to 1.
     #[must_use]
-    pub fn next_id(&self) -> Option<u32> {
+    pub fn next_id(&self) -> u32 {
         // 0 is what a peer that has received nothing acknowledges.
-        match self.last_id {
-            0 | u32::MAX => Some(1),
-            _ => None,
-        }
+        self.last_id.checked_add(1).unwrap_or(1)
     }
 
     fn count_id(&mut self) -> u32 {
-        self.last_id = self.next_id().unwrap_or_else(|| self.last_id.wrapping_add(1));
+        self.last_id = self.next_id();
         self.last_id
+    }
+
+    /// The entry at `position` of `shard` is gone: nothing was written for it.
+    pub fn skipped(&mut self, shard: usize, position: u64) {
+        self.sent[shard] = position;
     }
 
     /// The change at `position` of `shard` was written.
@@ -138,7 +140,7 @@ mod tests {
     fn ids_go_round_without_a_zero() {
         let mut p = Progress::<2> { last_id: u32::MAX - 1, ..Default::default() };
         p.sent(0, 10);
-        assert_eq!((p.last_id, p.next_id()), (u32::MAX, Some(1)));
+        assert_eq!((p.last_id, p.next_id()), (u32::MAX, 1));
         p.sent(0, 11);
         p.sent(1, 5);
         p.acknowledged(1);

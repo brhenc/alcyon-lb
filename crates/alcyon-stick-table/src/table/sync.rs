@@ -384,6 +384,12 @@ impl StickTable {
         DataType::ALL.map(|d| self.period(d).map_or(0, |ms| u32::try_from(ms).unwrap_or(u32::MAX)))
     }
 
+    /// How long an entry is kept, as a definition announces it: 0 for ever.
+    #[must_use]
+    pub fn expire_ms(&self) -> u32 {
+        u32::try_from(self.config.expire.as_millis()).unwrap_or(u32::MAX)
+    }
+
     /// The type and the size of the keys, as a definition announces them.
     #[must_use]
     pub fn wire_key(&self) -> (WireKeyType, u32) {

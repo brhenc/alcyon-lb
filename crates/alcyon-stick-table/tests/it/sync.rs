@@ -36,7 +36,7 @@ fn table(key_type: KeyType, flags: TrackFlags, rates: bool, extra: StickExtra) -
 fn announced(t: &StickTable) -> RemoteTable {
     let (mut buf, (key_type, key_size)) = ([0u8; 1024], t.wire_key());
     let mut w = Writer::new(&mut buf);
-    let define = Define { id: 1, name: b"t", key_type, key_size, stored: t.stored(), expire_ms: 600_000, periods: &t.periods() };
+    let define = Define { id: 1, name: b"t", key_type, key_size, stored: t.stored(), expire_ms: t.expire_ms(), periods: &t.periods() };
     assert!(write_define(&mut w, &define));
     let Ok(Some((Message::Define(data), _))) = frame::next(&buf, 1024) else { panic!("no definition") };
     define_head(data).expect("head").finish(key_type, key_size).expect("the same table")

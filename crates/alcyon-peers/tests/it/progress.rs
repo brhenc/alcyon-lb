@@ -40,15 +40,25 @@ fn an_acknowledgement_moves_the_shards_whose_changes_it_covers() {
 }
 
 #[test]
-fn only_the_first_id_of_a_session_is_written() {
+fn every_session_counts_from_one() {
     let mut p = Progress::<4>::default();
-    assert_eq!(p.next_id(), Some(1));
+    assert_eq!(p.next_id(), 1);
     send(&mut p, 0, 1);
-    assert_eq!(p.next_id(), None);
-    p.restart();
-    assert_eq!(p.next_id(), Some(1));
     p.taught();
-    assert_eq!(p.next_id(), None);
+    assert_eq!(p.next_id(), 3);
+    p.restart();
+    assert_eq!(p.next_id(), 1);
+}
+
+#[test]
+fn a_skipped_entry_is_covered_by_the_next_one() {
+    let mut p = Progress::default();
+    p.skipped(2, 7);
+    assert_eq!((p.position(2), p.next_id()), (7, 1));
+    assert_eq!(after_restart(&p), [0; 4]);
+    p.sent(2, 8);
+    p.acknowledged(1);
+    assert_eq!(after_restart(&p), [0, 0, 8, 0]);
 }
 
 #[test]
