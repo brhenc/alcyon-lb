@@ -230,8 +230,7 @@ another file is named):
 | Alcyon keeps up where HAProxy lags, no update lost | Met between two Alcyon with 2 lanes or more: at 520-564k inserts per second none are behind, HAProxy is up to 65k behind at 486-496k. With one session (the default, and with HAProxy) Alcyon is 140-230k behind and catches up in 0.5 s. None lost. Table: `docs/design/peers-scope-2026-12-23.md` section 12 |
 | Soak with a `peers` section | **Open** |
 
-HAProxy's `stickiness/lb-services.vtc` and `srvkey-addr.vtc` stay out of scope: they need `server_key`
-and `srvkey`.
+HAProxy's `stickiness/lb-services.vtc` and `srvkey-addr.vtc` pass since T684 (`server_key` and `srvkey`).
 
 **Reproducible builds (added by the user, 2026-10-05).** This is a must-have for a
 modern proxy, and it is cheapest to start early, before M4 packaging depends on it.

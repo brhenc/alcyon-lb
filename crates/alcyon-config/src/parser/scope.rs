@@ -51,7 +51,7 @@ pub(crate) fn check(tokens: &[Token]) -> Result<(), ConfigError> {
         }
         "stick-table" => {
             // Keywords of `stick-table` Alcyon does not implement (T250).
-            let words = ["nopurge", "recv-only", "srvkey", "write-to", "brates-factor"];
+            let words = ["nopurge", "recv-only", "write-to", "brates-factor"];
             if let Some(tok) = tokens.iter().skip(1).find(|t| words.contains(&t.text.as_str())) {
                 return Err(refuse(tok, &format!("stick-table ... {}", tok.text)));
             }

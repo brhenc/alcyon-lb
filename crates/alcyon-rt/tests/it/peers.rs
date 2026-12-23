@@ -267,8 +267,8 @@ fn a_table_of_the_section_is_used_as_any_other() {
             "show table t",
         ] {
             let answer = a.cli(command);
-            // Neither where an entry is nor when it ends, nor what Alcyon does not store.
-            let words = answer.split_whitespace().filter(|w| !["0x", "exp=", "server_key="].iter().any(|p| w.starts_with(p)));
+            // Neither where an entry is nor when it ends.
+            let words = answer.split_whitespace().filter(|w| !["0x", "exp="].iter().any(|p| w.starts_with(p)));
             seen.push(format!("{command}: {}", words.collect::<Vec<_>>().join(" ")));
         }
         for command in ["show stat", "show servers state", "show backend", "show servers conn"] {
@@ -1351,7 +1351,11 @@ impl Node {
 
 /// An HTTP server that says its name in `x-server`.
 fn a_server_named(name: String) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    a_server_at("127.0.0.1:0".parse().expect("address"), name)
+}
+
+pub(super) fn a_server_at(addr: SocketAddr, name: String) -> SocketAddr {
+    let listener = TcpListener::bind(addr).expect("bind");
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
         for mut s in listener.incoming().flatten() {

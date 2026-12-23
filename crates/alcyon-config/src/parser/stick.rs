@@ -22,6 +22,7 @@ pub(crate) fn parse_stick_table(
     let mut expire = Duration::ZERO;
     let mut store_fields = Vec::new();
     let mut peers = None;
+    let mut srvkey = SrvKey::default();
 
     let mut i = 1 + usize::from(named);
     while i < tokens.len() {
@@ -43,6 +44,17 @@ pub(crate) fn parse_stick_table(
                     }
                     i += 2;
                 }
+                continue;
+            }
+            "srvkey" => {
+                let arg = tokens.get(i + 1);
+                srvkey = match arg.map_or("", |t| t.text.as_str()) {
+                    "name" => SrvKey::Name,
+                    "addr" => SrvKey::Addr,
+                    // The space before the colon is HAProxy's.
+                    other => return fail(arg.unwrap_or(&tokens[i]), format!("{what} : unknown server key type '{other}'.")),
+                };
+                i += 2;
                 continue;
             }
             "size" | "expire" | "store" | "peers" if word != "peers" || !named => {
@@ -81,6 +93,7 @@ pub(crate) fn parse_stick_table(
         expire,
         store_fields,
         peers,
+        srvkey,
     });
     Ok(())
 }
@@ -160,8 +173,8 @@ pub(crate) fn validate_stick_rules(
     Ok(())
 }
 
-/// A table a `stick` rule uses holds the server's id whether or not `store` says so
-/// (`stktable_alloc_data_type(.., STKTABLE_DT_SERVER_ID, ..)` in `parse_stick`).
+/// A table a `stick` rule uses holds the server's id and its key whether or not `store` says so
+/// (`stktable_alloc_data_type` with `STKTABLE_DT_SERVER_ID` and `STKTABLE_DT_SERVER_KEY`).
 pub(crate) fn allocate_server_id(
     listens: &mut [ListenSection],
     frontends: &mut [FrontendSection],
@@ -177,8 +190,11 @@ pub(crate) fn allocate_server_id(
         used.extend(rules.iter().filter(|r| is_sticking(r)).map(|r| r.table.clone().unwrap_or_else(|| name.clone())));
     }
     let add = |name: &str, table: Option<&mut StickTableConfigAst>| {
-        if let Some(t) = table.filter(|t| used.iter().any(|u| u == name) && !t.store_fields.iter().any(|f| f == "server_id")) {
-            t.store_fields.push("server_id".to_string());
+        let Some(t) = table.filter(|_| used.iter().any(|u| u == name)) else { return };
+        for field in ["server_id", "server_key"] {
+            if !t.store_fields.iter().any(|f| f == field) {
+                t.store_fields.push(field.to_string());
+            }
         }
     };
     for t in tables {
@@ -251,7 +267,11 @@ fn split_store_fields(text: &str) -> Vec<String> {
         cur.push(c);
     }
     out.push(cur);
-    out.into_iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect()
+    let name = |f: String| match f.trim() {
+        "server_name" => "server_key".to_string(),
+        f => f.to_string(),
+    };
+    out.into_iter().map(name).filter(|f| !f.is_empty()).collect()
 }
 
 /// The `store` data types `HAProxy` knows (`stktable_data_types`), with what each takes in
@@ -283,6 +303,7 @@ const STORE_TYPES: &[(&str, Arg)] = &[
     ("bytes_out_rate", Arg::Period),
     ("glitch_cnt", Arg::None),
     ("glitch_rate", Arg::Period),
+    ("server_key", Arg::None),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -306,7 +327,8 @@ fn check_store_fields(fields: &[String]) -> Result<(), String> {
         };
         let missing = || format!("missing argument to store option '{name}'.");
         match (kind, args) {
-            (Arg::None, _) => {}
+            (Arg::None, None) => {}
+            (Arg::None, Some(_)) => return Err(format!("unexpected argument to store option '{name}'.")),
             (_, None) => return Err(missing()),
             (Arg::Period, Some(a)) if a.is_empty() => return Err(missing()),
             (Arg::Array | Arg::ArrayPeriod, Some(a)) => {

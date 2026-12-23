@@ -4,8 +4,9 @@
 //! Two ends of a session, without the sockets (T681).
 
 use super::*;
-use alcyon_stick_table::table::TrackFlags;
-use alcyon_stick_table::{KeyType, StickKey, StickTableConfig};
+use alcyon_peers::data::DictRef;
+use alcyon_stick_table::table::{StickExtra, TrackFlags};
+use alcyon_stick_table::{KeyId, KeyType, ServerKey, ServerKeyType, StickKey, StickTableConfig};
 use std::time::Duration;
 
 const MAX: usize = 16384;
@@ -20,6 +21,10 @@ struct Node {
 
 impl Node {
     fn new(names: &[&str]) -> Self {
+        Self::storing(names, None)
+    }
+
+    fn storing(names: &[&str], server_key: Option<ServerKeyType>) -> Self {
         let table = |name: &&str| {
             let config = StickTableConfig {
                 name: (*name).into(),
@@ -30,7 +35,7 @@ impl Node {
                 track_conn_rate_ms: None,
                 track_http_req_rate_ms: None,
                 track_http_err_rate_ms: None,
-                ..Default::default()
+                extra: StickExtra { server_key, ..StickExtra::default() },
             };
             Shared { table: Arc::new(StickTable::new(config).with_sync()), name: (*name).into(), parts: Parts::default() }
         };
@@ -340,4 +345,133 @@ fn a_number_is_in_the_part_of_its_bytes() {
         assert!((1..=5).contains(&part));
         assert_eq!(Parts::default().of(Key::Integer(v)), 0);
     }
+}
+
+/// Two nodes with these tables, which store the key of a server, in a session.
+fn with_keys(tables: &[&str]) -> (Node, Node) {
+    let node = || Node::storing(tables, Some(ServerKeyType::Name));
+    let (mut a, mut b) = (node(), node());
+    begin(&mut a, &mut b);
+    (a, b)
+}
+
+impl Node {
+    /// The entry `k` of a table is of server `name`.
+    fn serve(&self, table: usize, k: u64, name: &str) {
+        let key = ServerKey::intern(name);
+        self.shared[table].table.update_entry(&StickKey::Integer(k), |e| e.server_key = Some(key.id())).unwrap();
+    }
+
+    fn server(&self, table: usize, k: u64) -> Option<String> {
+        let entry = self.shared[table].table.get_entry(&StickKey::Integer(k)).unwrap()?;
+        entry.server_key.and_then(KeyId::text).map(|t| t.to_string())
+    }
+}
+
+/// The key of a server goes out as a string once, and is a number from then on, for all the
+/// tables of the session.
+#[test]
+fn a_server_is_named_once_in_a_session() {
+    let (mut a, mut b) = with_keys(&["t", "u"]);
+    let name = "the-name-of-a-server";
+    let times = |sent: &[u8]| sent.windows(name.len()).filter(|w| *w == name.as_bytes()).count();
+    let mut say = |a: &mut Node, table, k| {
+        a.serve(table, k, name);
+        let (sent, _) = a.send(MAX);
+        b.receive(&sent);
+        assert_eq!(b.server(table, k).as_deref(), Some(name));
+        times(&sent)
+    };
+    assert_eq!([say(&mut a, 0, 1), say(&mut a, 0, 2), say(&mut a, 1, 1)], [1, 0, 0]);
+    // The next session knows nothing of it, on either side.
+    begin(&mut a, &mut b);
+    a.serve(0, 3, name);
+    let (sent, _) = a.send(MAX);
+    b.receive(&sent);
+    assert_eq!((times(&sent), b.server(0, 3).as_deref()), (1, Some(name)));
+}
+
+/// More servers than there are numbers: the oldest gives its number to the next.
+#[test]
+fn any_number_of_servers_are_named() {
+    let (mut a, mut b) = with_keys(&["t"]);
+    for round in 0..3 {
+        for k in 0..300 {
+            a.serve(0, k, &format!("server-{}", (k + round) % 300));
+        }
+        talk(&mut a, &mut b, 700);
+        for k in 0..300 {
+            assert_eq!(b.server(0, k), Some(format!("server-{}", (k + round) % 300)), "{k} in round {round}");
+        }
+    }
+    // Taught, they come the same way.
+    let mut c = Node::storing(&["t"], Some(ServerKeyType::Name));
+    begin(&mut a, &mut c);
+    c.link.learn();
+    talk(&mut a, &mut c, MAX);
+    assert!((0..300).all(|k| c.server(0, k) == b.server(0, k)));
+}
+
+/// The name of an update that did not fit is said again.
+#[test]
+fn a_name_that_was_not_sent_is_not_known() {
+    let (mut a, mut b) = with_keys(&["t"]);
+    a.serve(0, 0, "first");
+    let (sent, _) = a.send(MAX);
+    b.receive(&sent);
+    let long = "n".repeat(200);
+    a.serve(0, 1, &long);
+    a.link.beat();
+    let (sent, full) = a.send(100);
+    b.receive(&sent);
+    a.serve(0, 2, &long);
+    talk(&mut a, &mut b, MAX);
+    assert_eq!((b.server(0, 2), full), (Some(long.clone()), Sent::Full));
+    // Too long for any buffer, the entry is given up, and the next does not count on it.
+    let longer = "m".repeat(300);
+    a.serve(0, 3, &longer);
+    assert_eq!(a.send(100), (Vec::new(), Sent::All));
+    a.serve(0, 4, &longer);
+    talk(&mut a, &mut b, MAX);
+    assert_eq!((b.server(0, 3), b.server(0, 4)), (None, Some(longer)));
+}
+
+/// An entry the table has no room for names a server all the same.
+#[test]
+fn a_name_is_kept_though_its_entry_is_not() {
+    let (mut a, mut b) = with_keys(&["t"]);
+    let full = StickTableConfig { max_size: 1, ..b.shared[0].table.config().clone() };
+    b.shared[0].table = Arc::new(StickTable::new(full).with_sync());
+    // What a session tracks is not evicted.
+    b.shared[0].table.track_entry(&StickKey::Integer(9), true).unwrap();
+    a.serve(0, 1, "kept");
+    talk(&mut a, &mut b, MAX);
+    assert_eq!(b.server(0, 1), None);
+    b.shared[0].table = Node::storing(&["t"], Some(ServerKeyType::Name)).shared.remove(0).table;
+    a.serve(0, 2, "kept");
+    talk(&mut a, &mut b, MAX);
+    assert_eq!(b.server(0, 2).as_deref(), Some("kept"));
+}
+
+/// What `HAProxy` leaves alone: an entry without a key, and a number that was never explained.
+/// A string ends at its first NUL.
+#[test]
+fn a_key_that_is_not_said_changes_nothing() {
+    let (mut a, mut b) = with_keys(&["t"]);
+    a.serve(0, 1, "first");
+    talk(&mut a, &mut b, MAX);
+    let mut say = |id: u32, text: Option<&[u8]>| {
+        let mut buf = [0; 100];
+        let mut out = Writer::new(&mut buf);
+        let values = [Value::Unsigned(0), Value::Dict((id > 0).then_some(DictRef { id, text }))];
+        assert!(write_update(&mut out, Some(77), None, alcyon_peers::table::KeyType::Integer, Key::Integer(1), values));
+        b.receive(out.written());
+        b.server(0, 1)
+    };
+    assert_eq!(say(0, None).as_deref(), Some("first"));
+    assert_eq!(say(100, None).as_deref(), Some("first"));
+    assert_eq!(say(100, Some(b"ab\0cd")).as_deref(), Some("ab"));
+    assert_eq!(say(1, None).as_deref(), Some("first"));
+    assert_eq!(say(128, Some(b"last")).as_deref(), Some("last"));
+    assert_eq!(say(100, None).as_deref(), Some("ab"));
 }

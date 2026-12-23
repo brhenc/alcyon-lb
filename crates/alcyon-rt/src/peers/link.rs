@@ -8,6 +8,7 @@
 //! A [`Link`] belongs to the peer, not to the connection: how far the peer has followed each
 //! table outlives a session, and [`Link::begin`] starts the next one from there.
 
+use super::keys::Keys;
 use alcyon_peers::data::Value;
 use alcyon_peers::frame::{self, Control, ErrorMessage, FrameError, Message, Update};
 use alcyon_peers::progress::Progress;
@@ -15,6 +16,7 @@ use alcyon_peers::table::{define_head, write_define, write_update, Define, Defin
 use alcyon_peers::wire::Writer;
 use alcyon_sample::hash::hash_xxh64;
 use alcyon_stick_table::{Change, LearnError, SharedEntry, StickTable};
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 /// How far a peer has followed each shard of a table.
@@ -154,6 +156,8 @@ pub(crate) struct Link {
     /// Which lane this is, and of how many: it sends the entries of every `lanes`th shard.
     lane: usize,
     lanes: usize,
+    /// The servers the entries name.
+    keys: Keys,
     /// The changes being sent; empty between two passes.
     changes: Vec<Change>,
 }
@@ -173,6 +177,7 @@ impl Link {
             part,
             lane: 0,
             lanes: 1,
+            keys: Keys::default(),
             changes: Vec::new(),
         }
     }
@@ -328,7 +333,11 @@ impl Link {
         if self.learning != Learning::Yes {
             t.got = entry.id.unwrap_or_else(|| t.got.wrapping_add(1));
         }
-        match shared[at].table.learn(entry.key, entry.expire_ms, entry.values) {
+        let mut values = entry.values.map(|v| self.keys.hear(v));
+        let learned = shared[at].table.learn(entry.key, entry.expire_ms, values.by_ref());
+        // An entry that is not stored may still name a server that the next ones count on.
+        values.for_each(drop);
+        match learned {
             Err(LearnError::Malformed) => Err(ErrorMessage::Protocol),
             // No room, or no such key here: as good as evicted.
             Ok(()) | Err(LearnError::Key | LearnError::Table(_)) => Ok(()),
@@ -465,11 +474,16 @@ impl Link {
         let next = t.progress.next_id();
         let id = (t.explicit || next == 1).then_some(next);
         let empty = out.is_empty();
+        let (keys, named) = (&mut self.keys, OnceCell::new());
         let write = |key: Key<'_>, left: u32, values: &mut dyn Iterator<Item = Value<'static>>| {
             (self.part == 0 || shared.parts.of(key) == self.part)
-                .then(|| write_update(out, id, (timed && !self.downgraded).then_some(left), key_type, key, values))
+                .then(|| write_update(out, id, (timed && !self.downgraded).then_some(left), key_type, key, values.map(|v| keys.say(v, &named))))
         };
-        match entry.read(write).flatten() {
+        let written = entry.read(write).flatten();
+        if written != Some(true) && named.get().is_some() {
+            self.keys.unsaid();
+        }
+        match written {
             Some(true) => {
                 t.explicit = false;
                 Entry::Written

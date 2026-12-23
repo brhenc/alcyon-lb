@@ -5,6 +5,7 @@
 //! Every text below was measured on HAProxy 3.5-dev8-885761-29 (`haproxy -c` on a backend
 //! holding the line); the key `len` is the key size of a `string` or `binary` table.
 
+use alcyon_config::SrvKey;
 use alcyon_config::parse_config;
 
 fn cfg(line: &str) -> String {
@@ -78,8 +79,40 @@ fn len_reaches_the_ast() {
 
 #[test]
 fn what_alcyon_does_not_implement_is_refused() {
-    for kw in ["nopurge", "recv-only", "srvkey name", "write-to x", "brates-factor 2"] {
+    for kw in ["nopurge", "recv-only", "write-to x", "brates-factor 2"] {
         let word = kw.split(' ').next().unwrap();
         refused(&format!("stick-table type ip size 10 {kw}"), &format!("'stick-table ... {word}' is not supported by Alcyon"));
     }
+}
+
+/// `srvkey` says what `server_key` holds; the last one counts, and no `stick` rule is needed (T684,
+/// measured on HAProxy 3.6-dev1).
+#[test]
+fn srvkey_is_the_name_or_the_address() {
+    for (words, addr) in [("", false), ("srvkey name", false), ("srvkey addr", true), ("srvkey addr srvkey name", false)] {
+        let c = parse_config(&cfg(&format!("stick-table type ip size 10 {words}"))).unwrap_or_else(|e| panic!("{words}: {e}"));
+        let table = c.backends[0].stick_table.as_ref().expect("table");
+        assert_eq!(table.srvkey == SrvKey::Addr, addr, "{words}");
+        assert!(table.store_fields.is_empty(), "nothing is stored for it alone");
+    }
+    for (words, shown) in [("srvkey foo", "foo"), ("srvkey", ""), ("srvkey ADDR", "ADDR")] {
+        refused(&format!("stick-table type ip size 10 {words}"), &format!("stick-table : unknown server key type '{shown}'."));
+    }
+}
+
+/// `server_name` is another name of `server_key`, and a `stick` rule has the table store both the
+/// server's id and its key.
+#[test]
+fn a_table_stores_the_server_key_when_told_to_or_for_a_stick_rule() {
+    for (lines, stored) in [
+        ("stick-table type ip size 10 store server_key", &["server_key"][..]),
+        ("stick-table type ip size 10 store gpc0,server_name", &["gpc0", "server_key"]),
+        ("stick-table type ip size 10\n  stick on src", &["server_id", "server_key"]),
+        ("stick-table type ip size 10 store server_key\n  stick on src", &["server_key", "server_id"]),
+        ("stick-table type ip size 10 store server_id\n  stick on src", &["server_id", "server_key"]),
+    ] {
+        let c = parse_config(&cfg(lines)).unwrap_or_else(|e| panic!("{lines}: {e}"));
+        assert_eq!(c.backends[0].stick_table.as_ref().expect("table").store_fields, stored, "{lines}");
+    }
+    refused("stick-table type ip size 10 store server_key(3)", "stick-table: unexpected argument to store option 'server_key'.");
 }

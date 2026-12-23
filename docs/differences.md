@@ -175,7 +175,7 @@ without it. HAProxy accepts them (when built with the feature).
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
 | SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the bwlim shared mode (`key` / `table` / `limit` / `period`) is refused. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
 | Compression | `compression algo/type/offload/...` |
-| Peers | in a `peers` section: `socks4`, `accept-netscaler-cip` and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `srvkey`, `brates-factor` |
+| Peers | in a `peers` section: `socks4`, `accept-netscaler-cip` and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `brates-factor` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |
 | FastCGI | `fcgi-app` sections, `use-fcgi-app`; `server ... proto fcgi` is refused too |
 | OpenSSL-only | `ssl-engine`, `ssl-mode-async`, `ssl-propquery`, `ssl-provider`, `ssl-provider-path`, `tune.ssl.async` |
@@ -1502,11 +1502,10 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   every `shard`, with a warning. A `shard` that is 0 or not a number shares nothing out, in both; Alcyon says so
   with a warning.
 - **`show peers`** has HAProxy's words without its addresses, flags and task counts, and adds `resync=`
-  and `teach_state=`. `show peers dict` is accepted and shows no dictionary: there is none.
-- **`server_key` is not exchanged**: Alcyon's tables store the server's id only. HAProxy finds a server by
-  its key first, then by its id. So nodes, or backends that share a table, must give a server the same id:
-  with the servers in another order and no `id`, a client sticks to another server than in HAProxy
-  (`reg-tests/stickiness/lb-services.vtc`).
+  and `teach_state=`. `show peers dict` is accepted and does not show the dictionary, the server keys named in the session.
+- **`server_key` of two servers with one address** (`srvkey addr`): both find the first of them, which is the
+  first in the configuration in Alcyon and the first that took the address in HAProxy. When that one gets
+  another address, HAProxy 3.6-dev1 does not find the one that is left, and goes by the id; Alcyon finds it.
 - **The last value sent wins**, as the protocol has it: two nodes that count one key at the same moment, or
   a node that counts while another one teaches it, keep the value that arrives last. So a node that starts
   again under load and is taught by a node other than the one that counts may keep an older value until the key

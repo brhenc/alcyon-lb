@@ -32,7 +32,7 @@ use alcyon_proto::endpoint::ScState;
 use alcyon_sample::{Expr, Registry, Sample, SampleContext};
 use alcyon_sched::task::{state, Kind, TaskRef, WorkKind};
 use alcyon_sched::{Class, Dispatch, Outcome, Scheduler, Tick};
-use alcyon_stick_table::{EntryHandle, Gpc, GpcOp, KeyType, StickKey, StickTable, StickTableConfig};
+use alcyon_stick_table::{EntryHandle, Gpc, GpcOp, KeyType, ServerKeyType, StickKey, StickTable, StickTableConfig};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -4198,6 +4198,12 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
             "bytes_out_cnt" => flags.bytes_out_cnt = true,
             "glitch_cnt" => flags.glitch_cnt = true,
             "server_id" => flags.server_id = true,
+            "server_key" => {
+                extra.server_key = Some(match ast.srvkey {
+                    alcyon_config::SrvKey::Name => ServerKeyType::Name,
+                    alcyon_config::SrvKey::Addr => ServerKeyType::Addr,
+                });
+            }
             "gpc0" => flags.gpc0 = true,
             "gpc1" => flags.gpc1 = true,
             "gpt0" => flags.gpt0 = true,
@@ -15630,17 +15636,18 @@ impl EngineDispatcher<'_> {
             if is_match {
                 if let Ok(Some(entry)) = tbl.get_entry(&key) {
                     if !assigned {
-                        // The server stored by its id, if it is still there and not stopped.
+                        // The server that has the key now, or else the one stored by its id, if
+                        // it is still there and not stopped.
                         // T637 S4 (C1): a slot whose state is `Retiring` (a `del server` in
                         // flight, or committed and left that way under the emptied name)
                         // matches no entry: the key is kept (it is touched below) and the
                         // request is load-balanced, as if no persistence matched.
-                        let i = entry.server_id.and_then(|id| {
-                            be.srv_set()
-                                .by_puid(id)
-                                .filter(|s| s.raw_status() != Some(crate::check::RETIRING))
-                                .map(|s| s.index())
+                        let set = be.srv_set();
+                        let there = |s: &crate::srv_set::Srv<'_>| s.raw_status() != Some(crate::check::RETIRING);
+                        let by_key = entry.server_key.zip(tbl.config().extra.server_key).and_then(|(key, kind)| {
+                            set.live().find(|s| there(s) && set.key_at(s.index(), kind) == Some(key))
                         });
+                        let i = by_key.or_else(|| set.by_puid(entry.server_id?).filter(there)).map(|s| s.index());
                         let up = |i: usize| be.srv_set().status_cell(i).is_none_or(|s| !matches!(ServerStatus::from(s.load(Ordering::Relaxed)), ServerStatus::Down | ServerStatus::Maint));
                         // `force-persist` keeps a server that is down or in maintenance
                         // (`sticking_rule_find_target`).
@@ -23585,17 +23592,24 @@ fn stick_store_response_tcp(entry: &mut SessionEntry, proxies: &crate::table::Ta
 }
 
 /// `process_store_rules`: each key queued for a table is stored there with the id of the
-/// server of backend `be_idx` that answered (`server_idx`); with no server, they are dropped.
+/// server of backend `be_idx` that answered (`server_idx`), and its name or address (`srvkey`);
+/// with no server, they are dropped.
 fn commit_stick_stores(stores: impl Iterator<Item = (usize, StickKey)>, proxies: &crate::table::Table, be_idx: usize, server_idx: Option<usize>) {
     // `SRV_F_NON_STICK`: a request the server answered is never stored, so the next one is
     // load-balanced again (`process_store_rules`, src/stream.c).
     if server_idx.is_some_and(|i| proxies[be_idx].server_non_stick(i)) {
         return;
     }
-    let id = server_idx.map(|i| proxies[be_idx].server_puid(i));
+    let Some(i) = server_idx else { return };
+    let (id, set) = (proxies[be_idx].server_puid(i), proxies[be_idx].srv_set());
     for (t_idx, key) in stores {
-        let table = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
-        table.zip(id).into_iter().for_each(|(tbl, id)| drop(tbl.update_entry(&key, |d| d.server_id = Some(id))));
+        let Some(table) = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()) else { continue };
+        let server_key = table.config().extra.server_key.and_then(|kind| set.key_at(i, kind));
+        let _ = table.update_entry(&key, |d| {
+            d.server_id = Some(id);
+            // A server without an address leaves the key that is there.
+            d.server_key = server_key.or(d.server_key);
+        });
     }
 }
 
