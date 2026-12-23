@@ -68,7 +68,7 @@ fn check_session(stream: &[u8], tables: &[Local]) -> usize {
         at += n;
         let name = std::str::from_utf8(caller_line(from).expect("a name")).unwrap();
         let pid = std::str::from_utf8(from).unwrap().split(' ').nth(1).unwrap().parse().unwrap();
-        assert!(write_hello(&mut out, minor, std::str::from_utf8(called).unwrap(), name, pid));
+        assert!(write_hello(&mut out, minor, std::str::from_utf8(called).unwrap(), name, pid, None));
     } else {
         assert_eq!(status_line(first), 200);
         assert!(write_status(&mut out, Status::Success));

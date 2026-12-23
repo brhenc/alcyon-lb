@@ -364,8 +364,20 @@ impl StickTable {
     /// it has a position after those the walk began with.
     #[must_use]
     pub fn next_entry(&self, from: u32) -> Option<(u32, SharedEntry<'_>)> {
+        self.next_entry_of(from, 0, 1)
+    }
+
+    /// The same for one of `lanes` that share the shards out: shard `s` is for lane `s % lanes`.
+    #[must_use]
+    pub fn next_entry_of(&self, from: u32, lane: usize, lanes: usize) -> Option<(u32, SharedEntry<'_>)> {
         let high = u32::try_from(self.slab.high_water()).unwrap_or(u32::MAX);
-        (from..high).find_map(|i| Some((i + 1, SharedEntry { table: self, pin: self.slab.try_pin_live(i)? })))
+        (from..high).find_map(|i| {
+            let slot = self.slab.slot_if_inited(i)?;
+            let ours = || usize::from(slot.shard_idx.load(Ordering::Acquire)) % lanes == lane;
+            // The slot may become another entry's until it is pinned.
+            let pin = if ours() { self.slab.try_pin_live(i)? } else { return None };
+            ours().then_some((i + 1, SharedEntry { table: self, pin }))
+        })
     }
 
     /// What the table stores, as a definition announces it.

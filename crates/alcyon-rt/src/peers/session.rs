@@ -2,23 +2,25 @@
 // Derived from HAProxy src/peers.c.
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! The thread of a peer: it connects, or takes the connection the peer made, and keeps the
-//! tables of both the same over it. The one of the local peer is for the time of a reload.
+//! The thread of a peer, or of one of its lanes: it connects, or takes the connection the peer
+//! made, and keeps the tables of both the same over it. The one of the local peer is for the time of a reload.
 
+use super::lanes::Group;
 use super::link::{Event, Link, Sent};
 use super::{lock, resync, stopping, Incoming, Info, Section, Stream, TO_HAND_OVER};
 use alcyon_peers::frame::{write_error, ErrorMessage};
-use alcyon_peers::handshake::{line, status_line, write_hello, write_status, Status, DOWNGRADED_MINOR, MINOR};
+use alcyon_peers::handshake::{line, status_lanes, status_line, write_hello, write_lanes, write_status, Lanes, Status, DOWNGRADED_MINOR, MINOR};
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
+use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
 /// Before another try after one that failed; and how long a peer may say nothing before it is
 /// looked at again.
-const RETRY: Duration = Duration::from_secs(5);
+pub(super) const RETRY: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const CONNECT: Duration = Duration::from_secs(1);
 /// The same as [`RETRY`] for the process that takes over, and how long it is tried.
@@ -28,6 +30,8 @@ const STATUS: Duration = Duration::from_secs(5);
 /// While entries change all the time they are looked for this often: one that changes a
 /// thousand times in between is sent once, and no worker has to wake the thread.
 const GATHER: Duration = Duration::from_millis(1);
+/// How soon the first lane looks again whether the others are done.
+const QUIET: Duration = Duration::from_millis(5);
 /// The longest header of a message.
 const HEADER: usize = 16;
 
@@ -54,15 +58,18 @@ struct Peer<'a> {
     peer: &'a super::Peer,
     /// Its place in the section.
     index: usize,
+    /// Which lane this is, and the group it is at work for, 0 for none.
+    lane: usize,
+    epoch: u64,
     state: State,
     /// When the state has lasted too long.
     at: Instant,
     link: Link,
     minor: u32,
-    /// It came to the end of what it knows, which was not all: not to be asked again.
-    partial: bool,
-    /// The process that takes over knows all this one taught it.
-    confirmed: bool,
+    /// How many lanes it asks for.
+    asks: usize,
+    /// What the peer teaches in this session was asked for.
+    asked: bool,
     heartbeat: Instant,
     /// Something came since `at` was set.
     alive: bool,
@@ -87,22 +94,29 @@ fn connect(peer: &super::Peer) -> io::Result<TcpStream> {
     crate::raw::connect_opts(peer.addr, how.tfo, md5sig, how.source, how.cc.as_deref(), how.tcp_ut).map(|(fd, _)| fd.into())
 }
 
+/// Tells a group from the ones before it.
+fn epoch() -> u64 {
+    (u64::from(crate::check::random_u32()) << 32 | u64::from(crate::check::random_u32())).max(1)
+}
+
 fn not_now(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
 }
 
 impl<'a> Peer<'a> {
-    fn new(section: &'a Section, index: usize, now: Instant) -> Self {
+    fn new(section: &'a Section, index: usize, lane: usize, now: Instant) -> Self {
         Self {
             section,
             peer: section.peer(index),
             index,
+            lane,
+            epoch: 0,
             state: State::Idle,
             at: now,
             link: Link::new(section.tables.len(), section.peer(index).part),
             minor: MINOR,
-            partial: false,
-            confirmed: false,
+            asks: 1,
+            asked: false,
             heartbeat: now,
             alive: false,
             rx: vec![0; section.bufsize + HEADER],
@@ -123,12 +137,39 @@ impl<'a> Peer<'a> {
         !self.is_local() || stopping()
     }
 
+    fn group(&self) -> MutexGuard<'_, Group> {
+        lock(&self.peer.group)
+    }
+
+    fn own(&self) -> &'a super::Lane {
+        &self.peer.lanes[self.lane]
+    }
+
     fn close(&mut self, next: Instant) {
+        self.end(next, false);
+    }
+
+    /// A lane that could not be opened: `next` is for the first one, which does without.
+    fn fail(&mut self, next: Instant) {
+        self.end(next, self.lane > 0);
+    }
+
+    fn end(&mut self, next: Instant, alone: bool) {
+        let first = self.group().end(self.epoch, alone);
         if matches!(self.state, State::Running(_)) {
-            self.section.resync().left(self.index, Instant::now());
-            self.section.wake_all();
+            self.link.leave(&mut lock(&self.peer.reached));
         }
         self.state = State::Idle;
+        if first {
+            self.section.resync().left(self.index, Instant::now());
+            // The other lanes end too, and another peer may be the one to teach.
+            self.section.wake_all();
+        }
+        if self.epoch != 0 {
+            // Nothing of the group is left here: the next one may begin.
+            self.epoch = 0;
+            self.group().leave(self.lane);
+        }
         self.at = next;
         (self.got, self.sent, self.filled) = (0, 0, 0);
         (self.info.connected, self.info.learning, self.info.teaching) = (false, false, false);
@@ -143,30 +184,97 @@ impl<'a> Peer<'a> {
     }
 
     fn running(&mut self, sock: Stream, now: Instant) {
+        let lanes = {
+            let mut g = self.group();
+            g.opened();
+            g.count()
+        };
+        self.link.enter(self.lane, lanes, &lock(&self.peer.reached));
         self.link.begin(self.minor == DOWNGRADED_MINOR);
         self.state = State::Running(sock);
-        (self.partial, self.alive) = (false, true);
+        (self.asked, self.alive) = (false, true);
         (self.at, self.heartbeat) = (now + RETRY, now + HEARTBEAT);
         self.info.connected = true;
         self.info.handshake = Some(now);
         self.info.status = Status::Success.code().into();
     }
 
-    /// The peer connected: its session takes the place of the one there is.
-    fn take(&mut self, new: Incoming, now: Instant) {
-        if !matches!(self.state, State::Idle) {
-            self.info.collisions += 1;
+    /// The peer connected: takes the connection, unless it has to wait for something.
+    fn look(&mut self, now: Instant) {
+        if lock(&self.own().inbox).is_none() {
+            return;
         }
-        self.close(now);
+        if self.lane == 0 {
+            // Its session takes the place of the one there is.
+            if !matches!(self.state, State::Idle) {
+                self.info.collisions += 1;
+                self.close(now);
+            }
+            if !self.group().is_quiet() {
+                return;
+            }
+        }
+        let new = lock(&self.own().inbox).take();
+        if let Some(new) = new {
+            self.take(new, now);
+        }
+    }
+
+    /// The group a new connection is for, and how many lanes it has; `None` when it is over.
+    fn group_of(&self, new: &Incoming, now: Instant) -> Option<(u64, usize)> {
+        let mut g = self.group();
+        if self.lane > 0 {
+            let epoch = new.lanes.map(|l| l.epoch).filter(|e| g.takes(self.lane, *e))?;
+            return Some((epoch, g.count()));
+        }
+        let (epoch, count) = new.lanes.map_or_else(|| (epoch(), 1), |l| (l.epoch, l.count.min(self.peer.lanes.len())));
+        g.begin(epoch, false);
+        g.agreed(count, now);
+        Some((epoch, count))
+    }
+
+    fn take(&mut self, new: Incoming, now: Instant) {
+        let Some((epoch, count)) = self.group_of(&new, now) else { return };
+        self.epoch = epoch;
         self.minor = if new.minor == DOWNGRADED_MINOR { DOWNGRADED_MINOR } else { MINOR };
-        self.fill(|w| write_status(w, Status::Success));
+        self.fill(|w| if count > 1 { write_lanes(w, count) } else { write_status(w, Status::Success) });
         self.got = new.rest.len().min(self.rx.len());
         self.rx[..self.got].copy_from_slice(&new.rest[..self.got]);
         let _ = new.sock.set_nodelay(true);
         self.running(new.sock, now);
-        if self.is_local() && self.section.resync().came(now) {
-            self.link.listen();
+        if self.lane == 0 && self.is_local() && self.section.resync().came(now) {
+            self.taught_by(epoch);
         }
+    }
+
+    /// The section takes the peer for its teacher.
+    fn taught_by(&self, epoch: u64) {
+        if self.group().teaches(epoch) {
+            self.peer.wake();
+        } else {
+            // Another lane was lost meanwhile.
+            self.section.resync().left(self.index, Instant::now());
+        }
+    }
+
+    /// The group this lane is to connect for, if there is one.
+    fn begin(&mut self, now: Instant) -> Option<Lanes> {
+        let mut g = self.group();
+        if self.lane > 0 {
+            let epoch = g.connects(self.lane)?;
+            return Some(Lanes { count: g.count(), lane: self.lane, epoch });
+        }
+        if now < self.at || !self.connects() {
+            return None;
+        }
+        if !g.is_quiet() {
+            drop(g);
+            self.at = now + QUIET;
+            return None;
+        }
+        let lanes = Lanes { count: g.wanted(), lane: 0, epoch: epoch() };
+        g.begin(lanes.epoch, true);
+        Some(lanes)
     }
 
     fn write(&mut self) -> io::Result<()> {
@@ -204,9 +312,15 @@ impl<'a> Peer<'a> {
 
     /// Does what can be done now.
     fn pass(&mut self, now: Instant) -> Next {
+        if self.epoch != 0 && !self.group().is(self.epoch) {
+            // Another lane was lost.
+            self.close(soon(now));
+            return Next::Now;
+        }
         match &self.state {
             State::Idle => {
-                if now >= self.at && self.connects() {
+                if let Some(lanes) = self.begin(now) {
+                    (self.epoch, self.asks) = (lanes.epoch, lanes.count);
                     self.info.connections += 1;
                     self.info.status = 100;
                     match connect(self.peer) {
@@ -214,7 +328,7 @@ impl<'a> Peer<'a> {
                             self.at = now + CONNECT;
                             self.state = State::Connecting(sock);
                         }
-                        Err(_) => self.at = now + RETRY,
+                        Err(_) => self.fail(now + RETRY),
                     }
                 }
             }
@@ -223,7 +337,7 @@ impl<'a> Peer<'a> {
                 let done = poll(&mut fds, 0).is_ok_and(|n| n > 0);
                 let failed = !matches!(sock.take_error(), Ok(None));
                 if failed || (!done && now >= self.at) {
-                    self.close(now + RETRY);
+                    self.fail(now + RETRY);
                 } else if done {
                     let State::Connecting(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
                     let _ = sock.set_nodelay(true);
@@ -237,7 +351,9 @@ impl<'a> Peer<'a> {
                         None => Stream::new(sock),
                     };
                     let (minor, peer, local) = (self.minor, self.peer, &self.section.local);
-                    self.fill(|w| write_hello(w, minor, &peer.name, &local.name, std::process::id()));
+                    let lanes = Lanes { count: self.asks, lane: self.lane, epoch: self.epoch };
+                    let lanes = (lanes.count > 1).then_some(lanes);
+                    self.fill(|w| write_hello(w, minor, &peer.name, &local.name, std::process::id(), lanes));
                     self.info.status = 110;
                     self.at = now + STATUS;
                     self.state = State::Hello(sock);
@@ -252,29 +368,44 @@ impl<'a> Peer<'a> {
 
     fn hello(&mut self, now: Instant) -> Next {
         if self.write().is_err() || self.read().is_err() || now >= self.at {
-            self.close(now + RETRY);
+            self.fail(now + RETRY);
             return Next::Sleep;
         }
-        let Some((status, n)) = line(&self.rx[..self.got]).map(|(l, n)| (status_line(l), n)) else {
+        let Some((status, count, n)) = line(&self.rx[..self.got]).map(|(l, n)| (status_line(l), status_lanes(l), n)) else {
             // No status is that long.
             if self.got == self.rx.len() {
-                self.close(now + RETRY);
+                self.fail(now + RETRY);
             }
             return Next::Sleep;
         };
         self.used(n);
         if status == u32::from(Status::Success.code()) {
+            if self.lane == 0 {
+                self.group().agreed(count.clamp(1, self.asks), now);
+            } else if count < 2 {
+                // It takes this for a new session, in place of the first one.
+                self.fail(now + RETRY);
+                return Next::Sleep;
+            }
             let State::Hello(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
             self.running(sock, now);
             if self.is_local() {
                 self.link.teach(&self.section.tables);
+            }
+            if self.lane == 0 && count > 1 {
+                self.peer.wake();
             }
             return Next::Now;
         }
         if status == u32::from(Status::Version.code()) {
             self.minor = DOWNGRADED_MINOR;
         }
-        self.close(now + RETRY);
+        if status == u32::from(Status::TryAgain.code()) {
+            // As when both sides connect at once.
+            self.close(now + RETRY);
+        } else {
+            self.fail(now + RETRY);
+        }
         self.info.status = status;
         Next::Sleep
     }
@@ -306,11 +437,16 @@ impl<'a> Peer<'a> {
                     self.at = now + RETRY;
                 }
                 Event::Learned { complete } => {
-                    self.partial = !complete;
-                    self.section.resync().learned(self.index, complete, now);
-                    self.section.wake_all();
+                    let learned = self.group().learned(self.epoch, complete);
+                    if let Some(complete) = learned {
+                        self.section.resync().learned(self.index, complete, now);
+                        self.section.wake_all();
+                    }
                 }
-                Event::Confirmed => self.confirmed = true,
+                Event::Confirmed => {
+                    self.group().confirmed();
+                    self.peer.wake();
+                }
                 Event::None => {}
             }
         }
@@ -346,11 +482,31 @@ impl<'a> Peer<'a> {
             self.close(soon(now));
             return Next::Sleep;
         }
-        let (push, complete) = {
-            let mut r = self.section.resync();
-            if !self.partial && !self.is_local() && r.ask(self.index, now) {
+        let (overdue, lesson) = {
+            let g = self.group();
+            (g.is_overdue(now), g.has_lesson())
+        };
+        if overdue {
+            self.end(soon(now), true);
+            return Next::Sleep;
+        }
+        if self.lane == 0 && !lesson && !self.is_local() {
+            // Once in a session: what it said it knows in part it does not know better later.
+            let asks = self.section.resync().ask(self.index, now);
+            if asks {
+                self.taught_by(self.epoch);
+            }
+        }
+        if !self.asked && self.group().has_lesson() {
+            self.asked = true;
+            if self.is_local() {
+                self.link.listen();
+            } else {
                 self.link.learn();
             }
+        }
+        let (push, complete) = {
+            let mut r = self.section.resync();
             (!self.is_local() && r.may_push(now), r.stage(now) == resync::Stage::Finished)
         };
         if now >= self.heartbeat {
@@ -381,11 +537,11 @@ impl<'a> Peer<'a> {
             Next::Sleep
         } else if wrote {
             Next::Gather
-        } else if self.peer.sleeps.load(Ordering::Acquire) {
+        } else if self.own().sleeps.load(Ordering::Acquire) {
             Next::Sleep
         } else {
             // The next change wakes this thread; one that came before is found by another pass.
-            self.peer.sleeps.store(true, Ordering::Release);
+            self.own().sleeps.store(true, Ordering::Release);
             self.section.tables.iter().for_each(|t| t.table.heard());
             Next::Now
         }
@@ -396,12 +552,17 @@ impl<'a> Peer<'a> {
         if self.info.connected {
             (self.info.learning, self.info.teaching) = (self.link.is_learning(), self.link.is_teaching());
         }
-        self.info.reconnect = self.connects().then_some(self.at);
+        self.info.reconnect = (self.lane == 0 && self.connects()).then_some(self.at);
         self.info.heartbeat = self.info.connected.then_some(self.heartbeat);
-        let mut shown = lock(&self.peer.shown);
+        let mut shown = lock(&self.own().shown);
         shown.info = self.info;
         shown.tables.clear();
         shown.tables.extend(self.link.numbers());
+    }
+
+    /// Whether it does nothing, and at no time, until another thread wakes it.
+    fn is_called(&self) -> bool {
+        self.lane > 0 || !self.connects()
     }
 
     fn wait(&self, next: &Next, now: Instant) {
@@ -410,7 +571,7 @@ impl<'a> Peer<'a> {
             // Not cut short by the peer: it acknowledges each message, and one that wakes this
             // thread at once has it send the changes one by one.
             Next::Gather => return std::thread::sleep(GATHER),
-            Next::Sleep if matches!(self.state, State::Idle) && !self.connects() => None,
+            Next::Sleep if matches!(self.state, State::Idle) && self.is_called() => None,
             Next::Sleep => {
                 let mut until = self.at;
                 if matches!(self.state, State::Running(_)) {
@@ -426,12 +587,12 @@ impl<'a> Peer<'a> {
             State::Connecting(sock) => fds.push(PollFd::new(sock, PollFlags::OUT)),
             State::Hello(sock) | State::Running(sock) => fds.push(sock.poll(self.sent < self.filled)),
         }
-        fds.push(PollFd::new(&self.peer.wake, PollFlags::IN));
+        fds.push(PollFd::new(&self.own().wake, PollFlags::IN));
         // Rounded up: not in a spin until the time has come.
         let ms = until.map_or(-1, |t| i32::try_from(t.as_micros().div_ceil(1000)).unwrap_or(1));
         let _ = poll(&mut fds, ms);
         if fds.last().is_some_and(|f| !f.revents().is_empty()) {
-            let _ = rustix::io::read(&self.peer.wake, &mut [0u8; 8]);
+            let _ = rustix::io::read(&self.own().wake, &mut [0u8; 8]);
             // The request that changed an entry goes on to change it: a rule tracks it, then the
             // request is counted. Sent at once it would go out again a moment later, over what
             // the peer counted in between.
@@ -443,8 +604,8 @@ impl<'a> Peer<'a> {
 /// Waits until this process listens no more: until then whoever connects to the section reaches it.
 fn accepts_no_more(peer: &Peer<'_>) {
     while peer.section.accepting.load(Ordering::Acquire) > 0 {
-        let _ = poll(&mut [PollFd::new(&peer.peer.wake, PollFlags::IN)], 10);
-        let _ = rustix::io::read(&peer.peer.wake, &mut [0u8; 8]);
+        let _ = poll(&mut [PollFd::new(&peer.own().wake, PollFlags::IN)], 10);
+        let _ = rustix::io::read(&peer.own().wake, &mut [0u8; 8]);
     }
 }
 
@@ -459,7 +620,7 @@ fn hand_over(peer: &mut Peer<'_>) {
         let waited = matches!(peer.state, State::Idle) && now < peer.at;
         let ran = matches!(peer.state, State::Running(_));
         let next = peer.pass(now);
-        if peer.confirmed {
+        if peer.group().all_confirmed() {
             return;
         }
         if matches!(peer.state, State::Idle) && !waited {
@@ -477,22 +638,34 @@ fn hand_over(peer: &mut Peer<'_>) {
     }
 }
 
-pub(super) fn run(section: &Section, index: usize) {
-    let mut peer = Peer::new(section, index, Instant::now());
-    keep(&mut peer);
-    if peer.is_local() {
-        hand_over(&mut peer);
-        TO_HAND_OVER.fetch_sub(1, Ordering::Release);
+/// The other lanes meanwhile.
+fn hand_over_with(peer: &mut Peer<'_>) {
+    while !peer.group().is_over() {
+        let now = Instant::now();
+        let next = peer.pass(now);
+        peer.wait(&next, now);
     }
+}
+
+pub(super) fn run(section: &Section, index: usize, lane: usize) {
+    let mut peer = Peer::new(section, index, lane, Instant::now());
+    keep(&mut peer);
+    if !peer.is_local() {
+        return;
+    }
+    if lane > 0 {
+        return hand_over_with(&mut peer);
+    }
+    hand_over(&mut peer);
+    peer.group().finish();
+    peer.peer.wake();
+    TO_HAND_OVER.fetch_sub(1, Ordering::Release);
 }
 
 fn keep(peer: &mut Peer<'_>) {
     while !stopping() {
         let now = Instant::now();
-        let new = lock(&peer.peer.inbox).take();
-        if let Some(new) = new {
-            peer.take(new, now);
-        }
+        peer.look(now);
         let next = peer.pass(now);
         peer.tell();
         peer.wait(&next, now);

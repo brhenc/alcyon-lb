@@ -2,7 +2,7 @@
 // Derived from HAProxy src/peers.c.
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! `peers` sections at work. Each peer has a thread, which owns the session with it and all that
+//! `peers` sections at work. Each peer has a thread, or one per lane ([`lanes`]), which owns the session with it and all that
 //! was sent and received ([`session`], [`link`]); one more thread per section accepts connections
 //! and hands them over once they said who they are ([`accept`]). The workers do none of it: they
 //! mark what they change in a table, and wake the threads when these sleep.
@@ -11,6 +11,7 @@
 //! to the one that took its address over and teaches it all it knows, and exits only then.
 
 mod accept;
+mod lanes;
 mod link;
 mod resync;
 mod session;
@@ -25,7 +26,9 @@ use alcyon_tls::config::CrtStoreMap;
 use alcyon_tls::tcp::BindTls;
 use crate::srv_tls::ServerTls;
 use stream::Stream;
-use link::{Numbers, Parts, Shared};
+use lanes::Group;
+use link::{Numbers, Parts, Reached, Shared};
+use alcyon_peers::handshake::Lanes;
 pub(crate) use show::show;
 use resync::Resync;
 use rustix::event::{eventfd, EventfdFlags};
@@ -48,10 +51,11 @@ static TO_HAND_OVER: AtomicUsize = AtomicUsize::new(0);
 const UPDATES_AT_ONCE: usize = 200;
 
 /// A connection that said who it is, on its way to the thread of that peer.
-#[derive(Debug)]
 struct Incoming {
     sock: Stream,
     minor: u32,
+    /// The lane it asks to be.
+    lanes: Option<Lanes>,
     /// What came after the hello.
     rest: Vec<u8>,
 }
@@ -77,6 +81,26 @@ pub(crate) struct Info {
     pub(crate) heartbeat: Option<Instant>,
 }
 
+/// A thread of a peer, as the other ones see it. The first one has the session, or the first of
+/// the connections it is made of.
+struct Lane {
+    inbox: Mutex<Option<Incoming>>,
+    wake: OwnedFd,
+    /// It found nothing to send: the next change has to wake it.
+    sleeps: AtomicBool,
+    shown: Mutex<Shown>,
+}
+
+impl Lane {
+    fn new() -> io::Result<Self> {
+        Ok(Self { inbox: Mutex::default(), wake: event()?, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+    }
+
+    fn wake(&self) {
+        let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
+    }
+}
+
 #[derive(Debug, Default)]
 struct Shown {
     info: Info,
@@ -84,7 +108,6 @@ struct Shown {
 }
 
 /// A peer, as the other threads see it.
-#[derive(Debug)]
 pub(crate) struct Peer {
     pub(crate) name: String,
     pub(crate) addr: SocketAddr,
@@ -93,25 +116,36 @@ pub(crate) struct Peer {
     connect: PeerConnect,
     /// `ssl` of its line.
     tls: Option<ServerTls>,
-    inbox: Mutex<Option<Incoming>>,
-    wake: OwnedFd,
-    /// Its thread found nothing to send: the next change has to wake it.
-    sleeps: AtomicBool,
-    shown: Mutex<Shown>,
+    lanes: Vec<Lane>,
+    group: Mutex<Group>,
+    /// What it has of each table: a session goes on where the one before ended.
+    reached: Mutex<Vec<Reached>>,
 }
 
 impl Peer {
-    fn new(name: &str, addr: SocketAddr) -> io::Result<Self> {
-        let wake = event()?;
-        Ok(Self { name: name.to_owned(), addr, part: 0, connect: PeerConnect::default(), tls: None, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+    /// With `lanes` connections at most, for `tables` tables.
+    fn new(name: &str, addr: SocketAddr, lanes: usize, tables: usize) -> io::Result<Self> {
+        Ok(Self {
+            name: name.to_owned(),
+            addr,
+            part: 0,
+            connect: PeerConnect::default(),
+            tls: None,
+            lanes: (0..lanes).map(|_| Lane::new()).collect::<io::Result<_>>()?,
+            group: Mutex::new(Group::new(lanes)),
+            reached: Mutex::new(vec![[0; link::SHARDS]; tables]),
+        })
     }
 
     fn wake(&self) {
-        let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
+        self.lanes.iter().for_each(Lane::wake);
+    }
+
+    fn is_connected(&self) -> bool {
+        lock(&self.lanes[0].shown).info.connected
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct Section {
     pub(crate) name: String,
     /// The local peer, where this process listens.
@@ -202,6 +236,7 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
 /// An address that cannot be bound, a thread that cannot be started.
 pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
     let updates_at_once = config.global.as_ref().and_then(|g| g.peers_updates_at_once).unwrap_or(UPDATES_AT_ONCE);
+    let lanes = config.global.as_ref().and_then(|g| g.peers_lanes).unwrap_or(1);
     let asts = config.listens.iter().map(|p| (&p.name, &p.stick_table));
     let asts = asts.chain(config.frontends.iter().map(|p| (&p.name, &p.stick_table)));
     let asts: Vec<_> = asts.chain(config.backends.iter().map(|p| (&p.name, &p.stick_table))).collect();
@@ -219,7 +254,7 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
             let name = own(&p.name).map(|t| t.wire_name()).or_else(|| shared(&p.name).then_some(p.name.as_str()))?;
             Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: name.to_owned(), parts: Parts::new(&p.name, section.parts) })
         });
-        let started = start_section(section, tls(section, &stores, config)?, tables.collect(), updates_at_once)?;
+        let started = start_section(section, tls(section, &stores, config)?, tables.collect(), updates_at_once, lanes)?;
         lock(&SECTIONS).push(started);
     }
     Ok(())
@@ -242,10 +277,10 @@ pub(crate) fn tls(section: &PeersSection, stores: &Arc<CrtStoreMap>, config: &Co
     Ok((listener, peers.collect::<io::Result<_>>()?))
 }
 
-fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionTls, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
+fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionTls, tables: Vec<Shared>, updates_at_once: usize, lanes: usize) -> io::Result<Arc<Section>> {
     let local_tls = peers_tls.pop().flatten();
     let peer = |name: &str, addr, part, connect: &PeerConnect, tls| {
-        Ok::<_, io::Error>(Peer { part, tls, connect: PeerConnect { tls: None, ..connect.clone() }, ..Peer::new(name, addr)? })
+        Ok::<_, io::Error>(Peer { part, tls, connect: PeerConnect { tls: None, ..connect.clone() }, ..Peer::new(name, addr, lanes, tables.len())? })
     };
     let remotes = section.remotes.iter().zip(peers_tls).map(|(p, tls)| peer(&p.name, p.addr, p.part, &p.connect, tls)).collect::<io::Result<Vec<_>>>()?;
     // An IPv6 address takes IPv4 too, unless the line or the system says otherwise.
@@ -259,9 +294,10 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     let listeners = crate::logfwd::sockets_or(crate::handover::Kind::Tcp, section.listen, bind)
         .map_err(|e| io::Error::new(e.kind(), format!("peers '{}': cannot bind {}: {e}", section.name, section.listen)))?;
     let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
+    let local = peer(&section.local, section.listen, 0, &section.local_connect, local_tls)?;
     let s = Arc::new(Section {
         name: section.name.clone(),
-        local: peer(&section.local, section.listen, 0, &section.local_connect, local_tls)?,
+        local,
         accept_proxy: section.accept_proxy,
         tls: listener_tls,
         tables,
@@ -278,7 +314,7 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
         shared.table.on_change(move || {
             if let Some(s) = section.upgrade() {
                 // A thread that is at work, or cannot send, is left alone.
-                s.remotes.iter().filter(|r| r.sleeps.swap(false, Ordering::AcqRel)).for_each(Peer::wake);
+                s.remotes.iter().flat_map(|r| &r.lanes).filter(|l| l.sleeps.swap(false, Ordering::AcqRel)).for_each(Lane::wake);
             }
         });
     }
@@ -288,8 +324,10 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     }
     TO_HAND_OVER.fetch_add(1, Ordering::Relaxed);
     for at in 0..=s.remotes.len() {
-        let section = Arc::clone(&s);
-        spawn("peer", move || session::run(&section, at))?;
+        for lane in 0..lanes {
+            let section = Arc::clone(&s);
+            spawn("peer", move || session::run(&section, at, lane))?;
+        }
     }
     Ok(s)
 }

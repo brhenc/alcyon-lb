@@ -5,7 +5,7 @@
 //! `show peers`: the words of `HAProxy` without its addresses, flags and task counts.
 
 use super::link::Numbers;
-use super::{resync, sections, Peer, Section};
+use super::{resync, sections, Info, Peer, Section};
 use crate::mailbox::human_time;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -36,6 +36,19 @@ fn status(code: u32) -> &'static str {
     }
 }
 
+/// The first lane says how the session is; the others add to it.
+fn together(first: Info, other: Info) -> Info {
+    Info {
+        learning: first.learning || other.learning,
+        teaching: first.teaching || other.teaching,
+        connections: first.connections + other.connections,
+        protocol_errors: first.protocol_errors + other.protocol_errors,
+        heartbeats_sent: first.heartbeats_sent + other.heartbeats_sent,
+        heartbeats_received: first.heartbeats_received + other.heartbeats_received,
+        silent: first.silent + other.silent,
+        ..first
+    }
+}
 
 fn section(out: &mut String, s: &Section, now: Instant) {
     let (stage, deadline) = {
@@ -49,15 +62,17 @@ fn section(out: &mut String, s: &Section, now: Instant) {
     };
     let _ = writeln!(out, "id={} disabled=0 resync={stage} resync_timeout={}", s.name, until(deadline, now));
     let remotes = s.remotes.iter().map(|p| (p, "remote"));
-    for (Peer { name, addr, shown, .. }, kind) in std::iter::once((&s.local, "local")).chain(remotes) {
-        let shown = super::lock(shown);
-        let i = &shown.info;
+    for (Peer { name, addr, lanes, group, .. }, kind) in std::iter::once((&s.local, "local")).chain(remotes) {
+        let i = &lanes.iter().map(|l| super::lock(&l.shown).info).reduce(together).unwrap_or_default();
         let (active, app) = if i.connected { ("active", "RUNNING") } else { ("inactive", "STOPPED") };
         let _ = write!(out, "  id={name}({kind},{active}) addr={}:{} app_state={app}", addr.ip(), addr.port());
         let learn = if i.learning { "PROCESSING" } else { "NOTASSIGNED" };
         let teach = if i.teaching { "PROCESSING" } else { "NONE" };
         let since = i.handshake.map_or("<NEVER>".to_owned(), |t| seconds(now.saturating_duration_since(t)));
-        let _ = writeln!(out, " learn_state={learn} teach_state={teach} last_status={} last_hdshk={since}", status(i.status));
+        let _ = writeln!(out, " learn_state={learn} teach_state={teach} last_status={} last_hdshk={since}{}", status(i.status), match super::lock(group).count() {
+            count if i.connected && count > 1 => format!(" lanes={count}"),
+            _ => String::new(),
+        });
         let _ = writeln!(
             out,
             "        reconnect={} heartbeat={} tx_hbt={} rx_hbt={} no_hbt={} new_conn={} proto_err={} coll={}",
@@ -72,8 +87,16 @@ fn section(out: &mut String, s: &Section, now: Instant) {
         );
         out.push_str("        shared tables:\n");
         for (at, t) in s.tables.iter().enumerate() {
-            let n = shown.tables.get(at).copied().unwrap_or_default();
-            let Numbers { remote, acknowledged, pushed, got } = n;
+            // Each lane counts for itself.
+            let Numbers { remote, acknowledged, pushed, got } = lanes.iter().fold(Numbers::default(), |n, l| {
+                let l = super::lock(&l.shown).tables.get(at).copied().unwrap_or_default();
+                Numbers {
+                    remote: n.remote.max(l.remote),
+                    acknowledged: n.acknowledged.wrapping_add(l.acknowledged),
+                    pushed: n.pushed.wrapping_add(l.pushed),
+                    got: n.got.wrapping_add(l.got),
+                }
+            });
             let _ = writeln!(out, "          id={} local_id={} remote_id={remote}", t.name, at + 1);
             let _ = writeln!(out, "              last_acked={acknowledged} last_pushed={pushed} last_get={got}");
         }

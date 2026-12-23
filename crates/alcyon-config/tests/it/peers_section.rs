@@ -334,6 +334,17 @@ fn updates_at_once() {
 }
 
 #[test]
+fn lanes() {
+    let with = |v: &str| parse_config(&format!("global\n tune.alcyon.peers-lanes {v}\n"));
+    assert_eq!(with("8").expect("loads").global.and_then(|g| g.peers_lanes), Some(8));
+    for v in ["", "0", "33", "x"] {
+        let e = with(v).expect_err(v);
+        assert!(e.to_string().contains("'tune.alcyon.peers-lanes' expects an integer from 1 to 32."), "{e}");
+    }
+    assert!(with("2 3").expect_err("two").to_string().contains("cannot handle unexpected argument '3'."));
+}
+
+#[test]
 fn the_tls_of_the_lines_reaches_the_section() {
     let head = "global\n localpeer A\n crt-base /certs\n ca-base /cas\n ssl-default-bind-options ssl-min-ver TLSv1.3\n ssl-default-server-options ssl-min-ver TLSv1.3\n";
     let c = parse_config(&format!(

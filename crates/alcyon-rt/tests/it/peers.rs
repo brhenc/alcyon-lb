@@ -14,13 +14,13 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 const HEARTBEAT: [u8; 2] = [0, 4];
-const RESYNC_REQUEST: [u8; 2] = [0, 0];
-const RESYNC_FINISHED: [u8; 2] = [0, 1];
-const RESYNC_CONFIRM: [u8; 2] = [0, 3];
+pub(super) const RESYNC_REQUEST: [u8; 2] = [0, 0];
+pub(super) const RESYNC_FINISHED: [u8; 2] = [0, 1];
+pub(super) const RESYNC_CONFIRM: [u8; 2] = [0, 3];
 
 /// A process with a table `t` that `http-request` counts in by the header `x-key`.
-struct Node {
-    process: Option<common::Alcyon>,
+pub(super) struct Node {
+    pub(super) process: Option<common::Alcyon>,
     binary: PathBuf,
     dir: tempfile::TempDir,
     http: SocketAddr,
@@ -29,7 +29,7 @@ struct Node {
 
 impl Node {
     /// The peer `me` of a section of `peers`, not started.
-    fn new(binary: &Path, me: &str, peers: &[(&str, SocketAddr)]) -> Self {
+    pub(super) fn new(binary: &Path, me: &str, peers: &[(&str, SocketAddr)]) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let http = common::reserve_addr();
         let peers: String = peers.iter().map(|(name, addr)| format!("  peer {name} {addr}\n")).collect();
@@ -46,7 +46,7 @@ impl Node {
         Self { process: None, binary: binary.to_owned(), dir, http, table: "t" }
     }
 
-    fn edit(&self, changes: &[(&str, &str)]) {
+    pub(super) fn edit(&self, changes: &[(&str, &str)]) {
         let cfg = self.dir.path().join("cfg");
         let mut text = std::fs::read_to_string(&cfg).expect("cfg");
         for (from, to) in changes {
@@ -66,7 +66,7 @@ impl Node {
         ]);
     }
 
-    fn start(&mut self, args: &[&str]) {
+    pub(super) fn start(&mut self, args: &[&str]) {
         let mut command = common::alcyon_command(&self.binary);
         // It turns the master off.
         if !args.contains(&"-S") {
@@ -95,7 +95,7 @@ impl Node {
         rustix::process::kill_process(pid, rustix::process::Signal::Term).expect("kill");
     }
 
-    fn count(&self, key: &str) {
+    pub(super) fn count(&self, key: &str) {
         let mut s = TcpStream::connect(self.http).expect("connect");
         write!(s, "GET / HTTP/1.1\r\nhost: h\r\nx-key: {key}\r\nconnection: close\r\n\r\n").expect("request");
         let mut answer = String::new();
@@ -103,7 +103,7 @@ impl Node {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
-    fn cli(&self, command: &str) -> String {
+    pub(super) fn cli(&self, command: &str) -> String {
         // Any level may see the peers, not the entries of a table.
         let socket = if command.starts_with("show peers") { "user" } else { "cli" };
         let mut s = UnixStream::connect(self.dir.path().join(socket)).expect("cli");
@@ -114,20 +114,20 @@ impl Node {
     }
 
     /// The requests counted for `key` and their rate.
-    fn counted(&self, key: &str) -> Option<(u32, u32)> {
+    pub(super) fn counted(&self, key: &str) -> Option<(u32, u32)> {
         let table = self.cli(&format!("show table {}", self.table));
         let line = table.lines().find(|l| l.contains(&format!("key={key} ")))?;
         let value = |name: &str| line.split_whitespace().find_map(|w| w.strip_prefix(name)?.parse().ok());
         Some((value("http_req_cnt=")?, value("http_req_rate(60000)=")?))
     }
 
-    fn has(&self, key: &str, count: u32) {
+    pub(super) fn has(&self, key: &str, count: u32) {
         let shown = until(|| self.counted(key) == Some((count, count)));
         assert!(shown, "{key}: {:?}, not {count}\n{}", self.counted(key), self.cli("show peers"));
     }
 
     /// Waits for `show peers` to say each of `words`.
-    fn shows(&self, words: &[&str]) {
+    pub(super) fn shows(&self, words: &[&str]) {
         let shown = until(|| {
             let peers = self.cli("show peers");
             words.iter().all(|w| peers.contains(w))
@@ -136,7 +136,7 @@ impl Node {
     }
 }
 
-fn until(mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn until(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if done() {
@@ -147,7 +147,7 @@ fn until(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-fn alcyon() -> PathBuf {
+pub(super) fn alcyon() -> PathBuf {
     env!("CARGO_BIN_EXE_alcyon").into()
 }
 
@@ -156,7 +156,7 @@ fn both_ways(a: &Path, b: &Path) {
 }
 
 /// The same with a configuration that `prepare` changed.
-fn both_ways_with(a: &Path, b: &Path, prepare: impl Fn(&Node)) {
+pub(super) fn both_ways_with(a: &Path, b: &Path, prepare: impl Fn(&Node)) {
     let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
     let mut a = Node::new(a, "a", &peers);
     prepare(&a);
@@ -407,8 +407,8 @@ fn is_update(m: &[u8]) -> bool {
 }
 
 /// The test's end of a session.
-struct Played {
-    sock: TcpStream,
+pub(super) struct Played {
+    pub(super) sock: TcpStream,
     got: Vec<u8>,
 }
 
@@ -418,7 +418,7 @@ impl Played {
         Self { sock, got: Vec::new() }
     }
 
-    fn connect(to: SocketAddr, hello: &str) -> Self {
+    pub(super) fn connect(to: SocketAddr, hello: &str) -> Self {
         assert!(common::wait_listening(to));
         let mut p = Self::new(TcpStream::connect(to).expect("connect"));
         p.sock.write_all(hello.as_bytes()).expect("hello");
@@ -426,7 +426,7 @@ impl Played {
     }
 
     /// Waits for the process to connect and to say hello.
-    fn accept(listener: &TcpListener) -> (Self, String) {
+    pub(super) fn accept(listener: &TcpListener) -> (Self, String) {
         listener.set_nonblocking(true).expect("nonblocking");
         let mut came = None;
         until(|| {
@@ -447,7 +447,7 @@ impl Played {
         n > 0
     }
 
-    fn line(&mut self) -> String {
+    pub(super) fn line(&mut self) -> String {
         loop {
             if let Some(end) = self.got.iter().position(|&b| b == b'\n') {
                 let line = String::from_utf8(self.got.drain(..=end).collect()).expect("text");
@@ -460,7 +460,7 @@ impl Played {
     }
 
     /// The next message: class and type of a control message, all of another.
-    fn message(&mut self) -> Option<Vec<u8>> {
+    pub(super) fn message(&mut self) -> Option<Vec<u8>> {
         loop {
             match *self.got {
                 [class, _, ..] if class < 10 => return Some(self.got.drain(..2).collect()),
@@ -474,7 +474,7 @@ impl Played {
         }
     }
 
-    fn wait_for(&mut self, wanted: &[u8]) {
+    pub(super) fn wait_for(&mut self, wanted: &[u8]) {
         while let Some(m) = self.message() {
             if m == wanted {
                 return;
@@ -483,14 +483,14 @@ impl Played {
         panic!("closed before {wanted:?}");
     }
 
-    fn is_closed(&mut self) -> bool {
+    pub(super) fn is_closed(&mut self) -> bool {
         while self.more() {}
         true
     }
 }
 
 /// A process that is `a`, and where its peer `b` is.
-fn against_the_test() -> (Node, SocketAddr, TcpListener) {
+pub(super) fn against_the_test() -> (Node, SocketAddr, TcpListener) {
     let (at, b) = (common::reserve_addr(), common::reserve_addr());
     let listener = TcpListener::bind(b).expect("bind");
     (Node::started(&alcyon(), "a", &[("a", at), ("b", b)]), at, listener)
@@ -881,7 +881,7 @@ fn over_a_reload(old: &Path, new: &Path) {
     over_a_reload_with(old, new, |_| {});
 }
 
-fn over_a_reload_with(old: &Path, new: &Path, prepare: impl Fn(&Node)) {
+pub(super) fn over_a_reload_with(old: &Path, new: &Path, prepare: impl Fn(&Node)) {
     let gone = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
     let mut a = Node::new(old, "a", &gone);
     prepare(&a);
@@ -1022,7 +1022,7 @@ fn a_reload_through_the_master_keeps_the_tables() {
 }
 
 /// Two authorities, and a certificate of each for `peer.test`: `<n>.pem`, signed by `ca<n>.pem`.
-fn certificates() -> tempfile::TempDir {
+pub(super) fn certificates() -> tempfile::TempDir {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
     let dir = tempfile::tempdir().expect("tempdir");
     for n in 1..3 {
@@ -1042,7 +1042,7 @@ fn certificates() -> tempfile::TempDir {
 impl Node {
     /// Every session of the section is in TLS, with a certificate on both sides that the other
     /// one checks.
-    fn with_tls(&self, certificates: &tempfile::TempDir) {
+    pub(super) fn with_tls(&self, certificates: &tempfile::TempDir) {
         let at = certificates.path().display();
         let lines = format!(
             "peers mesh\n  default-bind ssl crt {at}/1.pem ca-file {at}/ca1.pem verify required\n  \

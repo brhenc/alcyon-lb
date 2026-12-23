@@ -9,6 +9,9 @@
 //! <name of the peer being called>\n
 //! <name of the caller> <pid> <relative pid>\n
 //! ```
+//!
+//! An Alcyon that may use several connections at once ([`Lanes`]) says so after that, where
+//! nobody else looks; one that agrees says it in its answer: `200 alcyon-lanes=<count>`.
 
 use crate::wire::Writer;
 use std::fmt::Write as _;
@@ -93,16 +96,57 @@ pub fn status_line(line: &[u8]) -> u32 {
     number(&line[..digits]).unwrap_or(0)
 }
 
+/// The connections that share the tables between two processes. Each is a session of its own for
+/// some of the entries, which only the sender needs to tell apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lanes {
+    /// How many the caller would have.
+    pub count: usize,
+    /// Which of them this one is.
+    pub lane: usize,
+    /// The same for all that belong together, and never 0.
+    pub epoch: u64,
+}
+
+fn value<'a>(line: &'a [u8], name: &str) -> Option<&'a str> {
+    line.split(|&b| b == b' ').find_map(|w| std::str::from_utf8(w.strip_prefix(name.as_bytes())?).ok())
+}
+
+/// The lanes the third line of a hello asks for; `None` for a session that has none.
+#[must_use]
+pub fn caller_lanes(line: &[u8]) -> Option<Lanes> {
+    let number = |name| value(line, name)?.parse().ok();
+    let lanes = Lanes { count: number("alcyon-lanes=")?, lane: number("lane=")?, epoch: u64::from_str_radix(value(line, "epoch=")?, 16).ok()? };
+    (lanes.count > 1 && lanes.lane < lanes.count && lanes.epoch != 0).then_some(lanes)
+}
+
+/// How many lanes the answer to a hello agrees to, 1 when it says nothing of them.
+#[must_use]
+pub fn status_lanes(line: &[u8]) -> usize {
+    value(line, "alcyon-lanes=").and_then(|n| n.parse().ok()).unwrap_or(1)
+}
+
 /// Appends the hello `local` sends to `remote`; `false` when it does not fit.
 #[must_use]
-pub fn write_hello(out: &mut Writer<'_>, minor: u32, remote: &str, local: &str, pid: u32) -> bool {
-    text(out, format_args!("HAProxyS {MAJOR}.{minor}\n{remote}\n{local} {pid} 1\n"))
+pub fn write_hello(out: &mut Writer<'_>, minor: u32, remote: &str, local: &str, pid: u32, lanes: Option<Lanes>) -> bool {
+    match lanes {
+        None => text(out, format_args!("HAProxyS {MAJOR}.{minor}\n{remote}\n{local} {pid} 1\n")),
+        Some(Lanes { count, lane, epoch }) => {
+            text(out, format_args!("HAProxyS {MAJOR}.{minor}\n{remote}\n{local} {pid} 1 alcyon-lanes={count} epoch={epoch:x} lane={lane}\n"))
+        }
+    }
 }
 
 /// Appends a status line; `false` when it does not fit.
 #[must_use]
 pub fn write_status(out: &mut Writer<'_>, status: Status) -> bool {
     text(out, format_args!("{}\n", status.code()))
+}
+
+/// Appends the status line that agrees to `count` lanes; `false` when it does not fit.
+#[must_use]
+pub fn write_lanes(out: &mut Writer<'_>, count: usize) -> bool {
+    text(out, format_args!("{} alcyon-lanes={count}\n", Status::Success.code()))
 }
 
 /// Appends formatted text whole or not at all.

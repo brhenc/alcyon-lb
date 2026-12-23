@@ -5,7 +5,7 @@
 //! The connections to a section, until they said who they are.
 
 use super::{lock, stopping, Incoming, Section, Stream};
-use alcyon_peers::handshake::{caller_line, line, version_line, write_status, Status};
+use alcyon_peers::handshake::{caller_lanes, caller_line, line, version_line, write_status, Lanes, Status};
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{ErrorKind, Read, Write};
@@ -41,9 +41,11 @@ fn skip_header(p: &mut Pending, section: &Section) -> Option<()> {
     Some(())
 }
 
-/// A whole hello: the version, the caller and where what follows begins. `None` until it is
-/// there.
-fn hello(got: &[u8], section: &Section) -> Result<Option<(u32, usize, usize)>, Status> {
+/// A whole hello: the version, the caller, the lane and where what follows begins.
+type Hello = (u32, usize, Option<Lanes>, usize);
+
+/// `None` until all of it is there.
+fn hello(got: &[u8], section: &Section) -> Result<Option<Hello>, Status> {
     let Some((first, a)) = line(got) else { return Ok(None) };
     let minor = version_line(first)?;
     let Some((called, b)) = line(&got[a..]) else { return Ok(None) };
@@ -51,17 +53,22 @@ fn hello(got: &[u8], section: &Section) -> Result<Option<(u32, usize, usize)>, S
         return Err(Status::Host);
     }
     let Some((caller, c)) = line(&got[a + b..]) else { return Ok(None) };
+    let lanes = caller_lanes(caller);
     let caller = caller_line(caller)?;
     let at = if caller == section.local.name.as_bytes() {
         // The process this one takes over from. One at a time.
-        if lock(&section.local.shown).info.connected {
+        if lanes.is_none_or(|l| l.lane == 0) && section.local.is_connected() {
             return Err(Status::TryAgain);
         }
         section.remotes.len()
     } else {
         section.remotes.iter().position(|r| r.name.as_bytes() == caller).ok_or(Status::Peer)?
     };
-    Ok(Some((minor, at, a + b + c)))
+    // One of a group that is over, or that has all its lanes.
+    if lanes.is_some_and(|l| l.lane > 0 && !lock(&section.peer(at).group).awaits(l.lane, l.epoch)) {
+        return Err(Status::TryAgain);
+    }
+    Ok(Some((minor, at, lanes, a + b + c)))
 }
 
 /// Reads what is there; `false` when the connection is done with.
@@ -93,12 +100,12 @@ fn said(p: &mut Pending, section: &Section) -> bool {
         return false;
     }
     match hello(&p.got, section) {
-        Ok(Some((minor, at, used))) => {
+        Ok(Some((minor, at, lanes, used))) => {
             if let Ok(sock) = p.sock.detach() {
-                let peer = section.peer(at);
+                let lane = &section.peer(at).lanes[lanes.map_or(0, |l| l.lane)];
                 // One that was not taken yet is closed: the last one counts.
-                *lock(&peer.inbox) = Some(Incoming { sock, minor, rest: p.got.split_off(used) });
-                peer.wake();
+                *lock(&lane.inbox) = Some(Incoming { sock, minor, lanes, rest: p.got.split_off(used) });
+                lane.wake();
             }
             false
         }

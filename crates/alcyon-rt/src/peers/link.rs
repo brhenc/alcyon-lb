@@ -17,7 +17,10 @@ use alcyon_sample::hash::hash_xxh64;
 use alcyon_stick_table::{Change, LearnError, SharedEntry, StickTable};
 use std::sync::Arc;
 
-const SHARDS: usize = StickTable::SYNC_SHARDS;
+/// How far a peer has followed each shard of a table.
+pub(crate) type Reached = [u64; SHARDS];
+
+pub(crate) const SHARDS: usize = StickTable::SYNC_SHARDS;
 /// Changes of one shard sent before the next shard has its turn.
 const TURN: usize = 64;
 
@@ -63,8 +66,8 @@ struct Follow {
     progress: Progress<SHARDS>,
     /// The next update carries its id: the peer cannot tell it from the one before.
     explicit: bool,
-    /// The shard whose turn it is.
-    shard: usize,
+    /// Which of the shards of the lane has its turn.
+    turn: usize,
     /// Where a lesson has come to in the table; `None` when it is over.
     lesson: Option<u32>,
     /// The table as the peer described it in this session.
@@ -148,6 +151,9 @@ pub(crate) struct Link {
     next: usize,
     /// The part of the tables the peer is sent, 0 for all.
     part: i32,
+    /// Which lane this is, and of how many: it sends the entries of every `lanes`th shard.
+    lane: usize,
+    lanes: usize,
     /// The changes being sent; empty between two passes.
     changes: Vec<Change>,
 }
@@ -165,6 +171,8 @@ impl Link {
             sending: None,
             next: 0,
             part,
+            lane: 0,
+            lanes: 1,
             changes: Vec::new(),
         }
     }
@@ -173,9 +181,28 @@ impl Link {
     pub(crate) fn begin(&mut self, downgraded: bool) {
         for t in &mut self.tables {
             t.progress.restart();
-            *t = Follow { progress: std::mem::take(&mut t.progress), explicit: true, shard: t.shard, ..Follow::default() };
+            *t = Follow { progress: std::mem::take(&mut t.progress), explicit: true, turn: t.turn, ..Follow::default() };
         }
-        *self = Self { tables: std::mem::take(&mut self.tables), downgraded, ..Self::new(0, self.part) };
+        *self = Self { tables: std::mem::take(&mut self.tables), downgraded, lane: self.lane, lanes: self.lanes, ..Self::new(0, self.part) };
+    }
+
+    /// The next session is lane `lane` of `lanes` and goes on from `reached`, what the peer has of
+    /// each table.
+    pub(crate) fn enter(&mut self, lane: usize, lanes: usize, reached: &[Reached]) {
+        (self.lane, self.lanes) = (lane, lanes);
+        for (t, r) in self.tables.iter_mut().zip(reached) {
+            t.progress.resume(r);
+            t.turn = 0;
+        }
+    }
+
+    /// Leaves in `reached` what the peer has of the shards of this lane.
+    pub(crate) fn leave(&self, reached: &mut [Reached]) {
+        for (t, r) in self.tables.iter().zip(reached) {
+            for shard in (self.lane..SHARDS).step_by(self.lanes) {
+                r[shard] = t.progress.reached()[shard];
+            }
+        }
     }
 
     /// Asks the peer for all it knows.
@@ -256,9 +283,10 @@ impl Link {
 
     /// Starts to send everything there is.
     pub(crate) fn teach(&mut self, shared: &[Shared]) {
+        let (lane, lanes) = (self.lane, self.lanes);
         for (t, s) in self.tables.iter_mut().zip(shared) {
             // What changes from here on is sent after the lesson.
-            t.progress.lesson_begins(std::array::from_fn(|shard| s.table.collect(shard)));
+            t.progress.lesson_begins(std::array::from_fn(|shard| if shard % lanes == lane { s.table.collect(shard) } else { 0 }));
             (t.lesson, t.explicit) = (Some(0), true);
         }
         self.teaching = Teaching::Yes;
@@ -351,7 +379,7 @@ impl Link {
         }
         let mut left = updates_at_once;
         while let Some(from) = self.tables[at].lesson {
-            let Some((next, entry)) = shared.table.next_entry(from) else {
+            let Some((next, entry)) = shared.table.next_entry_of(from, self.lane, self.lanes) else {
                 self.tables[at].lesson = None;
                 break;
             };
@@ -376,13 +404,15 @@ impl Link {
     }
 
     fn send_changes(&mut self, at: usize, shared: &Shared, out: &mut Writer<'_>, mut left: usize, changes: &mut Vec<Change>) -> Sent {
+        let shards = (SHARDS - self.lane).div_ceil(self.lanes);
         // Until every shard in a row was read to its end.
         let mut done = 0;
-        while done < SHARDS {
+        while done < shards {
             if left == 0 {
                 return Sent::Enough;
             }
-            let shard = self.tables[at].shard;
+            let turn = self.tables[at].turn;
+            let shard = self.lane + turn * self.lanes;
             let after = self.tables[at].progress.position(shard);
             let end = shared.table.changes(shard, after, TURN.min(left), changes);
             left -= changes.len();
@@ -398,7 +428,7 @@ impl Link {
                 self.tables[at].progress.skipped(shard, end);
             }
             done = if end.is_some() { done + 1 } else { 0 };
-            self.tables[at].shard = (shard + 1) % SHARDS;
+            self.tables[at].turn = (turn + 1) % shards;
         }
         Sent::All
     }

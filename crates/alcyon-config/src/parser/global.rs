@@ -2035,6 +2035,17 @@ pub(crate) fn parse_global_directive(
             global.peers_updates_at_once = Some(n);
             Ok(())
         }
+        "tune.alcyon.peers-lanes" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.alcyon.peers-lanes' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let n = tokens.get(1).and_then(|t| t.text.parse().ok()).filter(|n| (1..=32).contains(n));
+            let Some(n) = n else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.alcyon.peers-lanes' expects an integer from 1 to 32."));
+            };
+            global.peers_lanes = Some(n);
+            Ok(())
+        }
         // `cfg_parse_global` (src/cfgparse-global.c); reaches `show info` and the stats page
         // through `GlobalSection::node` / `description` (`alcyon-rt` `stats.rs`).
         "node" => {

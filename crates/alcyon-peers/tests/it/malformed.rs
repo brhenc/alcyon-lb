@@ -5,7 +5,7 @@
 
 use alcyon_peers::data::{DataType, Value};
 use alcyon_peers::frame::{self, FrameError, Message, Update};
-use alcyon_peers::handshake::{caller_line, line, status_line, version_line, Status};
+use alcyon_peers::handshake::{caller_lanes, caller_line, line, status_lanes, status_line, version_line, write_hello, write_lanes, Lanes, Status};
 use alcyon_peers::table::{define_head, DefineError, Key, KeyType, RemoteTable};
 use alcyon_peers::wire::{Malformed, Reader, Writer};
 
@@ -213,4 +213,21 @@ fn a_message_that_does_not_fit_leaves_nothing() {
 fn only_conn_cur_is_local() {
     let local: Vec<_> = DataType::ALL.into_iter().filter(|d| d.is_local()).collect();
     assert_eq!(local, [DataType::ConnCur]);
+}
+
+#[test]
+fn lanes_are_asked_for_and_agreed_to() {
+    let lanes = Lanes { count: 4, lane: 3, epoch: u64::MAX };
+    let mut buf = [0; 256];
+    let mut out = Writer::new(&mut buf);
+    assert!(write_hello(&mut out, 1, "b", "a", 7, Some(lanes)) && write_lanes(&mut out, 2));
+    let lines: Vec<&[u8]> = out.written().split(|&b| b == b'\n').collect();
+    assert_eq!(lines[2], b"a 7 1 alcyon-lanes=4 epoch=ffffffffffffffff lane=3");
+    assert_eq!((caller_line(lines[2]), caller_lanes(lines[2])), (Ok(&b"a"[..]), Some(lanes)));
+    assert_eq!((status_line(lines[3]), status_lanes(lines[3])), (200, 2));
+    assert_eq!((status_lanes(b"200"), status_lanes(b"200 alcyon-lanes=x")), (1, 1));
+    for none in ["a 7 1", "a 7 1 alcyon-lanes=1 epoch=1 lane=0", "a 7 1 alcyon-lanes=2 epoch=0 lane=0", "a 7 1 alcyon-lanes=2 epoch=1 lane=2",
+        "a 7 1 alcyon-lanes=2 epoch=1", "a 7 1 alcyon-lanes=2 lane=0", "a 7 1 alcyon-lanes=-2 epoch=1 lane=0", "a 7 1 alcyon-lanes=2 epoch=1g lane=0"] {
+        assert_eq!(caller_lanes(none.as_bytes()), None, "{none}");
+    }
 }

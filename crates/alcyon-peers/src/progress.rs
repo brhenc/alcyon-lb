@@ -121,6 +121,17 @@ impl<const N: usize> Progress<N> {
         (self.first, self.len) = (0, 0);
     }
 
+    /// The positions the peer has acknowledged, to go on from in another session.
+    #[must_use]
+    pub fn reached(&self) -> &[u64; N] {
+        &self.acked
+    }
+
+    /// Goes on from `reached` at the next [`Self::restart`].
+    pub fn resume(&mut self, reached: &[u64; N]) {
+        self.acked = *reached;
+    }
+
     /// The peer asked for the whole table, whose shards are at `positions`.
     pub fn lesson_begins(&mut self, positions: [u64; N]) {
         self.lesson = Some(positions);

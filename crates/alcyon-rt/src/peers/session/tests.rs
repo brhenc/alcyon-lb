@@ -32,11 +32,11 @@ fn section(entries: u64) -> Section {
     let addr = SocketAddr::from(([127, 0, 0, 1], 1));
     Section {
         name: "p".into(),
-        local: crate::peers::Peer::new("a", addr).unwrap(),
+        local: crate::peers::Peer::new("a", addr, 1, 1).unwrap(),
         accept_proxy: false,
         tls: None,
         tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
-        remotes: vec![crate::peers::Peer::new("b", addr).unwrap()],
+        remotes: vec![crate::peers::Peer::new("b", addr, 1, 1).unwrap()],
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,
         bufsize: BUFSIZE,
@@ -53,8 +53,8 @@ fn session(section: &Section, rest: Vec<u8>) -> (Peer<'_>, TcpStream) {
     sock.set_nonblocking(true).unwrap();
     rustix::net::sockopt::set_socket_send_buffer_size(&sock, 4096).unwrap();
     let now = Instant::now();
-    let mut peer = Peer::new(section, 0, now);
-    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, rest }, now);
+    let mut peer = Peer::new(section, 0, 0, now);
+    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, lanes: None, rest }, now);
     (peer, b)
 }
 
@@ -112,7 +112,7 @@ fn a_connection_that_is_full_or_breaks_does_not_hold_the_thread() {
 fn the_process_that_takes_over_is_called_once_this_one_listens_no_more() {
     let s = section(0);
     s.accepting.store(1, Ordering::Release);
-    let local = Peer::new(&s, s.remotes.len(), Instant::now());
+    let local = Peer::new(&s, s.remotes.len(), 0, Instant::now());
     std::thread::scope(|scope| {
         let waits = scope.spawn(|| accepts_no_more(&local));
         std::thread::sleep(Duration::from_millis(30));

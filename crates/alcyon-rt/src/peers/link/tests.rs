@@ -306,3 +306,14 @@ fn a_lesson_leaves_out_what_has_expired() {
     assert_eq!(b.sum(0), 2);
     assert!(events.contains(&Event::Learned { complete: true }), "{events:?}");
 }
+
+#[test]
+fn a_number_is_in_the_part_of_its_bytes() {
+    let parts = Parts::new("t", 5);
+    for v in [0u32, 1, 77, u32::MAX] {
+        let part = parts.of(Key::Integer(v));
+        assert_eq!(part, parts.of(Key::Bytes(&v.to_ne_bytes())));
+        assert!((1..=5).contains(&part));
+        assert_eq!(Parts::default().of(Key::Integer(v)), 0);
+    }
+}

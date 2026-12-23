@@ -1437,6 +1437,12 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   one it replaces, as in HAProxy, and either of the two may be HAProxy. An old process that does not know
   everything itself says so, and the new one then asks the other peers too; HAProxy's teaches nothing
   in that case.
+- **Lanes** (Alcyon only, off by default). With `tune.alcyon.peers-lanes <n>` (1 to 32) in `global`, two
+  Alcyon that both have it share the tables over up to `n` connections at once, each with a thread at both
+  ends; the smaller number counts. The same goes for a reload. The hello says so after the process ids, where
+  HAProxy does not look: with HAProxy, or an Alcyon without the setting, there is one session as ever.
+  When one connection breaks all are made anew, and when the further ones cannot be made (a firewall that
+  counts them) the next session does without. `show peers` tells `lanes=<n>` and adds the counters up.
 - **A peer that refuses is tried again.** After most refusals (`300`, `501` to `504`) HAProxy does not
   connect again by itself. Alcyon does, every 5 seconds: a peer whose configuration is fixed joins
   without a restart of the others.
