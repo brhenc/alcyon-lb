@@ -885,10 +885,11 @@ pub fn stream_is_reset(h2: &H2MuxContext, id: u32) -> bool {
 /// The transaction of a stream that was reset ends here: nothing more is sent on the
 /// stream, the server connection is reset, and the log reads `400 ... CH--` waiting for
 /// the response head with the request not all in (`400 ... CD--` with it all in, T521),
-/// `CD--` during the body, `CQ` queued (`HAProxy` 3.5-dev8, T273 B).
+/// `CD--` during the body, `CQ` queued (`HAProxy` 3.5-dev8, T273 B), `CL--` after it when the
+/// client had not ended its request (`open`, T682).
 /// What is left in either buffer is dropped, as it would be taken for the next stream's.
 /// The caller ends the transaction. `false` when there is none.
-pub fn abort_reset_stream(core: &mut StreamCore) -> bool {
+pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     let Some(txn) = core.strm.txn.as_mut() else {
         return false;
     };
@@ -916,6 +917,11 @@ pub fn abort_reset_stream(core: &mut StreamCore) -> bool {
         } else {
             core.strm.log.term = Some(*b"CD");
         }
+    } else if open && !txn.local {
+        if let Some(srv) = core.srv.as_ref() {
+            raw::abort_with_rst(srv.as_fd());
+        }
+        core.strm.log.term.get_or_insert(*b"CL");
     }
     core.rep.clear();
     core.req.clear();
@@ -925,24 +931,27 @@ pub fn abort_reset_stream(core: &mut StreamCore) -> bool {
 
 /// The HTTP/2 client's connection ended under a stream's transaction: a request all sent
 /// and a response not all delivered is aborted (`CH--` with a 400 waiting for the response
-/// head, `CD--` during the body), its server connection reset. `true` when it was; the
-/// caller then closes the session.
-pub fn abort_on_client_left(core: &mut StreamCore) -> bool {
-    // A request still coming is cut short by the caller; a reply of the proxy's own, a
-    // response all in, or one already ending have nothing to abort.
+/// head, `CD--` during the body), its server connection reset; so is one whose response is
+/// all delivered and whose request the client had not ended (`open`; `CL--`, T682). `true`
+/// when it was; the caller then closes the session.
+pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
+    // A request still coming with no whole response is cut short by the caller; a reply of
+    // the proxy's own, or one already ending, has nothing to abort.
     let Some(txn) = core
         .strm
         .txn
         .as_ref()
-        .filter(|t| t.req.is_done() && !(t.local || t.aborted || t.req == MsgState::Tunnel || t.rsp.is_done()))
+        .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel) && if t.rsp.is_done() { open } else { t.req.is_done() })
     else {
         return false;
     };
-    let waiting = txn.rsp == MsgState::Waiting;
+    let (waiting, answered) = (txn.rsp == MsgState::Waiting, txn.rsp.is_done());
     if let Some(srv) = core.srv.as_ref() {
         raw::abort_with_rst(srv.as_fd());
     }
-    if waiting {
+    if answered {
+        core.strm.log.term.get_or_insert(*b"CL");
+    } else if waiting {
         core.strm.log.status = Some(400);
         core.strm.log.term = Some(*b"CH");
     } else {
@@ -1104,7 +1113,7 @@ mod tests {
     }
 
     fn abort_reset_stream(sess: &mut TcpSession) -> bool {
-        super::abort_reset_stream(&mut sess.core)
+        super::abort_reset_stream(&mut sess.core, false)
     }
 
     fn session() -> (TcpSession, UnixStream) {

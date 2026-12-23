@@ -2700,9 +2700,10 @@ impl StreamCore {
             return false;
         }
         // Once an HTTP request is complete the client owes nothing until its response
-        // starts: the wait belongs to `timeout server`, as in HAProxy.
+        // starts: the wait belongs to `timeout server`, as in HAProxy. With the response out
+        // too, an HTTP/2 stream still here waits for the client to end its request (T682).
         let awaiting_server = facts.mode == Mode::Http
-            && self.strm.txn.as_ref().is_some_and(|t| t.req.is_done() && !t.local && t.error.is_none())
+            && self.strm.txn.as_ref().is_some_and(|t| t.req.is_done() && !t.rsp.is_done() && !t.local && t.error.is_none())
             && !(self.has_pending_output(facts) || mux_pending);
         // A request with no body is complete once its head is in: the client owes nothing
         // while the stream connects or waits for a connection (`sC--`, not `cH--`, T496).
@@ -4767,6 +4768,16 @@ impl TcpSession {
                         && t.rsp.is_done()
                         && !t.req.is_done()
                 })
+    }
+
+    /// The next byte of an HTTP/2 or HTTP/3 stream's upload cannot reach its server, which
+    /// answered in full and is gone: the write that carried it failed (`SL` is set), or
+    /// cannot be made. `HAProxy` ends the stream there, `SL`, and resets it with `NO_ERROR`
+    /// (T682).
+    pub(crate) fn upload_has_no_server(&self) -> bool {
+        self.is_h2_child()
+            && (self.strm.log.term == Some(*b"SL") && self.strm.txn.as_ref().is_some_and(|t| t.rsp.is_done() && !t.req.is_done())
+                || !self.srv_state.can_write() && self.req_window() > 0 && self.server_close_ends_stream())
     }
 
     /// The request cannot be parsed. It is answered with `status` -- by the engine, which
