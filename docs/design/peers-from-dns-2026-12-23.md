@@ -69,8 +69,9 @@ nothing, breaks no session. It is also why a place is given away only without a 
 `Resync` gives up asking other peers 5 s after the start. With a template nobody is known at the start, so:
 
 - it never ends early because there is nobody: today `remotes == 0` means finished;
-- the 5 s begin with the first answer that names another peer; an answer that names nobody else ends the wait
-  (the first pod); without any answer it is given up after 30 s;
+- the 5 s begin with the first answer; without any it is given up after 30 s. An answer that names nobody
+  else does not end the wait: pods that start together may be missing from it, and waiting holds nothing up
+  (only a process that replaces another waits before it sends);
 - a place without an occupant is not waited for.
 
 A process that replaces another on the same host learns from that one first, as today, and needs no DNS.

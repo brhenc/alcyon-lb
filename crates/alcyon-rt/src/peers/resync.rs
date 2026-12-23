@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 /// How long each of them is waited for.
 const PATIENCE: Duration = Duration::from_secs(5);
+/// How long the names of the peers are waited for, when DNS has them.
+const NAMES: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
@@ -31,16 +33,30 @@ pub(super) struct Resync {
     /// The part of the tables each remote peer has, 0 for all; and whether that was learned.
     parts: Vec<i32>,
     known: Vec<bool>,
+    /// Who the peers are is not known yet.
+    unnamed: bool,
 }
 
 impl Resync {
     pub(super) fn new(now: Instant, replaces: bool, remotes: usize) -> Self {
-        Self { stage: Stage::FromLocal, deadline: now + PATIENCE, teacher: None, replaces, remotes, parts: vec![0; remotes], known: vec![false; remotes] }
+        Self { stage: Stage::FromLocal, deadline: now + PATIENCE, teacher: None, replaces, remotes, parts: vec![0; remotes], known: vec![false; remotes], unnamed: false }
     }
 
     /// The peers have parts of the tables only: one of each part is to teach.
     pub(super) fn in_parts(self, parts: Vec<i32>) -> Self {
         Self { parts, ..self }
+    }
+
+    /// DNS says who the peers are ([`Self::named`]).
+    pub(super) fn by_name(self) -> Self {
+        Self { unnamed: true, ..self }
+    }
+
+    /// DNS has answered: from here on the peers have the usual time.
+    pub(super) fn named(&mut self, now: Instant) {
+        if std::mem::take(&mut self.unnamed) && self.stage == Stage::FromRemote && self.teacher.is_none() {
+            self.deadline = now + PATIENCE;
+        }
     }
 
     /// `peer` has taught its part. Whether nothing is left to learn from another one.
@@ -56,7 +72,7 @@ impl Resync {
         if self.teacher.is_none() {
             if self.stage == Stage::FromLocal && (!self.replaces || now >= self.deadline) {
                 self.stage = Stage::FromRemote;
-                self.deadline = now + PATIENCE;
+                self.deadline = now + if self.unnamed { NAMES } else { PATIENCE };
             }
             if self.stage == Stage::FromRemote && (self.remotes == 0 || now >= self.deadline) {
                 self.stage = Stage::Finished;
@@ -198,6 +214,35 @@ mod tests {
         assert!(r.may_push(t) && !r.ask(0, t));
         assert!(!Resync::new(t, true, 1).came(t + PATIENCE), "too late");
         assert!(!Resync::new(t, false, 1).came(t), "this process replaces none");
+    }
+
+    #[test]
+    fn the_time_for_the_peers_begins_when_they_have_names() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, false, 2).by_name();
+        assert_eq!(r.stage(t + PATIENCE * 2), Stage::FromRemote, "nobody could be asked yet");
+        let at = t + PATIENCE * 3;
+        r.named(at);
+        assert_eq!((r.stage(at), r.deadline()), (Stage::FromRemote, Some(at + PATIENCE)));
+        r.named(at + PATIENCE / 2);
+        assert_eq!(r.deadline(), Some(at + PATIENCE), "only the first answer counts");
+        assert!(r.ask(1, at));
+        r.learned(1, true, at);
+        assert_eq!(r.stage(at), Stage::Finished);
+        // No answer at all.
+        let mut r = Resync::new(t, false, 2).by_name();
+        assert_eq!((r.stage(t), r.stage(t + NAMES)), (Stage::FromRemote, Stage::Finished));
+        // A peer that needs no DNS teaches meanwhile, and the answer does not hurry it.
+        let mut r = Resync::new(t, false, 2).by_name();
+        assert!(r.ask(0, t));
+        r.named(t);
+        assert_eq!((r.deadline(), r.stage(t + NAMES)), (None, Stage::FromRemote));
+        // The process before comes first, and has its own time.
+        let mut r = Resync::new(t, true, 2).by_name();
+        assert_eq!((r.stage(t), r.deadline()), (Stage::FromLocal, Some(t + PATIENCE)));
+        r.named(t + PATIENCE / 2);
+        assert_eq!(r.deadline(), Some(t + PATIENCE));
+        assert_eq!((r.stage(t + PATIENCE), r.deadline()), (Stage::FromRemote, Some(t + PATIENCE * 2)));
     }
 
     #[test]

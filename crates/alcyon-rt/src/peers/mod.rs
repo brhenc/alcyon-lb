@@ -13,6 +13,7 @@
 mod accept;
 mod lanes;
 mod link;
+mod members;
 mod resync;
 mod session;
 mod show;
