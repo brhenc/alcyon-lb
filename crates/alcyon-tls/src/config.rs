@@ -741,7 +741,7 @@ impl BindPlan {
         }
         let Loader { mut pairs, lists, .. } = loader;
         if bind.default_crt.is_some() {
-            if bind.strict_sni {
+            if bind.strict_sni == Some(true) {
                 // HAProxy warns that the two keywords together leave the certificates unused
                 // as a fallback: strict-sni refuses the handshake instead.
                 alcyon_config::stderr_line!(
@@ -756,7 +756,7 @@ impl BindPlan {
         match pairs.first_mut() {
             Some(first) => first.default = true,
             // Every handshake is refused until `add ssl crt-list` gives it one.
-            None if bind.strict_sni && !lists.is_empty() => {
+            None if bind.strict_sni == Some(true) && !lists.is_empty() => {
                 alcyon_config::stderr_line!(
                     "[WARNING]  ({}) : no SSL certificate specified for bind '{}' at [<cfg>:{}], ssl connections will fail (use 'crt').",
                     std::process::id(),
@@ -840,7 +840,7 @@ impl BindPlan {
             keylog: bind.ssl_keylog,
             session_cache_size,
             session_lifetime,
-            strict_sni: bind.strict_sni,
+            strict_sni: bind.strict_sni == Some(true),
             lists,
             ticket_keys: ticket_keys_for(bind)?,
             ciphers: bind.ciphers.clone(),
@@ -1739,7 +1739,7 @@ mod ticket_keys_for_tests {
             tls_tickets: None,
             allow_0rtt: None,
             tls_ticket_keys: Some(path.to_path_buf()),
-            strict_sni: false,
+            strict_sni: None,
             default_crt: None,
             default_crt_pos: 0,
             ciphers: None,

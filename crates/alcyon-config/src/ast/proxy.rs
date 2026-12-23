@@ -588,7 +588,7 @@ pub struct BindConfig {
     pub crt_lists: Option<Box<CrtLists>>,
     /// `strict-sni`: refuse the handshake (alert 112) when the SNI matches no certificate.
     /// The last of `strict-sni` / `no-strict-sni` on the line wins (`HAProxy`'s behaviour).
-    pub strict_sni: bool,
+    pub strict_sni: Option<bool>,
     /// `default-crt <file>`: the certificate served when the SNI matches no certificate of
     /// the bind (`None` when the line sets none). The first one given wins; the certificate is
     /// also registered in the SNI tree, like a `crt` one.

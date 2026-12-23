@@ -97,6 +97,7 @@ mod balance_uri_map;
 mod bind_address_list;
 mod bind_default_crt;
 mod ocsp_action;
+mod default_bind_options;
 mod strict_sni;
 mod bind_client_auth;
 mod bind_crl;

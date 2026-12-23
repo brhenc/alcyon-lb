@@ -1492,7 +1492,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         quic: first.quic,
         ssl: false,
         crt: Vec::new(),
-        strict_sni: false,
+        strict_sni: None,
         crt_lists: None,
         default_crt: None,
         default_crt_pos: 0,
@@ -1541,7 +1541,13 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             continue;
         }
         match tokens[i].text.as_str() {
-            "ssl" => bind.ssl = true,
+            "ssl" => {
+                bind.ssl = true;
+                // `HAProxy` adds the global defaults here: a word before `ssl` that takes one
+                // away has no effect.
+                bind.strict_sni = bind.strict_sni.filter(|on| *on);
+                bind.tls_tickets = bind.tls_tickets.filter(|on| !*on);
+            }
             "crt" => {
                 bind.crt.push(arg(i, "missing certificate location")?.text.clone());
                 i += 1;
@@ -1564,8 +1570,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 }
                 i += 1;
             }
-            "strict-sni" => bind.strict_sni = true,
-            "no-strict-sni" => bind.strict_sni = false,
+            "strict-sni" => bind.strict_sni = Some(true),
+            "no-strict-sni" => bind.strict_sni = Some(false),
             "verify" => {
                 let a = arg(i, "missing verify method")?;
                 let mode = match a.text.as_str() {

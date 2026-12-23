@@ -24,11 +24,19 @@ fn refused(line: &str, needle: &str) {
 }
 
 #[test]
-fn bind_options_other_than_versions_are_refused_by_name() {
-    refused("ssl-default-bind-options strict-sni", "'strict-sni' is not supported");
-    refused("ssl-default-bind-options no-tls-tickets prefer-client-ciphers", "'prefer-client-ciphers'");
-    refused("ssl-default-bind-options ssl-min-ver TLSv1.2 prefer-client-ciphers", "'prefer-client-ciphers'");
-    refused("ssl-default-bind-options strict-sni", "'ssl-default-bind-options'");
+fn bind_options_nothing_reads_are_refused_by_name() {
+    refused("ssl-default-bind-options no-alpn", "'no-alpn' is not supported");
+    refused("ssl-default-bind-options no-tls-tickets generate-certificates", "'generate-certificates'");
+    refused("ssl-default-bind-options no-alpn", "'ssl-default-bind-options'");
+}
+
+#[test]
+fn bind_flags_of_several_lines_add_up() {
+    let flags = |lines: &str| global(lines).unwrap().global.unwrap().ssl_default_bind_flags;
+    let f = flags("ssl-default-bind-options prefer-client-ciphers strict-sni no-tls-tickets\n  ssl-default-bind-options ssl-min-ver TLSv1.2");
+    assert!(f.prefer_client_ciphers && f.strict_sni && f.no_tls_tickets);
+    let f = flags("ssl-default-bind-options strict-sni no-tls-tickets\n  ssl-default-bind-options no-strict-sni tls-tickets");
+    assert_eq!(f, alcyon_config::ast::BindFlags::default());
 }
 
 #[test]

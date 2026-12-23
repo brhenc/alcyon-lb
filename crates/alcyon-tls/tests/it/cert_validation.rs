@@ -20,7 +20,7 @@ fn bind(crt: Vec<String>) -> BindConfig {
         abstract_bind: None,
         quic: false,
         ssl: true,
-        strict_sni: false,
+        strict_sni: None,
         default_crt: None,
         default_crt_pos: 0,
         crt,

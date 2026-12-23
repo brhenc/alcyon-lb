@@ -355,6 +355,19 @@ impl Default for SslExtraFiles {
     }
 }
 
+/// What `ssl-default-bind-options` sets besides versions. A bind takes them over at its `ssl`
+/// word; what the line says behind it wins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BindFlags {
+    /// `no-tls-tickets`: no TLS 1.2 session tickets (RFC 5077); session-ID resumption still
+    /// works.
+    pub no_tls_tickets: bool,
+    /// `strict-sni`: a client whose server name matches no certificate is refused.
+    pub strict_sni: bool,
+    /// `prefer-client-ciphers`: the suite is chosen by the client's order.
+    pub prefer_client_ciphers: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalSection {
     /// `node <name>`: the name `show info` and the stats page report (`global.node`); `None` is the host name.
@@ -742,10 +755,8 @@ pub struct GlobalSection {
     /// canonical IANA names, in the order the list gave them. `None` when the global section
     /// did not set it.
     pub ssl_default_server_curves: Option<Vec<&'static str>>,
-    /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
-    /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
-    /// still works.
-    pub no_tls_tickets: bool,
+    /// The words of `ssl-default-bind-options` that are not versions.
+    pub ssl_default_bind_flags: BindFlags,
     /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
     /// in a single TLS record; 0 means no limit. Alcyon has no streamer flag, so it is applied
     /// to every record (HAProxy stops limiting once a stream is detected).
@@ -1142,7 +1153,7 @@ impl Default for GlobalSection {
             ssl_default_bind_versions: Default::default(),
             ssl_default_server_versions: Default::default(),
             ssl_default_server_curves: Default::default(),
-            no_tls_tickets: Default::default(),
+            ssl_default_bind_flags: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),
             tune_ssl_keylog: false,

@@ -619,14 +619,14 @@ fn bind_tcp_ss_parses_the_save_mode() {
 #[test]
 fn bind_strict_sni_and_default_crt_are_parsed() {
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem strict-sni").unwrap();
-    assert!(cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(true));
     assert!(cfg.frontends[0].binds[0].default_crt.is_none());
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem strict-sni no-strict-sni").unwrap();
-    assert!(!cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(false));
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem no-strict-sni strict-sni").unwrap();
-    assert!(cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(true));
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem default-crt /tmp/d.pem").unwrap();
     assert_eq!(cfg.frontends[0].binds[0].default_crt.as_deref(), Some("/tmp/d.pem"));

@@ -1682,7 +1682,7 @@ fn check_rings(rings: &mut [crate::ast::RingSection], global_ssl_server_verify_n
 
 /// Global `ssl-default-bind-options` / `ssl-default-server-options`: the TLS version bounds
 /// a `bind` or a `server` line that names none gets, one bound at a time (a line's own
-/// `ssl-min-ver` wins, the default's `ssl-max-ver` still applies). Done once the whole file
+/// `ssl-min-ver` wins, the default's `ssl-max-ver` still applies), and a bind's other flags. Done once the whole file
 /// is read, because the keyword may come after the lines.
 ///
 /// # Errors
@@ -1694,7 +1694,7 @@ fn apply_ssl_default_versions(
     backends: &mut [BackendSection],
 ) -> Result<(), ConfigError> {
     let default = global.ssl_default_bind_versions;
-    let no_tls_tickets = global.no_tls_tickets;
+    let flags = global.ssl_default_bind_flags;
     let mut alerts = Vec::new();
     let binds = listens
         .iter_mut()
@@ -1708,10 +1708,9 @@ fn apply_ssl_default_versions(
         }
         bind.min_ver = range.min;
         bind.max_ver = range.max;
-        // The default `no-tls-tickets` applies to the binds that name neither.
-        if bind.tls_tickets.is_none() {
-            bind.tls_tickets = Some(!no_tls_tickets);
-        }
+        bind.tls_tickets.get_or_insert(!flags.no_tls_tickets);
+        bind.strict_sni.get_or_insert(flags.strict_sni);
+        bind.prefer_client_ciphers |= flags.prefer_client_ciphers;
     }
     if !alerts.is_empty() {
         return Err(ConfigError::alerts(alerts));
