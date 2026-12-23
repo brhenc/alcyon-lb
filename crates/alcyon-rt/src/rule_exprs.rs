@@ -1080,6 +1080,7 @@ pub fn validate_config_line(config: &Config) -> Result<(), RuleError> {
     let registry = crate::engine::sample_registry();
     let run = || -> Result<(), String> {
         publish_jwt_certs(config)?;
+        alcyon_sample::set_jwe_allowed(config.global.as_ref().map(|g| g.jwe_allowed).unwrap_or_default());
         crate::proxy_state::check_sample_refs(config, registry, &line)?;
         validate_acls(config)?;
         validate_rule_exprs_line(config, registry, &line)?;

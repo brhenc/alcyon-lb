@@ -775,6 +775,8 @@ pub struct GlobalSection {
     /// `ssl-passphrase-cmd <cmd> [<args>...]`: the command that prints the passphrase of an
     /// encrypted private key, then its arguments. Empty when it is not set.
     pub ssl_passphrase_cmd: Vec<String>,
+    /// `jwt.decrypt_alg_list` and `jwt.decrypt_enc_list`.
+    pub jwe_allowed: JweAllowed,
     /// `ssl-server-verify`: the `verify` of a `server` line that does not say; `None` is
     /// the keyword absent, which is `required`.
     pub ssl_server_verify: Option<crate::SslVerify>,
@@ -909,6 +911,88 @@ impl TlsCryptoProvider {
 
 
 
+
+/// The JWE key management algorithms (`jwe_algs` in `src/jwe.c`). The last four are off by default.
+const JWE_ALGS: [&str; 17] = [
+    "RSA-OAEP",
+    "RSA-OAEP-256",
+    "A128KW",
+    "A192KW",
+    "A256KW",
+    "dir",
+    "ECDH-ES",
+    "ECDH-ES+A128KW",
+    "ECDH-ES+A192KW",
+    "ECDH-ES+A256KW",
+    "A128GCMKW",
+    "A192GCMKW",
+    "A256GCMKW",
+    "RSA1_5",
+    "PBES2-HS256+A128KW",
+    "PBES2-HS384+A192KW",
+    "PBES2-HS512+A256KW",
+];
+const JWE_ALGS_DEFAULT: u32 = (1 << 13) - 1;
+
+/// The JWE content encryption algorithms (`jwe_encodings`), all on by default.
+const JWE_ENCS: [&str; 6] = ["A128CBC-HS256", "A192CBC-HS384", "A256CBC-HS512", "A128GCM", "A192GCM", "A256GCM"];
+
+/// The algorithms the `jwt_decrypt_*` converters accept: bit N is the Nth name of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JweAllowed {
+    pub algs: u32,
+    pub encs: u32,
+}
+
+impl Default for JweAllowed {
+    fn default() -> Self {
+        Self { algs: JWE_ALGS_DEFAULT, encs: (1 << JWE_ENCS.len()) - 1 }
+    }
+}
+
+impl JweAllowed {
+    #[must_use]
+    pub fn alg(self, name: &str) -> bool {
+        JWE_ALGS.iter().position(|n| *n == name).is_some_and(|i| self.algs & (1 << i) != 0)
+    }
+
+    #[must_use]
+    pub fn enc(self, name: &str) -> bool {
+        JWE_ENCS.iter().position(|n| *n == name).is_some_and(|i| self.encs & (1 << i) != 0)
+    }
+
+    /// `jwt.decrypt_alg_list`: replaces the enabled algorithms. The error is the unknown name.
+    pub(crate) fn set_algs(&mut self, list: &str) -> Result<(), String> {
+        self.algs = enabled(&JWE_ALGS, list)?;
+        Ok(())
+    }
+
+    /// `jwt.decrypt_enc_list`, likewise.
+    pub(crate) fn set_encs(&mut self, list: &str) -> Result<(), String> {
+        self.encs = enabled(&JWE_ENCS, list)?;
+        Ok(())
+    }
+}
+
+/// `parse_alg_enc_list` (`src/jwe.c`): starts from none; `ALL` (and `!ALL`) enables all of
+/// them, `name` one, and `!name` takes one out. A final `:` is allowed, any other empty name is unknown.
+fn enabled(names: &[&str], list: &str) -> Result<u32, String> {
+    let mut mask = 0;
+    for item in list.split_terminator(':') {
+        let name = item.strip_prefix('!').unwrap_or(item);
+        if name == "ALL" {
+            mask = (1 << names.len()) - 1;
+            continue;
+        }
+        let bit = 1 << names.iter().position(|n| *n == name).ok_or_else(|| name.to_string())?;
+        if name.len() == item.len() {
+            mask |= bit;
+        } else {
+            mask &= !bit;
+        }
+    }
+    Ok(mask)
+}
 
 impl Default for GlobalSection {
     fn default() -> Self {
@@ -1060,6 +1144,7 @@ impl Default for GlobalSection {
             ssl_load_extra_files: Default::default(),
             ssl_load_extra_del_ext: Default::default(),
             ssl_passphrase_cmd: Vec::new(),
+            jwe_allowed: JweAllowed::default(),
             ssl_server_verify: Default::default(),
             log_tag: Default::default(),
             log_send_hostname: Default::default(),

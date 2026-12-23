@@ -19,8 +19,10 @@
 
 use crate::aes::{cbc_decrypt, gcm_decrypt, kw_unwrap, Aes};
 use alcyon_tls::jwe::{EcCurve, EcPrivateKey, EcPublicKey, JweMac, JwtCert, JwtCerts, KdfInfo};
+use alcyon_config::ast::global::JweAllowed;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -34,6 +36,20 @@ static JWT_CERTS: LazyLock<RwLock<Arc<JwtCerts>>> = LazyLock::new(RwLock::defaul
 /// Sets the certificates `jwt_decrypt_cert` can name, before the rules that use it are read.
 pub fn set_jwt_certs(certs: JwtCerts) {
     *JWT_CERTS.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(certs);
+}
+
+/// `jwt.decrypt_alg_list` and `jwt.decrypt_enc_list`: set at load, before traffic.
+static ALGS: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(JweAllowed::default().algs));
+static ENCS: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(JweAllowed::default().encs));
+
+/// Sets which algorithms the converters accept.
+pub fn set_jwe_allowed(allowed: JweAllowed) {
+    ALGS.store(allowed.algs, Ordering::Relaxed);
+    ENCS.store(allowed.encs, Ordering::Relaxed);
+}
+
+fn jwe_allowed() -> JweAllowed {
+    JweAllowed { algs: ALGS.load(Ordering::Relaxed), encs: ENCS.load(Ordering::Relaxed) }
 }
 
 fn jwt_certs() -> Arc<JwtCerts> {
@@ -345,7 +361,12 @@ fn decrypt(token: &[u8], key: KeyRef<'_>) -> Option<Vec<u8>> {
         return None;
     }
     let header = Members::parse(&base64url(jose)?)?;
-    let enc = Enc::from_name(header.str("enc")?)?;
+    let (alg, enc) = (header.str("alg")?, header.str("enc")?);
+    let allowed = jwe_allowed();
+    if !allowed.alg(alg) || !allowed.enc(enc) {
+        return None;
+    }
+    let enc = Enc::from_name(enc)?;
     let cek = content_key(&header, enc, &base64url(wrapped)?, key)?;
     open(enc, &cek, jose, &base64url(iv)?, &base64url(cipher)?, &base64url(tag)?)
 }

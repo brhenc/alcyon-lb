@@ -314,3 +314,58 @@ fn cert_load_differences() {
     // HAProxy 3.6-dev1 takes `jwt off` for `jwt on`.
     refused("ec256.pem", "off", "missing private key or \"jwt\" option not set to \"on\"");
 }
+
+/// `jwt.decrypt_alg_list` and `jwt.decrypt_enc_list` (C0422): only the algorithms they leave
+/// enabled decrypt; each keyword starts again from none.
+#[test]
+fn algorithm_lists() {
+    let rows: Vec<Vec<&str>> = SECRET_ROWS.lines().map(|l| l.split('\t').collect()).collect();
+    let row = |name: &str| rows.iter().find(|r| r[0] == name).unwrap();
+    let names = ["dir-A128GCM", "dir-A128CBC-HS256", "A128KW-A128CBC-HS256", "A128GCMKW-A128GCM"];
+    let rules: String = names
+        .iter()
+        .map(|n| format!("  http-request return status 200 hdr x-out [%[req.hdr(x-tok),jwt_decrypt_secret({})]] if {{ path /{n} }}\n", row(n)[1]))
+        .collect();
+    for (lists, open) in [
+        ("jwt.decrypt_alg_list ALL", [true, true, true, true]),
+        ("jwt.decrypt_alg_list ALL:!dir", [false, false, true, true]),
+        ("jwt.decrypt_alg_list !dir:ALL", [true, true, true, true]),
+        // As HAProxy reads it, `!ALL` is `ALL`.
+        ("jwt.decrypt_alg_list !ALL", [true, true, true, true]),
+        ("jwt.decrypt_alg_list dir:A128GCMKW", [true, true, false, true]),
+        ("jwt.decrypt_alg_list dir:!dir", [false, false, false, false]),
+        ("jwt.decrypt_alg_list A128KW:", [false, false, true, false]),
+        ("jwt.decrypt_alg_list", [false, false, false, false]),
+        ("jwt.decrypt_enc_list A128GCM", [true, false, false, true]),
+        ("jwt.decrypt_enc_list ALL:!A128GCM", [false, true, true, false]),
+        ("jwt.decrypt_enc_list ALL\n  jwt.decrypt_enc_list A128GCM", [true, false, false, true]),
+        ("jwt.decrypt_alg_list dir\n  jwt.decrypt_enc_list A128GCM", [true, false, false, false]),
+    ] {
+        let p = start(&format!("  {lists}\n"), &rules);
+        for (name, open) in names.iter().zip(open) {
+            let want = if open { row(name)[3] } else { "" };
+            assert_eq!(get(&p, &format!("/{name}"), row(name)[2]), format!("[{want}]"), "{name} with {lists}");
+        }
+    }
+}
+
+#[test]
+fn algorithm_lists_load() {
+    // Names Alcyon has no key for are still names; words after the list are ignored.
+    for ok in ["alg_list RSA-OAEP:RSA1_5:RSA-OAEP-256:PBES2-HS256+A128KW", "alg_list A128KW foo", "enc_list A128GCM:!A192GCM"] {
+        assert_eq!(check(&format!("  jwt.decrypt_{ok}\n"), "src"), Ok(()), "{ok}");
+    }
+    for (bad, name) in [
+        ("alg_list foo", "foo"),
+        ("alg_list all", "all"),
+        ("alg_list A128K", "A128K"),
+        ("alg_list A128KW::A192KW", ""),
+        ("alg_list !", ""),
+        ("alg_list :", ""),
+        ("alg_list A128GCM", "A128GCM"),
+        ("enc_list A128GCM:A128KW", "A128KW"),
+    ] {
+        let got = check(&format!("  jwt.decrypt_{bad}\n"), "src");
+        assert_refused(got, &format!("c.cfg:3] : Unknown algorithm/encoding {name}\n"));
+    }
+}

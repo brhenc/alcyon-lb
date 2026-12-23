@@ -50,7 +50,7 @@ pub fn shared_state_poisoned() -> Option<&'static str> {
 }
 pub use h1_clean::drop_items as h1_drop_items;
 pub use argspec::check_typed_expr;
-pub use jwe::set_jwt_certs;
+pub use jwe::{set_jwe_allowed, set_jwt_certs};
 pub use auth::{set_userlists, AuthUser, AuthUserlist};
 pub use alcyon_crypt::CryptHash;
 pub use cast::{can_cast, cast};

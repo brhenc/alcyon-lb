@@ -1322,9 +1322,8 @@ What HAProxy decrypts and Alcyon does not:
   P-256 or P-384, the only ones implemented by Alcyon`.
 
 A key that comes from a variable, and the algorithm a token names, are only known at request time:
-there, an RSA or P-521 one gives no sample, as any token that cannot be decrypted does.
-
-`jwt.decrypt_alg_list` and `jwt.decrypt_enc_list` (global) are not implemented, and are refused.
+there, an RSA or P-521 one gives no sample, as any token that cannot be decrypted does. The same goes
+for `jwt.decrypt_alg_list` (global): it takes the RSA names, and they still decrypt nothing.
 
 A CBC token whose IV is longer than 16 bytes is refused; HAProxy uses the first 16.
 

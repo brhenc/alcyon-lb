@@ -2613,6 +2613,13 @@ pub(crate) fn parse_global_directive(
             }
             Ok(())
         }
+        "jwt.decrypt_alg_list" | "jwt.decrypt_enc_list" => {
+            // Words after the list are ignored, as in `HAProxy`; no list enables nothing.
+            let list = tokens.get(1).map_or("", |t| t.text.as_str());
+            let allowed = &mut global.jwe_allowed;
+            let set = if kw.text == "jwt.decrypt_alg_list" { allowed.set_algs(list) } else { allowed.set_encs(list) };
+            set.map_err(|name| ConfigError::new(kw.line, kw.col, format!("Unknown algorithm/encoding {name}")))
+        }
         "crt-base" | "ca-base" => {
             let Some(dir) = tokens.get(1) else {
                 return Err(ConfigError::new(
