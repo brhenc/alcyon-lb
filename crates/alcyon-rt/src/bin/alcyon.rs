@@ -856,6 +856,10 @@ fn main() {
         process::exit(1);
     }
 
+    // From here until every worker has built its binds, encrypted private keys may be decrypted
+    // with what `ssl-passphrase-cmd` prints. Before the rules are checked: `jwt_decrypt_cert` reads its keys there.
+    alcyon_tls::passphrase::begin_load(config.global.as_ref().map_or(&[], |g| &g.ssl_passphrase_cmd));
+
     // 5a. Every rule action's expression must name fetches and converters that exist.
     //     `HAProxy` refuses the configuration otherwise; checked here so that `-c` reports
     //     it and a start fails before anything is daemonized, signalled or bound.
@@ -959,10 +963,6 @@ fn main() {
         config_alert(&alert);
         process::exit(1);
     }
-
-    // From here until every worker has built its binds, encrypted private keys may be decrypted
-    // with what `ssl-passphrase-cmd` prints.
-    alcyon_tls::passphrase::begin_load(config.global.as_ref().map_or(&[], |g| &g.ssl_passphrase_cmd));
 
     // 9. Handle check-only syntax validation (-c)
     if opts.check_only {

@@ -27,9 +27,10 @@ alcyon-config = { path = "../alcyon-config" }
 alcyon-crypt = { path = "../alcyon-crypt" }
 # Encrypted PEM private keys (`src/enckey.rs`, C0370): pure-Rust RustCrypto primitives. `aes`/`cbc`
 # are the versions alcyon-sample uses, and `des` is their sibling; the digests are the 0.11 family
-# alcyon-crypt uses: no duplicates. Not their `zeroize` features: Cargo would turn them on for those
-# two crates as well, which costs a request that checks a crypt password 6-20% of that check and an
-# `aes_cbc` converter 16% (measured 12-23). `enckey::decrypt` scrubs the stack they work on instead.
+# alcyon-crypt uses: no duplicates. `aes` has its `zeroize` feature on
+# through alcyon-sample (the `jwt_decrypt_*` keys). Not the digests': Cargo would turn it on for
+# alcyon-crypt as well, which costs a request that checks a crypt password 6-20% of that check
+# (measured 12-23). `enckey::decrypt` scrubs the stack they work on instead.
 aes = { version = "0.8", default-features = false }
 cbc = { version = "0.1", features = ["block-padding"] }
 des = { version = "0.8", default-features = false }

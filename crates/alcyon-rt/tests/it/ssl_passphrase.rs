@@ -237,6 +237,21 @@ fn t1_crt_store_entries() {
     in_order(&o, &[NO_CMD, "cannot be read or parsed."]);
 }
 
+/// `jwt_decrypt_cert` reads its key while the rules are checked, before the binds are built.
+#[test]
+fn t2_the_key_of_jwt_decrypt_cert() {
+    let fx = Fx::new();
+    let store = format!("crt-store\n  load crt {} jwt on\n", fx.path("p8.pem"));
+    let rule = format!("  http-request set-header x %[req.hdr(t),jwt_decrypt_cert(\"{}\")]\n", fx.path("p8.pem"));
+    let cfg = |cmd: &str| format!("global\n  {cmd}\n{store}{DEFAULTS}frontend f\n  bind 127.0.0.1:18443\n{rule}");
+    let (rc, text) = fx.check(&cfg(&fx.cmd("ok.sh")));
+    assert_eq!(rc, Some(0), "{text}");
+    assert_eq!(fx.calls(), [fx.path("p8.pem")]);
+    let (rc, text) = fx.check(&cfg(""));
+    assert_eq!(rc, Some(1), "{text}");
+    assert!(text.contains(NO_CMD), "{text}");
+}
+
 #[test]
 fn v1_the_certificate_of_a_server() {
     let fx = Fx::new();
