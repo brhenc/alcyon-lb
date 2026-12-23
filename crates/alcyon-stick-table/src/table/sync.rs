@@ -96,8 +96,8 @@ mod tests;
 type Wake = Box<dyn Fn() + Send + Sync>;
 
 pub(super) struct SyncState {
-    /// What the table stores, asked for at every entry sent.
-    stored: Stored,
+    /// The values of an entry in wire order: the type, and which one of an array.
+    values: Box<[(DataType, usize)]>,
     shards: Box<[SyncShard]>,
     /// The sender was told there is something to collect, and has not started to.
     told: AtomicBool,
@@ -116,7 +116,8 @@ impl SyncState {
             stack: AtomicU32::new(NO_NODE),
             log: Mutex::new(Log { order: Eb32Tree::with_capacity(0), last: first, window }),
         };
-        Self { stored, shards: (0..SHARDS).map(|_| shard()).collect(), told: AtomicBool::new(false), wake: OnceLock::new() }
+        let values = DataType::ALL.into_iter().flat_map(|d| (0..stored.elements(d) as usize).map(move |i| (d, i))).collect();
+        Self { values, shards: (0..SHARDS).map(|_| shard()).collect(), told: AtomicBool::new(false), wake: OnceLock::new() }
     }
 
     fn log(&self, shard: usize) -> MutexGuard<'_, Log> {
@@ -493,11 +494,8 @@ impl SharedEntry<'_> {
             _ => Key::Bytes(bytes),
         };
         let fine = slot.fine.lock().unwrap_or_else(PoisonError::into_inner);
-        let stored = self.table.sync.as_ref()?.stored;
-        let mut values = DataType::ALL
-            .into_iter()
-            .flat_map(|d| (0..stored.elements(d) as usize).map(move |i| (d, i)))
-            .map(|(d, i)| load(slot, fine.as_ref(), now, d, i));
+        let stored = &self.table.sync.as_ref()?.values;
+        let mut values = stored.iter().map(|&(d, i)| load(slot, fine.as_ref(), now, d, i));
         Some(send(key, u32::try_from(left.as_millis()).unwrap_or(u32::MAX), &mut values))
     }
 

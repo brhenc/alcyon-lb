@@ -203,3 +203,43 @@ fn a_lesson_is_the_whole_table_with_the_time_left() {
         assert!(age >= Duration::from_millis(59) && age < Duration::from_secs(20), "{age:?}");
     }
 }
+
+/// As in HAProxy: the end of a request changes, and so sends and keeps, only an entry of a table
+/// that stores what it counts.
+#[test]
+fn only_what_the_table_stores_changes_an_entry() {
+    type Count = fn(&StickTable, &StickKey);
+    let untrack: Count = |t, k| t.untrack_entry(k).unwrap();
+    let request: Count = |t, k| t.record_request_h(k, 0, 0, &mut None).unwrap();
+    let bytes: Count = |t, k| t.add_bytes_h(k, 5, 7, &mut None).unwrap();
+    let err: Count = |t, k| t.record_err(k).unwrap();
+    let fail: Count = |t, k| t.record_fail(k).unwrap();
+    let glitch: Count = |t, k| t.record_glitches(k, 1).unwrap();
+    let none = TrackFlags { gpc0: true, ..TrackFlags::default() };
+    let cases: [(&str, Count, TrackFlags); 7] = [
+        ("conn_cur", untrack, TrackFlags { conn_cur: true, ..none }),
+        ("http_req_cnt", request, TrackFlags { http_req_cnt: true, ..none }),
+        ("bytes_in_cnt", bytes, TrackFlags { bytes_in_cnt: true, ..none }),
+        ("bytes_out_cnt", bytes, TrackFlags { bytes_out_cnt: true, ..none }),
+        ("http_err_cnt", err, TrackFlags { http_err_cnt: true, ..none }),
+        ("http_fail_cnt", fail, TrackFlags { http_fail_cnt: true, ..none }),
+        ("glitch_cnt", glitch, TrackFlags { glitch_cnt: true, ..none }),
+    ];
+    let key = StickKey::String("k".into());
+    let mut wrong = Vec::new();
+    for (name, count, flags) in cases {
+        for (flags, stored) in [(none, false), (flags, true)] {
+            let t = table(KeyType::String, flags, false, StickExtra::default());
+            t.track_entry(&key, false).unwrap();
+            let last = |t: &StickTable| (0..StickTable::SYNC_SHARDS).map(|s| t.collect(s)).sum::<u64>();
+            // One that waits to be sent stays where it is.
+            assert_eq!(follow(&t, &table(KeyType::String, flags, false, StickExtra::default())), 1);
+            let before = last(&t);
+            count(&t, &key);
+            if (last(&t) > before) != stored {
+                wrong.push(format!("{name}, stored: {stored}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
