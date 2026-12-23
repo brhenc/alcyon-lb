@@ -48,6 +48,9 @@ rustls 0.24 provider, a fork of `rustls-ring` 0.24.0-dev.3. What it wipes and wh
    private key given as bytes, for the ECDH-ES of `jwt_decrypt_jwk` and `jwt_decrypt_cert`
    (`alcyon-tls/src/jwe.rs`). It adds no arithmetic: `ec::Seed::from_bytes`, which signing already
    uses, then the existing agreement. Not in ring-alcyon: vendor-specific.
+6. `rustls-ringalcyon/src/lib.rs`, `pub mod jwe` (C0351, 2026-12-23): re-exports ringalcyon's
+   `agreement`, `digest` and `hmac` for `alcyon-tls/src/jwe.rs`, so that this crate stays the only
+   one that depends on `ringalcyon` (`dependency_graph` test). Vendor-specific.
 
 ### Running ring's own tests
 
@@ -58,7 +61,7 @@ From the fork, not from here (it has the test vectors):
 ### Updating
 
 `git -C ~/ring-ibex archive <commit> | tar -x -C /tmp/ringalcyon`, drop `tests/` and the
-`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the five changes
+`Cargo.lock`s, copy over `vendor/ringalcyon` and `vendor/rustls-ringalcyon`, apply the six changes
 above (or drop the ones the fork now carries), update the commit here, then
 `cargo build --offline -p alcyon-tls` and `cargo test -p alcyon-tls --test it crypto_provider::`.
 

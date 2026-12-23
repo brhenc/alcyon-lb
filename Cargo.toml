@@ -74,7 +74,6 @@ rustls24 = { package = "rustls", version = "=0.24.0-dev.3", default-features = f
 rustls24-ring = { package = "rustls-ring", version = "=0.24.0-dev.3" }
 # T460: `tune.alcyon.crypto-provider ring-alcyon`: the zeroizing ring fork (vendor/README.md). Its own
 # `links` value and C symbol prefix, so it links next to upstream ring.
-ringalcyon = { path = "vendor/ringalcyon", features = ["zeroize"] }
 rustls24-ringalcyon = { package = "rustls-ringalcyon", path = "vendor/rustls-ringalcyon" }
 
 proptest = "1.5"

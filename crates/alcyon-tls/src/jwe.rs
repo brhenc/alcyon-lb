@@ -10,8 +10,8 @@
 //! it holds when they are dropped. AES itself is `alcyon-sample`'s `aes` module.
 
 use crate::config::Der;
-use ringalcyon::{agreement, digest, hmac};
 use rustls24::pki_types::PrivateKeyDer;
+use rustls24_ringalcyon::jwe::{agreement, digest, hmac};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
