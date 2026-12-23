@@ -278,8 +278,9 @@ impl Peer<'_> {
         }
         // What came before the end counts.
         let over = self.read().is_err();
+        let full = self.got == self.rx.len();
         let more = match self.receive(now) {
-            Ok(more) => more,
+            Ok(more) => more || full,
             Err(e) => {
                 self.info.protocol_errors += 1;
                 if self.sent == self.filled {
@@ -358,7 +359,9 @@ impl Peer<'_> {
     fn wait(&self, next: &Next, now: Instant) {
         let until = match next {
             Next::Now => return,
-            Next::Gather => GATHER,
+            // Not cut short by the peer: it acknowledges each message, and one that wakes this
+            // thread at once has it send the changes one by one.
+            Next::Gather => return std::thread::sleep(GATHER),
             Next::Sleep => {
                 let mut until = self.at;
                 if matches!(self.state, State::Running(_)) {
