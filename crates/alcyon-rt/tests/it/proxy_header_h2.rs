@@ -100,3 +100,16 @@ fn a_session_rule_refuses_before_the_request_is_served() {
     let got = frames(&p, &[&[PP2, H2].concat()]);
     assert!(got.iter().all(|f| f.0 == 4), "only SETTINGS before the close: {got:?}");
 }
+
+/// A NetScaler Client IP header likewise (magic 0x77777777, 2004318071; 192.168.0.1:1234 to 10.0.0.2:81).
+#[test]
+fn a_netscaler_header_and_the_preface_in_one_segment() {
+    let mut cip = b"\x77\x77\x77\x77\0\0\0\x2c\0\0\0\x28".to_vec();
+    cip.extend_from_slice(b"\x45\0\0\x28\0\x01\0\0\x40\x06\0\0\xc0\xa8\0\x01\x0a\0\0\x02");
+    cip.extend_from_slice(b"\x04\xd2\0\x51\0\0\0\0\0\0\0\0\x50\x02\x20\0\0\0\0\0");
+    cip.extend_from_slice(H2);
+    for bind in ["accept-netscaler-cip 2004318071", "accept-netscaler-cip 2004318071 proto h2"] {
+        let got = frames(&start(bind, ""), &[&cip]);
+        assert!(got.contains(&(1, 1)), "bind {bind}: no HEADERS on stream 1 in {got:?}");
+    }
+}
