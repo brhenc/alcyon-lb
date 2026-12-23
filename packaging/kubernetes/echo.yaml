@@ -1,0 +1,104 @@
+# A backend that answers with its pod's name. nginx, so that a fault in a test is not
+# Alcyon talking to itself.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: echo
+  namespace: alcyon-test
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log stderr warn;
+    worker_processes 1;
+    events {}
+    http {
+        client_body_temp_path /tmp/body;
+        proxy_temp_path /tmp/proxy;
+        fastcgi_temp_path /tmp/fastcgi;
+        uwsgi_temp_path /tmp/uwsgi;
+        scgi_temp_path /tmp/scgi;
+        access_log off;
+        default_type text/plain;
+        server {
+            listen 8080;
+            location / { return 200 "$hostname\n"; }
+        }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: echo
+  namespace: alcyon-test
+spec:
+  clusterIP: None
+  selector:
+    app: echo
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo
+  namespace: alcyon-test
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: echo
+  template:
+    metadata:
+      labels:
+        app: echo
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: wkube22
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: docker.io/library/nginx:latest
+          # Not Never: the kubelet refuses with Never an image it pulled for another pod.
+          imagePullPolicy: IfNotPresent
+          command: ["nginx", "-c", "/etc/echo/nginx.conf", "-g", "daemon off;"]
+          ports:
+            - containerPort: 8080
+          # A deleted pod serves until DNS and Alcyon's resolver have dropped it.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/echo, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: echo
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}

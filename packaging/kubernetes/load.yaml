@@ -1,0 +1,53 @@
+# A client for the tests: one request on a new connection, over and over, to the Service.
+# A line per request: node uptime (s), status, seconds taken, Alcyon pod, echo pod.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load
+  namespace: alcyon-test
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 900
+  terminationGracePeriodSeconds: 1
+  nodeSelector:
+    kubernetes.io/hostname: wkube22
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: curl
+      image: docker.io/curlimages/curl:latest
+      # Not Never: the kubelet refuses with Never an image it pulled for another pod.
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c"]
+      args:
+        - |
+          while :; do
+              read up idle < /proc/uptime
+              out=$(curl -s --max-time 5 -w '\n%{http_code} %{time_total} %header{x-alcyon}' http://alcyon-lb/)
+              rc=$?
+              meta=$(echo "$out" | tail -n 1)
+              if [ $rc = 0 ]; then
+                  set -- $meta
+                  echo "$up $1 $2 ${3:--} $(echo "$out" | head -n 1)"
+              else
+                  echo "$up FAIL curl=$rc - -"
+              fi
+              sleep 0.02
+          done
+      resources:
+        requests: {cpu: 50m, memory: 16Mi}
+        limits: {cpu: 500m, memory: 64Mi}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]

@@ -1,0 +1,99 @@
+# The stable names of the pods (alcyon-0.alcyon, alcyon-1.alcyon). Not-ready addresses are
+# published so that peers can find each other before they are ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alcyon
+  namespace: alcyon-test
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: alcyon
+  ports:
+    - name: http
+      port: 8080
+---
+# What clients use.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alcyon-lb
+  namespace: alcyon-test
+spec:
+  selector:
+    app: alcyon
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: alcyon
+  namespace: alcyon-test
+spec:
+  serviceName: alcyon
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: alcyon
+  template:
+    metadata:
+      labels:
+        app: alcyon
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: wkube22
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alcyon
+          image: localhost/alcyon:k8s-test
+          imagePullPolicy: Never
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: health, containerPort: 8081}
+          # The pod leaves the Service before the listeners close.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 5
+          readinessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: config, mountPath: /etc/alcyon, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap:
+            name: alcyon
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 8Mi}
