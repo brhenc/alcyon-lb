@@ -39,7 +39,7 @@ pub(crate) fn check(tokens: &[Token]) -> Result<(), ConfigError> {
     match name {
         "lua-load" | "lua-load-per-thread" | "lua-prepend-path" | "ssl-engine" | "ssl-mode-async" | "ssl-propquery"
         | "ssl-provider" | "ssl-provider-path" | "tune.ssl.async" | "compression" | "use-service"
-        | "use-fcgi-app" | "peers" | "cache" | "fcgi-app" => return Err(refuse(kw, name)),
+        | "use-fcgi-app" | "cache" | "fcgi-app" => return Err(refuse(kw, name)),
         _ if name.starts_with("tune.lua.") => return Err(refuse(kw, name)),
         // an action of an HTTP rule (tcp-request already refuses `lua.*`: "lua actions require Lua support")
         "http-request" | "http-response" | "http-after-response" => {
@@ -51,7 +51,7 @@ pub(crate) fn check(tokens: &[Token]) -> Result<(), ConfigError> {
         }
         "stick-table" => {
             // Keywords of `stick-table` Alcyon does not implement (T250).
-            let words = ["peers", "nopurge", "recv-only", "srvkey", "write-to", "brates-factor"];
+            let words = ["nopurge", "recv-only", "srvkey", "write-to", "brates-factor"];
             if let Some(tok) = tokens.iter().skip(1).find(|t| words.contains(&t.text.as_str())) {
                 return Err(refuse(tok, &format!("stick-table ... {}", tok.text)));
             }

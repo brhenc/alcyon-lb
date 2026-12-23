@@ -59,6 +59,8 @@ pub mod crt_store;
 pub use crt_store::*;
 pub mod mailers;
 pub use mailers::*;
+pub mod peers;
+pub use peers::*;
 
 /// A parsed rule paired with the 1-based configuration line it was written on.
 ///
@@ -145,6 +147,8 @@ pub struct Config {
     pub crt_stores: Vec<CrtStoreSection>,
     /// `mailers` sections, in the order written.
     pub mailers: Vec<MailersSection>,
+    /// `peers` sections this process has a part in, in the order written.
+    pub peers: Vec<PeersSection>,
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,

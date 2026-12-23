@@ -18,6 +18,7 @@ pub mod default_path;
 pub mod env;
 pub mod error;
 pub mod lexer;
+pub mod local_peer;
 pub mod preproc;
 pub mod parser;
 pub mod server_state_file;
@@ -49,6 +50,7 @@ macro_rules! stderr_line {
 }
 
 pub use ast::{
+    Peer, PeersSection,
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
     Located, PersistRule,
     ErrorPageSource, Forwarded, ForwardedValue, FrontendSection, GlobalSection, GlobalSetVar, SeverityOutput, StatsAddr, StatsSocket,

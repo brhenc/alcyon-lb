@@ -69,6 +69,7 @@ fn test_stick_table_tracking_and_cli_show_table() {
             clitimeout: Some(Duration::from_secs(3)),
             default_backend: Some("be_track".into()),
             stick_table: Some(StickTableConfigAst {
+                peers: None,
                 key_type: "ip".into(),
                 key_len: None,
                 size: 1000,

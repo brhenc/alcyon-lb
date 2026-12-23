@@ -14,6 +14,8 @@ pub struct StickTableConfigAst {
     pub size: usize,
     pub expire: Duration,
     pub store_fields: Vec<String>,
+    /// `peers <section>`: who the table is shared with.
+    pub peers: Option<String>,
 }
 
 /// Stick rule type and sample expression.

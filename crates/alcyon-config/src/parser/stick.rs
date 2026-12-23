@@ -17,6 +17,7 @@ pub(crate) fn parse_stick_table(
     // entries never expire (it shows `exp=0` and keeps them); 0 here matches that default.
     let mut expire = Duration::ZERO;
     let mut store_fields = Vec::new();
+    let mut peers = None;
 
     let mut i = 1;
     while i < tokens.len() {
@@ -40,12 +41,13 @@ pub(crate) fn parse_stick_table(
                 }
                 continue;
             }
-            "size" | "expire" | "store" => {
+            "size" | "expire" | "store" | "peers" => {
                 let Some(arg) = tokens.get(i + 1) else {
                     return fail(&tokens[i], format!("stick-table: missing argument after '{word}'."));
                 };
                 match word {
                     "size" => size = parse_size(arg)?,
+                    "peers" => peers = Some(arg.text.clone()),
                     "expire" => {
                         expire = parse_timer(arg, "expire", |a| {
                             format!("stick-table: timer overflow in argument <{a}> to <expire>, maximum value is 2147483647 ms (~24.8 days).")
@@ -74,6 +76,7 @@ pub(crate) fn parse_stick_table(
         size,
         expire,
         store_fields,
+        peers,
     });
     Ok(())
 }

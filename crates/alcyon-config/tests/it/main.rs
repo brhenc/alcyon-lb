@@ -79,6 +79,7 @@ mod hot_size;
 mod normalize_uri_experimental;
 mod node_description;
 mod pause_rule;
+mod peers_section;
 mod preproc;
 mod proxy_enabled;
 mod defaults_proxy_kw;
