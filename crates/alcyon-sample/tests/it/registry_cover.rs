@@ -182,6 +182,13 @@ fn a_request_entity_that_gave_its_body_away_has_no_value() {
     }
     assert_eq!(reg.eval("req.len", &[], &[], &ctx), Some(Sample::Sint(7)));
     assert!(format!("{phase:?}").contains("RequestEntity { buffered: 7, .. }"));
+
+    // A context with no request of its own answers from the bytes it was given.
+    let phase = alcyon_sample::PhaseCtx { req_body: Some(b"abc"), ..Default::default() };
+    let ctx = SampleContext { phase: &phase, live: None };
+    for f in ["req.len", "req_len", "req.body_len", "req.body_size"] {
+        assert_eq!(reg.eval(f, &[], &[], &ctx), Some(Sample::Sint(3)), "{f}");
+    }
 }
 
 /// Every converter that takes a binary input declares it as `Exact(Bin)`, so the cast to it
