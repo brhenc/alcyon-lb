@@ -137,6 +137,34 @@ impl<'a> LogData<'a> {
             ..LogData::default()
         }
     }
+
+    /// [`LogData::of_context`] and what else a rule's format may read of the stream and the
+    /// process ([`LogFormat::needs_stream`]): `%H`, `%pid`, the TLS version and cipher, the
+    /// retries, the queues and the connection counters. The counters are the ones of now, this
+    /// stream included, as `HAProxy`'s rules read them. The request line is the caller's.
+    #[must_use]
+    pub fn of_stream(ctx: &SampleContext<'a>) -> Self {
+        let base = Self::of_context(ctx);
+        let count = |v: Option<i64>| v.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+        let px = ctx.proxies;
+        LogData {
+            frontend_ssl: ctx.ssl_fc.used,
+            ssl_cipher: ctx.ssl_fc.cipher,
+            ssl_version: ctx.ssl_fc.protocol,
+            actconn: u64::from(crate::globalconn::current()),
+            feconn: count(px.and_then(|p| p.frontend_counter(base.frontend, alcyon_sample::FrontendCounter::Conn))),
+            beconn: count(px.and_then(|p| p.backend_streams(base.backend))),
+            srvconn: px.zip(base.server).and_then(|(p, s)| p.server(base.backend, s)).map_or(0, |s| u64::from(s.cur_sess)),
+            retries: ctx.stream.map_or(0, |s| i64::from(s.retries)),
+            redispatched: ctx.stream.is_some_and(|s| s.redispatched),
+            srv_queue: ctx.stream.map_or(0, |s| u64::from(s.srv_queue)),
+            be_queue: ctx.stream.map_or(0, |s| u64::from(s.be_queue)),
+            uniq_id: ctx.uniq_id.unwrap_or(0),
+            pid: std::process::id(),
+            hostname: crate::engine::log_hostname(),
+            ..base
+        }
+    }
 }
 
 impl Default for LogData<'_> {

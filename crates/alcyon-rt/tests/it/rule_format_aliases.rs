@@ -129,3 +129,62 @@ fn a_request_rule_reads_what_the_earlier_rules_set() {
     assert!(r.starts_with("HTTP/1.1 200 OK\r\n"), "{r}");
     assert!(r.ends_with("\r\n\r\npc=3 po=-20 fi=198.51.100.9 fp=8443 lr= end"), "{r}");
 }
+
+/// What a response rule reads beyond names and addresses: the host name, the process, the request
+/// line and the connection counters. `%H` and `%pid` were empty and 0, the request line's parts
+/// `<BADREQ>` and the counters 0. Expected values from `HAProxy` 3.6-dev1, 2026-12-23: the stream
+/// itself is counted on its frontend, backend and server while its rules run.
+#[test]
+fn response_rules_render_the_request_line_the_process_and_the_counters() {
+    let line = "h=%H pid=%pid hm=%HM hp=%HP hpo=%HPO hq=%HQ hu=%HU hv=%HV fc=%fc bc=%bc sc=%sc rc=%rc st=%ST";
+    let full = "ac=%ac r=%r";
+    let (r, _) = exchange_srv(
+        &format!(
+            "{DEFAULTS}frontend f\n  bind ADDR accept-proxy\n  http-response set-header x-res \"{line}\"\n  http-response set-header x-full \"{full}\"\n  \
+             http-response set-var-fmt(txn.v) \"{line}\"\n  http-response set-header x-var %[var(txn.v)]\n  \
+             http-after-response set-header x-after \"{line}\"\n  default_backend b\n\
+             backend b\n  server s SRV\nfrontend o\n  bind SRV\n  http-request return status 201\n"
+        ),
+        "GET /p/a?x=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    );
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let want = format!("h={} pid={} hm=GET hp=/p/a hpo=/p/a hq=?x=1 hu=/p/a?x=1 hv=HTTP/1.1 fc=1 bc=1 sc=1 rc=0 st=201", host.trim(), std::process::id());
+    for name in ["x-res", "x-var", "x-after"] {
+        assert_eq!(header(&r, name), Some(want.as_str()), "{name}: {r}");
+    }
+    let full = header(&r, "x-full").expect("x-full");
+    let (ac, req) = full.strip_prefix("ac=").and_then(|v| v.split_once(' ')).expect("ac and r");
+    assert!(ac.parse::<u32>().is_ok_and(|n| n >= 2), "the client's connection and the one to `o`: {full}");
+    assert_eq!(req, "r=GET /p/a?x=1 HTTP/1.1");
+}
+
+/// The rules that rewrite the path render `%H` too (they were given no stream data).
+#[test]
+fn a_path_rewrite_renders_the_host_name() {
+    let r = exchange(
+        &format!("{DEFAULTS}frontend f\n  bind ADDR accept-proxy\n  http-request replace-path (.*) /%H/%HM\n  http-request return status 200 hdr x-p %[path]\n"),
+        GET,
+    );
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    assert_eq!(header(&r, "x-p"), Some(format!("/{}/GET", host.trim()).as_str()), "{r}");
+}
+
+/// `%HM`, `%HU`, `%HP` and `%r` are the request as it came, whatever `set-method` and `set-path`
+/// did before the format, on the request side, in a reply and on the response side
+/// (`HAProxy` 3.6-dev1, 2026-12-23: `txn->uri`). They printed the rewritten request.
+#[test]
+fn the_request_line_aliases_print_the_request_before_the_rewrites() {
+    let rules = "  http-request set-method PUT\n  http-request set-path /new\n  http-request set-header q-after \"%HM %HU %HP\"\n";
+    let template = format!(
+        "{DEFAULTS}frontend f\n  bind ADDR accept-proxy\n{rules}  http-request return status 200 hdr x-ret \"%HM %HU\" hdr x-now \"%[method] %[path]\" if {{ hdr(x-ret) 1 }}\n  \
+         default_backend b\nbackend b\n  http-response set-header x-res \"%r\"\n  server s SRV\n\
+         frontend o\n  bind SRV\n  http-request return status 200 hdr x-qa %[req.hdr(q-after)] hdr x-line \"%r\"\n"
+    );
+    let (r, _) = exchange_srv(&template, "GET /p?q=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert_eq!(header(&r, "x-qa"), Some("GET /p?q=1 /p"), "{r}");
+    assert_eq!(header(&r, "x-res"), Some("GET /p?q=1 HTTP/1.1"), "{r}");
+    assert_eq!(header(&r, "x-line"), Some("PUT /new?q=1 HTTP/1.1"), "{r}");
+    let (r, _) = exchange_srv(&template, "GET /p?q=1 HTTP/1.1\r\nHost: x\r\nx-ret: 1\r\nConnection: close\r\n\r\n");
+    assert_eq!(header(&r, "x-ret"), Some("GET /p?q=1"), "{r}");
+    assert_eq!(header(&r, "x-now"), Some("PUT /new"), "{r}");
+}

@@ -4652,6 +4652,7 @@ fn stream_sample_ctx_of<'a>(
         bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
         bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
         req_version: s.client_version_with(facts.client_proto, cc.is_h2),
+        request_line: s.strm.log.request_line.as_deref(),
         ssl_bc: s.srv_xprt.ssl_facts(),
         ssl_s_leaf: s.srv_xprt.peer_leaf(),
         ssl_s_chain: s.srv_xprt.peer_chain(),
@@ -4755,6 +4756,10 @@ impl<'a> LiveParts<'a> {
         self.core.req_method.as_deref()
     }
     #[inline(always)]
+    fn request_line(&self) -> Option<&'a str> {
+        self.core.strm.log.request_line.as_deref()
+    }
+    #[inline(always)]
     fn req_headers(&self) -> Option<&'a [(String, String)]> {
         self.core.req_headers.as_deref()
     }
@@ -4802,6 +4807,9 @@ impl alcyon_sample::LiveReq for LiveStream<'_> {
     }
     fn req_method(&self) -> Option<&str> {
         LiveParts::req_method(&self.parts)
+    }
+    fn request_line(&self) -> Option<&str> {
+        LiveParts::request_line(&self.parts)
     }
     // The live stream is read only by a log line (`http-request do-log`), and the fetches that
     // read the parsed request headers or the body are refused in a log-format, as HAProxy
@@ -4875,6 +4883,10 @@ impl alcyon_sample::LiveReq for TcpSession {
     #[inline]
     fn req_method(&self) -> Option<&str> {
         self.live_parts().req_method()
+    }
+    #[inline]
+    fn request_line(&self) -> Option<&str> {
+        self.live_parts().request_line()
     }
     #[inline]
     fn req_headers(&self) -> Option<&[(String, String)]> {
@@ -4988,16 +5000,6 @@ fn render_rule_fmt(rc: &crate::rule_compiled::Rule, ctx: &SampleContext, registr
     out
 }
 
-/// A response rule's compiled format rendered: `%ST` is the status the response has now.
-fn render_res_format(f: &crate::rule_compiled::Format, out: &mut String, ctx: &SampleContext, registry: &Registry, status: u16) {
-    if f.needs_stream() {
-        let data = crate::logfmt::LogData { status: i64::from(status), ..crate::logfmt::LogData::of_context(ctx) };
-        f.render_into(out, ctx, registry, Some(&data));
-    } else {
-        f.render_into(out, ctx, registry, None);
-    }
-}
-
 /// Runs the pattern-file action compiled into `op` (the `add-acl`/`del-acl`/`set-map`/
 /// `del-map` of `http-request` and `http-after-response`): the key -- and the value, for
 /// `set-map` -- render into the per-thread strings, and the change goes through the
@@ -5030,6 +5032,9 @@ fn apply_pat_op(op: &crate::rule_compiled::PatOp, render: impl Fn(&crate::rule_c
 /// The request line as the access log keeps it, from what a context holds of the request
 /// (`%r`, `%HM`, ... in a rule's format).
 fn request_line_of(ctx: &SampleContext) -> String {
+    if let Some(line) = ctx.request_line() {
+        return line.to_string();
+    }
     format!("{} {} {}", ctx.req_method().unwrap_or_default(), ctx.req_uri().unwrap_or_default(), ctx.req_version.unwrap_or("HTTP/1.1"))
 }
 
@@ -5073,7 +5078,14 @@ const REQUEST_LINE_INLINE: usize = 256;
 /// Runs `f` with the request line as the access log keeps it (`%r`, `%HM`, ... in a rule's
 /// format), written from what the context holds of the request into a scratch on the stack:
 /// no `String` is built for a line that fits (R4; `request_line_of` made one with `format!`).
-fn with_request_line<R>(ctx: &SampleContext, f: impl FnOnce(&str) -> R) -> R {
+///
+/// The line the stream kept as it came ([`crate::rule_compiled::reads_request_line`]) is the one
+/// to print: `HAProxy`'s `txn->uri` is taken before any rule rewrites the method or the path, and
+/// is the absolute URI for HTTP/2.
+pub(crate) fn with_request_line<R>(ctx: &SampleContext, f: impl FnOnce(&str) -> R) -> R {
+    if let Some(line) = ctx.request_line() {
+        return f(line);
+    }
     let parts = [ctx.req_method().unwrap_or_default(), " ", ctx.req_uri().unwrap_or_default(), " ", ctx.req_version.unwrap_or("HTTP/1.1")];
     let total: usize = parts.iter().map(|p| p.len()).sum();
     if total > REQUEST_LINE_INLINE {
@@ -12385,6 +12397,7 @@ fn eval_tcp_res_content_rules<S: StreamSlot>(
         fc_http_major: cc.fc_http_major(),
         bc_http_major: core.bc_http_major_with(facts.mode),
         req_version: core.client_version_with(facts.client_proto, cc.is_h2),
+        request_line: core.strm.log.request_line.as_deref(),
         ssl_bc: core.srv_xprt.ssl_facts(),
         ssl_s_leaf: core.srv_xprt.peer_leaf(),
         ssl_s_chain: core.srv_xprt.peer_chain(),
@@ -13551,7 +13564,8 @@ fn init_client_session(
     sess.flags.set_to(
         sess_flags::KEEP_REQUEST_LINE,
         (!fe.log_target_idx.is_empty() && (fe.any_log_profile || fe.log_format.as_ref().is_some_and(|f| f.uses_request_line())))
-            || fe.unique_id_format.as_ref().is_some_and(|f| f.uses_request_line()),
+            || fe.unique_id_format.as_ref().is_some_and(|f| f.uses_request_line())
+            || crate::rule_compiled::reads_request_line(),
     );
     // Use per-engine values rather than the global `BUFSIZE_STANDARD` atomic so that
     // multiple Engine instances running in the same process (e.g. parallel tests) do not
@@ -15401,6 +15415,7 @@ impl EngineDispatcher<'_> {
             fc_http_major: cc.fc_http_major(),
             bc_http_major: core.bc_http_major_with(facts.mode),
             req_version: core.client_version_with(facts.client_proto, cc.is_h2),
+            request_line: core.strm.log.request_line.as_deref(),
             ssl_bc: core.srv_xprt.ssl_facts(),
             ssl_s_leaf: core.srv_xprt.peer_leaf(),
             ssl_s_chain: core.srv_xprt.peer_chain(),
@@ -18755,6 +18770,7 @@ impl EngineDispatcher<'_> {
             fc_http_major: entry.sess.fc_http_major(),
             bc_http_major: entry.sess.bc_http_major(),
             req_version: entry.sess.client_version(),
+            request_line: entry.sess.core.strm.log.request_line.as_deref(),
             ssl_bc: entry.sess.core.srv_xprt.ssl_facts(),
             ssl_s_leaf: entry.sess.core.srv_xprt.peer_leaf(),
             ssl_s_chain: entry.sess.core.srv_xprt.peer_chain(),
@@ -19512,6 +19528,7 @@ impl EngineDispatcher<'_> {
             quic_acks: cc.quic_facts(),
             fc_http_major: cc.fc_http_major(),
             req_version: sess.client_version_with(facts.client_proto, cc.is_h2),
+            request_line: sess.strm.log.request_line.as_deref(),
             req_uri: sess.req_uri.as_deref(),
             req_method: sess.req_method.as_deref(),
             htx_slice: sess.htx_slice(),
@@ -23523,6 +23540,7 @@ fn stick_store_response_tcp(entry: &mut SessionEntry, proxies: &crate::table::Ta
         fc_http_major: entry.sess.fc_http_major(),
         bc_http_major: entry.sess.bc_http_major(),
         req_version: entry.sess.client_version(),
+        request_line: entry.sess.core.strm.log.request_line.as_deref(),
         ssl_bc: entry.sess.srv_xprt.ssl_facts(),
         ssl_s_leaf: entry.sess.srv_xprt.peer_leaf(),
         res_body: Some(rep_bytes),
@@ -24272,6 +24290,7 @@ fn reject_req_hdr_names(
                 fc_http_major: sess.fc_http_major(),
                 bc_http_major: sess.bc_http_major(),
                 req_version: sess.client_version(),
+                request_line: sess.core.strm.log.request_line.as_deref(),
                 ssl_bc: sess.srv_xprt.ssl_facts(),
                 ssl_s_leaf: sess.srv_xprt.peer_leaf(),
                 ssl_s_chain: sess.srv_xprt.peer_chain(),
@@ -25557,7 +25576,7 @@ fn res_action(
             // The pattern-file actions change no byte of the response (`http_after_res`
             // rules answer `ACT_RET_CONT`), so the pass goes on when the action ran.
             if let Some(op) = rc.pat.as_ref() {
-                apply_pat_op(op, |f, out| render_res_format(f, out, ctx, registry, *status));
+                apply_pat_op(op, |f, out| f.render_response_into(out, ctx, registry, *status));
             }
             return Ok(true);
         }
@@ -25584,7 +25603,7 @@ fn res_action(
         }
         ResOp::Add(name, rc) => {
             return crate::reuse::with_string(|val| {
-                rc.fmt.iter().for_each(|f| render_res_format(f, val, ctx, registry, *status));
+                rc.fmt.iter().for_each(|f| f.render_response_into(val, ctx, registry, *status));
                 if htx_hdr_add(name, val) && res_add(&mut rh.htx.borrow_mut(), name, val) {
                     rh.delta.set(rh.delta.get() + name.len() as i64 + val.len() as i64);
                     Ok(true)
@@ -25613,7 +25632,7 @@ fn res_action(
     }
     if let Some(var_name) = act_name.strip_prefix("\0set-var-fmt:") {
         let mut val = String::with_capacity(act_fmt.len());
-        rc.fmt.iter().for_each(|f| render_res_format(f, &mut val, ctx, registry, *status));
+        rc.fmt.iter().for_each(|f| f.render_response_into(&mut val, ctx, registry, *status));
         store_var(vars, &rc.var(var_name), val);
         return Ok(true);
     }
@@ -25644,7 +25663,7 @@ fn res_action(
         let Some((re_str, _)) = act_fmt.split_once('\t') else { return Ok(true) };
         let Ok(re) = alcyon_regex::UserRegex::cached(re_str) else { return Ok(true) };
         return crate::reuse::with_string(|repl| {
-            rc.fmt.iter().for_each(|f| render_res_format(f, repl, ctx, registry, *status));
+            rc.fmt.iter().for_each(|f| f.render_response_into(repl, ctx, registry, *status));
             let mut h = rh.htx.borrow_mut();
             for i in 0..h.num_blocks() {
                 let new_v = match crate::txn::htx_header_at(&h, i) {
@@ -25673,7 +25692,7 @@ fn res_action(
     // `set-header`: every occurrence goes, then one is added at the end
     // (`http_action_set_header`) -- the removal stays when the addition does not fit.
     crate::reuse::with_string(|val| {
-        rc.fmt.iter().for_each(|f| render_res_format(f, val, ctx, registry, *status));
+        rc.fmt.iter().for_each(|f| f.render_response_into(val, ctx, registry, *status));
         let mut h = rh.htx.borrow_mut();
         let (freed, kv) = res_remove(&mut h, |k| k.eq_ignore_ascii_case(act_name.as_bytes()));
         res_htx_resize(freed, 0);
@@ -26566,6 +26585,7 @@ fn after_res_on_reply<'r>(
             fc_http_major: sess.fc_http_major(),
             bc_http_major: sess.bc_http_major(),
             req_version: sess.client_version(),
+            request_line: sess.core.strm.log.request_line.as_deref(),
             ssl_bc: sess.srv_xprt.ssl_facts(),
         ssl_s_leaf: sess.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.srv_xprt.peer_chain(),
@@ -26682,6 +26702,7 @@ fn proxy_error_response_of(
                     fc_http_major: cc.fc_http_major(),
                     bc_http_major: sess.bc_http_major_with(facts.mode),
                     req_version: sess.client_version_with(facts.client_proto, cc.is_h2),
+                    request_line: sess.strm.log.request_line.as_deref(),
                     ssl_bc: sess.srv_xprt.ssl_facts(),
                     ssl_s_leaf: sess.srv_xprt.peer_leaf(),
                     ssl_s_chain: sess.srv_xprt.peer_chain(),

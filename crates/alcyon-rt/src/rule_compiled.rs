@@ -131,6 +131,34 @@ fn no_data() -> &'static LogData<'static> {
     &EMPTY
 }
 
+/// Some rule's format reads the request line (`%r`, `%HM`...), so every stream keeps it. Set
+/// while the configuration is compiled, before a worker takes a connection. For the process: the
+/// backend whose rules will run is not known when a stream begins.
+static READS_REQUEST_LINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a stream must keep its request line for the rules.
+#[inline]
+pub fn reads_request_line() -> bool {
+    READS_REQUEST_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_request_line(line: bool) -> bool {
+    if line {
+        READS_REQUEST_LINE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    line
+}
+
+/// Runs `f` with what `ctx` holds of the stream for a format that reads its measures
+/// ([`LogData::of_stream`]), with the request line when `line` (none without a request).
+fn with_stream<R>(ctx: &SampleContext, line: bool, f: impl FnOnce(LogData) -> R) -> R {
+    if line && ctx.req_method().is_some() {
+        crate::engine::with_request_line(ctx, |l| f(LogData { request_line: Some(l), ..LogData::of_stream(ctx) }))
+    } else {
+        f(LogData::of_stream(ctx))
+    }
+}
+
 impl Format {
     /// [`Format::compile`] that reports what would not render: the `use_backend` names it
     /// compiles refuse the load when they fail to parse, as `HAProxy` does.
@@ -139,7 +167,7 @@ impl Format {
         let literal = lf.literal();
         let alias = lf.has_alias();
         let stream = lf.needs_stream();
-        let line = lf.uses_request_line();
+        let line = note_request_line(lf.uses_request_line());
         let parts = lf.parts().filter(|_| literal.is_none());
         Ok(Self { lf: Some(lf), literal, parts, http, alias, stream, line })
     }
@@ -153,7 +181,7 @@ impl Format {
         let literal = lf.as_ref().and_then(LogFormat::literal);
         let alias = lf.as_ref().is_some_and(LogFormat::has_alias);
         let stream = lf.as_ref().is_some_and(LogFormat::needs_stream);
-        let line = lf.as_ref().is_some_and(LogFormat::uses_request_line);
+        let line = note_request_line(lf.as_ref().is_some_and(LogFormat::uses_request_line));
         let parts = lf.as_ref().and_then(LogFormat::parts).filter(|_| literal.is_none());
         Self { lf, literal, parts, http, alias, stream, line }
     }
@@ -184,8 +212,18 @@ impl Format {
         let Some(lf) = &self.lf else { return };
         match data {
             Some(d) => lf.render_value_into(out, d, registry, ctx),
+            None if self.stream => with_stream(ctx, self.line, |d| lf.render_value_into(out, &d, registry, ctx)),
             None if self.alias => lf.render_value_into(out, &LogData::of_context(ctx), registry, ctx),
             None => lf.render_value_into(out, no_data(), registry, ctx),
+        }
+    }
+
+    /// [`Format::render_into`] of a response rule: `%ST` is `status`, the one the response has now.
+    pub fn render_response_into(&self, out: &mut String, ctx: &SampleContext, registry: &Registry, status: u16) {
+        if self.stream {
+            with_stream(ctx, self.line, |d| self.render_into(out, ctx, registry, Some(&LogData { status: i64::from(status), ..d })));
+        } else {
+            self.render_into(out, ctx, registry, None);
         }
     }
 
@@ -264,8 +302,14 @@ impl Reply {
     /// left out) and the body to `body`, in that order, as the formats are evaluated. `data` is
     /// what the caller knows of the stream; the reply's `status` is the one `%ST` prints.
     pub fn render(&self, head: &mut String, body: &mut String, ctx: &SampleContext, registry: &Registry, status: u16, data: Option<&LogData>) {
-        let data = LogData { status: i64::from(status), ..data.cloned().unwrap_or_else(|| LogData::of_context(ctx)) };
-        let data = &data;
+        match data {
+            Some(d) => self.render_with(head, body, ctx, registry, &LogData { status: i64::from(status), ..d.clone() }),
+            None if self.needs_stream() => with_stream(ctx, self.uses_request_line(), |d| self.render_with(head, body, ctx, registry, &LogData { status: i64::from(status), ..d })),
+            None => self.render_with(head, body, ctx, registry, &LogData { status: i64::from(status), ..LogData::of_context(ctx) }),
+        }
+    }
+
+    fn render_with(&self, head: &mut String, body: &mut String, ctx: &SampleContext, registry: &Registry, data: &LogData) {
         for (k, f) in &self.hdrs {
             let mark = head.len();
             head.push_str(k);

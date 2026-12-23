@@ -530,6 +530,9 @@ pub struct PhaseCtx<'a> {
     pub req_method: Option<&'a str>,
     pub req_headers: Option<&'a [(String, String)]>,
     pub req_version: Option<&'a str>,
+    /// The request line as it came (`txn->uri`), before any rule rewrote it, where the stream
+    /// kept it: what `%r`, `%HM`, `%HU`... print in a rule's format.
+    pub request_line: Option<&'a str>,
     pub req_body: Option<&'a [u8]>,
     /// The HTTP request itself, read for its body only where a fetch asks for it; `req_body`
     /// is then not read.
@@ -711,6 +714,7 @@ impl PhaseCtx<'_> {
         req_method: None,
         req_headers: None,
         req_version: None,
+        request_line: None,
         req_body: None,
         req_entity: None,
         raw_req: None,
@@ -839,6 +843,8 @@ pub trait LiveReq {
     fn req_uri(&self) -> Option<&str>;
     /// The request method kept apart from the HTX.
     fn req_method(&self) -> Option<&str>;
+    /// The request line as it came, where the stream kept it ([`PhaseCtx::request_line`]).
+    fn request_line(&self) -> Option<&str>;
     /// The request headers kept apart from the HTX.
     fn req_headers(&self) -> Option<&[(String, String)]>;
     /// The request, for what is buffered of its body.
@@ -1043,6 +1049,16 @@ impl<'a> SampleContext<'a> {
         match self.live {
             Some(l) => l.req_method(),
             None => self.phase.req_method,
+        }
+    }
+
+    /// [`LiveReq::request_line`] from the live request, else [`PhaseCtx::request_line`].
+    #[inline]
+    #[must_use]
+    pub fn request_line(&self) -> Option<&'a str> {
+        match self.live {
+            Some(l) => l.request_line(),
+            None => self.phase.request_line,
         }
     }
 
