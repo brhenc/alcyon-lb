@@ -59,7 +59,8 @@ fn start() -> Alcyon {
     start_with("check inter 5s rise 1 fall 1")
 }
 
-/// As [`start`], with `server s1 <be> <s1_opts>`.
+/// As [`start`], with `server s1 <be> <s1_opts>`. Returns once the first check has passed: a
+/// check that passes after `health stopping` rightly brings the server back up.
 fn start_with(s1_opts: &str) -> Alcyon {
     let fe = common::reserve_addr();
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -79,6 +80,10 @@ fn start_with(s1_opts: &str) -> Alcyon {
     assert!(common::wait_listening(fe), "never listened on {fe} with:\n{text}");
     let deadline = Instant::now() + Duration::from_secs(5);
     while !alcyon.sock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    while !cli(&alcyon, "show stat").contains(",L4OK,") {
+        assert!(Instant::now() < deadline, "the first check of s1 never passed");
         thread::sleep(Duration::from_millis(5));
     }
     alcyon
