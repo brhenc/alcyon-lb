@@ -1591,6 +1591,7 @@ impl<'a> HtxSlice<'a> {
     /// # Errors
     /// [`HtxError::InvalidData`] when `line` is not in the head, [`HtxError::OutOfMemory`]
     /// when the reserve has no room for the descriptor.
+    #[inline]
     pub fn push_req_line_in_place(&mut self, line: std::ops::Range<usize>, method_len: usize, uri_len: usize) -> Result<(), HtxError> {
         if line.start < self.region.head_start || line.end > self.region.head_end || line.start > line.end {
             return Err(HtxError::InvalidData);
