@@ -18,7 +18,7 @@
 //! decrypt.
 
 use crate::aes::{cbc_decrypt, gcm_decrypt, kw_unwrap, Aes};
-use alcyon_tls::jwe::JweMac;
+use alcyon_tls::jwe::{EcCurve, EcPrivateKey, EcPublicKey, JweMac, KdfInfo};
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
@@ -31,12 +31,78 @@ pub(crate) enum Key {
     Secret(Secret),
     /// `jwt_decrypt_secret(<var>)`: the variable holds the base64 text.
     SecretVar(String),
+    /// `jwt_decrypt_jwk(<json>)`, parsed.
+    Jwk(Jwk),
+    /// `jwt_decrypt_jwk(<var>)`: the variable holds the JSON text.
+    JwkVar(String),
+}
+
+/// A JSON Web Key (RFC 7517).
+pub(crate) enum Jwk {
+    Oct(Secret),
+    Ec(EcPrivateKey),
+    /// A key `HAProxy` loads and then decrypts nothing with: an `EC` key with no `d` or one that
+    /// is too large, an `oct` key whose `k` is not base64url.
+    Unusable,
 }
 
 /// A key as [`decrypt`] uses it.
 #[derive(Clone, Copy)]
 enum KeyRef<'a> {
     Secret(&'a [u8]),
+    Ec(&'a EcPrivateKey),
+}
+
+impl Jwk {
+    /// The key in the JSON text `json`, or why it is refused, in `HAProxy`'s words, or in
+    /// Alcyon's for a key only `HAProxy` can use.
+    fn parse(json: &[u8]) -> Result<Self, &'static str> {
+        const NO_TYPE: &str = "Missing key type (expected 'oct', 'RSA' or 'EC')";
+        let jwk = Members::parse(json).ok_or(NO_TYPE)?;
+        match jwk.str("kty").ok_or(NO_TYPE)? {
+            "oct" => {
+                let k = jwk.str("k").ok_or("Missing 'k' field in JWK")?;
+                Ok(base64url(k.as_bytes()).map_or(Self::Unusable, Self::Oct))
+            }
+            "RSA" if ["n", "e", "d", "p", "q", "dp", "dq", "qi"].iter().all(|f| jwk.base64url(f).is_some()) => {
+                Err("RSA keys are not implemented by Alcyon (only 'oct' and 'EC' keys are)")
+            }
+            "RSA" => Err("Failed to parse RSA JWK"),
+            "EC" if matches!(jwk.str("crv"), Some("P-521" | "secp521r1")) => {
+                Err("the EC curve P-521 is not implemented by Alcyon (only P-256 and P-384 are)")
+            }
+            "EC" => {
+                let (public, d) = ec_key(|f| jwk.str(f)).filter(|(p, _)| p.is_on_curve()).ok_or("Failed to parse EC JWK")?;
+                Ok(d.and_then(|d| EcPrivateKey::new(public.curve(), &d)).map_or(Self::Unusable, Self::Ec))
+            }
+            _ => Err("Unmanaged key type (expected 'oct', 'RSA' or 'EC'"),
+        }
+    }
+
+    fn decrypt(&self, token: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            Self::Oct(k) => decrypt(token, KeyRef::Secret(k)),
+            Self::Ec(d) => decrypt(token, KeyRef::Ec(d)),
+            Self::Unusable => None,
+        }
+    }
+}
+
+/// The public key and the `d`, if there is one, of an `EC` JWK whose string members `field`
+/// gives (`build_EC_PKEY_from_buf`).
+fn ec_key<'a>(field: impl Fn(&str) -> Option<&'a str>) -> Option<(EcPublicKey, Option<Secret>)> {
+    let number = |f| base64url(field(f)?.as_bytes());
+    let curve = match field("crv")? {
+        "P-256" | "prime256v1" => EcCurve::P256,
+        "P-384" | "secp384r1" => EcCurve::P384,
+        _ => return None,
+    };
+    let public = EcPublicKey::new(curve, &number("x")?, &number("y")?)?;
+    let d = match field("d") {
+        Some(d) => Some(base64url(d.as_bytes())?),
+        None => None,
+    };
+    Some((public, d))
 }
 
 impl Key {
@@ -50,6 +116,8 @@ impl Key {
             "jwt_decrypt_secret" => base64_padded(arg.as_bytes()).map(Self::Secret).ok_or_else(|| {
                 "failed to parse secret: argument needs to be base64 encoded, and can either be a string or a variable".to_string()
             }),
+            "jwt_decrypt_jwk" if var => Ok(Self::JwkVar(arg.to_string())),
+            "jwt_decrypt_jwk" => Jwk::parse(arg.as_bytes()).map(Self::Jwk).map_err(str::to_string),
             _ => return None,
         })
     }
@@ -59,6 +127,8 @@ impl Key {
         match self {
             Self::Secret(s) => decrypt(token, KeyRef::Secret(s)),
             Self::SecretVar(var) => decrypt(token, KeyRef::Secret(&base64_padded(var_text(var)?.as_bytes())?)),
+            Self::Jwk(jwk) => jwk.decrypt(token),
+            Self::JwkVar(var) => Jwk::parse(var_text(var)?.as_bytes()).ok()?.decrypt(token),
         }
     }
 }
@@ -89,7 +159,7 @@ fn base64(text: &[u8], c62: u8, c63: u8) -> Option<Secret> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            out.push((acc >> bits).to_le_bytes()[0]);
         }
     }
     Some(out)
@@ -170,6 +240,10 @@ enum Alg {
     Dir,
     AesKw(usize),
     AesGcmKw(usize),
+    /// The agreed key is the content key.
+    EcdhEs,
+    /// The agreed key unwraps the content key.
+    EcdhEsKw(usize),
 }
 
 impl Alg {
@@ -182,6 +256,10 @@ impl Alg {
             "A128GCMKW" => Self::AesGcmKw(16),
             "A192GCMKW" => Self::AesGcmKw(24),
             "A256GCMKW" => Self::AesGcmKw(32),
+            "ECDH-ES" => Self::EcdhEs,
+            "ECDH-ES+A128KW" => Self::EcdhEsKw(16),
+            "ECDH-ES+A192KW" => Self::EcdhEsKw(24),
+            "ECDH-ES+A256KW" => Self::EcdhEsKw(32),
             _ => return None,
         })
     }
@@ -207,6 +285,14 @@ impl Enc {
             _ => return None,
         })
     }
+
+    /// The length of the content key.
+    const fn key_len(self) -> usize {
+        match self {
+            Self::Gcm(len) => len,
+            Self::Cbc(len, _) => 2 * len,
+        }
+    }
 }
 
 /// Decrypts a JWE in Compact Serialization. A key longer than the algorithm needs is used for
@@ -219,15 +305,15 @@ fn decrypt(token: &[u8], key: KeyRef<'_>) -> Option<Vec<u8>> {
         return None;
     }
     let header = Members::parse(&base64url(jose)?)?;
-    let alg = Alg::from_name(header.str("alg")?)?;
     let enc = Enc::from_name(header.str("enc")?)?;
-    let cek = content_key(&header, alg, &base64url(wrapped)?, key)?;
+    let cek = content_key(&header, enc, &base64url(wrapped)?, key)?;
     open(enc, &cek, jose, &base64url(iv)?, &base64url(cipher)?, &base64url(tag)?)
 }
 
 /// The content key: `wrapped`, the token's encrypted key, decrypted with `key`.
-fn content_key(header: &Members, alg: Alg, wrapped: &[u8], key: KeyRef<'_>) -> Option<Secret> {
-    match (alg, key) {
+fn content_key(header: &Members, enc: Enc, wrapped: &[u8], key: KeyRef<'_>) -> Option<Secret> {
+    let name = header.str("alg")?;
+    match (Alg::from_name(name)?, key) {
         // The encrypted key must be empty with a key used directly (RFC 7516, 5.2 step 10).
         (Alg::Dir, KeyRef::Secret(secret)) => wrapped.is_empty().then(|| Zeroizing::new(secret.to_vec())),
         (Alg::AesKw(len), KeyRef::Secret(secret)) => kw_unwrap(&Aes::new(secret.get(..len)?)?, wrapped),
@@ -235,7 +321,21 @@ fn content_key(header: &Members, alg: Alg, wrapped: &[u8], key: KeyRef<'_>) -> O
             let (iv, tag) = (header.base64url("iv")?, header.base64url("tag")?);
             gcm_decrypt(&Aes::new(secret.get(..len)?)?, &iv, b"", wrapped, &tag).map(Zeroizing::new)
         }
+        (Alg::EcdhEs, KeyRef::Ec(private)) if wrapped.is_empty() => agreed_key(header, private, header.str("enc")?, enc.key_len()),
+        (Alg::EcdhEsKw(len), KeyRef::Ec(private)) => kw_unwrap(&Aes::new(&agreed_key(header, private, name, len)?)?, wrapped),
+        // An algorithm the key is not for.
+        _ => None,
     }
+}
+
+/// The key of `len` bytes `private` agrees on with the token's ephemeral key, `epk`.
+fn agreed_key(header: &Members, private: &EcPrivateKey, algorithm: &str, len: usize) -> Option<Secret> {
+    let epk = header.get("epk")?.as_object()?;
+    // A `d` has no business there, but `HAProxy` refuses the token if it is not base64url.
+    let (peer, _) = ec_key(|f| epk.get(f)?.as_str())?;
+    // One that is absent, or not a string, is empty.
+    let party = |f| header.str(f).map_or(Some(Secret::default()), |t| base64url(t.as_bytes()));
+    private.derive(&peer, &KdfInfo { algorithm, apu: &party("apu")?, apv: &party("apv")? }, len)
 }
 
 /// Authenticates the content and the header (`aad`, as it is in the token), then decrypts.

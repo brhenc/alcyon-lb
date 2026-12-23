@@ -267,6 +267,30 @@ pub fn agree_ephemeral<B: AsRef<[u8]>, R>(
     agree_ephemeral_(my_private_key, peer_public_key, kdf, cpu::features())
 }
 
+/// Alcyon (vendor/README.md, change 5): a key agreement with a static private key, `private_key`
+/// being its big-endian scalar, for the ECDH-ES decryption of a JWE (RFC 7518, 4.6). The scalar
+/// is refused out of the range `[1, n)`; everything else is `agree_ephemeral`'s: the peer's key
+/// is checked to be on the curve, the scalar and the shared secret are wiped.
+pub fn agree_static<R>(
+    algorithm: &'static Algorithm,
+    private_key: &[u8],
+    peer_public_key: &[u8],
+    kdf: impl FnOnce(&[u8]) -> R,
+) -> Result<R, error::Unspecified> {
+    let cpu = cpu::features();
+    let private_key = ec::Seed::from_bytes(
+        algorithm.curve,
+        untrusted::Input::from(private_key),
+        cpu,
+    )?;
+    let my_private_key = EphemeralPrivateKey {
+        private_key,
+        algorithm,
+    };
+    let peer_public_key = UnparsedPublicKey::new(algorithm, peer_public_key);
+    agree_ephemeral_(my_private_key, peer_public_key, kdf, cpu)
+}
+
 fn agree_ephemeral_<R>(
     my_private_key: EphemeralPrivateKey,
     peer_public_key: UnparsedPublicKey<&[u8]>,

@@ -138,3 +138,43 @@ fn secret_load() {
     }
     assert_refused(check("", "src,jwt_decrypt_secret(c2VjcmV0,b)"), "invalid arg 2 in converter 'jwt_decrypt_secret' : expected ')' before ',b)");
 }
+
+const JWK_ROWS: &str = include_str!("../../../alcyon-sample/tests/data/jwe_jwk.tsv");
+
+/// A JWK as a converter argument, quoted as the documentation has it: `\'{\"kty\":...}\'`.
+fn jwk_arg(jwk: &str) -> String {
+    format!("jwt_decrypt_jwk(\\'{}\\')", jwk.replace('"', "\\\""))
+}
+
+#[test]
+fn jwk_rows() {
+    run_rows(JWK_ROWS, jwk_arg);
+}
+
+#[test]
+fn jwk_in_a_variable() {
+    let rows: Vec<Vec<&str>> = JWK_ROWS.lines().map(|l| l.split('\t').collect()).collect();
+    let row = |name: &str| rows.iter().find(|r| r[0] == name).unwrap();
+    for name in ["oct-dir", "ec384-ECDH-ES-A128GCM"] {
+        let r = row(name);
+        let rules = format!(
+            "  http-request set-var(txn.jwk) str(\\'{}\\')\n  http-request return status 200 hdr x-out [%[req.hdr(x-tok),jwt_decrypt_jwk(txn.jwk)]]\n",
+            r[1].replace('"', "\\\"")
+        );
+        assert_eq!(get(&start("", &rules), "/", r[2]), format!("[{}]", r[3]), "{name}");
+    }
+}
+
+#[test]
+fn jwk_load() {
+    // K0: the argument is the JSON itself, not its base64.
+    let missing = "invalid args in converter 'jwt_decrypt_jwk' : Missing key type (expected 'oct', 'RSA' or 'EC').";
+    assert_refused(check("", "src,jwt_decrypt_jwk(eyJraWQiOiJ4In0=)"), missing);
+    assert_refused(check("", &format!("src,{}", jwk_arg("{\"kid\":\"x\"}"))), missing);
+    // K2, K4.
+    assert_eq!(check("", "src,jwt_decrypt_jwk(txn.jwk)"), Ok(()));
+    assert_refused(
+        check("", &format!("src,{}", jwk_arg("{\"kty\":\"RSA\",\"k\":\"AAAA\"}"))),
+        "invalid args in converter 'jwt_decrypt_jwk' : Failed to parse RSA JWK.",
+    );
+}
