@@ -44,7 +44,7 @@ const LOGGED: [(&str, &str); 5] = [
 ];
 const EARLY: [&str; 2] = ["client_early_traffic_secret", "early_exporter_secret"];
 
-fn bin() -> String {
+pub(crate) fn bin() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
@@ -56,11 +56,11 @@ fn cert() -> (NamedTempFile, CertificateDer<'static>) {
     (f, CertificateDer::from(c.der().to_vec()))
 }
 
-struct Proc {
+pub(crate) struct Proc {
     child: Child,
     _files: [NamedTempFile; 2],
     tls: SocketAddr,
-    plain: SocketAddr,
+    pub(crate) plain: SocketAddr,
     cert: CertificateDer<'static>,
 }
 
@@ -72,15 +72,20 @@ impl Drop for Proc {
 
 /// A one-thread proxy whose answer has one header per fetch that gave a sample.
 fn start(global: &str) -> Proc {
-    let (pem, der) = cert();
-    let (tls, plain) = (common::reserve_addr(), common::reserve_addr());
     let hdrs: String =
         LOGGED.iter().map(|l| l.0).chain(EARLY).map(|f| format!(" hdr x-{f} \"%[ssl_fc_{f}]\"")).collect();
+    start_with(global, "", &hdrs)
+}
+
+/// A one-thread proxy with these lines in its frontend, answering 200 with these headers.
+pub(crate) fn start_with(global: &str, frontend: &str, hdrs: &str) -> Proc {
+    let (pem, der) = cert();
+    let (tls, plain) = (common::reserve_addr(), common::reserve_addr());
     let mut f = NamedTempFile::new().unwrap();
     write!(
         f,
         "global\n  nbthread 1\n{global}defaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
-         frontend fe\n  bind {tls} ssl crt {}\n  bind {plain}\n  http-request return status 200 content-type text/plain{hdrs} string ok\n",
+         frontend fe\n  bind {tls} ssl crt {}\n  bind {plain}\n{frontend}  http-request return status 200 content-type text/plain{hdrs} string ok\n",
         pem.path().display()
     )
     .unwrap();
@@ -91,31 +96,40 @@ fn start(global: &str) -> Proc {
     p
 }
 
-/// The client's own key log.
+/// The client's own key log, its random under `random`.
 #[derive(Debug, Default)]
-struct Log(Mutex<HashMap<String, String>>);
+pub(crate) struct Log(pub(crate) Mutex<HashMap<String, String>>);
 
 impl KeyLog for Log {
-    fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
-        let hex = secret.iter().map(|b| format!("{b:02x}")).collect();
-        self.0.lock().unwrap().insert(label.to_string(), hex);
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect();
+        self.0.lock().unwrap().extend([(label.to_string(), hex(secret)), ("random".to_string(), hex(client_random))]);
     }
 }
 
-struct Client {
-    conn: ClientConnection,
+pub(crate) struct Client {
+    pub(crate) conn: ClientConnection,
     tcp: TcpStream,
-    log: Arc<Log>,
+    pub(crate) log: Arc<Log>,
 }
 
-fn client(p: &Proc, version: &'static rustls::SupportedProtocolVersion) -> Client {
+pub(crate) fn client(p: &Proc, version: &'static rustls::SupportedProtocolVersion) -> Client {
+    connect(p, &client_config(p, version))
+}
+
+pub(crate) fn client_config(p: &Proc, version: &'static rustls::SupportedProtocolVersion) -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.add(p.cert.clone()).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_protocol_versions(&[version])
         .unwrap()
         .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
+
+/// A connection with a key log of its own; those of one `cfg` resume each other's sessions.
+pub(crate) fn connect(p: &Proc, cfg: &ClientConfig) -> Client {
+    let mut cfg = cfg.clone();
     let log = Arc::new(Log::default());
     cfg.key_log = log.clone();
     let conn = ClientConnection::new(Arc::new(cfg), ServerName::try_from("localhost").unwrap()).unwrap();
@@ -124,9 +138,9 @@ fn client(p: &Proc, version: &'static rustls::SupportedProtocolVersion) -> Clien
     Client { conn, tcp, log }
 }
 
-const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+pub(crate) const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
-fn read_all(mut r: impl Read) -> String {
+pub(crate) fn read_all(mut r: impl Read) -> String {
     let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
     while let Ok(n) = r.read(&mut buf) {
         if n == 0 {
@@ -140,14 +154,14 @@ fn read_all(mut r: impl Read) -> String {
 }
 
 impl Client {
-    fn get(&mut self) -> String {
+    pub(crate) fn get(&mut self) -> String {
         let mut tls = Stream::new(&mut self.conn, &mut self.tcp);
         tls.write_all(GET).unwrap();
         read_all(tls)
     }
 }
 
-fn header(resp: &str, fetch: &str) -> Option<String> {
+pub(crate) fn header(resp: &str, fetch: &str) -> Option<String> {
     let name = format!("x-{fetch}");
     resp.split("\r\n").find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -219,7 +233,7 @@ fn without_the_key_log_there_is_no_sample() {
     }
 }
 
-fn check(cfg: &str) -> (Option<i32>, String) {
+pub(crate) fn check(cfg: &str) -> (Option<i32>, String) {
     let mut f = NamedTempFile::new().unwrap();
     f.write_all(cfg.as_bytes()).unwrap();
     let out = Command::new(bin()).arg("-c").arg("-f").arg(f.path()).output().unwrap();

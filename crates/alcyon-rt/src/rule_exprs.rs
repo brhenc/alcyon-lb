@@ -77,6 +77,17 @@ pub fn check_fc_glitches(_config: &Config, _section: SectionKind, _proxy: Option
     Ok(())
 }
 
+/// The fetches that read the key log ([`alcyon_sample::needs_keylog`]) without
+/// `tune.ssl.keylog on`: refused, where they would answer nothing.
+pub fn check_keylog(config: &Config, fetch: &str) -> Result<(), String> {
+    match alcyon_sample::needs_keylog(fetch) {
+        Some(why) if !config.global.as_ref().is_some_and(|g| g.tune_ssl_keylog) => {
+            Err(format!("'{fetch}' : needs 'tune.ssl.keylog on' in the global section in Alcyon ({why})"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The `fc_*` TCP_INFO fetches on a QUIC frontend. `HAProxy` answers `fc_rtt`,
 /// `fc_rttvar`, `fc_lost` and `fc_reordering` from the QUIC connection's own statistics
 /// there (`quic_get_info`, `src/proto_quic.c`: `srtt`, `rtt_var`, `nb_lost_pkt`,

@@ -636,6 +636,7 @@ mod ssl_bc_is_resumed;
 mod ssl_bases;
 mod ssl_fc_has_early;
 mod ssl_fc_keysched;
+mod ssl_fc_session;
 mod ssl_capture;
 mod ssl_capture_table;
 mod ssl_chain_keywords;

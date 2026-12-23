@@ -2,8 +2,8 @@
 // Derived from HAProxy src/ssl_sock.c (SSL_CTX_keylog, ssl_init_keylog).
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! The TLS secrets a connection keeps under `tune.ssl.keylog on`, for the
-//! `ssl_fc_*_secret*` fetches.
+//! What a connection keeps of the key log under `tune.ssl.keylog on`, for the
+//! `ssl_fc_*_secret*`, `ssl_fc_session_key` and `ssl_fc_client_random` fetches.
 //!
 //! rustls hands each secret to the [`KeyLog`] of the *configuration*, which every connection of
 //! a bind shares, without saying whose it is. It does so inside the call that runs the
@@ -23,10 +23,14 @@ pub enum Secret {
     ServerTraffic0,
     Exporter,
     EarlyExporter,
+    /// The TLS 1.2 master secret, logged as `CLIENT_RANDOM`.
+    Master,
+    /// The `ClientHello` random: no secret, but given with each of them.
+    ClientRandom,
 }
 
 impl Secret {
-    const COUNT: usize = 7;
+    const COUNT: usize = 9;
 
     fn of_label(label: &str) -> Option<Self> {
         Some(match label {
@@ -37,12 +41,13 @@ impl Secret {
             "SERVER_TRAFFIC_SECRET_0" => Self::ServerTraffic0,
             "EXPORTER_SECRET" => Self::Exporter,
             "EARLY_EXPORTER_SECRET" => Self::EarlyExporter,
+            "CLIENT_RANDOM" => Self::Master,
             _ => return None,
         })
     }
 }
 
-/// The longest one: a SHA-384 output.
+/// The longest one: a SHA-384 output, and the TLS 1.2 master secret.
 const MAX: usize = 48;
 
 /// One connection's secrets, zeroed when it goes.
@@ -103,11 +108,12 @@ pub(crate) fn collect<R>(secrets: Box<Secrets>, step: impl FnOnce() -> R) -> (R,
 pub(crate) struct ConnKeyLog;
 
 impl KeyLog for ConnKeyLog {
-    fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
+    fn log(&self, label: &str, client_random: &[u8], secret: &[u8]) {
         if let Some(which) = Secret::of_label(label) {
             CURRENT.with_borrow_mut(|c| {
                 if let Some(s) = c {
                     s.set(which, secret);
+                    s.set(Secret::ClientRandom, client_random);
                 }
             });
         }
@@ -122,16 +128,18 @@ mod tests {
     fn a_secret_goes_to_the_connection_being_stepped_only() {
         ConnKeyLog.log("EXPORTER_SECRET", &[], &[9; 32]);
         let ((), s) = collect(Secrets::new(), || {
-            ConnKeyLog.log("EXPORTER_SECRET", &[], &[7; 48]);
-            ConnKeyLog.log("CLIENT_TRAFFIC_SECRET_0", &[], &[5; 32]);
-            ConnKeyLog.log("CLIENT_TRAFFIC_SECRET_1", &[], &[4; 32]);
-            ConnKeyLog.log("SERVER_TRAFFIC_SECRET_0", &[], &[3; 49]);
+            ConnKeyLog.log("EXPORTER_SECRET", &[2; 32], &[7; 48]);
+            ConnKeyLog.log("CLIENT_TRAFFIC_SECRET_0", &[2; 32], &[5; 32]);
+            ConnKeyLog.log("CLIENT_TRAFFIC_SECRET_1", &[2; 32], &[4; 32]);
+            ConnKeyLog.log("SERVER_TRAFFIC_SECRET_0", &[2; 32], &[3; 49]);
         });
         let s = s.unwrap();
         assert_eq!(s.get(Secret::Exporter), Some(&[7; 48][..]));
         assert_eq!(s.get(Secret::ClientTraffic0), Some(&[5; 32][..]));
         assert_eq!(s.get(Secret::ServerTraffic0), None, "longer than any TLS 1.3 secret");
         assert_eq!(s.get(Secret::ClientEarlyTraffic), None);
+        assert_eq!(s.get(Secret::Master), None);
+        assert_eq!(s.get(Secret::ClientRandom), Some(&[2; 32][..]));
         assert_eq!(format!("{s:?}"), "Secrets(..)");
     }
 
@@ -140,6 +148,7 @@ mod tests {
         let labels = [
             "CLIENT_EARLY_TRAFFIC_SECRET", "CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_HANDSHAKE_TRAFFIC_SECRET",
             "CLIENT_TRAFFIC_SECRET_0", "SERVER_TRAFFIC_SECRET_0", "EXPORTER_SECRET", "EARLY_EXPORTER_SECRET",
+            "CLIENT_RANDOM",
         ];
         for (i, l) in labels.iter().enumerate() {
             assert_eq!(Secret::of_label(l).map(|s| s as usize), Some(i), "{l}");

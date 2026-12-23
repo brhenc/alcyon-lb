@@ -1287,8 +1287,14 @@ the connection: whoever can read the log or header they are written to can read 
   Alcyon has no 0-RTT.
 - **A QUIC connection gives no sample.**
 - The `ssl_bc_*` fetches of the same names (towards the server) are refused.
-- `HAPROXY_KEYLOG_FC_LOG_FMT` cannot be used as a `log-format`: it also needs
-  `ssl_fc_client_random` and `ssl_fc_session_key`, which are refused.
+- **`ssl_fc_session_key` and `ssl_fc_client_random` are refused at load without
+  `tune.ssl.keylog on`**, where HAProxy answers them. The session key decrypts the connection,
+  so it takes the operator's explicit setting; the random comes to Alcyon with the key log only.
+- `ssl_fc_session_key` gives no sample on TLS 1.3, where HAProxy gives 48 bytes that are not in
+  a key log and decrypt nothing by themselves. `HAPROXY_KEYLOG_FC_LOG_FMT` works as a
+  `log-format` on TLS 1.2 and 1.3; its first line has no key on TLS 1.3.
+- `ssl_fc_session_id`, `ssl_fc_unique_id` and `ssl_fc_server_random` are refused: rustls does
+  not give them to the application.
 
 ## `stats-file`: only some counters are preloaded (STATSFILE-LOAD, until C0197)
 

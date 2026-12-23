@@ -4,12 +4,10 @@
 //! The `ssl_fc_client_random` and `ssl_fc_server_random` fetches (T281).
 //!
 //! HAProxy answers the client and server random values of the front connection. The randoms
-//! are public handshake fields (not secrets), so no security gate is needed. Alcyon's TLS
-//! stack is rustls 0.24.0-dev.3, which exposes neither the ClientHello nor the ServerHello
-//! random to the application (`rustls::Connection` has no accessor for either; the client
-//! random lives in `ClientHelloInput` and the server random in `server/hs.rs`, neither of
-//! which is copied into `ConnectionOutputs`). Both fetches are therefore refused at load
-//! with a message naming the missing exposure.
+//! are public handshake fields. rustls 0.24.0-dev.3 has no accessor for either: it gives the
+//! client random to the key log only, so `ssl_fc_client_random` needs `tune.ssl.keylog on`
+//! (C0365, `ssl_fc_session.rs`), and `ssl_fc_server_random` is refused. These tests load both
+//! without the key log: each is refused with a message naming what is missing.
 //!
 //! Measured on HAProxy 3.5-dev11 (oracle, 2026-12-12):
 //!

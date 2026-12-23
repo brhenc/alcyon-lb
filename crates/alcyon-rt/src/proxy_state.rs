@@ -963,6 +963,7 @@ pub fn check_sample_refs(
         }
         crate::rule_exprs::check_fc_glitches(config, r.section, r.proxy.as_deref(), &r.directive, crate::rule_exprs::leading_fetch(&r.expr))
             .map_err(&in_line)?;
+        crate::rule_exprs::check_keylog(config, crate::rule_exprs::leading_fetch(&r.expr)).map_err(&in_line)?;
         crate::rule_exprs::check_tcp_info_quic(config, r.section, r.proxy.as_deref(), crate::rule_exprs::leading_fetch(&r.expr))
             .map_err(&in_line)?;
         // A fetch of the response where the stream has none would read the response of
