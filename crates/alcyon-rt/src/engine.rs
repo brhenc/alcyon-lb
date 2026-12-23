@@ -25869,7 +25869,7 @@ fn run_res_rules_in<'a>(
                         track_http_slot(c.proxies, c.tracked, slot, t_idx, k.clone(), &mut None);
                         c.stick.track(slot, t_idx, &k);
                         let (is_err, is_fail) = response_class(*status);
-                        let _ = t.update_entry(&k, |data| {
+                        let _ = t.count(&k, |data| {
                             data.count_request();
                             if is_err {
                                 data.count_err();
@@ -26045,7 +26045,7 @@ fn sc_gpc_rule(
 fn for_tracked(proxies: &crate::table::Table, sess: &TcpSession, f: impl Fn(&mut alcyon_stick_table::StickEntryData)) {
     let apply = |t_idx: usize, key: &StickKey| {
         proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|table| {
-            let _ = table.update_entry(key, |data| f(data));
+            let _ = table.count(key, |data| f(data));
         });
     };
     sess.tracked_sc.for_each(|_, (t_idx, key, _)| apply(*t_idx, key));

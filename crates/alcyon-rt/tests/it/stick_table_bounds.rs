@@ -101,6 +101,25 @@ fn an_expired_entry_leaves_the_table() {
     assert!(out.contains("used:0"), "{out}");
 }
 
+/// The end of a connection keeps an entry longer only in a table that stores something it
+/// changes. `HAProxy` 3.6-dev1 with `store gpc0`: `exp=7895` 2.1 s after the request (T681).
+#[test]
+fn the_end_of_a_connection_does_not_renew_an_entry() {
+    let (alcyon, fe) = start("stick-table type string size 100 expire 10s store gpc0");
+    let mut c = TcpStream::connect(fe).expect("connect");
+    write!(c, "GET / HTTP/1.1\r\nHost: x\r\nx-k: a\r\n\r\n").expect("send");
+    assert!(c.read(&mut [0; 500]).expect("answer") > 0);
+    thread::sleep(Duration::from_secs(1));
+    drop(c);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !show_table(&alcyon).contains(" use=0 ") && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let out = show_table(&alcyon);
+    let exp: u32 = out.split("exp=").nth(1).and_then(|e| e.split(' ').next()?.parse().ok()).expect("exp");
+    assert!(out.contains(" use=0 ") && exp <= 9000, "{out}");
+}
+
 /// Sends `n` requests, each with its own key of `klen` characters, on one connection.
 fn fill(fe: SocketAddr, n: usize, klen: usize) {
     let mut c = TcpStream::connect(fe).expect("connect");

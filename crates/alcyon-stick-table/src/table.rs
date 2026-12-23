@@ -1409,13 +1409,33 @@ impl StickTable {
     ///
     /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails, or
     /// [`StickTableError::CapacityExceeded`] if max size is exceeded and no entries can be evicted.
-    pub fn update_entry<F>(&self, key: &StickKey, mut f: F) -> Result<(), StickTableError>
+    pub fn update_entry<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    where
+        F: FnMut(&mut StickEntryData),
+    {
+        self.update(key, true, f)
+    }
+
+    /// [`Self::update_entry`] for what a connection or a request counts: the entry is touched
+    /// only if the table stores one of the counters `f` changed ([`Self::change_stored`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::update_entry`].
+    pub fn count<F>(&self, key: &StickKey, f: F) -> Result<(), StickTableError>
+    where
+        F: FnMut(&mut StickEntryData),
+    {
+        self.update(key, false, f)
+    }
+
+    fn update<F>(&self, key: &StickKey, always: bool, mut f: F) -> Result<(), StickTableError>
     where
         F: FnMut(&mut StickEntryData),
     {
         let enc = self.encode_key(key);
         let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = self.change(&mut pin, now_ns);
+        let slot = pin.slot;
 
         let mut fine = slot.fine.lock().map_err(map_lock_err)?;
 
@@ -1473,6 +1493,16 @@ impl StickTable {
         let mut pg = PoisonGuard(&self.poisoned, false);
         f(&mut data);
         pg.1 = true;
+
+        let (c, x) = (&self.config, &self.config.extra);
+        let stored = always
+            || (data.conn_cur != prev_conn_cur && c.flags.conn_cur)
+            || (data.http_req_cnt != prev_http_req_cnt && (c.flags.http_req_cnt || c.track_http_req_rate_ms.is_some()))
+            || (data.http_err_cnt != prev_http_err_cnt && (c.flags.http_err_cnt || c.track_http_err_rate_ms.is_some()))
+            || (data.http_fail_cnt != prev_http_fail_cnt && (c.flags.http_fail_cnt || x.http_fail_rate_ms.is_some()))
+            || (data.glitch_cnt != prev_glitch_cnt && (c.flags.glitch_cnt || x.glitch_rate_ms.is_some()))
+            || self.stores_bytes(data.bytes_in_cnt.wrapping_sub(prev_bytes_in_cnt), data.bytes_out_cnt.wrapping_sub(prev_bytes_out_cnt));
+        self.change_stored(&mut pin, now_ns, stored);
 
         if data.server_id != prev_server_id {
             slot.server_id.store(

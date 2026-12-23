@@ -215,15 +215,29 @@ fn only_what_the_table_stores_changes_an_entry() {
     let err: Count = |t, k| t.record_err(k).unwrap();
     let fail: Count = |t, k| t.record_fail(k).unwrap();
     let glitch: Count = |t, k| t.record_glitches(k, 1).unwrap();
+    // The same through the data of the entry.
+    let untrack_data: Count = |t, k| t.count(k, alcyon_stick_table::StickEntryData::untrack).unwrap();
+    let request_data: Count = |t, k| t.count(k, alcyon_stick_table::StickEntryData::count_request).unwrap();
+    let bytes_data: Count = |t, k| t.count(k, |d| d.add_bytes(5, 7)).unwrap();
+    let err_data: Count = |t, k| t.count(k, alcyon_stick_table::StickEntryData::count_err).unwrap();
+    let fail_data: Count = |t, k| t.count(k, alcyon_stick_table::StickEntryData::count_fail).unwrap();
+    let glitch_data: Count = |t, k| t.count(k, |d| d.add_glitches(1)).unwrap();
     let none = TrackFlags { gpc0: true, ..TrackFlags::default() };
-    let cases: [(&str, Count, TrackFlags); 7] = [
+    let cases: [(&str, Count, TrackFlags); 14] = [
         ("conn_cur", untrack, TrackFlags { conn_cur: true, ..none }),
+        ("conn_cur", untrack_data, TrackFlags { conn_cur: true, ..none }),
         ("http_req_cnt", request, TrackFlags { http_req_cnt: true, ..none }),
+        ("http_req_cnt", request_data, TrackFlags { http_req_cnt: true, ..none }),
         ("bytes_in_cnt", bytes, TrackFlags { bytes_in_cnt: true, ..none }),
+        ("bytes_in_cnt", bytes_data, TrackFlags { bytes_in_cnt: true, ..none }),
         ("bytes_out_cnt", bytes, TrackFlags { bytes_out_cnt: true, ..none }),
+        ("bytes_out_cnt", bytes_data, TrackFlags { bytes_out_cnt: true, ..none }),
         ("http_err_cnt", err, TrackFlags { http_err_cnt: true, ..none }),
+        ("http_err_cnt", err_data, TrackFlags { http_err_cnt: true, ..none }),
         ("http_fail_cnt", fail, TrackFlags { http_fail_cnt: true, ..none }),
+        ("http_fail_cnt", fail_data, TrackFlags { http_fail_cnt: true, ..none }),
         ("glitch_cnt", glitch, TrackFlags { glitch_cnt: true, ..none }),
+        ("glitch_cnt", glitch_data, TrackFlags { glitch_cnt: true, ..none }),
     ];
     let key = StickKey::String("k".into());
     let mut wrong = Vec::new();
