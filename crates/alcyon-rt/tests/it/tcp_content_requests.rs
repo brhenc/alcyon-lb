@@ -39,12 +39,8 @@ impl Proxy {
         let mut command = common::alcyon_command(binary);
         command.arg("-db").arg("-f").arg(dir.path().join("cfg")).stdout(Stdio::null()).stderr(Stdio::null());
         let process = common::Alcyon(command.spawn().expect("spawn"));
-        // A connection to `addr` would be counted; the CLI answers once both are bound.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while UnixStream::connect(dir.path().join("cli")).is_err() {
-            assert!(Instant::now() < deadline, "not started");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // A connection to `addr` would be counted.
+        assert!(common::wait_bound(&[addr], &[&dir.path().join("cli")]), "not started");
         Self { _process: process, dir, addr }
     }
 
@@ -150,6 +146,7 @@ fn a_named_acl_and_a_format_read_the_request() {
     leaves(&acl, &[REQUEST], &[("k", 1)]);
     let fmt = tracks("var(txn.p)", "").replace("  tcp-request content track", "  tcp-request content set-var-fmt(txn.p) <%[path]>\n  tcp-request content track");
     leaves(&fmt, &[REQUEST], &[("</u>", 1)]);
+    leaves(&tracks("str(k)", "if { always_true }"), &[REQUEST], &[("k", 1)]);
 }
 
 #[test]

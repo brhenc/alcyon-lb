@@ -870,6 +870,15 @@ mod tests {
     use super::*;
     use alcyon_config::AclTerm;
 
+    #[test]
+    fn a_condition_says_whether_it_reads_the_request() {
+        let acls = Acls::compile([("p", "path /u"), ("s", "src 127.0.0.1")]);
+        for (name, reads) in [("always_true", false), ("p", true), ("s", false), ("{ path /u }", true), ("{ src 127.0.0.1 }", false)] {
+            let cond = AclCondition { is_if: true, terms: vec![AclTerm { negated: false, name: name.to_string() }] };
+            assert_eq!(Cond::compile(&cond, &acls).reads_http_head(&acls), reads, "{name}");
+        }
+    }
+
     /// A compiled condition holds when its text does (`eval_condition`, which looks each term
     /// up per request).
     #[test]
