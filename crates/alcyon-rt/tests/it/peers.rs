@@ -185,6 +185,10 @@ fn keys_are_as_long_as_haproxys_when_nothing_says_how_long() {
     a.has("short", 1);
 }
 
+fn is_update(m: &[u8]) -> bool {
+    m[0] == 10 && matches!(m[1], 128 | 129 | 133 | 134)
+}
+
 /// The test's end of a session.
 struct Played {
     sock: TcpStream,
@@ -372,6 +376,7 @@ fn a_process_that_takes_over_learns_before_it_sends() {
     gone.wait().expect("true");
     let since = Instant::now();
     a.start(&["-sf", &gone.id().to_string()]);
+    a.shows(&["resync=FROMLOCAL"]);
     a.count("k");
     let (mut p, _) = Played::accept(&b);
     p.sock.write_all(b"200\n").expect("status");
@@ -400,4 +405,172 @@ fn show_peers_shows_one_section_or_all() {
     for args in ["none", "- dict", "dict none"] {
         assert_eq!(a.cli(&format!("show peers {args}")).trim_end(), "No such peers", "{args}");
     }
+}
+
+#[test]
+fn the_command_line_says_which_peer_the_process_is() {
+    let (at, addr) = (common::reserve_addr(), common::reserve_addr());
+    let b = TcpListener::bind(addr).expect("bind");
+    // `-L` wins over `localpeer`, which is another one here.
+    let mut a = Node::new(&alcyon(), "z", &[("a", at), ("b", addr)]);
+    a.start(&["-L", "a"]);
+    let (_p, hello) = Played::accept(&b);
+    assert!(hello.starts_with("HAProxyS 2.1|b|a "), "{hello}");
+    let run = |args: &[&str]| common::alcyon_command(&alcyon()).arg("-f").arg(a.dir.path().join("cfg")).args(args).output().expect("run");
+    let checked = run(&["-c", "-L", "a"]);
+    let text = String::from_utf8_lossy(&checked.stderr).into_owned();
+    assert!(checked.status.success() && text.contains("'localpeer' ignored since it is already set by using the '-L'"), "{text}");
+    let bare = run(&["-L"]);
+    assert_eq!(bare.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("-L requires a peer name"));
+    // The address of `b` is taken by the test: `b` does not start without its peers.
+    let taken = run(&["-db", "-L", "b"]);
+    let text = String::from_utf8_lossy(&taken.stderr).into_owned();
+    assert!(!taken.status.success() && text.contains("peers 'mesh': cannot bind"), "{text}");
+}
+
+#[test]
+fn what_a_peer_answers_is_shown() {
+    for (answer, shown) in [("300", "RETR"), ("501", "PROT"), ("503", "NAME"), ("504", "UNKN")] {
+        let (a, _, b) = against_the_test();
+        let (mut p, _) = Played::accept(&b);
+        p.sock.write_all(format!("{answer}\n").as_bytes()).expect("status");
+        a.shows(&[&format!("last_status={shown}")]);
+    }
+    // An answer without an end is none.
+    let (a, _, b) = against_the_test();
+    let (mut p, _) = Played::accept(&b);
+    let _ = p.sock.write_all(&[b'2'; 40_000]);
+    assert!(p.is_closed());
+    a.shows(&["id=b(remote,inactive)"]);
+}
+
+#[test]
+fn sections_are_apart_and_one_cannot_reach_its_peer() {
+    let mut a = Node::new(&alcyon(), "a", &[("a", common::reserve_addr()), ("b", common::reserve_addr())]);
+    let path = a.dir.path().join("cfg");
+    let more = format!(
+        "peers other\n  peer a {}\n  peer c 255.255.255.255:9\nbackend u\n  stick-table type ip size 10 peers other store gpc0\n",
+        common::reserve_addr()
+    );
+    let text = std::fs::read_to_string(&path).expect("cfg") + &more;
+    std::fs::write(&path, text).expect("cfg");
+    a.start(&[]);
+    // Refused by the system at once, and tried again later.
+    a.shows(&["id=mesh ", "\n\nid=other ", "id=c(remote,inactive)", "new_conn=1"]);
+    assert!(!a.cli("show peers other").contains("mesh"));
+}
+
+/// A rule tracks an entry, then the request is counted in it. The peer gets both at once: a
+/// second update with the same count would undo what the peer counted after the first.
+#[test]
+fn a_request_after_a_quiet_time_is_one_update() {
+    let (a, _, b) = against_the_test();
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+    p.sock.write_all(&RESYNC_FINISHED).expect("finished");
+    p.wait_for(&RESYNC_CONFIRM);
+    for _ in 0..40 {
+        a.count("key");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    a.count("last");
+    let mut updates = 0;
+    loop {
+        let m = p.message().expect("open");
+        updates += usize::from(is_update(&m));
+        if m.windows(4).any(|w| w == b"last") {
+            break;
+        }
+    }
+    // Some room for a thread that had to wait between the two.
+    assert!((41..=44).contains(&updates), "{updates} updates for 41 requests");
+}
+
+/// A table far larger than the buffers of the connection, for a peer that reads late.
+#[test]
+fn a_slow_peer_gets_all_and_one_that_goes_is_left() {
+    use alcyon_peers::data::Value;
+    use alcyon_peers::table::{write_update, Key, KeyType};
+    use alcyon_peers::wire::Writer;
+    let (a, _, b) = against_the_test();
+    rustix::net::sockopt::set_socket_recv_buffer_size(&b, 4096).expect("buffer");
+    let (mut p, _) = Played::accept(&b);
+    p.sock.write_all(b"200\n").expect("status");
+    p.wait_for(&RESYNC_REQUEST);
+    // It sends nothing of its own before it has learned.
+    p.sock.write_all(&RESYNC_FINISHED).expect("finished");
+    p.wait_for(&RESYNC_CONFIRM);
+    // The definition the process gives of its table serves for the lesson too.
+    a.count("own");
+    let define = loop {
+        let m = p.message().expect("open");
+        if m[..2] == [10, 130] {
+            break m;
+        }
+    };
+    let mut lesson = define;
+    for n in 0..9000 {
+        let mut buf = [0; 100];
+        let mut w = Writer::new(&mut buf);
+        let rate = Value::Rate(alcyon_peers::data::Rate { age_ms: 1, current: 1, previous: 0 });
+        assert!(write_update(&mut w, Some(n + 1), None, KeyType::String, Key::Bytes(format!("{n:030}").as_bytes()), [Value::Unsigned(1), rate]));
+        lesson.extend(w.written());
+    }
+    p.sock.write_all(&lesson).expect("lesson");
+    a.has(&format!("{:030}", 8999), 1);
+    for _ in 0..3 {
+        p.sock.write_all(&RESYNC_REQUEST).expect("request");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    p.sock.write_all(&HEARTBEAT).expect("heartbeat");
+    let mut taught = 0;
+    loop {
+        let m = p.message().expect("open");
+        if m == RESYNC_FINISHED {
+            break;
+        }
+        taught += usize::from(is_update(&m));
+    }
+    assert!(taught >= 9001, "{taught}");
+    // Gone in the middle of another.
+    p.sock.write_all(&RESYNC_REQUEST).expect("request");
+    std::thread::sleep(Duration::from_millis(300));
+    drop(p);
+    a.shows(&["id=b(remote,"]);
+    let (_again, hello) = Played::accept(&b);
+    assert!(hello.contains("|b|a "), "{hello}");
+}
+
+#[test]
+fn the_address_of_a_section_withstands_strangers() {
+    let (a, at, _b) = against_the_test();
+    // Reset before it said anything.
+    let s = TcpStream::connect(at).expect("connect");
+    rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO)).expect("linger");
+    drop(s);
+    // Many that say nothing: the first makes room.
+    let mut silent: Vec<Played> = (0..65).map(|_| Played::connect(at, "")).collect();
+    assert!(silent[0].is_closed());
+    drop(silent);
+    // Out of descriptors for a while, once all threads have theirs: one that starts without
+    // ends the process.
+    let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
+    let open = || std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero())).expect("fds").count();
+    let mut before = 0;
+    assert!(until(|| {
+        std::thread::sleep(Duration::from_millis(200));
+        std::mem::replace(&mut before, open()) == before
+    }));
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    let limit = |soft| {
+        let new = rustix::process::Rlimit { current: Some(soft), maximum: hard };
+        rustix::process::prlimit(Some(pid), rustix::process::Resource::Nofile, new)
+    };
+    limit(3).expect("limit");
+    let mut p = Played::connect(at, "HAProxyS 2.1\na\nb 1 1\n");
+    std::thread::sleep(Duration::from_millis(100));
+    limit(1000).expect("limit");
+    assert_eq!(p.line(), "200");
 }

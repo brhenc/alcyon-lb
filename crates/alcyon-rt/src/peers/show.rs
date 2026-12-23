@@ -107,3 +107,17 @@ pub(crate) fn show(args: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_is_never_past_or_so_far_off() {
+        let now = Instant::now();
+        let at = |s| Some(now + Duration::from_secs(s));
+        assert_eq!(until(None, now), "<NEVER>");
+        assert_eq!(until(at(3), now), "3s");
+        assert_eq!(until(at(3), now + Duration::from_secs(4)), "<PAST>");
+    }
+}

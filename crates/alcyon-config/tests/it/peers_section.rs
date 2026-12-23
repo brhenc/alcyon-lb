@@ -124,6 +124,7 @@ fn what_alcyon_does_not_do() {
     }
     refused(&format!("{a} peer B 127.0.0.1:21002 ssl\n"), "'ssl' is not supported by Alcyon for a peer");
     refused(&format!("{a} peer B 127.0.0.1:21002 shard 1\n"), "'shard' is not supported by Alcyon for a peer");
+    refused(&format!("{a} peer B 127.0.0.1:99999\n"), "'server A/B' : invalid port '99999'");
     refused(&format!("{a} peer B unix@/tmp/b\n"), "only a TCP address is supported by Alcyon for a peer");
     refused("peers p\n peer A unix@/tmp/a\n", "only a TCP address is supported by Alcyon in a 'peers' section");
     refused("peers p\n bind 127.0.0.1:21001 ssl\n server A\n", "'ssl' is not supported by Alcyon in a 'peers' section");

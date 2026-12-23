@@ -77,15 +77,16 @@ fn a_string_key_is_cut_at_len() {
     assert!(!out.contains("abcde"), "{out}");
 }
 
+/// The 32 bytes `HAProxy` keeps include the end mark (T681).
 #[test]
-fn a_string_key_is_cut_at_32_by_default() {
+fn a_string_key_is_cut_at_31_by_default() {
     let (alcyon, fe) = start("stick-table type string size 100 expire 3s");
     let long = "k".repeat(40);
     request(fe, &long);
     thread::sleep(Duration::from_millis(100));
     let out = show_table(&alcyon);
-    assert!(out.contains(&format!("key={} ", "k".repeat(32))), "{out}");
-    assert!(!out.contains(&"k".repeat(33)), "{out}");
+    assert!(out.contains(&format!("key={} ", "k".repeat(31))), "{out}");
+    assert!(!out.contains(&"k".repeat(32)), "{out}");
 }
 
 #[test]

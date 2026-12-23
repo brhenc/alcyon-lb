@@ -27,6 +27,9 @@ impl Node {
                 max_size: 10_000,
                 expire: Duration::from_secs(60),
                 flags: TrackFlags { http_req_cnt: true, ..TrackFlags::default() },
+                track_conn_rate_ms: None,
+                track_http_req_rate_ms: None,
+                track_http_err_rate_ms: None,
                 ..Default::default()
             };
             Shared { table: Arc::new(StickTable::new(config).with_sync()), name: (*name).into() }
@@ -186,4 +189,114 @@ fn a_malformed_or_long_message_ends_the_session() {
     assert_eq!(take(&[10, 0x80, 200]), Err(ErrorMessage::SizeLimit));
     assert_eq!(take(&[10, 0x80, 5, 0]), Ok(None));
     assert_eq!(take(&[10, 0x80, 1, 0]), Ok(Some((4, Event::None))), "an update for no table");
+}
+
+/// The definition of the table of `of`, under another number, name or type of key.
+fn definition(id: u32, name: &str, key_type: alcyon_peers::table::KeyType, of: &Node) -> Vec<u8> {
+    let table = &of.shared[0].table;
+    let mut buf = [0; 200];
+    let mut out = Writer::new(&mut buf);
+    let define = Define {
+        id,
+        name: name.as_bytes(),
+        key_type,
+        key_size: table.wire_key().1,
+        stored: table.stored(),
+        expire_ms: 1000,
+        periods: &table.periods(),
+    };
+    assert!(write_define(&mut out, &define));
+    out.written().to_vec()
+}
+
+fn an_update(id: u32, key: u32, count: u32) -> Vec<u8> {
+    let mut buf = [0; 100];
+    let mut out = Writer::new(&mut buf);
+    assert!(write_update(&mut out, Some(id), None, alcyon_peers::table::KeyType::Integer, Key::Integer(key), [Value::Unsigned(count)]));
+    out.written().to_vec()
+}
+
+#[test]
+fn updates_are_for_the_table_defined_or_switched_to() {
+    use alcyon_peers::table::KeyType::{Integer, String};
+    let mut a = Node::new(&["t", "u"]);
+    a.link.begin(false);
+    let sums = |a: &Node| (a.sum(0), a.sum(1));
+    a.receive(&definition(1, "t", Integer, &Node::new(&["t"])));
+    a.receive(&an_update(1, 1, 10));
+    a.receive(&definition(2, "u", Integer, &Node::new(&["u"])));
+    a.receive(&an_update(1, 1, 20));
+    assert_eq!(sums(&a), (10, 20));
+    a.receive(&[10, 0x83, 1, 1]);
+    a.receive(&an_update(2, 2, 1));
+    assert_eq!(sums(&a), (11, 20));
+    // A message of a type that does not exist here changes nothing.
+    a.receive(&[10, 0xc0, 1, 0]);
+    // The number 1 now stands for the other table.
+    a.receive(&definition(1, "u", Integer, &Node::new(&["u"])));
+    a.receive(&an_update(2, 2, 5));
+    a.receive(&[10, 0x83, 1, 1]);
+    a.receive(&an_update(3, 3, 5));
+    assert_eq!(sums(&a), (11, 30));
+    // Other keys: not the table there is here.
+    a.receive(&definition(3, "t", String, &Node::new(&["t"])));
+    a.receive(&an_update(1, 9, 100));
+    assert_eq!(sums(&a), (11, 30));
+    // One that ends too early, and a definition that does.
+    a.receive(&definition(1, "t", Integer, &Node::new(&["t"])));
+    let short = [10, 0x80, 8, 0, 0, 0, 1, 0, 0, 0, 1];
+    assert_eq!(a.link.receive(&a.shared, &short, MAX), Err(ErrorMessage::Protocol));
+    let mut cut = definition(1, "t", Integer, &Node::new(&["t"]));
+    cut.truncate(6);
+    cut[2] = 3;
+    assert_eq!(a.link.receive(&a.shared, &cut, MAX), Err(ErrorMessage::Protocol));
+}
+
+/// A message for which there is no room is sent by the next pass that has some.
+#[test]
+fn no_message_is_lost_when_the_buffer_is_full() {
+    let (mut a, mut b) = (Node::new(&["t"]), Node::new(&["t"]));
+    begin(&mut a, &mut b);
+    a.link.learn();
+    a.link.beat();
+    let mut events = Vec::new();
+    let mut by_turns = |a: &mut Node, b: &mut Node| {
+        for size in [0, 1, 100].repeat(8) {
+            let (x, _) = a.send(size);
+            events.extend(b.receive(&x));
+            let (y, _) = b.send(size);
+            events.extend(a.receive(&y));
+        }
+    };
+    by_turns(&mut a, &mut b);
+    a.count(0, 0..20);
+    let (x, sent) = a.send(MAX);
+    assert_eq!(sent, Sent::All);
+    b.receive(&x);
+    by_turns(&mut a, &mut b);
+    assert_eq!(b.sum(0), 20);
+    assert_eq!(a.link.numbers().next().map(|n| n.acknowledged), Some(20));
+    assert_eq!(events, [Event::Heartbeat, Event::Learned { complete: true }, Event::Confirmed]);
+}
+
+#[test]
+fn a_lesson_leaves_out_what_has_expired() {
+    let (mut a, mut b) = (Node::new(&["t"]), Node::new(&["t"]));
+    let config = StickTableConfig {
+        name: "t".into(),
+        key_type: KeyType::Integer,
+        max_size: 100,
+        expire: Duration::from_millis(30),
+        flags: TrackFlags { http_req_cnt: true, ..TrackFlags::default() },
+        ..Default::default()
+    };
+    a.shared[0].table = Arc::new(StickTable::new(config).with_sync());
+    begin(&mut a, &mut b);
+    a.count(0, 0..5);
+    std::thread::sleep(Duration::from_millis(40));
+    a.count(0, 5..7);
+    b.link.learn();
+    let (_, _, events) = talk(&mut a, &mut b, MAX);
+    assert_eq!(b.sum(0), 2);
+    assert!(events.contains(&Event::Learned { complete: true }), "{events:?}");
 }

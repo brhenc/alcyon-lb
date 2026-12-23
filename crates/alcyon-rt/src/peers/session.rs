@@ -388,6 +388,10 @@ impl Peer<'_> {
         let _ = poll(&mut fds, i32::try_from(ms).unwrap_or(1));
         if matches!(next, Next::Sleep) && fds.last().is_some_and(|f| !f.revents().is_empty()) {
             let _ = rustix::io::read(&self.remote.wake, &mut [0u8; 8]);
+            // The request that changed an entry goes on to change it: a rule tracks it, then the
+            // request is counted. Sent at once it would go out again a moment later, over what
+            // the peer counted in between.
+            std::thread::sleep(GATHER);
         }
     }
 }

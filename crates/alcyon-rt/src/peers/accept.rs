@@ -84,9 +84,8 @@ pub(super) fn run(section: &Section, listener: &TcpListener) {
     while !stopping() {
         let mut fds: Vec<PollFd<'_>> = pending.iter().map(|p| PollFd::new(&p.sock, PollFlags::IN)).collect();
         fds.push(PollFd::new(listener, PollFlags::IN));
-        if poll(&mut fds, i32::try_from(STOP_POLL.as_millis()).unwrap_or(200)).is_err() {
-            continue;
-        }
+        // Interrupted, none is ready.
+        let _ = poll(&mut fds, i32::try_from(STOP_POLL.as_millis()).unwrap_or(200));
         let ready: Vec<bool> = fds.iter().map(|f| !f.revents().is_empty()).collect();
         let now = Instant::now();
         let mut at = 0;
