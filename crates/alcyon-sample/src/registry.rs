@@ -486,6 +486,9 @@ pub struct PhaseCtx<'a> {
     pub req_headers: Option<&'a [(String, String)]>,
     pub req_version: Option<&'a str>,
     pub req_body: Option<&'a [u8]>,
+    /// The HTTP request itself, read for its body only where a fetch asks for it; `req_body`
+    /// is then not read.
+    pub req_entity: Option<&'a dyn RequestEntity>,
     /// The raw buffer of a TCP stream, for the fetches that parse it (`req.ssl_*`,
     /// `req.rdp_cookie`, `payload_lv`): the request's and the response's. `None` for an HTTP
     /// stream, where `HAProxy` has no raw buffer to read.
@@ -664,6 +667,7 @@ impl PhaseCtx<'_> {
         req_headers: None,
         req_version: None,
         req_body: None,
+        req_entity: None,
         raw_req: None,
         raw_res: None,
         res_version: None,
@@ -744,6 +748,25 @@ impl Default for PhaseCtx<'_> {
     }
 }
 
+/// What is buffered of an HTTP request (C0414): asked at the fetch, so a context costs no scan
+/// of the buffer.
+pub trait RequestEntity {
+    /// The body received so far, without its chunk framing (`req.body`): empty for a request
+    /// that has none. `None` once the request is on its way to the server.
+    fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>>;
+    /// The length announced for the body: its `Content-Length`, or the sizes of the chunks
+    /// that have begun to arrive (`req.body_size`).
+    fn body_size(&self) -> Option<u64>;
+    /// How much of the request is in the buffer, its head included (`req.len`).
+    fn buffered(&self) -> usize;
+}
+
+impl std::fmt::Debug for dyn RequestEntity + '_ {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEntity").field("buffered", &self.buffered()).finish_non_exhaustive()
+    }
+}
+
 /// The facts of a request that its rules can change, or that borrow the stream (CP4a-2): what
 /// a request rule's context reads from the live session ([`SampleContext::live`]) at the fetch,
 /// so the rule assembles no copy of them. Each method gives what the [`PhaseCtx`] field of the
@@ -773,8 +796,8 @@ pub trait LiveReq {
     fn req_method(&self) -> Option<&str>;
     /// The request headers kept apart from the HTX.
     fn req_headers(&self) -> Option<&[(String, String)]>;
-    /// The request body buffered so far.
-    fn req_body(&self) -> Option<&[u8]>;
+    /// The request, for what is buffered of its body.
+    fn req_entity(&self) -> Option<&dyn RequestEntity>;
     /// The request header capture slots.
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]>;
     /// The stream's unique ID.
@@ -988,13 +1011,23 @@ impl<'a> SampleContext<'a> {
         }
     }
 
-    /// [`LiveReq::req_body`] from the live request, else [`PhaseCtx::req_body`].
+    /// [`LiveReq::req_entity`] from the live request, else [`PhaseCtx::req_entity`].
     #[inline]
     #[must_use]
-    pub fn req_body(&self) -> Option<&'a [u8]> {
+    pub fn req_entity(&self) -> Option<&'a dyn RequestEntity> {
         match self.live {
-            Some(l) => l.req_body(),
-            None => self.phase.req_body,
+            Some(l) => l.req_entity(),
+            None => self.phase.req_entity,
+        }
+    }
+
+    /// The request body buffered so far: the request's own ([`RequestEntity::body`]), else
+    /// [`PhaseCtx::req_body`].
+    #[must_use]
+    pub fn req_body(&self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        match self.req_entity() {
+            Some(e) => e.body(),
+            None => self.phase.req_body.map(std::borrow::Cow::Borrowed),
         }
     }
 
@@ -3733,7 +3766,7 @@ impl Registry {
             out_type: SampleType::Bin,
             func: |ctx, _args| {
                 if let Some(b) = ctx.req_body() {
-                    return Some(Sample::Bin(b.to_vec()));
+                    return Some(Sample::Bin(b.into_owned()));
                 }
                 ctx.htx_slice().map(|h| Sample::Bin(h.body_bytes()))
             },
@@ -3745,20 +3778,12 @@ impl Registry {
             name: "req.body_param",
             out_type: SampleType::Bin,
             func: |ctx, args| {
-                let owned;
-                let body: &[u8] = match (ctx.req_body(), ctx.htx_slice()) {
-                    (Some(b), _) => b,
-                    (_, Some(h)) => {
-                        owned = h.body_bytes();
-                        &owned
-                    }
-                    _ => return None,
-                };
+                let body = ctx.req_body().or_else(|| ctx.htx_slice().map(|h| h.body_bytes().into()))?;
                 let name = args.first().map_or(&b""[..], |s| s.as_bytes());
                 // HAProxy looks only at the flag's first character (`*area == 'i'`).
                 let insensitive = args.get(1).is_some_and(|s| s.starts_with('i'));
                 // `smp_fetch_body_param` is `smp_fetch_param` with `&` as the delimiter (T337).
-                url_param_values(body, name, b'&', insensitive).first().map(|v| Sample::Bin(v.to_vec()))
+                url_param_values(&body, name, b'&', insensitive).first().map(|v| Sample::Bin(v.to_vec()))
             },
         });
 
@@ -3773,7 +3798,9 @@ impl Registry {
             },
         });
 
-        let request_body_len_fetch: FetchFn = |ctx, _args| {
+        /// The body's length where a context has no request of its own: the HTX's, the bytes', or the
+        /// one announced.
+        fn request_body_len_fetch(ctx: &SampleContext) -> Option<Sample> {
             if let Some(h) = ctx.htx_slice() {
                 let bl = h.body_len();
                 if bl > 0 {
@@ -3787,26 +3814,37 @@ impl Registry {
                 return cl.trim().parse::<i64>().ok().map(Sample::Sint);
             }
             None
+        }
+        // `smp_fetch_len`: what is in the buffer, not the body alone.
+        let request_len_fetch: FetchFn = |ctx, _args| match ctx.req_entity() {
+            Some(e) => Some(Sample::Sint(len_to_sint(e.buffered()))),
+            None => request_body_len_fetch(ctx),
         };
         self.register_fetch(FetchDesc {
             name: "req.len",
             out_type: SampleType::Sint,
-            func: request_body_len_fetch,
+            func: request_len_fetch,
         });
         self.register_fetch(FetchDesc {
             name: "req_len",
             out_type: SampleType::Sint,
-            func: request_body_len_fetch,
+            func: request_len_fetch,
         });
         self.register_fetch(FetchDesc {
             name: "req.body_len",
             out_type: SampleType::Sint,
-            func: request_body_len_fetch,
+            func: |ctx, _args| match ctx.req_entity() {
+                Some(e) => e.body().map(|b| Sample::Sint(len_to_sint(b.len()))),
+                None => request_body_len_fetch(ctx),
+            },
         });
         self.register_fetch(FetchDesc {
             name: "req.body_size",
             out_type: SampleType::Sint,
-            func: request_body_len_fetch,
+            func: |ctx, _args| match ctx.req_entity() {
+                Some(e) => e.body_size().map(|n| Sample::Sint(i64::try_from(n).unwrap_or(i64::MAX))),
+                None => request_body_len_fetch(ctx),
+            },
         });
 
         let response_body_len_fetch: FetchFn = |ctx, _args| {
@@ -3880,6 +3918,10 @@ impl Registry {
         crate::rawpayload::register(self);
 
         fn request_payload_fetch(ctx: &SampleContext, args: &[String]) -> Option<Sample> {
+            // `smp_fetch_payload` has no value on an HTTP stream, whose buffer is HTX.
+            if ctx.req_entity().is_some() {
+                return None;
+            }
             let offset = args.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
             let len = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
 

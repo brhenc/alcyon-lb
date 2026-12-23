@@ -550,6 +550,7 @@ mod reload;
 mod reload_robustness;
 mod reload_under_load;
 mod replace_path_targets;
+mod req_body_fallback;
 mod req_body_param;
 mod registry_cover_rows;
 mod req_hdrs_bin;

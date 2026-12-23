@@ -4754,8 +4754,8 @@ impl<'a> LiveParts<'a> {
         self.core.req_headers.as_deref()
     }
     #[inline(always)]
-    fn req_body(&self) -> Option<&'a [u8]> {
-        txn_req_body(self.core)
+    fn req_entity(&self) -> Option<&'a dyn alcyon_sample::RequestEntity> {
+        Some(self.core)
     }
     #[inline(always)]
     fn captures_req_hdr(&self) -> Option<&'a [Option<Vec<u8>>]> {
@@ -4804,7 +4804,7 @@ impl alcyon_sample::LiveReq for LiveStream<'_> {
     fn req_headers(&self) -> Option<&[(String, String)]> {
         None
     }
-    fn req_body(&self) -> Option<&[u8]> {
+    fn req_entity(&self) -> Option<&dyn alcyon_sample::RequestEntity> {
         None
     }
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
@@ -4876,8 +4876,8 @@ impl alcyon_sample::LiveReq for TcpSession {
         self.live_parts().req_headers()
     }
     #[inline]
-    fn req_body(&self) -> Option<&[u8]> {
-        self.live_parts().req_body()
+    fn req_entity(&self) -> Option<&dyn alcyon_sample::RequestEntity> {
+        self.live_parts().req_entity()
     }
     #[inline]
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
@@ -11961,6 +11961,8 @@ fn eval_tcp_req_content_rules(
     }
 
     let stick = StickView::new(proxies, &sess.tracked_sc);
+    // Built from the fields, as the headers below are: the rules change `vars` while this borrows.
+    let entity = ReqEntity { req: &sess.core.req, txn: sess.core.strm.txn.as_ref(), head_pending: sess.req_head_pending, htx_tail: sess.core.htx_tail };
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
@@ -11981,6 +11983,7 @@ fn eval_tcp_req_content_rules(
         ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.core.srv_xprt.peer_chain(),
         req_body: if has_content { Some(req_bytes) } else { None },
+        req_entity: (sess.facts.mode == Mode::Http).then_some(&entity as &dyn alcyon_sample::RequestEntity),
         raw_req: (sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
         bc_tcp_fd: sess.core.srv.as_ref().map(|f| f.as_raw_fd()),
@@ -15378,12 +15381,8 @@ impl EngineDispatcher<'_> {
             ssl_bc: core.srv_xprt.ssl_facts(),
             ssl_s_leaf: core.srv_xprt.peer_leaf(),
             ssl_s_chain: core.srv_xprt.peer_chain(),
-            // The body a `wait-for-body` saw; otherwise the bytes in the buffer.
-            req_body: match txn_req_body(core) {
-                Some(body) => Some(body),
-                None if core.req.readable().is_empty() => None,
-                None => Some(core.req.readable()),
-            },
+            req_body: Some(core.req.readable()).filter(|b| !b.is_empty()),
+            req_entity: request_entity(core, facts.mode),
             raw_req: (facts.mode == Mode::Tcp).then(|| core.req.readable()),
             htx: None,
             htx_slice: core.htx_slice(),
@@ -24011,16 +24010,80 @@ fn wait_for_request_body<S: StreamSlot>(
     outcome
 }
 
-/// The body a `wait-for-body` saw (X6): a view into the request buffer, behind the head as it is
-/// now (the rules after the wait may have rewritten the head), or the un-framed copy.
-fn txn_req_body(sess: &crate::proxy::StreamCore) -> Option<&[u8]> {
-    match sess.strm.txn.as_ref()?.req_body.as_ref()? {
-        crate::txn::ReqBody::Owned(b) => Some(b),
-        crate::txn::ReqBody::InPlace(len) => {
-            let data = sess.req.readable();
-            let head = req_head_len(sess);
-            Some(&data[head..(head + len).min(data.len())])
-        }
+/// The parts of a stream its request's body is read from, apart from those a rule changes
+/// while its context stands (the variables, the tracked entries).
+struct ReqEntity<'a> {
+    req: &'a crate::buf::Buf,
+    txn: Option<&'a crate::txn::HttpTxn>,
+    head_pending: bool,
+    htx_tail: usize,
+}
+
+/// The request whose body the fetches read, in HTTP mode; a TCP stream has bytes alone.
+fn request_entity(core: &crate::proxy::StreamCore, mode: Mode) -> Option<&dyn alcyon_sample::RequestEntity> {
+    (mode == Mode::Http).then_some(core as &dyn alcyon_sample::RequestEntity)
+}
+
+impl alcyon_sample::RequestEntity for crate::proxy::StreamCore {
+    fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        req_entity(self).body()
+    }
+    fn body_size(&self) -> Option<u64> {
+        req_entity(self).body_size()
+    }
+    fn buffered(&self) -> usize {
+        req_entity(self).buffered()
+    }
+}
+
+fn req_entity(core: &crate::proxy::StreamCore) -> ReqEntity<'_> {
+    ReqEntity { req: &core.req, txn: core.strm.txn.as_ref(), head_pending: core.req_head_pending, htx_tail: core.htx_tail }
+}
+
+impl<'a> ReqEntity<'a> {
+    /// The bytes behind the request's head, and how they are framed; `None` once the request
+    /// is on its way.
+    fn held(&self) -> Option<(crate::txn::Framing, &'a [u8])> {
+        let MsgState::Head { body, .. } = self.txn?.req else { return None };
+        Some((body, &self.req.readable()[head_len_in(self.req, self.head_pending)..]))
+    }
+
+    /// What a wait for the body saw (X6), or, when no rule waited, what came with the head so
+    /// far (C0414): a view into the request buffer, behind the head as it is now (the rules
+    /// may have rewritten it) and up to where the framing ends the body, or the un-framed copy.
+    fn body(&self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let (framing, data) = self.held()?;
+        let len = match (self.txn.and_then(|t| t.req_body.as_ref()), framing) {
+            (Some(crate::txn::ReqBody::Owned(b)), _) => return Some(b.into()),
+            (Some(crate::txn::ReqBody::InPlace(len)), _) => *len,
+            (None, crate::txn::Framing::Length(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+            (None, framing) => {
+                let mut body = Vec::new();
+                crate::txn::read_body(framing, data, &mut body);
+                return Some(body.into());
+            }
+        };
+        Some(data[..len.min(data.len())].into())
+    }
+
+    fn body_size(&self) -> Option<u64> {
+        self.held().map(|(framing, data)| crate::txn::announced_size(framing, data))
+    }
+
+    fn buffered(&self) -> usize {
+        self.req.len() + if self.head_pending { self.htx_tail } else { 0 }
+    }
+}
+
+impl alcyon_sample::RequestEntity for ReqEntity<'_> {
+    fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        ReqEntity::body(self)
+    }
+    fn body_size(&self) -> Option<u64> {
+        ReqEntity::body_size(self)
+    }
+    fn buffered(&self) -> usize {
+        ReqEntity::buffered(self)
     }
 }
 
@@ -24028,8 +24091,12 @@ fn txn_req_body(sess: &crate::proxy::StreamCore) -> Option<&[u8]> {
 /// still in its HTX alone (X4, `TcpSession::req_head_pending`), all of the buffer for one
 /// not yet whole.
 fn req_head_len(sess: &crate::proxy::StreamCore) -> usize {
-    let data = sess.req.readable();
-    if sess.req_head_pending {
+    head_len_in(&sess.req, sess.req_head_pending)
+}
+
+fn head_len_in(req: &crate::buf::Buf, head_pending: bool) -> usize {
+    let data = req.readable();
+    if head_pending {
         0
     } else {
         crate::proxy::find_eoh(data).map_or(data.len(), |(h, e)| h + e)
@@ -27675,6 +27742,22 @@ mod add_req_connection_tests {
         del_req_header(&mut s, "host");
         encode_if_modified(&mut s, false, None);
         assert_eq!(s.req.readable(), b"GET / HTTP/1.1\r\nx-a: 2\r\n\r\n");
+    }
+
+    /// The body is read while the request is held for its rules: what is in the buffer after
+    /// that is another request's (C0414).
+    #[test]
+    fn a_forwarded_request_has_no_body_to_read() {
+        use crate::txn::{Framing, HttpTxn};
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = TcpSession::new(OwnedFd::from(a), Default::default(), 0, Tick::ETERNITY);
+        s.req.replace_prefix(0, b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab");
+        let read = |s: &TcpSession| (req_entity(&s.core).body().map(|b| b.to_vec()), req_entity(&s.core).body_size());
+        assert_eq!(read(&s), (None, None), "no transaction");
+        s.core.strm.txn = Some(HttpTxn::new(Framing::Length(2), false));
+        assert_eq!(read(&s), (Some(b"ab".to_vec()), Some(2)));
+        s.core.strm.txn.as_mut().expect("txn").req = MsgState::Done;
+        assert_eq!(read(&s), (None, None), "forwarded");
     }
 }
 
