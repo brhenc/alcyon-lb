@@ -33,7 +33,7 @@ fn config_text(backends: usize, global: &str, bind: &str) -> String {
 }
 
 fn config(backends: usize) -> alcyon_config::Config {
-    alcyon_config::parse_str(&config_text(backends, "", "127.0.0.1:0")).expect("parse")
+    alcyon_config::parse_str(&config_text(backends, "", &common::reserve_addr().to_string())).expect("parse")
 }
 
 /// `VmRSS` of the `alcyon` binary started on `backends` backends with `nbthread`, in kB,
