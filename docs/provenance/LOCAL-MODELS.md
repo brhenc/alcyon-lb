@@ -47,7 +47,7 @@ How the code came in:
 | Qwen3.8-27B | 70 |
 | Gemini 4 Hydrogen, xhigh | 31 |
 | Gemini 4 | 1 |
-| Gemini 4 Hydrogen, high | 30 |
+| Gemini 4 Hydrogen, high | 32 |
 | Gemini 4 Neon, xhigh | 6 |
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
@@ -245,6 +245,8 @@ How the code came in:
 | 2026-11-26 | T654 | Gemini 4 Hydrogen, high | `ab316994bd` | not recorded | unmodified model output |
 | 2026-11-26 | T654 | Gemini 4 Hydrogen, high | `1e7f616b9e` | not recorded | unmodified model output |
 | 2026-11-26 | T654 | Gemini 4 Hydrogen, high | `53f13cad7e` | not recorded | unmodified model output |
+| 2026-11-26 | T661 | Gemini 4 Hydrogen, high | `99eb8b5371` | not recorded | unmodified model output |
+| 2026-11-26 | T661 | Gemini 4 Hydrogen, high | `b39f357b9b` | not recorded | unmodified model output |
 | 2026-11-26 | T662 | Gemini 4 Hydrogen, high | `5833a9fc97` | not recorded | unmodified model output |
 | 2026-11-26 | T662 | Gemini 4 Hydrogen, high | `d3b71a4d03` | not recorded | unmodified model output |
 | 2026-11-26 | TCPCHKEXPTLF | Qwen3.8-27B | `7c9019e210` | not recorded | unmodified model output |

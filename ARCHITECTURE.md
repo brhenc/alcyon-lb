@@ -165,10 +165,12 @@ from the CLI (`patref.rs`). `alcyon-regex` compiles with `regex` (linear time) a
 
 ## Stick tables
 
-`alcyon-stick-table`: one table per `stick-table` declaration, shared by all workers behind a
-read-write lock, with an ebtree index and LRU eviction. `track-sc*`, `sc_*` fetches and the
+`alcyon-stick-table`: one table per `stick-table` declaration, shared by all workers. Its keys are
+spread over 32 shards, each with its lock, an ebtree index and an expiry order; the counters of an
+entry are atomics, updated without a shard's lock (`design/t661-stick-table-2026-11-26.md`). `track-sc*`, `sc_*` fetches and the
 `show table` / `clear table` commands work on it. Tables are not synchronised between processes:
-`peers` is refused.
+`peers` is refused. `alcyon-peers` reads and writes the messages of HAProxy's peers protocol
+(`design/peers-2026-10-31.md`); nothing calls it yet.
 
 ## TLS
 

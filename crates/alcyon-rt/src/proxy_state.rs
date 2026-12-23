@@ -273,7 +273,7 @@ impl<'a> StickView<'a> {
     /// Slot `slot` now tracks `key` in the table of proxy `t_idx`.
     pub fn track(&self, slot: usize, t_idx: usize, key: &StickKey) {
         let r = self.tracked.get_or_init(|| std::cell::RefCell::new(crate::proxy::TrackedScInner::default()));
-        r.borrow_mut().set(slot, Some((t_idx, key.clone())));
+        r.borrow_mut().set(slot, Some((t_idx, key.clone(), None)));
     }
 
     /// The stream's own slots, or `None` when nothing is tracked on the stream itself.
@@ -287,12 +287,12 @@ impl<'a> StickView<'a> {
     #[inline]
     fn with_slot<R>(&self, slot: usize, f: impl FnOnce(usize, &StickKey) -> Option<R>) -> Option<R> {
         if let Some(slots) = self.slots() {
-            if let Some((t_idx, key)) = slots.get(slot) {
+            if let Some((t_idx, key, _)) = slots.get(slot) {
                 return f(*t_idx, key);
             }
         }
         crate::proxy::with_owner_sc(|owner| {
-            let (t_idx, key) = owner.get(slot)?;
+            let (t_idx, key, _) = owner.get(slot)?;
             f(*t_idx, key)
         })?
     }
@@ -430,14 +430,7 @@ fn apply_op(table: &StickTable, key: &StickKey, create: bool, op: StickOp) -> Op
             if !table.config().flags.conn_cnt {
                 return None;
             }
-            let mut count = 0;
-            table
-                .update_entry(key, |e| {
-                    e.conn_cnt += 1;
-                    count = e.conn_cnt;
-                })
-                .ok()?;
-            Some(to_i64(count))
+            table.updt_conn_cnt(key).ok().map(to_i64)
         }
     }
 }

@@ -22,6 +22,7 @@ alcyon-rt = { path = "../../crates/alcyon-rt" }
 alcyon-sched = { path = "../../crates/alcyon-sched" }
 alcyon-quic = { path = "../../crates/alcyon-quic" }
 alcyon-tls = { path = "../../crates/alcyon-tls" }
+alcyon-peers = { path = "../../crates/alcyon-peers" }
 
 [[bin]]
 name = "h1_request"
@@ -160,6 +161,13 @@ bench = false
 [[bin]]
 name = "enckey_decrypt"
 path = "fuzz_targets/enckey_decrypt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peers"
+path = "fuzz_targets/peers.rs"
 test = false
 doc = false
 bench = false

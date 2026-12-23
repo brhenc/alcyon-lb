@@ -62,6 +62,7 @@ alcyon-lb/
 │   ├── alcyon-sample/       # sample fetches, converters and matchers
 │   ├── alcyon-sched/        # HAProxy-style task scheduler (ebtree run queue, timers)
 │   ├── alcyon-stick-table/  # stick tables: tracked keys, counters, rate limiters
+│   ├── alcyon-peers/        # sans-IO codec of the peers protocol (stick-table synchronisation)
 │   ├── alcyon-tls/          # TLS transport over rustls and SNI certificate selection
 │   ├── alcyon-quic/         # QUIC transport over quinn-proto
 │   ├── alcyon-mmsg/         # recvmmsg / sendmmsg batching for UDP

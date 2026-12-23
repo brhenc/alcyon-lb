@@ -1278,8 +1278,13 @@ pub enum ClientProto {
     H3,
 }
 
-/// The (table, key) a stick counter slot tracks.
-pub type ScSlot = Option<(usize, StickKey)>;
+/// What a stick counter slot tracks: the table (its proxy's index), the key, and where the entry
+/// was when the slot took it. The handle only spares the lookup by key: one whose entry is gone
+/// no longer matches, and the key is looked up again.
+pub type Tracked = (usize, StickKey, Option<alcyon_stick_table::table::EntryHandle>);
+
+/// A stick counter slot.
+pub type ScSlot = Option<Tracked>;
 
 /// The slots a session or stream tracks stick counters in (`track-sc*`). Slots 0 and 1 are
 /// inline; slot 2 is inline too until a slot above it is tracked (`global tune.stick-counters <n>`
@@ -1298,8 +1303,11 @@ pub struct TrackedScInner {
 enum HighSc {
     #[default]
     Empty,
-    Slot2((usize, StickKey)),
-    Boxed(Box<[ScSlot; 99]>),
+    Slot2(Tracked),
+    /// As long as the highest slot used so far: every sample context copies it ([`StickView`]).
+    ///
+    /// [`StickView`]: crate::proxy_state::StickView
+    Boxed(Vec<ScSlot>),
 }
 
 alcyon_alloc::declare_pool!(
@@ -1368,14 +1376,15 @@ impl TrackedSc {
     /// The (table, key) a slot tracks, or `None`.
     #[must_use]
     #[inline]
-    pub fn get(&self, slot: usize) -> Option<&(usize, StickKey)> {
+    pub fn get(&self, slot: usize) -> Option<&Tracked> {
         self.0.as_ref()?.get(slot)
     }
 
     /// The (table, key) a slot tracks, mutably.
+    /// A caller that changes either clears the handle, which is the old entry's.
     #[must_use]
     #[inline]
-    pub fn get_mut(&mut self, slot: usize) -> Option<&mut (usize, StickKey)> {
+    pub fn get_mut(&mut self, slot: usize) -> Option<&mut Tracked> {
         self.0.as_mut()?.get_mut(slot)
     }
 
@@ -1416,7 +1425,7 @@ impl TrackedSc {
 
     /// Calls `f(slot, &(table, key))` for every slot that holds one, in slot order.
     #[inline]
-    pub fn for_each(&self, f: impl FnMut(usize, &(usize, StickKey))) {
+    pub fn for_each(&self, f: impl FnMut(usize, &Tracked)) {
         if let Some(t) = self.0.as_ref() {
             t.for_each(f);
         }
@@ -1482,7 +1491,7 @@ impl TrackedScInner {
     /// The (table, key) a slot tracks, or `None`.
     #[must_use]
     #[inline]
-    pub fn get(&self, slot: usize) -> Option<&(usize, StickKey)> {
+    pub fn get(&self, slot: usize) -> Option<&Tracked> {
         if slot < 2 {
             return self.inline[slot].as_ref();
         }
@@ -1494,8 +1503,9 @@ impl TrackedScInner {
     }
 
     /// The (table, key) a slot tracks, mutably.
+    /// A caller that changes either clears the handle, which is the old entry's.
     #[must_use]
-    pub fn get_mut(&mut self, slot: usize) -> Option<&mut (usize, StickKey)> {
+    pub fn get_mut(&mut self, slot: usize) -> Option<&mut Tracked> {
         if slot < 2 {
             return self.inline[slot].as_mut();
         }
@@ -1515,15 +1525,20 @@ impl TrackedScInner {
             return;
         }
         match &mut self.high {
+            _ if slot > 100 => {}
             HighSc::Boxed(b) => {
+                if v.is_some() && b.len() < slot - 1 {
+                    b.resize_with(slot - 1, || None);
+                }
                 if let Some(s) = b.get_mut(slot - 2) {
                     *s = v;
                 }
             }
             high if slot == 2 => *high = v.map_or(HighSc::Empty, HighSc::Slot2),
-            _ if v.is_none() || slot > 100 => {}
+            _ if v.is_none() => {}
             high => {
-                let mut b: Box<[ScSlot; 99]> = Box::new(std::array::from_fn(|_| None));
+                let mut b: Vec<ScSlot> = Vec::new();
+                b.resize_with(slot - 1, || None);
                 if let HighSc::Slot2(two) = std::mem::take(high) {
                     b[0] = Some(two);
                 }
@@ -1562,7 +1577,7 @@ impl TrackedScInner {
     /// Calls `f(slot, &(table, key))` for every slot that holds one, in slot order. The request
     /// path's walk: a plain loop over the inline slots and one match, cheaper than `iter`'s chain.
     #[inline]
-    pub fn for_each(&self, mut f: impl FnMut(usize, &(usize, StickKey))) {
+    pub fn for_each(&self, mut f: impl FnMut(usize, &Tracked)) {
         if let Some(v) = &self.inline[0] {
             f(0, v);
         }
@@ -1584,7 +1599,7 @@ impl TrackedScInner {
 
     /// `(slot, &(table, key))` for every slot that holds one, in slot order.
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (usize, &(usize, StickKey))> {
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &Tracked)> {
         let (two, boxed) = match &self.high {
             HighSc::Empty => (None, None),
             HighSc::Slot2(v) => (Some((2, v)), None),
@@ -1599,7 +1614,7 @@ impl TrackedScInner {
     }
 
     /// `(slot, &mut (table, key))` for every slot that holds one, in slot order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut (usize, StickKey))> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut Tracked)> {
         let (two, boxed) = match &mut self.high {
             HighSc::Empty => (None, None),
             HighSc::Slot2(v) => (Some((2, v)), None),
@@ -7237,9 +7252,9 @@ mod tests {
     fn tracked_sc_overflow_iter_and_clear() {
         let mut t = super::TrackedScInner::default();
         assert!(t.is_empty());
-        t.set(3, Some((7, stick_key())));
-        t.set(9, Some((8, stick_key())));
-        t.set(0, Some((1, stick_key())));
+        t.set(3, Some((7, stick_key(), None)));
+        t.set(9, Some((8, stick_key(), None)));
+        t.set(0, Some((1, stick_key(), None)));
         assert!(!t.is_empty());
         let slots: Vec<usize> = t.iter().map(|(s, _)| s).collect();
         assert_eq!(slots, vec![0, 3, 9]);
@@ -7247,7 +7262,7 @@ mod tests {
         assert_eq!(slots, vec![0, 3, 9]);
         t.set(3, None);
         assert_eq!(t.get(3), None);
-        assert_eq!(t.get(9), Some(&(8, stick_key())));
+        assert_eq!(t.get(9), Some(&(8, stick_key(), None)));
         t.clear();
         assert!(t.is_empty());
         assert_eq!(t.get(9), None);
@@ -7875,12 +7890,12 @@ mod tests {
             0,
             alcyon_sched::Tick::ETERNITY,
         );
-        owner.tracked_sc.set(0, Some((5, key.clone())));
-        child.tracked_sc.set(1, Some((7, key.clone())));
-        child.tracked_sc.set(3, Some((8, key.clone())));
-        child.tracked_sc.set(100, Some((9, key.clone())));
+        owner.tracked_sc.set(0, Some((5, key.clone(), None)));
+        child.tracked_sc.set(1, Some((7, key.clone(), None)));
+        child.tracked_sc.set(3, Some((8, key.clone(), None)));
+        child.tracked_sc.set(100, Some((9, key.clone(), None)));
         owner.h2_child_done(&mut child, None, false);
-        assert_eq!(owner.tracked_sc.get(0), Some(&(5, key.clone())));
+        assert_eq!(owner.tracked_sc.get(0), Some(&(5, key.clone(), None)));
         assert!(owner.tracked_sc.get(1).is_none());
         assert!(owner.tracked_sc.get(3).is_none());
         assert!(owner.tracked_sc.get(100).is_none());
@@ -7892,17 +7907,17 @@ mod tests {
     fn tracked_sc_clear_keeps_the_overflow_box() {
         use alcyon_stick_table::entry::StickKey;
         let mut t = super::TrackedScInner::default();
-        t.set(3, Some((7, StickKey::Integer(1))));
+        t.set(3, Some((7, StickKey::Integer(1), None)));
         assert!(t.has_high());
         t.clear();
         assert!(t.get(3).is_none());
         assert!(t.has_high());
-        t.set(2, Some((8, StickKey::Integer(2))));
-        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2))));
+        t.set(2, Some((8, StickKey::Integer(2), None)));
+        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2), None)));
 
         let mut cold = super::TrackedSc::default();
         assert!(!cold.is_allocated());
-        cold.set(1, Some((7, StickKey::Integer(1))));
+        cold.set(1, Some((7, StickKey::Integer(1), None)));
         assert!(cold.is_allocated());
         cold.clear();
         assert!(!cold.is_allocated());
@@ -7914,15 +7929,15 @@ mod tests {
     fn tracked_sc_slot2_moves_into_the_box() {
         use alcyon_stick_table::entry::StickKey;
         let mut t = super::TrackedScInner::default();
-        t.set(2, Some((8, StickKey::Integer(2))));
+        t.set(2, Some((8, StickKey::Integer(2), None)));
         assert!(!t.has_high());
-        t.set(5, Some((9, StickKey::Integer(5))));
+        t.set(5, Some((9, StickKey::Integer(5), None)));
         assert!(t.has_high());
-        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2))));
-        assert_eq!(t.get(5), Some(&(9, StickKey::Integer(5))));
+        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2), None)));
+        assert_eq!(t.get(5), Some(&(9, StickKey::Integer(5), None)));
         let slots: Vec<usize> = t.iter().map(|(s, _)| s).collect();
         assert_eq!(slots, vec![2, 5]);
-        t.set(101, Some((1, StickKey::Integer(0))));
+        t.set(101, Some((1, StickKey::Integer(0), None)));
         assert!(t.get(101).is_none());
     }
 
@@ -7947,21 +7962,21 @@ mod tests {
         assert!(!t.is_allocated());
 
         // Inline slot mutation and clearing.
-        t.set(0, Some((1, StickKey::Integer(10))));
-        t.set(1, Some((2, StickKey::Integer(20))));
+        t.set(0, Some((1, StickKey::Integer(10), None)));
+        t.set(1, Some((2, StickKey::Integer(20), None)));
         assert!(!t.has_high());
-        let (tbl, key) = t.get_mut(0).expect("slot 0 must be present");
+        let (tbl, key, _) = t.get_mut(0).expect("slot 0 must be present");
         *tbl = 11;
         *key = StickKey::Integer(110);
-        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110))));
+        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110), None)));
         t.set(0, None);
         assert!(t.get(0).is_none());
-        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20))));
+        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20), None)));
 
         // Slot above 2 (under `tune.stick-counters`) allocates the overflow box and flips `has_high`.
-        t.set(5, Some((6, StickKey::Integer(50))));
+        t.set(5, Some((6, StickKey::Integer(50), None)));
         assert!(t.has_high());
-        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50))));
+        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50), None)));
         t.set(5, None);
         assert!(t.get(5).is_none());
     }

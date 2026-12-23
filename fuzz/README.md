@@ -117,6 +117,7 @@ Alcyon workspace); libFuzzer links only into those binaries, never into Alcyon. 
 | `cli` | stats socket command lines at user/operator level (`CliApplet::process_commands`) |
 | `h2_mux` | server `MuxH2` fed a client byte stream; asserts it holds at most 2 MiB |
 | `enckey_decrypt` | encrypted PEM private keys: `enckey::find_encrypted_key` and `decrypt` (first byte: passphrase length) |
+| `peers` | what a peer sends: handshake lines, then framed messages, table definitions and updates (`alcyon-peers`) |
 
 ## One-time setup (needs internet, once)
 
