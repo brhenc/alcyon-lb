@@ -838,6 +838,7 @@ mod ssl_server_curves;
 mod bind_ciphers;
 mod ssl_fc_curve_key;
 mod ring_verify_ca;
+mod track_sc_request_scope;
 mod tune_stick_counters;
 mod quic_fused_h3;
 mod maxsslconn;
