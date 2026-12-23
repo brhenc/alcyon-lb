@@ -225,6 +225,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // The proxy sections in the order written, and the explicit `id` of each, for the
     // numbering of the others (`Config::proxy_ids`) and for refusing a reused one.
     let mut proxy_order: Vec<(ProxyKind, usize)> = Vec::new();
+    let mut proxy_lines: Vec<usize> = Vec::new();
     let mut explicit_ids: Vec<(u32, &'static str, String, usize)> = Vec::new();
     // Where each named defaults section starts, and what kind of section first inherited
     // from it, for [`check_inheritance`].
@@ -376,6 +377,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 );
                 check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Listen, listens.len()));
+                proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Listen(parse_listen_header(
                     tokens,
                     kw,
@@ -408,6 +410,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 );
                 check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Frontend, frontends.len()));
+                proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Frontend(parse_frontend_header(
                     tokens,
                     kw,
@@ -445,6 +448,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     }
                 }
                 proxy_order.push((ProxyKind::Backend, backends.len()));
+                proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Backend(parse_backend_header(
                     tokens,
                     kw,
@@ -890,6 +894,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         sample_refs,
         userlists,
         proxy_order,
+        proxy_lines,
         directive_messages,
         env_ops,
         proxy_warnings: {

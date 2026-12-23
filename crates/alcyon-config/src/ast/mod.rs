@@ -158,6 +158,8 @@ pub struct Config {
     /// `HAProxy` numbers proxies in this order; empty for a configuration not built by the
     /// parser, which [`Config::proxy_ids`] then takes as listens, backends, frontends.
     pub proxy_order: Vec<(ProxyKind, usize)>,
+    /// The line each section of `proxy_order` starts on, in the same order; empty when that is.
+    pub proxy_lines: Vec<usize>,
     /// The `.warning` and `.notice` lines of the configuration (an `.alert` fails the
     /// parse), for the caller to print as `HAProxy` does while it loads.
     pub directive_messages: Vec<DirectiveMessage>,
@@ -225,7 +227,7 @@ pub struct ProxyIds {
 impl Config {
     /// The references `HAProxy` resolves once the whole configuration is read and refuses
     /// when they dangle: `default_backend`, `use_backend` and the table of a `track-sc`
-    /// rule. Run after the checks of the rules' expressions, which `HAProxy` makes while it
+    /// rule; and a backend of a mode its frontend cannot use. Run after the checks of the rules' expressions, which `HAProxy` makes while it
     /// parses and so reports first.
     ///
     /// # Errors
@@ -240,7 +242,7 @@ impl Config {
         } else {
             self.proxy_order.clone()
         };
-        crate::parser::refs::validate_references(&order, &self.listens, &self.frontends, &self.backends, &self.defaults_sections, &self.mailers)
+        crate::parser::refs::validate_references(&order, &self.proxy_lines, &self.listens, &self.frontends, &self.backends, &self.defaults_sections, &self.mailers)
     }
 
     /// What `HAProxy` warns about once the whole configuration is read, in proxy order
