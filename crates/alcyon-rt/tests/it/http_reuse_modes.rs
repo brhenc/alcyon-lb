@@ -505,9 +505,9 @@ fn pool_purge_delay_and_pool_low_conn_are_checked_at_load_and_not_called_ignored
 
 /// `n` client connections one after the other, each sending one request and then staying
 /// open and idle; then a second request on the first of them. Returns the backend
-/// connections still open while the clients idle, and the backend connection that carried
-/// each request.
-fn idle_clients(nbthread: usize, n: usize) -> (usize, Vec<usize>) {
+/// connections still open while the clients idle (waiting for them to become `kept`), and the
+/// backend connection that carried each request.
+fn idle_clients(nbthread: usize, n: usize, kept: usize) -> (usize, Vec<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let be = listener.local_addr().expect("addr");
     let open = Arc::new(AtomicUsize::new(0));
@@ -564,7 +564,12 @@ fn idle_clients(nbthread: usize, n: usize) -> (usize, Vec<usize>) {
         clients.push(c);
         thread::sleep(Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(300));
+    // The backend's threads notice the closes when they get to run. Nothing else closes one
+    // within this time (`pool-purge-delay` is 5 s).
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while open.load(Ordering::SeqCst) > kept && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
     let still_open = open.load(Ordering::SeqCst);
     ids.push(ask(&mut clients[0]));
     (still_open, ids)
@@ -578,10 +583,10 @@ fn idle_clients(nbthread: usize, n: usize) -> (usize, Vec<usize>) {
 /// A client that idles does not hold a server connection.
 #[test]
 fn an_idle_client_does_not_hold_a_server_connection() {
-    let (open, ids) = idle_clients(1, 10);
+    let (open, ids) = idle_clients(1, 10, 1);
     assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1]);
     assert_eq!(open, 1);
-    let (open, ids) = idle_clients(4, 10);
+    let (open, ids) = idle_clients(4, 10, 4);
     assert_eq!(&ids[..10], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert!(open <= 4, "{open} backend connections held by 10 idle clients");
 }
