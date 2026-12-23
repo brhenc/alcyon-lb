@@ -221,6 +221,7 @@ pub fn stop(child: &mut std::process::Child) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let dump = dump_slow_stop(child.id());
+    let is_haproxy = std::fs::read_to_string(format!("/proc/{}/comm", child.id())).is_ok_and(|c| c.trim() == "haproxy");
     let _ = child.kill();
     let _ = child.wait();
     // 12-05: a SIGKILLed alcyon writes no coverage profile, so covercheck reports what the test
@@ -230,9 +231,10 @@ pub fn stop(child: &mut std::process::Child) {
     // already failing), and not for the tests in SLOW_STOP_BACKLOG (they did this on 12-05;
     // fix one, then take it off the list). libtest names a test's thread after the test; with
     // --test-threads=1 the test runs on "main" and this check is off.
+    // A reference `HAProxy` writes no profile, and at times takes longer to end its sessions.
     let me = std::thread::current();
     let name = me.name().unwrap_or("main");
-    if !std::thread::panicking() && name != "main" && !SLOW_STOP_BACKLOG.contains(&name) {
+    if !is_haproxy && !std::thread::panicking() && name != "main" && !SLOW_STOP_BACKLOG.contains(&name) {
         panic!(
             "{name}: alcyon was still running 5 s after SIGUSR1 (the soft stop) and had to be \
              killed, so its coverage profile is lost. Close the test's own client connections \

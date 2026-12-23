@@ -2238,6 +2238,18 @@ mod tests {
         assert!(taken.into_iter().eq(0..max_size as u32), "every slot, once");
     }
 
+    /// A shard takes what the others left before it begins a chunk, once that is much.
+    #[test]
+    fn a_large_table_uses_what_is_free_before_a_new_chunk() {
+        let max_size = CLAIM_FROM as usize + 4 * CHUNK_SIZE;
+        let slab = SlotSlab::new(&StickTableConfig { max_size, ..Default::default() });
+        let taken: Vec<u32> = (0..CLAIM_FROM as usize).map(|i| slab.pop_free(i).expect("a slot")).collect();
+        let much = SHARDS * CHUNK_SIZE + 1;
+        taken[..much].iter().for_each(|&slot| slab.push_free(slot, 1));
+        assert!(slab.pop_free(0).expect("a slot") < CLAIM_FROM, "one that was free");
+        assert!(slab.pop_free(0).expect("a slot") >= CLAIM_FROM, "few are left: a chunk");
+    }
+
     /// An entry past its expiry is not dumped, though not purged yet; the purge then
     /// takes it.
     #[test]
