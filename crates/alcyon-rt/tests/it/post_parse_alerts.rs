@@ -250,3 +250,24 @@ fn x4_a_parse_error_keeps_its_place() {
         ],
     );
 }
+
+/// X5: what only Alcyon refuses, on the whole configuration, names no line either (`HAProxy`
+/// loads these, so there is nothing to run on it).
+#[test]
+fn x5_alcyons_own_refusals_name_no_line() {
+    if std::env::var_os("T281_ORACLE").is_some() {
+        return;
+    }
+    let after = ["config : Fatal errors found in configuration."];
+    let first = |rest: &str| {
+        let (status, got) = check(rest, &[]);
+        assert_eq!(status, Some(1), "the exit status of:\n{rest}");
+        assert!(!got.iter().any(|l| l.contains("parsing [")), "{got:?}");
+        assert!(got.len() == 1 || got[1..] == after, "{got:?}");
+        got[0].clone()
+    };
+    let text = first("backend b\n  balance source\n  option allbackups\n  server a 127.0.0.1:1\n");
+    assert!(text.contains("'option allbackups' on proxy 'b' is only implemented for"), "{text}");
+    let text = first("global\n  tune.bufsize 8192\nfrontend f\n  bind 127.0.0.1:1 proto h2\n");
+    assert!(text.contains("'tune.bufsize' must be at least 16384 bytes when HTTP/2 is configured (got 8192)"), "{text}");
+}

@@ -341,3 +341,26 @@ fn u11_stats_socket_uid_is_atol() {
     assert_eq!(owner_of(&sock), me);
     common::stop(&mut child);
 }
+
+/// U12: the master's own directory, in `TMPDIR`, cannot be made: it does not start. (`HAProxy`
+/// makes none, so there is nothing to run on it.)
+#[test]
+fn u12_master_without_its_private_directory() {
+    if std::env::var_os("T281_ORACLE").is_some() {
+        return;
+    }
+    let dir = TempDir::new().expect("temp dir");
+    let cfg = dir.path().join("c.cfg");
+    std::fs::write(&cfg, format!("defaults\n  mode http\nfrontend f\n  bind {}/fe.sock\n", dir.path().display())).expect("write cfg");
+    let out = Command::new(bin())
+        .env("TMPDIR", dir.path().join("absent"))
+        .args(["-W", "-S"])
+        .arg(dir.path().join("m"))
+        .arg("-f")
+        .arg(&cfg)
+        .output()
+        .expect("run the master");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Can't create the master's CLI."), "{err}");
+}
