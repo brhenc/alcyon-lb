@@ -32,6 +32,12 @@ use zeroize::Zeroizing;
 /// Using software keys for authentication.
 pub mod sign;
 pub mod ticket_keys;
+
+/// The primitives of ringalcyon that `alcyon_tls::jwe` computes with (Alcyon, vendor/README.md):
+/// this crate stays the only one that depends on ringalcyon.
+pub mod jwe {
+    pub use ring::{agreement, digest, hmac};
+}
 use sign::{EcdsaSigner, Ed25519Signer, RsaSigningKey};
 
 pub(crate) mod hash;
