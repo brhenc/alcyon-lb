@@ -1660,11 +1660,10 @@ fn on_error(r: &mut Resolution, e: &DnsError, holds: &Holds, now: Instant, proxi
 }
 
 /// Why the servers of a resolution can not keep their addresses, if so: the hold of its status
-/// ran out.
+/// ran out. An answer came, or an error, so it has a status.
 fn down_cause(r: &Resolution, holds: &Holds, now: Instant) -> Option<Cause> {
     match r.status {
-        Status::None => None,
-        Status::Valid => Some(Cause::NoIp),
+        Status::None | Status::Valid => Some(Cause::NoIp),
         Status::Error(c) => {
             let hold = match c {
                 Cause::Nx => holds.nx,

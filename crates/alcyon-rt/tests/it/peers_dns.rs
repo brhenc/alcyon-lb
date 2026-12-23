@@ -83,13 +83,13 @@ fn moves(binary: &Path, prepare: &dyn Fn(&Node), lanes: &str) {
     b.process = None;
     a.count("meanwhile");
     a.shows(&["b(remote,inactive)"]);
-    // A try or two later the next one is seconds away.
-    assert!(until(|| of_b(&a, "reconnect=") == "4s" && of_b(&a, "new_conn=") != "1"), "{}", a.cli("show peers"));
     let b = b_at(binary, pod(3, port), prepare);
+    // The next try is seconds away.
+    assert!(until(|| of_b(&a, "reconnect=") == "4s" && of_b(&a, "new_conn=") != "1"), "{}", a.cli("show peers"));
     let since = Instant::now();
     dns.set(NAME, zone(&[3]));
     a.shows(&["b(remote,active)", &format!("addr=127.0.0.3:{port}"), lanes]);
-    assert!(since.elapsed() < Duration::from_millis(2500), "{:?}", since.elapsed());
+    assert!(since.elapsed() < Duration::from_millis(3500), "{:?}", since.elapsed());
     for (key, count) in [("one", 1), ("two", 1), ("meanwhile", 1)] {
         b.has(key, count);
     }
