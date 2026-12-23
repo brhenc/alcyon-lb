@@ -4230,7 +4230,12 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
     };
 
     // `len` of a `string` or `binary` table, 32 where the configuration does not say.
-    StickTable::new(config).with_key_len(ast.key_len.unwrap_or(32))
+    let table = StickTable::new(config).with_key_len(ast.key_len.unwrap_or(32));
+    if ast.peers.is_some() {
+        table.with_sync()
+    } else {
+        table
+    }
 }
 
 
@@ -8365,6 +8370,7 @@ impl Engine {
     link_declaration_order(&mut proxies);
     crate::logfwd::start(config)?;
     let _ = resolve_log_targets(config, &mut proxies, None).targets;
+    crate::peers::start(config, &proxies)?;
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
 }
 
@@ -11154,6 +11160,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // is gone. By now the new process has taken what it needs.
         crate::handover::withdraw_all();
         crate::logfwd::soft_stop();
+        crate::peers::soft_stop();
         for ql in &mut self.quic_listeners {
             ql.begin_soft_stop();
             // Handed over: the socket stays open (this process still sends on it) but is the

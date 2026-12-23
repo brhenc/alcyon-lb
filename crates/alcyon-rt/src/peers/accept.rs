@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Derived from HAProxy src/peers.c.
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! The connections to a section, until they said who they are.
+
+use super::{lock, stopping, Incoming, Section, STOP_POLL};
+use alcyon_peers::handshake::{caller_line, line, version_line, write_status, Status};
+use alcyon_peers::wire::Writer;
+use rustix::event::{poll, PollFd, PollFlags};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::{Duration, Instant};
+
+/// How many may be on their way in. More than that is not peers: the oldest makes room.
+const PENDING: usize = 64;
+/// A hello is three short lines.
+const HELLO: usize = 4096;
+/// How long it may take, `timeout client` of the peers in `HAProxy`.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+struct Pending {
+    sock: TcpStream,
+    since: Instant,
+    got: Vec<u8>,
+}
+
+/// A whole hello: the version, the caller and where what follows begins. `None` until it is
+/// there.
+fn hello(got: &[u8], section: &Section) -> Result<Option<(u32, usize, usize)>, Status> {
+    let Some((first, a)) = line(got) else { return Ok(None) };
+    let minor = version_line(first)?;
+    let Some((called, b)) = line(&got[a..]) else { return Ok(None) };
+    if called != section.local.as_bytes() {
+        return Err(Status::Host);
+    }
+    let Some((caller, c)) = line(&got[a + b..]) else { return Ok(None) };
+    let caller = caller_line(caller)?;
+    if caller == section.local.as_bytes() {
+        // The process that takes over from this one: not taught yet.
+        return Err(Status::TryAgain);
+    }
+    let at = section.remotes.iter().position(|r| r.name.as_bytes() == caller).ok_or(Status::Peer)?;
+    Ok(Some((minor, at, a + b + c)))
+}
+
+/// Reads what is there; `false` when the connection is done with.
+fn step(p: &mut Pending, section: &Section) -> bool {
+    let from = p.got.len();
+    p.got.resize(HELLO, 0);
+    let read = p.sock.read(&mut p.got[from..]);
+    p.got.truncate(from + *read.as_ref().unwrap_or(&0));
+    match read {
+        Ok(0) => return false,
+        Err(e) => return matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+        Ok(_) => {}
+    }
+    match hello(&p.got, section) {
+        Ok(Some((minor, at, used))) => {
+            if let Ok(sock) = p.sock.try_clone() {
+                let remote = &section.remotes[at];
+                // One that was not taken yet is closed: the last one counts.
+                *lock(&remote.inbox) = Some(Incoming { sock, minor, rest: p.got.split_off(used) });
+                remote.wake();
+            }
+            false
+        }
+        // A hello that does not fit is none.
+        Ok(None) => p.got.len() < HELLO,
+        Err(status) => {
+            let mut buf = [0u8; 16];
+            let mut w = Writer::new(&mut buf);
+            if write_status(&mut w, status) {
+                let _ = p.sock.write(w.written());
+            }
+            false
+        }
+    }
+}
+
+pub(super) fn run(section: &Section, listener: &TcpListener) {
+    let _ = listener.set_nonblocking(true);
+    let mut pending: Vec<Pending> = Vec::new();
+    while !stopping() {
+        let mut fds: Vec<PollFd<'_>> = pending.iter().map(|p| PollFd::new(&p.sock, PollFlags::IN)).collect();
+        fds.push(PollFd::new(listener, PollFlags::IN));
+        if poll(&mut fds, i32::try_from(STOP_POLL.as_millis()).unwrap_or(200)).is_err() {
+            continue;
+        }
+        let ready: Vec<bool> = fds.iter().map(|f| !f.revents().is_empty()).collect();
+        let now = Instant::now();
+        let mut at = 0;
+        pending.retain_mut(|p| {
+            at += 1;
+            (!ready[at - 1] || step(p, section)) && now < p.since + PATIENCE
+        });
+        if ready.last() == Some(&true) {
+            match listener.accept() {
+                Ok((sock, _)) if sock.set_nonblocking(true).is_ok() => {
+                    if pending.len() == PENDING {
+                        pending.remove(0);
+                    }
+                    pending.push(Pending { sock, since: now, got: Vec::new() });
+                }
+                // Out of descriptors, for one: not in a spin.
+                Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => std::thread::sleep(Duration::from_millis(10)),
+                _ => {}
+            }
+        }
+    }
+}

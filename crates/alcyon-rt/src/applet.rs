@@ -519,7 +519,7 @@ impl CliLevel {
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         for p in [
-            "show info", "show stat", "dump stats-file", "show servers state", "show table", "show pools", "show version",
+            "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
             "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
             // `set anon global-key` is not listed here, so it stays admin-only.
@@ -1409,6 +1409,8 @@ impl CliApplet {
             let id = cmd["show resolvers".len()..].split_whitespace().next();
             let out = crate::resolvers::show(id);
             self.finish_msg(out.trim_end_matches('\n'));
+        } else if cmd == "show peers" || cmd.starts_with("show peers ") {
+            self.finish_raw(&crate::peers::show(&cmd["show peers".len()..]));
         } else if cmd == "show pools" || cmd.starts_with("show pools ") {
             let args: Vec<&str> = cmd["show pools".len()..].split_whitespace().collect();
             // The answer ends with the empty line already, also when it is the error.

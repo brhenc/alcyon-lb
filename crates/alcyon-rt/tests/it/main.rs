@@ -263,6 +263,7 @@ mod converter_edge_cases;
 mod converter_load_refusals;
 mod checkcache;
 mod cookie_persistence;
+mod peers;
 mod persist_rules;
 mod counters_per_thread;
 mod curl_parity;

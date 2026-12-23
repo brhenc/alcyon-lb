@@ -72,6 +72,16 @@ pub(crate) enum Event {
     Confirmed,
 }
 
+/// The ids of a table and of its updates, 0 before the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Numbers {
+    /// The peer's number for the table.
+    pub(crate) remote: u32,
+    pub(crate) acknowledged: u32,
+    pub(crate) pushed: u32,
+    pub(crate) got: u32,
+}
+
 /// What kept [`Link::send`] from going on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sent {
@@ -143,6 +153,13 @@ impl Link {
 
     pub(crate) fn is_teaching(&self) -> bool {
         self.teaching != Teaching::No
+    }
+
+    pub(crate) fn numbers(&self) -> impl Iterator<Item = Numbers> + '_ {
+        self.tables.iter().map(|t| {
+            let (pushed, acknowledged) = t.progress.last_ids();
+            Numbers { remote: t.remote.as_ref().map_or(0, |r| r.id), acknowledged, pushed, got: t.got }
+        })
     }
 
     /// Has [`Self::send`] say that this process is alive.
