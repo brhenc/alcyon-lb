@@ -2,7 +2,8 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! AES in the two modes `aes_cbc_*` and `aes_gcm_*` need: CBC with PKCS#7 padding and GCM
-//! with a tag of 16 bytes, for keys of 128, 192 and 256 bits.
+//! with a tag of 16 bytes, for keys of 128, 192 and 256 bits; and the AES Key Wrap decryption
+//! of the `jwt_decrypt_*` converters.
 //!
 //! The block cipher, CBC, the counter mode and GHASH are the `RustCrypto` crates `aes`,
 //! `cbc`, `ctr` and `ghash`: pure Rust, constant time (hardware AES where the CPU has it,
@@ -17,6 +18,8 @@ use aes::cipher::{block_padding::Pkcs7, BlockDecrypt, BlockDecryptMut, BlockEncr
 use aes::{Aes128, Aes192, Aes256};
 use ghash::universal_hash::UniversalHash;
 use ghash::GHash;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
 
 const BLOCK: usize = 16;
 
@@ -40,16 +43,17 @@ macro_rules! with_aes {
     };
 }
 
-/// An AES key of 16, 24 or 32 bytes.
+/// An AES key of 16, 24 or 32 bytes, wiped when it is dropped (as are the key schedules made
+/// from it: the `zeroize` feature of `aes` and `ghash`).
 pub struct Aes {
-    key: Vec<u8>,
+    key: Zeroizing<Vec<u8>>,
 }
 
 impl Aes {
     /// `None` for a key of any other length.
     #[must_use]
     pub fn new(key: &[u8]) -> Option<Aes> {
-        matches!(key.len(), 16 | 24 | 32).then(|| Aes { key: key.to_vec() })
+        matches!(key.len(), 16 | 24 | 32).then(|| Aes { key: Zeroizing::new(key.to_vec()) })
     }
 
     /// Encrypts one block.
@@ -117,30 +121,31 @@ fn gcm_j0(h: &[u8; BLOCK], nonce: &[u8]) -> [u8; BLOCK] {
     }
 }
 
-/// Everything GCM does to `data`: the counter-mode transformation (`apply`) and the tag over
-/// `aad` and the cipher text; `encrypt` says which side of `apply` the cipher text is on.
+/// The GCM tag over `aad` and the cipher text.
+fn gcm_tag(aes: &Aes, h: &[u8; BLOCK], j0: &[u8; BLOCK], aad: &[u8], cipher: &[u8]) -> [u8; BLOCK] {
+    let mut g = GHash::new(&(*h).into());
+    g.update_padded(aad);
+    g.update_padded(cipher);
+    g.update_padded(&length_block(aad.len(), cipher.len()));
+    let mut tag = aes.encrypt_block(j0);
+    for (t, s) in tag.iter_mut().zip(g.finalize()) {
+        *t ^= s;
+    }
+    tag
+}
+
+/// GCM's counter-mode transformation of `data`, the same in both directions.
 #[allow(clippy::expect_used, reason = "Aes::new admits only 16/24/32-byte keys (the field is private) and IV/counter are fixed-size blocks, so the length-checked constructor cannot fail")]
-fn gcm(aes: &Aes, nonce: &[u8], aad: &[u8], data: &[u8], encrypt: bool) -> (Vec<u8>, [u8; BLOCK]) {
-    let h = aes.encrypt_block(&[0u8; BLOCK]);
-    let j0 = gcm_j0(&h, nonce);
+fn gcm_ctr(aes: &Aes, j0: &[u8; BLOCK], data: &[u8]) -> Vec<u8> {
     // The counter starts one past J0, over its last 32 bits.
-    let mut start = j0;
+    let mut start = *j0;
     let n = u32::from_be_bytes([j0[12], j0[13], j0[14], j0[15]]).wrapping_add(1);
     start[12..].copy_from_slice(&n.to_be_bytes());
     let mut out = data.to_vec();
     with_aes!(aes.key, C => ctr::Ctr32BE::<C>::new_from_slices(&aes.key, &start)
         .expect("key and counter lengths checked")
         .apply_keystream(&mut out));
-    let cipher = if encrypt { &out[..] } else { data };
-    let mut g = GHash::new(&h.into());
-    g.update_padded(aad);
-    g.update_padded(cipher);
-    g.update_padded(&length_block(aad.len(), cipher.len()));
-    let mut tag = aes.encrypt_block(&j0);
-    for (t, s) in tag.iter_mut().zip(g.finalize()) {
-        *t ^= s;
-    }
-    (out, tag)
+    out
 }
 
 /// GCM encryption with a nonce of any non-zero length: the cipher text and the 16-byte tag.
@@ -149,7 +154,11 @@ pub fn gcm_encrypt(aes: &Aes, nonce: &[u8], aad: &[u8], data: &[u8]) -> Option<(
     if nonce.is_empty() {
         return None;
     }
-    Some(gcm(aes, nonce, aad, data, true))
+    let h = aes.encrypt_block(&[0u8; BLOCK]);
+    let j0 = gcm_j0(&h, nonce);
+    let out = gcm_ctr(aes, &j0, data);
+    let tag = gcm_tag(aes, &h, &j0, aad, &out);
+    Some((out, tag))
 }
 
 /// GCM decryption; `None` when the tag does not authenticate the cipher text and aad.
@@ -158,12 +167,43 @@ pub fn gcm_decrypt(aes: &Aes, nonce: &[u8], aad: &[u8], data: &[u8], tag: &[u8])
     if nonce.is_empty() || tag.len() != BLOCK {
         return None;
     }
-    let (plain, want) = gcm(aes, nonce, aad, data, false);
-    // no early exit on the first difference
-    if want.iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+    let h = aes.encrypt_block(&[0u8; BLOCK]);
+    let j0 = gcm_j0(&h, nonce);
+    // Nothing is decrypted before the tag is known to be right.
+    bool::from(gcm_tag(aes, &h, &j0, aad, data).ct_eq(tag)).then(|| gcm_ctr(aes, &j0, data))
+}
+
+/// AES Key Wrap decryption (RFC 3394, 2.2.2) with the default initial value; `None` when
+/// `wrapped` is not a whole number of 64-bit words, three at least, or does not authenticate.
+#[must_use]
+#[allow(clippy::expect_used, reason = "Aes::new admits only 16/24/32-byte keys (the field is private), so the length-checked constructor cannot fail")]
+pub fn kw_unwrap(aes: &Aes, wrapped: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    const WORD: usize = 8;
+    if wrapped.len() < 3 * WORD || !wrapped.len().is_multiple_of(WORD) {
         return None;
     }
-    Some(plain)
+    let (a, r) = wrapped.split_at(WORD);
+    let mut r = Zeroizing::new(r.to_vec());
+    let mut block = [0u8; BLOCK];
+    block[..WORD].copy_from_slice(a);
+    with_aes!(aes.key, C => {
+        let cipher = C::new_from_slice(&aes.key).expect("key length checked");
+        let mut t = (6 * (r.len() / WORD)) as u64;
+        for _ in 0..6 {
+            for word in r.rchunks_exact_mut(WORD) {
+                for (b, t) in block.iter_mut().zip(t.to_be_bytes()) {
+                    *b ^= t;
+                }
+                block[WORD..].copy_from_slice(word);
+                cipher.decrypt_block((&mut block).into());
+                word.copy_from_slice(&block[WORD..]);
+                t -= 1;
+            }
+        }
+    });
+    let ok = bool::from(block[..WORD].ct_eq(&[0xa6; WORD]));
+    block.zeroize();
+    ok.then_some(r)
 }
 
 #[cfg(test)]
@@ -309,5 +349,25 @@ mod tests {
         check!(aes::Aes128, U16, vec![0x42; 16], &[7u8; 16]);
         check!(aes::Aes192, U16, (0..24).collect(), &[7u8; 16]);
         check!(aes::Aes256, U16, (0..32).collect(), &[7u8; 16]);
+    }
+
+    /// RFC 3394, 4.1, 4.4 and 4.6: each key size, with data of its own length.
+    #[test]
+    fn rfc_3394_key_unwrap() {
+        let kek = unhex("000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F");
+        for (key, wrapped, want) in [
+            (16, "1FA68B0A8112B447AEF34BD8FB5A7B829D3E862371D2CFE5", 16),
+            (24, "031D33264E15D33268F24EC260743EDCE1C6C7DDEE725A936BA814915C6762D2", 24),
+            (32, "28C9F404C4B810F4CBCCB35CFB87F8263F5786E2D80ED326CBC7F0E71A99F43BFB988B9B7A02DD21", 32),
+        ] {
+            let aes = Aes::new(&kek[..key]).expect("key");
+            let mut wrapped = unhex(wrapped);
+            let data = unhex("00112233445566778899AABBCCDDEEFF000102030405060708090A0B0C0D0E0F");
+            assert_eq!(kw_unwrap(&aes, &wrapped).expect("authentic")[..], data[..want]);
+            assert!(kw_unwrap(&aes, &wrapped[..wrapped.len() - 1]).is_none());
+            assert!(kw_unwrap(&aes, &wrapped[..16]).is_none());
+            wrapped[9] ^= 1;
+            assert!(kw_unwrap(&aes, &wrapped).is_none());
+        }
     }
 }

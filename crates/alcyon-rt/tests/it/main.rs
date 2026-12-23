@@ -430,6 +430,7 @@ mod idle_conn_events;
 mod idle_pool_fd_ratio;
 mod idle_pool_shared;
 mod invented_timeout_fetches;
+mod jwt_decrypt;
 mod jwt_query;
 mod is_local;
 mod ip_converters;

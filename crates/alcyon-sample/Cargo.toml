@@ -15,18 +15,19 @@ alcyon-tls = { path = "../alcyon-tls" }
 getrandom = "0.2"
 alcyon-regex = { workspace = true }
 memchr = { workspace = true }
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
-ghash = "0.5"
+ghash = { version = "0.5", features = ["zeroize"] }
+subtle = "2.6.1"
+zeroize = "1"
+serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
 proptest.workspace = true
 # Cross-checks the GCM composition in src/aes.rs for the nonce lengths it supports.
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
-serde.workspace = true
-serde_json.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

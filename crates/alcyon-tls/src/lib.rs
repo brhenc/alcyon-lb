@@ -22,6 +22,7 @@ pub mod config;
 pub mod conn;
 pub mod enckey;
 pub mod ja4;
+pub mod jwe;
 pub mod jws;
 pub mod passphrase;
 pub mod provider;
