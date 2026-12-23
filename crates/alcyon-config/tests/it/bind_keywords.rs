@@ -745,3 +745,13 @@ fn tls_ticket_keys_refuses_invalid_base64() {
     assert!(err.contains("unable to decode base64 key on line 1"), "{err}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// `prefer-client-ciphers` has no argument: the word after it is a keyword of its own.
+#[test]
+fn the_word_after_prefer_client_ciphers_is_read() {
+    let line = "bind 127.0.0.1:8080 ssl crt /tmp/x.pem prefer-client-ciphers";
+    for f in [in_listen, in_frontend] {
+        let err = f(&format!("{line} nonsense")).expect_err("an unknown keyword").to_string();
+        assert!(err.contains("unknown keyword 'nonsense'"), "{err}");
+    }
+}

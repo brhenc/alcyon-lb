@@ -9,6 +9,7 @@
 
 use super::renew::{self, BindCert};
 use super::BindTls;
+use alcyon_config::parser::crt_list::CrtListOptions;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,6 +27,8 @@ pub(crate) struct Line {
     pub(crate) num: usize,
     /// What it is served for instead of the certificate's names, when not empty.
     pub(crate) filters: Arc<[String]>,
+    /// What it is served with instead of the settings of the bind.
+    pub(crate) options: Option<Arc<CrtListOptions>>,
 }
 
 /// One entry of a list.
@@ -34,12 +37,14 @@ pub struct Entry {
     pub crt: Arc<str>,
     pub num: usize,
     pub filters: Arc<[String]>,
+    pub options: Option<Arc<CrtListOptions>>,
 }
 
 struct List {
     dir: bool,
     /// What a relative certificate name of it is relative to.
     base: String,
+    ca_base: String,
     entries: Vec<Entry>,
     /// The number of its last line.
     lines: usize,
@@ -57,13 +62,20 @@ pub(crate) fn name_of(path: &str) -> &str {
 }
 
 /// Makes a list known that a bind was built with; the first one of a name stays.
-pub(crate) fn register(name: &Arc<str>, dir: bool, base: &str, entries: Vec<Entry>, lines: usize) {
-    lists().entry(Arc::clone(name)).or_insert_with(|| List { dir, base: base.to_string(), entries, lines });
+pub(crate) fn register(name: &Arc<str>, dir: bool, (base, ca_base): (&str, &str), entries: Vec<Entry>, lines: usize) {
+    lists().entry(Arc::clone(name)).or_insert_with(|| List { dir, base: base.to_string(), ca_base: ca_base.to_string(), entries, lines });
 }
 
-/// `crtlist_parse_line`: the certificate and the filters of a line, `None` for an empty one.
-/// `at` is `<file>:<line>`.
-fn parse_line(line: &str, at: &str) -> Result<Option<(String, Vec<String>)>, String> {
+/// What a line of a list says.
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed {
+    crt: String,
+    options: Option<CrtListOptions>,
+    filters: Vec<String>,
+}
+
+/// `crtlist_parse_line`: `None` for an empty line. `at` is `<file>:<line>`.
+fn parse_line(line: &str, at: &str, ca_base: &str) -> Result<Option<Parsed>, String> {
     if line.len() >= LINE_MAX - 1 {
         return Err(format!("parsing [{at}]: line too long, limit is {} characters", LINE_MAX - 1));
     }
@@ -116,11 +128,9 @@ fn parse_line(line: &str, at: &str) -> Result<Option<(String, Vec<String>)>, Str
         );
     }
     let filters = args.split_off(close.unwrap_or(first));
-    if let Some(option) = args.get(first) {
-        return Err(format!("parsing [{at}]: options in '[]' are not supported in a crt-list ('{option}')"));
-    }
+    let options = CrtListOptions::parse(args.get(first..).unwrap_or_default(), ca_base).map_err(|e| format!("parsing [{at}]: {e}"))?;
     args.truncate(1);
-    Ok(args.pop().map(|crt| (crt, filters)))
+    Ok(args.pop().map(|crt| Parsed { crt, options, filters }))
 }
 
 /// Says what `HAProxy` warns of in the filters of a line.
@@ -154,7 +164,7 @@ fn under(base: &str, crt: &str) -> String {
 }
 
 /// `crtlist_parse_file`: the entries of the file, and the number of its last line.
-pub(crate) fn read(file: &str, base: &str) -> Result<(Vec<Entry>, usize), String> {
+pub(crate) fn read(file: &str, (base, ca_base): (&str, &str)) -> Result<(Vec<Entry>, usize), String> {
     let text = std::fs::read(file).map_err(|e| {
         let e = e.to_string();
         format!("cannot open file '{file}' : {}", e.split(" (os error").next().unwrap_or(&e))
@@ -171,9 +181,9 @@ pub(crate) fn read(file: &str, base: &str) -> Result<(Vec<Entry>, usize), String
         if body.starts_with(['#', '\r']) {
             continue;
         }
-        if let Some((crt, filters)) = parse_line(body, &at)? {
+        if let Some(Parsed { crt, options, filters }) = parse_line(body, &at, ca_base)? {
             check_filters(&filters, &crt, &at);
-            entries.push(Entry { crt: under(base, &crt).into(), num, filters: filters.into() });
+            entries.push(Entry { crt: under(base, &crt).into(), num, filters: filters.into(), options: options.map(Arc::new) });
         }
     }
     Ok((entries, num))
@@ -214,29 +224,36 @@ fn add_entry(name: &str, crt: Option<&str>, payload: Option<&str>) -> Result<Add
     let Some((name, list)) = lists.get_key_value(name).map(|(k, _)| Arc::clone(k)).and_then(|k| lists.get_mut(&k).map(|l| (k, l))) else {
         return Err(format!("crt-list '{name}' does not exist!"));
     };
-    let (crt, filters) = match payload {
+    let Parsed { crt, options, filters } = match payload {
         Some(p) => {
             let p = p.strip_suffix('\n').unwrap_or(p);
             if p.contains('\n') {
                 return Err("only one line of payload is supported!".into());
             }
-            parse_line(p, "CLI:1")?.ok_or("'add ssl crtlist' should contain the certificate name in the payload")?
+            parse_line(p, "CLI:1", &list.ca_base)?.ok_or("'add ssl crtlist' should contain the certificate name in the payload")?
         }
-        None => (crt.unwrap_or_default().to_string(), Vec::new()),
+        None => Parsed { crt: crt.unwrap_or_default().to_string(), options: None, filters: Vec::new() },
     };
+    // Only what the process has read already (`from_cli` in `src/cfgparse-ssl.c`).
+    if let Some(file) = options.as_ref().and_then(|o| {
+        let known = |f: &&String| f.starts_with('@') || crate::config::ca_file_certs(Path::new(f)).is_some();
+        [&o.ca_file, &o.ca_verify_file].into_iter().flatten().find(|f| !known(f)).or(o.crl_file.as_ref().filter(|f| !crate::config::crl_file_known(Path::new(f))))
+    }) {
+        return Err(format!("parsing [CLI:1]: unable to load {file}"));
+    }
     let crt = under(&list.base, &crt);
     loaded(&crt)?;
     if list.dir {
         if list.entries.iter().any(|e| *e.crt == *crt) {
             return Err("file already exists in this directory!".into());
         }
-        if !filters.is_empty() {
+        if !filters.is_empty() || options.is_some() {
             return Err("this is a directory, SSL configuration, crt-store keywords and filters are not allowed".into());
         }
     }
     check_filters(&filters, &crt, "CLI:1");
     let num = list.lines + 1;
-    let line = Line { list: Arc::clone(&name), num, filters: filters.into() };
+    let line = Line { list: Arc::clone(&name), num, filters: filters.into(), options: options.map(Arc::new) };
     let path: Arc<str> = crt.as_str().into();
     let done = renew::republish(|bind, p| {
         if !bind.lists.contains(&name) {
@@ -254,7 +271,7 @@ fn add_entry(name: &str, crt: Option<&str>, payload: Option<&str>) -> Result<Add
         return Ok(Added::Failed { crt, list: list_name, why });
     }
     list.lines = num;
-    list.entries.push(Entry { crt: path, num, filters: line.filters });
+    list.entries.push(Entry { crt: path, num, filters: line.filters, options: line.options });
     Ok(Added::Done { crt, list: list_name, dots: renew::lines_with(|b| b.lists.contains(&name)).len() })
 }
 
@@ -323,7 +340,10 @@ mod tests {
     use super::parse_line;
 
     fn ok(line: &str) -> Option<(String, Vec<String>)> {
-        parse_line(line, "f:3").expect(line)
+        parse_line(line, "f:3", "").expect(line).map(|p| {
+            assert_eq!(p.options, None, "{line}");
+            (p.crt, p.filters)
+        })
     }
 
     #[test]
@@ -338,17 +358,31 @@ mod tests {
     }
 
     #[test]
+    fn options_are_printed_in_haproxys_order() {
+        let line = "a.pem [ssl-max-ver TLSv1.3 ssl-min-ver TLSv1.2 ciphersuites S ciphers C crl-file l ca-file /c allow-0rtt no-ca-names verify optional alpn h2,http/1.1] x";
+        let p = parse_line(line, "f:3", "base/").expect("a line").expect("not empty");
+        assert_eq!(
+            p.options.expect("options").to_string(),
+            "alpn h2,http/1.1 verify optional no-ca-names allow-0rtt ca-file /c crl-file base/l ciphers C ciphersuites S ssl-min-ver TLSv1.2 ssl-max-ver TLSv1.3"
+        );
+        assert_eq!(p.filters, ["x"]);
+    }
+
+    #[test]
     fn a_line_that_is_none_is_refused() {
         for (line, why) in [
             ("[] a.pem", "file must start with a cert"),
             ("a.pem [ [", "too many '['"),
             ("a.pem [ ] ]", "too many ']'"),
             ("a.pem ]", "missing '['"),
-            ("a.pem [alpn h2] x", "options in '[]' are not supported in a crt-list ('alpn')"),
+            ("a.pem [alpn] x", "ssl args out of '[]' for alpn"),
+            ("a.pem [verify none nope] x", "unknown ssl keyword nope"),
+            ("a.pem [verify maybe]", "'verify' : unknown verify method 'maybe', only 'none', 'optional', and 'required' are supported"),
+            ("a.pem [curves P-384]", "'curves' is not supported: Alcyon does not implement it, and would serve the certificate without it"),
         ] {
-            assert_eq!(parse_line(line, "f:3"), Err(format!("parsing [f:3]: {why}")), "{line}");
+            assert_eq!(parse_line(line, "f:3", ""), Err(format!("parsing [f:3]: {why}")), "{line}");
         }
-        assert!(parse_line(&"a".repeat(65535), "f:3").is_err_and(|e| e.contains("line too long, limit is 65535")));
-        assert!(parse_line(&"a ".repeat(2049), "f:3").is_err_and(|e| e.contains("too many args")));
+        assert!(parse_line(&"a".repeat(65535), "f:3", "").is_err_and(|e| e.contains("line too long, limit is 65535")));
+        assert!(parse_line(&"a ".repeat(2049), "f:3", "").is_err_and(|e| e.contains("too many args")));
     }
 }

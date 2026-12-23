@@ -1910,7 +1910,6 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "prefer-client-ciphers" => {
                 bind.prefer_client_ciphers = true;
-                i += 1;
             }
             _ => return Err(super::bind_keywords::unimplemented_bind_keyword(tokens, i, section)),
         }

@@ -554,6 +554,10 @@ pub struct CrtLists {
     /// What a relative certificate name in them follows: the `crt-base` with its slash, or the
     /// directory of `default-path`; empty for the current directory.
     pub base: String,
+    /// The same for the CA and CRL files in the options of a line: the `ca-base`.
+    pub ca_base: String,
+    /// The limit of an `allow-0rtt` among them, or why the bind cannot have it.
+    pub early_data: Option<Result<u32, String>>,
 }
 
 /// Bind configuration for frontend listeners.

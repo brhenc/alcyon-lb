@@ -118,6 +118,7 @@ pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
+pub mod crt_list;
 pub mod ticket_keys;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
@@ -1260,6 +1261,9 @@ fn apply_ssl_bases(
         if let Some(base) = crt_base.filter(|_| bind.crt_lists.is_some() || !bind.crt.is_empty()) {
             bind.crt_lists.get_or_insert_default().base = format!("{base}/");
         }
+        if let (Some(lists), Some(base)) = (bind.crt_lists.as_deref_mut(), ca_base) {
+            lists.ca_base = format!("{base}/");
+        }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
                 if let Some(p) = slot.as_mut().filter(|p| !p.starts_with('@')) {
@@ -1375,8 +1379,10 @@ fn resolve_ssl_paths(
                 *file = crate::default_path::resolve_path_last_file(file);
             }
             // The base is what comes before the name.
-            let of = crate::default_path::resolve_path_last_file(&format!("{}x", lists.base));
-            lists.base = of.strip_suffix('x').unwrap_or_default().to_string();
+            for base in [&mut lists.base, &mut lists.ca_base] {
+                let of = crate::default_path::resolve_path_last_file(&format!("{base}x"));
+                *base = of.strip_suffix('x').unwrap_or_default().to_string();
+            }
         }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
@@ -1751,7 +1757,7 @@ fn apply_early_data(
     let limit = bufsize.saturating_sub(maxrewrite.max(1)).clamp(1, EARLY_DATA_CAP);
     let no_cache = global.and_then(|g| g.tune_ssl_cachesize) == Some(0);
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
-    for bind in binds.filter(|b| b.ssl && b.allow_0rtt.is_some()) {
+    for bind in binds.filter(|b| b.ssl && (b.allow_0rtt.is_some() || b.crt_lists.is_some())) {
         let why = if bind.quic {
             "is not supported on a QUIC bind"
         } else if bind.tls_tickets == Some(true) || bind.tls_ticket_keys.is_some() {
@@ -1759,9 +1765,21 @@ fn apply_early_data(
         } else if no_cache {
             "needs the session cache: it cannot be used with 'tune.ssl.cachesize 0'"
         } else {
-            bind.allow_0rtt = Some(u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT));
+            let limit = u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT);
+            if bind.allow_0rtt.is_some() {
+                bind.allow_0rtt = Some(limit);
+            }
+            if let Some(lists) = bind.crt_lists.as_deref_mut() {
+                lists.early_data = Some(Ok(limit));
+            }
             continue;
         };
+        if let Some(lists) = bind.crt_lists.as_deref_mut() {
+            lists.early_data = Some(Err(why.to_string()));
+        }
+        if bind.allow_0rtt.is_none() {
+            continue;
+        }
         return Err(ConfigError::new(1, 1, format!("bind '{}' : 'allow-0rtt' {why} in Alcyon.", bind.addr)));
     }
     Ok(())

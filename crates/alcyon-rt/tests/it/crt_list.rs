@@ -334,3 +334,145 @@ fn t685_a_provider_swap_keeps_the_list_as_it_is() {
         }
     }
 }
+
+/// What a client offering h2 and http/1.1 gets for `sni`: the ALPN, the version and the suite,
+/// once a request was answered; `None` when it is refused. `auth`: its certificate.
+fn settled(addr: SocketAddr, sni: &str, auth: Option<&Cert>) -> Option<String> {
+    use rustls::pki_types::pem::PemObject;
+    use std::io::{Read, Write};
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Any));
+    let mut cfg = match auth {
+        Some(c) => cfg.with_client_auth_cert(vec![c.der.clone()], rustls::pki_types::PrivateKeyDer::from_pem_slice(c.key.as_bytes()).unwrap()).unwrap(),
+        None => cfg.with_no_client_auth(),
+    };
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let conn = rustls::ClientConnection::new(Arc::new(cfg), ServerName::try_from(sni.to_string()).unwrap()).unwrap();
+    let tcp = TcpStream::connect(addr).expect("connect");
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(b"").ok()?;
+    tls.flush().ok()?;
+    let alpn = tls.conn.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+    // HTTP/2: the server's SETTINGS come unasked; else a request.
+    tls.write_all(if alpn == "h2" { b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0" } else { b"GET / HTTP/1.1\r\nHost: t\r\n\r\n" }).ok()?;
+    let n = tls.read(&mut [0; 256]).ok()?;
+    let version = if tls.conn.protocol_version() == Some(rustls::ProtocolVersion::TLSv1_2) { "1.2" } else { "1.3" };
+    (n > 0).then(|| format!("{alpn} {version} {:?}", tls.conn.negotiated_cipher_suite().unwrap().suite()))
+}
+
+/// The options in brackets are the ones of the names of that line, whatever the bind and the
+/// other lines say.
+#[test]
+fn t685_the_options_of_a_line_are_for_its_names() {
+    let (one, client, stranger) = (Cert::new("one.own", &["one.own"]), Cert::new("client", &["client"]), Cert::new("stranger", &["stranger"]));
+    let dir = Proxy::dir();
+    let d = dir.display().to_string();
+    std::fs::write(dir.join("one.pem"), one.full()).unwrap();
+    std::fs::write(dir.join("ca.pem"), &client.pem).unwrap();
+    std::fs::write(
+        dir.join("l"),
+        format!(
+            "{d}/one.pem\n\
+             {d}/one.pem [alpn http/1.1] h1.test\n\
+             {d}/one.pem [no-alpn] none.test\n\
+             {d}/one.pem [ssl-max-ver TLSv1.2 ciphers ECDHE-ECDSA-AES256-GCM-SHA384] old.test\n\
+             {d}/one.pem [ciphersuites TLS_AES_128_GCM_SHA256 ssl-min-ver TLSv1.3] suite.test\n\
+             {d}/one.pem [ca-file ca.pem verify required] auth.test\n\
+             {d}/one.pem [alpn http/1.1] h1too.test\n"
+        ),
+    )
+    .unwrap();
+    let (a, b) = (common::reserve_addr(), common::reserve_addr());
+    let p = Proxy::start(
+        dir,
+        "  ca-base {d}\n",
+        &format!(
+            "frontend f1\n  bind {a} ssl alpn h2,http/1.1 crt-list {{d}}/l\n{OK}\
+             frontend f2\n  bind {b} ssl crt {{d}}/one.pem verify required ca-file {{d}}/ca.pem crt-list {{d}}/l\n{OK}"
+        ),
+        b,
+    );
+    let got = |addr, sni: &str| settled(addr, sni, None).unwrap_or_default();
+    assert!(got(a, "one.own").starts_with("h2 1.3 "), "{}", got(a, "one.own"));
+    for sni in ["h1.test", "h1too.test"] {
+        assert!(got(a, sni).starts_with("http/1.1 1.3 "), "{sni}: {}", got(a, sni));
+    }
+    assert!(got(a, "none.test").starts_with(" 1.3 "), "{}", got(a, "none.test"));
+    assert_eq!(got(a, "old.test"), "h2 1.2 TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384");
+    assert_eq!(got(a, "suite.test"), "h2 1.3 TLS13_AES_128_GCM_SHA256");
+    assert_eq!(settled(a, "auth.test", None), None);
+    assert_eq!(settled(a, "auth.test", Some(&stranger)), None);
+    assert!(settled(a, "auth.test", Some(&client)).is_some());
+    // Without a `verify` of its own a line has the bind's.
+    assert_eq!(settled(b, "h1.test", None), None);
+    assert!(settled(b, "h1.test", Some(&client)).is_some_and(|s| s.starts_with("http/1.1 1.3")));
+
+    // HAProxy leaves a NUL behind the protocols.
+    assert_eq!(
+        p.cli("show ssl crt-list {d}/l").replace('\0', ""),
+        "# {d}/l\n{d}/one.pem\n{d}/one.pem [alpn http/1.1] h1.test\n{d}/one.pem [no-alpn] none.test\n\
+         {d}/one.pem [ciphers ECDHE-ECDSA-AES256-GCM-SHA384 ssl-max-ver TLSv1.2] old.test\n\
+         {d}/one.pem [ciphersuites TLS_AES_128_GCM_SHA256 ssl-min-ver TLSv1.3] suite.test\n\
+         {d}/one.pem [verify required ca-file {d}/ca.pem] auth.test\n{d}/one.pem [alpn http/1.1] h1too.test\n\n"
+    );
+    // Added with options; no file is read for that.
+    let add = |line: &str| p.cli(&format!("add ssl crt-list {{d}}/l <<\n{line}\n"));
+    let done = "Inserting certificate '{d}/one.pem' in crt-list '{d}/l'..\nSuccess!\n\n";
+    assert_eq!(add("{d}/one.pem [verify none alpn http/1.1] free.test"), done);
+    assert_eq!(add("{d}/one.pem [verify optional ca-file {d}/ca.pem no-alpn] may.test"), done);
+    assert!(add("{d}/one.pem [ca-file {d}/one.pem] x.test").contains("unable to load {d}/one.pem"));
+    assert!(add("{d}/one.pem [crl-file {d}/one.pem] x.test").contains("unable to load {d}/one.pem"));
+    assert!(add("{d}/one.pem [nope] x.test").contains("parsing [CLI:1]: unknown ssl keyword nope"));
+    assert!(add("{d}/one.pem [alpn] x.test").contains("parsing [CLI:1]: ssl args out of '[]' for alpn"));
+    assert!(got(b, "free.test").starts_with("http/1.1 1.3 "), "{}", got(b, "free.test"));
+    assert!(got(b, "may.test").starts_with(" 1.3 "), "{}", got(b, "may.test"));
+    // A new certificate keeps them, and a line removed takes them along.
+    p.renew("{d}/one.pem", &stranger.full());
+    assert!(got(a, "h1.test").starts_with("http/1.1 1.3 "), "{}", got(a, "h1.test"));
+    assert_eq!(p.cli("del ssl crt-list {d}/l {d}/one.pem:2"), "Entry '{d}/one.pem' deleted in crtlist '{d}/l'!\n\n");
+    assert!(got(a, "h1.test").starts_with("h2 1.3 "), "{}", got(a, "h1.test"));
+    assert!(got(a, "h1too.test").starts_with("http/1.1 1.3 "), "{}", got(a, "h1too.test"));
+}
+
+/// Alcyon only: a swap of the crypto provider keeps the options, those added at runtime too.
+#[test]
+fn t685_a_provider_swap_keeps_the_options() {
+    if on_haproxy() {
+        return;
+    }
+    let cert = Cert::new("a.own", &["a.own"]);
+    let dir = Proxy::dir();
+    let d = dir.display().to_string();
+    std::fs::write(dir.join("a.pem"), cert.full()).unwrap();
+    std::fs::write(dir.join("l"), format!("{d}/a.pem\n{d}/a.pem [alpn http/1.1] h1.test\n")).unwrap();
+    let addr = common::reserve_addr();
+    let p = Proxy::start(dir, "", &format!("frontend f1\n  bind {addr} ssl crt-list {{d}}/l\n{OK}"), addr);
+    assert!(p.cli("add ssl crt-list {d}/l <<\n{d}/a.pem [no-alpn] none.test\n").contains("Success!"));
+    for provider in ["ring-alcyon", "ring"] {
+        assert!(p.cli(&format!("set ssl crypto-provider {provider}")).contains(&format!("is now '{provider}'")));
+        for (sni, want) in [("a.own", "h2 1.3 "), ("h1.test", "http/1.1 1.3 "), ("none.test", " 1.3 ")] {
+            let got = settled(addr, sni, None).unwrap_or_default();
+            assert!(got.starts_with(want), "{sni} on {provider}: {got}");
+        }
+    }
+}
+
+/// Alcyon only: what the options cannot do here is refused, not dropped.
+#[test]
+fn t685_options_alcyon_does_not_have_are_refused() {
+    if on_haproxy() {
+        return;
+    }
+    let (ok, text) = check("", "{d}/a.pem [curves P-384]\n");
+    assert!(!ok && text.contains("'crt-list' : parsing [{d}/l:1]: 'curves' is not supported"), "{text}");
+    let (ok, text) = check("", "{d}/a.pem [ssl-min-ver TLSv1.0]\n");
+    assert!(!ok && text.contains("TLSv1.0' is not supported"), "{text}");
+    let (ok, text) = check("  tune.ssl.cachesize 0\n", "{d}/a.pem [allow-0rtt]\n");
+    assert!(!ok && text.contains("error processing line 1 in file '{d}/l' : 'allow-0rtt' needs the session cache"), "{text}");
+    let (ok, text) = check("", "{d}/a.pem [allow-0rtt]\n");
+    assert!(ok, "{text}");
+}

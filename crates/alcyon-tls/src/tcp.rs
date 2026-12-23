@@ -21,6 +21,7 @@ mod renew;
 
 pub use renew::uses;
 pub(crate) use renew::{change, commit, credentials, forget, Unfit};
+use alcyon_config::parser::crt_list::CrtListOptions;
 use renew::{BindCert, Later};
 
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
@@ -314,12 +315,16 @@ pub struct BindTls {
     session_cache_size: usize,
     /// The session/ticket lifetime in seconds (`tune.ssl.lifetime`; 7200 by default).
     session_lifetime: u32,
-    /// The line it was built from, for a swap to build it again (`None`: built in memory).
-    source: Option<BindConfig>,
+    /// The line it was built from, for a swap to build it again and for the options of a
+    /// `crt-list` line (`None`: built in memory).
+    source: Option<Arc<BindConfig>>,
     /// What its handshakes use instead of it, after a provider swap or a certificate commit.
     later: Later,
     /// Its certificates, in the order of the line: what a commit makes a new table from.
     certs: Vec<BindCert>,
+    /// It with the options of a `crt-list` line over its own settings, for each set of options
+    /// its certificates have. They share its certificates.
+    variants: Vec<(Arc<CrtListOptions>, Arc<BindTls>)>,
     /// The `crt-list` files and `crt` directories of the line.
     lists: Vec<Arc<str>>,
     /// The `bind` lines served by it (identical ones share it).
@@ -334,7 +339,7 @@ impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, keylog: false, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, later: Later::default(), certs: Vec::new(), lists: Vec::new(), of_lines: std::sync::Mutex::default(), store_map: Arc::new(CrtStoreMap::new()) }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, keylog: false, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, later: Later::default(), certs: Vec::new(), variants: Vec::new(), lists: Vec::new(), of_lines: std::sync::Mutex::default(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or what replaced it, which is its build on
@@ -361,6 +366,33 @@ impl BindTls {
         let b = Arc::new(b);
         renew::register(&b);
         b
+    }
+
+    /// What serves its certificate `idx`, when that has options of its own.
+    #[must_use]
+    pub fn variant(&self, idx: u32) -> Option<Arc<Self>> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        let options = self.certs.get(idx as usize)?.line.as_ref()?.options.as_ref()?;
+        self.variants.iter().find(|(o, _)| Arc::ptr_eq(o, options) || o == options).map(|(_, b)| Arc::clone(b))
+    }
+
+    /// Builds what its certificates with options of their own need and it does not have.
+    fn make_variants(&mut self) -> Result<(), String> {
+        for (options, line) in self.certs.iter().filter_map(|c| c.line.as_ref()).filter_map(|l| Some((l.options.as_ref()?, l))) {
+            if self.variants.iter().any(|(o, _)| o == options) {
+                continue;
+            }
+            let at = |e: String| format!("'crt-list' : error processing line {} in file '{}' : {e}", line.num, line.list);
+            let source = self.source.as_deref().filter(|s| !s.quic).ok_or_else(|| at("options in '[]' are not supported on a QUIC bind".to_string()))?;
+            let bind = options.over(source).map_err(at)?;
+            let plan = BindPlan::settings(&bind, Vec::new(), Vec::new(), self.session_cache_size, self.session_lifetime).map_err(at)?;
+            let v = plan.versions(&bind).map_err(at)?;
+            let built = build(&plan, self.provider, v.tls12, v.tls13).map_err(at)?;
+            self.variants.push((Arc::clone(options), Arc::new(built.resolving(&self.resolver))));
+        }
+        Ok(())
     }
 
     fn add_line(&self, line: usize) {
@@ -453,7 +485,6 @@ pub fn from_bind_config_with_stores(
         None => SESSION_LIFETIME,
     };
     let mut built = build_bind(bind, kind, stores, cache_size, lifetime)?;
-    built.source = Some(bind.clone());
     built.add_line(bind.line);
     let built = Arc::new(built);
     renew::register(&built);
@@ -468,6 +499,8 @@ fn build_bind(bind: &BindConfig, kind: TlsCryptoProvider, stores: &Arc<CrtStoreM
     let v = plan.versions(bind)?;
     let mut built = build(&plan, kind, v.tls12, v.tls13)?;
     built.store_map = Arc::clone(stores);
+    built.source = Some(Arc::new(bind.clone()));
+    built.make_variants()?;
     Ok(built)
 }
 
@@ -595,6 +628,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
                 let cv_roots = load_server_ca(cv_path)
                     .map_err(|_| format!("'ca-verify-file' : unable to load {}", cv_path.display()))?;
                 roots.roots.extend(cv_roots.roots);
+                register_ca_file(cv_path.to_path_buf(), true);
             }
             let mut crls = Vec::new();
             if let Some(crl_path) = plan.crl_file.as_deref() {

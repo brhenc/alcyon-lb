@@ -543,6 +543,14 @@ pub fn load_server_ca(path: &std::path::Path) -> Result<rustls24::RootCertStore,
     load_ca_file(path)
 }
 
+/// The CRL files read since the start.
+static CRL_FILES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Whether a line of the configuration names the `crl-file` `path`.
+pub(crate) fn crl_file_known(path: &std::path::Path) -> bool {
+    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(path)
+}
+
 /// Loads the PEM-encoded CRLs of a `crl-file`.
 pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't open the crl-file '{}' ({e})", path.display()))?;
@@ -557,6 +565,7 @@ pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_
     if crls.is_empty() {
         return Err(format!("No CRL found in {}", path.display()));
     }
+    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_path_buf());
     Ok(crls)
 }
 
@@ -700,49 +709,14 @@ impl BindPlan {
     }
 
     pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
-        // Advertise only what the runtime can actually serve.
-        //
-        // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
-        // a listener whose stream layer speaks HTTP/1 only -- the handshake succeeded,
-        // the certificate verified, and then the connection died with a TLS decode error
-        // because neither side was speaking what the other sent. Offering a protocol we
-        // cannot serve breaks every client that prefers it, which today is most of them.
-        //
-        // The h2 mux in `alcyon-proto` is wired into the engine, so `h2` is supported
-        // alongside `http/1.1` and `http/1.0`.
-        let requested: Vec<String> = if bind.no_alpn {
-            // `no-alpn`: offer no ALPN at all, even when `alpn` was given.
-            Vec::new()
-        } else if bind.alpn.is_empty() {
-            vec!["h2".to_string(), "http/1.1".to_string()]
-        } else {
-            bind.alpn.clone()
-        };
-        let (supported, unsupported): (Vec<String>, Vec<String>) = requested
-            .into_iter()
-            .partition(|p| p == "h3" || p == "h2" || p == "http/1.1" || p == "http/1.0");
-        for p in &unsupported {
-            alcyon_config::stderr_line!(
-                "[alcyon] warning: bind {}: ALPN '{p}' is not served by this build and was \
-                 not advertised",
-                bind.display_addr()
-            );
-        }
-        if !bind.no_alpn && supported.is_empty() {
-            return Err(format!(
-                "bind {}: none of the requested ALPN protocols ({}) are served by this \
-                 build; a client offering only those would have nothing to negotiate",
-                bind.display_addr(),
-                unsupported.join(", ")
-            ));
-        }
         // The `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings, with the
         // `HAProxy` defaults when the global section did not set them.
         let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
         let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
         // The certificates of the `crt`, `crt-list` and `default-crt` keywords, in the order of
         // the line.
-        let mut loader = Loader { base: bind.crt_lists.as_deref().map_or("", |l| &l.base), stores, extra_files, del_ext, pairs: Vec::new(), lists: Vec::new() };
+        let bases = bind.crt_lists.as_deref().map_or(("", ""), |l| (l.base.as_str(), l.ca_base.as_str()));
+        let mut loader = Loader { bases, stores, extra_files, del_ext, pairs: Vec::new(), lists: Vec::new() };
         let of_lists = bind.crt_lists.as_deref();
         for pos in 0..=bind.crt.len() {
             // `default-crt <file>`: a certificate for when the SNI matches none, beside the first
@@ -808,6 +782,47 @@ impl BindPlan {
         // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
         for (PlanCert { certs, path, .. }, chain_path) in pairs.iter().zip(chain_paths) {
             register_cert_file(path.clone(), certs.clone(), chain_path);
+        }
+        Self::settings(bind, pairs, lists, session_cache_size, session_lifetime)
+    }
+
+    /// The plan of `bind` with these certificates.
+    pub(crate) fn settings(bind: &BindConfig, pairs: Vec<PlanCert>, lists: Vec<Arc<str>>, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
+        // Advertise only what the runtime can actually serve.
+        //
+        // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
+        // a listener whose stream layer speaks HTTP/1 only -- the handshake succeeded,
+        // the certificate verified, and then the connection died with a TLS decode error
+        // because neither side was speaking what the other sent. Offering a protocol we
+        // cannot serve breaks every client that prefers it, which today is most of them.
+        //
+        // The h2 mux in `alcyon-proto` is wired into the engine, so `h2` is supported
+        // alongside `http/1.1` and `http/1.0`.
+        let requested: Vec<String> = if bind.no_alpn {
+            // `no-alpn`: offer no ALPN at all, even when `alpn` was given.
+            Vec::new()
+        } else if bind.alpn.is_empty() {
+            vec!["h2".to_string(), "http/1.1".to_string()]
+        } else {
+            bind.alpn.clone()
+        };
+        let (supported, unsupported): (Vec<String>, Vec<String>) = requested
+            .into_iter()
+            .partition(|p| p == "h3" || p == "h2" || p == "http/1.1" || p == "http/1.0");
+        for p in &unsupported {
+            alcyon_config::stderr_line!(
+                "[alcyon] warning: bind {}: ALPN '{p}' is not served by this build and was \
+                 not advertised",
+                bind.display_addr()
+            );
+        }
+        if !bind.no_alpn && supported.is_empty() {
+            return Err(format!(
+                "bind {}: none of the requested ALPN protocols ({}) are served by this \
+                 build; a client offering only those would have nothing to negotiate",
+                bind.display_addr(),
+                unsupported.join(", ")
+            ));
         }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
@@ -922,7 +937,7 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
             // The text itself: it says what the names are.
             let text = std::fs::read(file).ok()?;
             k.push_str(&String::from_utf8_lossy(&text));
-            for e in crtlist::read(file, &lists.base).ok()?.0 {
+            for e in crtlist::read(file, (&lists.base, &lists.ca_base)).ok()?.0 {
                 if !e.crt.starts_with('@') && seen.insert(Arc::clone(&e.crt)) {
                     let m = std::fs::metadata(&*e.crt).ok()?;
                     let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -962,8 +977,8 @@ fn beside_a_certificate(name: &std::ffi::OsStr) -> bool {
 
 /// Reads what the `crt`, `crt-list` and `default-crt` keywords of a line name.
 struct Loader<'a> {
-    /// What a relative certificate name of a list follows.
-    base: &'a str,
+    /// What a relative certificate name of a list follows, and a CA or CRL file in its options.
+    bases: (&'a str, &'a str),
     stores: &'a CrtStoreMap,
     extra_files: alcyon_config::SslExtraFiles,
     del_ext: bool,
@@ -1009,11 +1024,11 @@ impl Loader<'_> {
         for file in files {
             let file_path = format!("{name}/{}", file.to_string_lossy());
             if !beside_a_certificate(&file) && std::path::Path::new(&file_path).is_file() {
-                self.one(&file_path, Some(Line { list: Arc::clone(&name), num: 0, filters: Arc::new([]) }))?;
-                found.push(crtlist::Entry { crt: file_path.into(), num: 0, filters: Arc::new([]) });
+                self.one(&file_path, Some(Line { list: Arc::clone(&name), num: 0, filters: Arc::new([]), options: None }))?;
+                found.push(crtlist::Entry { crt: file_path.into(), num: 0, filters: Arc::new([]), options: None });
             }
         }
-        crtlist::register(&name, true, self.base, found, 0);
+        crtlist::register(&name, true, self.bases, found, 0);
         self.lists.push(name);
         Ok(())
     }
@@ -1021,16 +1036,16 @@ impl Loader<'_> {
     /// The certificates of a `crt-list` file.
     fn list(&mut self, file: &str) -> Result<(), String> {
         let name: Arc<str> = crtlist::name_of(file).into();
-        let (mut entries, lines) = crtlist::read(&name, self.base)?;
+        let (mut entries, lines) = crtlist::read(&name, self.bases)?;
         for e in &mut entries {
-            self.one(&e.crt, Some(Line { list: Arc::clone(&name), num: e.num, filters: Arc::clone(&e.filters) }))
+            self.one(&e.crt, Some(Line { list: Arc::clone(&name), num: e.num, filters: Arc::clone(&e.filters), options: e.options.clone() }))
                 .map_err(|why| format!("error processing line {} in file '{name}' : {why}", e.num))?;
             // By its file, as the other commands know the certificate of a `crt-store`.
             if let Some(c) = self.pairs.last() {
                 e.crt = c.path.to_string_lossy().into();
             }
         }
-        crtlist::register(&name, false, self.base, entries, lines);
+        crtlist::register(&name, false, self.bases, entries, lines);
         self.lists.push(name);
         Ok(())
     }

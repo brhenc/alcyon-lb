@@ -4032,6 +4032,9 @@ impl CliApplet {
             if numbers {
                 let _ = write!(out, ":{}", e.num);
             }
+            if let Some(o) = &e.options {
+                let _ = write!(out, " [{o}]");
+            }
             for f in e.filters.iter() {
                 let _ = write!(out, " {f}");
             }

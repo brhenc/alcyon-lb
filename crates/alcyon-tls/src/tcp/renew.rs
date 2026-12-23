@@ -191,24 +191,35 @@ impl BindTls {
         self.later.get(p).or_else(|| (p == self.provider).then(|| Arc::clone(self)))
     }
 
-    /// This bind with `certs`.
-    fn with_certs(&self, certs: Vec<BindCert>) -> Arc<Self> {
-        let resolver = Arc::new(resolver(&certs, self.resolver.strict_sni()));
+    /// Its settings, with the certificates of `resolver`.
+    pub(super) fn resolving(&self, resolver: &Arc<CertResolver>) -> Self {
         let with = |c: &ServerConfig| {
             let mut c = c.clone();
-            c.cert_resolver = Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>;
+            c.cert_resolver = Arc::clone(resolver) as Arc<dyn ServerCredentialResolver>;
             Arc::new(c)
         };
-        let mut b = Self::from_parts(with(&self.config), with(&self.no_alpn), Arc::clone(&resolver), self.provider);
+        let mut b = Self::from_parts(with(&self.config), with(&self.no_alpn), Arc::clone(resolver), self.provider);
         b.client_verifier = self.client_verifier.clone();
         b.maxrecord = self.maxrecord;
         b.keylog = self.keylog;
         b.session_cache_size = self.session_cache_size;
         b.session_lifetime = self.session_lifetime;
+        b
+    }
+
+    /// This bind with `certs`.
+    fn with_certs(&self, certs: Vec<BindCert>) -> Result<Arc<Self>, String> {
+        let resolver = Arc::new(resolver(&certs, self.resolver.strict_sni()));
+        let mut b = self.resolving(&resolver);
         b.store_map = Arc::clone(&self.store_map);
+        b.source.clone_from(&self.source);
         b.certs = certs;
         b.lists.clone_from(&self.lists);
-        Arc::new(b)
+        // Those nothing has the options of any more go.
+        let used = |o| b.certs.iter().any(|c| c.line.as_ref().is_some_and(|l| l.options.as_ref() == Some(o)));
+        b.variants = self.variants.iter().filter(|(o, _)| used(o)).map(|(o, v)| (Arc::clone(o), Arc::new(v.resolving(&resolver)))).collect();
+        b.make_variants()?;
+        Ok(Arc::new(b))
     }
 
     /// This bind, just built from its files on its provider, with the certificates that `now`
@@ -233,7 +244,7 @@ impl BindTls {
             };
             Ok(c.renewed(creds))
         });
-        Ok(self.with_certs(certs.collect::<Result<_, String>>()?))
+        self.with_certs(certs.collect::<Result<_, String>>()?)
     }
 }
 
@@ -279,7 +290,7 @@ pub(super) fn republish(change: impl Fn(&BindTls, TlsCryptoProvider) -> Result<O
         for p in TlsCryptoProvider::ALL {
             let Some(now) = bind.on(p) else { continue };
             if let Some(certs) = change(&now, p)? {
-                publish.push((Arc::clone(&bind), now.with_certs(certs)));
+                publish.push((Arc::clone(&bind), now.with_certs(certs)?));
             }
         }
     }
