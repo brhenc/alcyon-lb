@@ -50,6 +50,12 @@ impl Node {
         command.arg("-db").arg("-f").arg(self.dir.path().join("cfg")).args(args);
         self.process = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn"));
         assert!(common::wait_listening(self.http), "not started");
+        // HAProxy listens here after its frontends; until then the file of the process before
+        // refuses.
+        for socket in ["cli", "user"] {
+            let path = self.dir.path().join(socket);
+            assert!(until(|| UnixStream::connect(&path).is_ok()), "no {socket}");
+        }
     }
 
     fn started(binary: &Path, me: &str, peers: &[(&str, SocketAddr)]) -> Self {
