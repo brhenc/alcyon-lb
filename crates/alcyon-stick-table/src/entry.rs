@@ -54,6 +54,12 @@ pub enum KeyBytes {
 }
 
 impl KeyBytes {
+    /// A copy of a key that is encoded already.
+    #[must_use]
+    pub(crate) fn from_encoded(bytes: &[u8]) -> KeyBytes {
+        bytes.split_first().map_or(KeyBytes::Heap(Vec::new()), |(&tag, rest)| StickKey::from_tag_and_bytes(tag, rest))
+    }
+
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match self {

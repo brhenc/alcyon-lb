@@ -170,7 +170,8 @@ spread over 32 shards, each with its lock, an ebtree index and an expiry order; 
 entry are atomics, updated without a shard's lock (`design/t661-stick-table-2026-11-26.md`). `track-sc*`, `sc_*` fetches and the
 `show table` / `clear table` commands work on it. Tables are not synchronised between processes:
 `peers` is refused. `alcyon-peers` reads and writes the messages of HAProxy's peers protocol
-(`design/peers-2026-10-31.md`); nothing calls it yet.
+(`design/peers-2026-10-31.md`), and the table keeps, per shard, the order of its changes for them
+(`table/sync.rs`); nothing calls either yet, and a table without peers pays one test of a pointer per change.
 
 ## TLS
 

@@ -224,6 +224,7 @@ dependencies = [
 name = "alcyon-stick-table"
 version = "0.1.0"
 dependencies = [
+ "alcyon-peers",
  "ebtree",
  "proptest",
  "thiserror 1.0.69",

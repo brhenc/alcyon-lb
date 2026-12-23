@@ -7,6 +7,7 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+alcyon-peers.workspace = true
 ebtree.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

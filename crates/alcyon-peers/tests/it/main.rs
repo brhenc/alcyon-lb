@@ -4,4 +4,5 @@
 mod captures;
 mod common;
 mod malformed;
+mod progress;
 mod properties;

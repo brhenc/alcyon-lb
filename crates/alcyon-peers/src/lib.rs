@@ -13,10 +13,12 @@
 //! * [`handshake`]: the three text lines that open a session, and the status that answers;
 //! * [`frame`]: where one message ends and the next begins;
 //! * [`data`]: what each stored data type looks like on the wire;
+//! * [`progress`]: which changes a peer acknowledged;
 //! * [`table`]: table definitions, switches, acknowledgements and updates.
 
 pub mod data;
 pub mod frame;
 pub mod handshake;
+pub mod progress;
 pub mod table;
 pub mod wire;
