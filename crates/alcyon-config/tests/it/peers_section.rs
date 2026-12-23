@@ -370,3 +370,12 @@ fn what_is_wrong_with_the_tls_of_a_section() {
     let c = parse_config(&format!("global\n localpeer A\n ssl-server-verify none\npeers p\n {bind}\n server A ssl\n")).expect("loads");
     assert_eq!(c.peers[0].local_connect.tls.as_ref().and_then(|s| s.ssl.as_ref()).and_then(|s| s.verify), Some(alcyon_config::SslVerify::None));
 }
+
+#[test]
+fn a_local_peer_in_tls_on_one_side_only_is_said() {
+    for (bind, server, listener, client) in [(" ssl crt a.pem", "", "SSL", "non-SSL"), ("", " ssl verify none", "non-SSL", "SSL")] {
+        let c = config(&format!("peers p\n bind 127.0.0.1:21001{bind}\n server A{server}\n{TABLE}"));
+        let line = c.peers[0].line + 1;
+        assert_eq!(warnings(&c), [format!("Peers section 'A': local peer have a {listener} listener and a {client} server configured at line {{file}}:{line}.")]);
+    }
+}

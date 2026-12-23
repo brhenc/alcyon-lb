@@ -34,6 +34,7 @@ fn section(entries: u64) -> Section {
         name: "p".into(),
         local: crate::peers::Peer::new("a", addr).unwrap(),
         accept_proxy: false,
+        tls: None,
         tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
         remotes: vec![crate::peers::Peer::new("b", addr).unwrap()],
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
@@ -53,7 +54,7 @@ fn session(section: &Section, rest: Vec<u8>) -> (Peer<'_>, TcpStream) {
     rustix::net::sockopt::set_socket_send_buffer_size(&sock, 4096).unwrap();
     let now = Instant::now();
     let mut peer = Peer::new(section, 0, now);
-    peer.take(Incoming { sock, minor: MINOR, rest }, now);
+    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, rest }, now);
     (peer, b)
 }
 
@@ -100,7 +101,7 @@ fn a_connection_that_is_full_or_breaks_does_not_hold_the_thread() {
     fill_the_connection(&mut peer);
     // Broken between the read and the write of a pass.
     let State::Running(sock) = &peer.state else { panic!("runs") };
-    sock.shutdown(std::net::Shutdown::Write).unwrap();
+    sock.sock.shutdown(std::net::Shutdown::Write).unwrap();
     let now = Instant::now();
     assert!(matches!(peer.pass(now), Next::Sleep));
     assert!(!runs(&peer) && !peer.info.connected);

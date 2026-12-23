@@ -1071,8 +1071,20 @@ fn sessions_in_tls_keep_a_table_the_same_as_haproxys() {
 fn a_reload_in_tls_keeps_the_tables() {
     let tls = certificates();
     over_a_reload_with(&alcyon(), &alcyon(), |n| n.with_tls(&tls));
+}
+
+#[test]
+fn haproxy_takes_the_tables_over_in_tls() {
     if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        let tls = certificates();
         over_a_reload_with(&alcyon(), &haproxy, |n| n.with_tls(&tls));
+    }
+}
+
+#[test]
+fn the_tables_are_taken_over_from_haproxy_in_tls() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        let tls = certificates();
         over_a_reload_with(&haproxy, &alcyon(), |n| n.with_tls(&tls));
     }
 }
@@ -1149,6 +1161,9 @@ fn a_handshake_that_does_not_end_is_given_up() {
         s.write_all(said).expect("said");
         s
     });
+    let gone = TcpStream::connect(at_a).expect("connect");
+    (&gone).write_all(b"\x16\x03\x01\x02\0").expect("said");
+    drop(gone);
     // Another one gets through meanwhile.
     a.count("k");
     drop(listener);

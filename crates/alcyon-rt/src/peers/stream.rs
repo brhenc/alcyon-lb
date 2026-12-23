@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 pub(super) struct Stream {
-    sock: TcpStream,
+    pub(super) sock: TcpStream,
     tls: Option<Box<Tls>>,
 }
 
@@ -139,11 +139,9 @@ impl Read for Stream {
         match &mut self.tls {
             Some(tls) => {
                 let read = tls.read(&mut self.sock, dst);
-                // An answer of TLS itself, to a key update for one.
-                match tls.flush(&mut self.sock) {
-                    Err(e) if e.kind() != ErrorKind::WouldBlock && read.is_err() => Err(e),
-                    _ => read,
-                }
+                // An answer of TLS itself, to a key update for one; what fails here does at the next write.
+                let _ = tls.flush(&mut self.sock);
+                read
             }
             None => self.sock.read(dst),
         }
