@@ -95,6 +95,8 @@ fn mesh(edit: &dyn Fn(&Node)) {
     for node in [&c, &d] {
         node.has("early", 2);
         node.has("later", 2);
+        // A lesson that still goes on may bring an older value after a newer one, as in `HAProxy`.
+        node.shows(&["resync=FINISHED"]);
     }
     d.count("early");
     [&a, &b, &c].iter().for_each(|n| n.has("early", 3));
@@ -155,7 +157,8 @@ fn a_place_goes_to_the_next_peer_when_the_one_before_is_gone() {
     }
     dns.set(NAME, records(&[("a", at[0]), ("c", at[2]), ("b", at[1])]));
     let c = pod("c", at[2], &dns, 1);
-    std::thread::sleep(Duration::from_millis(500));
+    // It asks for no lesson any more: what it gets later are the changes it has not seen.
+    c.shows(&["resync=FINISHED"]);
     // In its records, and still connected.
     dns.set(NAME, records(&[("a", at[0]), ("c", at[2])]));
     std::thread::sleep(Duration::from_millis(500));

@@ -187,3 +187,28 @@ fn a_change_wakes_the_lane_that_sends_it() {
         lanes.iter_mut().for_each(|(l, _)| l.close(Instant::now()));
     }
 }
+
+/// The place of `b` goes to `c`, at the same address: the session with `b` ends, and what `b` had is
+/// forgotten, but only once every lane has said what that was.
+#[test]
+fn nothing_of_the_peer_before_is_left_for_the_next_one() {
+    let s = section_with(100, 2);
+    s.resync().learned(0, true, Instant::now());
+    let lanes = |i| Some(Lanes { count: 2, lane: i, epoch: 7 });
+    let ((mut first, _b), (mut second, _b2)) = (lane(&s, 0, lanes(0), Vec::new()), lane(&s, 1, lanes(1), Vec::new()));
+    *lock(&s.remotes[0].reached) = vec![[9; SHARDS]];
+    let before = s.remotes[0].addr.get();
+    *lock(&s.remotes[0].who) = Arc::new(Who { name: "c".into(), ..Who::default() });
+    s.remotes[0].addr.set(None, 1);
+    s.remotes[0].addr.set(before.map(|a| a.ip()), 1);
+    let now = Instant::now();
+    first.follow(now);
+    assert!(!runs(&first) && runs(&second));
+    first.meet();
+    assert_eq!(first.whom.name, "b", "the other lane is still at work");
+    assert!(lock(&s.remotes[0].reached)[0].contains(&9), "what the lane that works has is not told yet");
+    second.close(now);
+    first.meet();
+    assert_eq!(first.whom.name, "c");
+    assert_eq!(*lock(&s.remotes[0].reached), vec![[0; SHARDS]]);
+}

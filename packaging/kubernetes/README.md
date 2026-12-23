@@ -38,16 +38,27 @@ sleep, `option redispatch` with `retries`, `resolvers` asking every second, and 
 `preStop` sleep with the soft stop. Not tried: a node or network failure, long-lived
 connections, load beyond this, more than the ten `server-template` slots.
 
-## What peers between the Alcyon pods will need
+## The Alcyon pods are peers
 
-Not there yet (tasks/T684-peers-and-dns-kubernetes.md).
+`peers mesh` in `config.yaml` has one `peer-template` line and no list of pods: the SRV records of the headless
+service `alcyon` are the peers (docs/differences.md, "`peers` sections"). `kubectl scale sts/alcyon` is all it
+takes to have another one, up to 8. Two tables are shared: `mesh/clients` counts the requests of a client (header
+`x-client`; the count comes back as `x-count`), and that of backend `echo` keeps a client with its pod. The latter has
+`srvkey addr`, because a pod is not in the same `server-template` slot on every Alcyon pod.
 
-- A peers port on the container, in the headless service `alcyon` (it already publishes
-  addresses of pods that are not ready).
-- `peer alcyon-N alcyon-N.alcyon.alcyon-test.svc.cluster.local:<port>` lines that follow the
-  name (slice 1). The default `localpeer` is the host name, which is the pod name.
-- `srvkey addr` (slice 2): `server-template` slots are filled in the order of the answers,
-  so a slot is not the same pod on both proxies.
-- A decision on TLS between peers, and a NetworkPolicy for the port.
-- Check the hand-over of tables from the old worker on a reload inside the pod. A deleted
-  pod has no old process: it learns from the other peer.
+One run on 2026-12-23: 30 clients, a new connection for each of 20,803 requests in 70 s through `alcyon-lb`, no
+request failed.
+
+| action | clients that changed their backend pod | counts |
+|---|---|---|
+| delete `alcyon-0` (it comes back with another address and empty tables) | none | none went back |
+| delete the backend pod of 10 clients | those 10, once each | none went back |
+| scale Alcyon from 2 to 3 | none | 13 answers within 0.2 s were 0 or 1 behind the one before, then none |
+
+- The stable names and `publishNotReadyAddresses: true` of the service are needed; pods of a Deployment have
+  no names in DNS.
+- There is no TLS between the peers here, and Alcyon warns of it. `networkpolicy.yaml` lets only Alcyon pods reach
+  the port, if the cluster's network enforces policies. For TLS give the `bind` and `peer-template` lines `ssl`,
+  `crt`, `ca-file` and `verify required`; a certificate for `*.alcyon.alcyon-test.svc.cluster.local` does for all.
+- `kubectl port-forward pod/alcyon-0 9999` and then `show peers` or `show table` on that port.
+- Not tried: TLS on the cluster, pods on several nodes, a node or network failure, a reload inside a pod.

@@ -1,7 +1,7 @@
 # Peers that come and go (T684, slice 3)
 
 Status: implemented on 2026-12-23 (`crates/alcyon-rt/src/peers/{template,members}.rs`, tests in
-`crates/alcyon-rt/tests/it/peers_template.rs`); not tried on a cluster yet (slice 4). What came out differently
+`crates/alcyon-rt/tests/it/peers_template.rs`), and tried on a cluster (`packaging/kubernetes/README.md`). What came out differently
 from the design is under "Changed while building". The points under "To decide" are the user's. Alcyon only: HAProxy refuses
 `server-template` in a `peers` section ("unknown keyword", measured on 3.6-dev1) and has nothing in its place.
 What goes over the wire does not change.
