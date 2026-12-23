@@ -23809,7 +23809,12 @@ fn hold_for_handshake(sess: &mut TcpSession, backend: bool, rule: usize) -> bool
 #[cold]
 #[inline(never)]
 fn mark_early_request(sess: &mut TcpSession) -> bool {
-    sess.htx_slice().is_some_and(|h| h.headers().any(|(k, _)| k.eq_ignore_ascii_case("early-data"))) || add_req_header_fit(sess, "Early-Data", "1")
+    if sess.htx_slice().is_some_and(|h| h.headers().any(|(k, _)| k.eq_ignore_ascii_case("early-data"))) {
+        return true;
+    }
+    // With no rule before it nothing has sized this request yet.
+    req_htx_init(sess);
+    add_req_header_fit(sess, "Early-Data", "1")
 }
 
 fn add_req_header(sess: &mut crate::proxy::StreamCore, name: &str, val: &str) {
@@ -27753,6 +27758,7 @@ mod add_req_connection_tests {
         assert_eq!(read(&s), (Some(b"ab".to_vec()), Some(2)));
         s.core.strm.txn.as_mut().expect("txn").req = MsgState::Done;
         assert_eq!(read(&s), (None, None), "forwarded");
+        assert!(alcyon_sample::LiveReq::req_entity(&s.live()).is_none(), "a log line reads no body");
     }
 }
 
