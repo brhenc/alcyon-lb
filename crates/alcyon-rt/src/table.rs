@@ -262,7 +262,7 @@ impl Table {
         let mut last_decl: Option<u32> = None;
         let mut max_decl = 0u32;
         let (mut observe_count, mut set_nice_count, mut hash_proxies) = (0u32, 0u32, 0u32);
-        for (i, p) in proxies.iter().enumerate() {
+        for (i, p) in proxies.iter().enumerate().filter(|(_, p)| !p.is_table()) {
             let slot32 = u32::try_from(i).expect("fewer than 2^32 proxies");
             let shard = raw_shards[name_shard(&p.name)].get_or_insert_with(HashMap::new);
             shard.entry(Arc::from(p.name.as_str())).or_insert(slot32);

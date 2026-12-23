@@ -24,6 +24,7 @@ struct Node {
     binary: PathBuf,
     dir: tempfile::TempDir,
     http: SocketAddr,
+    table: &'static str,
 }
 
 impl Node {
@@ -42,7 +43,27 @@ impl Node {
             dir.path().display()
         );
         std::fs::write(dir.path().join("cfg"), cfg).expect("cfg");
-        Self { process: None, binary: binary.to_owned(), dir, http }
+        Self { process: None, binary: binary.to_owned(), dir, http, table: "t" }
+    }
+
+    fn edit(&self, changes: &[(&str, &str)]) {
+        let cfg = self.dir.path().join("cfg");
+        let mut text = std::fs::read_to_string(&cfg).expect("cfg");
+        for (from, to) in changes {
+            assert!(text.contains(from), "no {from:?} in {text}");
+            text = text.replace(from, to);
+        }
+        std::fs::write(&cfg, text).expect("cfg");
+    }
+
+    /// Its table is a line of the section.
+    fn with_table_line(&mut self) {
+        self.table = "mesh/t";
+        self.edit(&[
+            ("peers mesh\n", "peers mesh\n  table t type string len 32 size 10k expire 5m store gpc0,http_req_cnt,http_req_rate(1m)\n"),
+            ("backend t\n  stick-table type string len 32 size 10k expire 5m peers mesh store http_req_cnt,http_req_rate(1m)\n", ""),
+            (" table t\n", " table mesh/t\n"),
+        ]);
     }
 
     fn start(&mut self, args: &[&str]) {
@@ -84,7 +105,7 @@ impl Node {
 
     /// The requests counted for `key` and their rate.
     fn counted(&self, key: &str) -> Option<(u32, u32)> {
-        let table = self.cli("show table t");
+        let table = self.cli(&format!("show table {}", self.table));
         let line = table.lines().find(|l| l.contains(&format!("key={key} ")))?;
         let value = |name: &str| line.split_whitespace().find_map(|w| w.strip_prefix(name)?.parse().ok());
         Some((value("http_req_cnt=")?, value("http_req_rate(60000)=")?))
@@ -163,6 +184,81 @@ fn a_table_is_the_same_as_haproxys_that_started_last() {
 fn a_table_is_the_same_as_haproxys_that_started_first() {
     if let Some(haproxy) = common::reference("haproxy/haproxy") {
         both_ways(&haproxy, &alcyon());
+    }
+}
+
+/// The table has a line in the section; on the wire its name is `/t`, on either side.
+#[test]
+fn a_table_of_the_section_is_kept_the_same() {
+    for (first, second) in [(Some(alcyon()), common::reference("haproxy/haproxy")), (common::reference("haproxy/haproxy"), Some(alcyon()))] {
+        let (Some(first), Some(second)) = (first, second) else { continue };
+        let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+        let [a, b] = [(first, "a"), (second, "b")].map(|(binary, me)| {
+            let mut node = Node::new(&binary, me, &peers);
+            node.with_table_line();
+            node.start(&[]);
+            node.count(me);
+            node
+        });
+        b.has("a", 1);
+        a.has("b", 1);
+        b.count("a");
+        a.has("a", 2);
+    }
+}
+
+/// Everything that names a table finds it by `<section>/<name>`, and nothing takes it for a proxy.
+#[test]
+fn a_table_of_the_section_is_used_as_any_other() {
+    let run = |binary: &Path| {
+        let mut a = Node::new(binary, "a", &[("a", common::reserve_addr())]);
+        a.with_table_line();
+        a.edit(&[("level operator", "level admin")]);
+        a.edit(&[(
+            "http-request return status 200",
+            "http-request sc-inc-gpc0(0)\n  http-request return status 200 content-type text/plain lf-string \
+             \"%[hdr(x-key),table_http_req_cnt(mesh/t)] %[sc_http_req_cnt(0,mesh/t)] %[sc0_get_gpc0(mesh/t)] %[hdr(x-key),in_table(mesh/t)]\" unless { path /to }\n  \
+             use_backend %[hdr(x-key)]\n  default_backend be\nbackend be\n  stick on hdr(x-key) table mesh/t\n  \
+             http-request return status 200 content-type text/plain string default",
+        )]);
+        a.start(&[]);
+        let get = |path: &str, key: &str| {
+            let mut s = TcpStream::connect(a.http).expect("connect");
+            write!(s, "GET {path} HTTP/1.1\r\nhost: h\r\nx-key: {key}\r\nconnection: close\r\n\r\n").expect("request");
+            let mut answer = String::new();
+            s.read_to_string(&mut answer).expect("answer");
+            answer.split_once("\r\n\r\n").expect("head").1.to_owned()
+        };
+        let mut seen = vec![get("/", "k"), get("/", "k")];
+        // The table is no backend, whatever a client says.
+        seen.push(get("/to", "mesh/t"));
+        for command in [
+            "set table mesh/t key other data.gpc0 7",
+            "show table mesh/t key other",
+            "clear table mesh/t key k",
+            "show table mesh/t data.gpc0 gt 1",
+            "clear table mesh/t",
+            "show table mesh/t",
+            "show table t",
+        ] {
+            let answer = a.cli(command);
+            // Neither where an entry is nor when it ends, nor what Alcyon does not store.
+            let words = answer.split_whitespace().filter(|w| !["0x", "exp=", "server_key="].iter().any(|p| w.starts_with(p)));
+            seen.push(format!("{command}: {}", words.collect::<Vec<_>>().join(" ")));
+        }
+        for command in ["show stat", "show servers state", "show backend", "show servers conn"] {
+            assert!(!a.cli(command).contains("mesh"), "{command}");
+        }
+        assert!(a.cli("show table").contains("# table: mesh/t, type: string, size:10240, used:0"));
+        // HAProxy waits for the process that would take over, to teach it.
+        let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
+        rustix::process::kill_process(pid, rustix::process::Signal::Term).expect("kill");
+        seen
+    };
+    let ours = run(&alcyon());
+    assert!(ours[1].starts_with("2 2 2 1"), "{ours:?}");
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        assert_eq!(ours, run(&haproxy));
     }
 }
 

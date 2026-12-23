@@ -114,11 +114,63 @@ fn what_haproxy_refuses() {
     assert!(e.to_string().contains("stick-table: missing argument after 'peers'."), "{e}");
 }
 
+const RULE: &str = "frontend f\n bind 127.0.0.1:21009\n timeout client 1s\n http-request track-sc0 src table p/t\n";
+
+#[test]
+fn a_table_of_the_section_is_named_after_it() {
+    let table = " table t type string len 8 size 1k expire 1m store gpc0,http_req_cnt\n";
+    let c = config(&format!("peers p\n{table} peer A 127.0.0.1:21001\n table a/b type ip size 10\n{RULE}"));
+    c.check_references().expect("the rule finds it");
+    let [t, u] = c.section_tables.as_slice() else { panic!("{:?}", c.section_tables) };
+    assert_eq!((t.name.as_str(), t.wire_name(), t.table.peers.as_deref()), ("p/t", "/t", Some("p")));
+    assert_eq!((t.table.key_type.as_str(), t.table.key_len, t.table.size), ("string", Some(8), 1024));
+    assert_eq!(t.table.store_fields, ["gpc0", "http_req_cnt"]);
+    assert_eq!((u.name.as_str(), u.wire_name()), ("p/a/b", "/a/b"));
+    // A `stick` rule finds it too, and has it store the server.
+    let c = config("peers p\n peer A 127.0.0.1:21001\n table t type ip size 1k\nbackend b\n stick on src table p/t\n");
+    assert_eq!(c.section_tables[0].table.store_fields, ["server_id"]);
+}
+
+/// The table stays, and is shared with nobody.
+#[test]
+fn a_table_outlives_its_section() {
+    for section in ["peers p\n peer B 127.0.0.1:21002\n", "peers p\n", "peers p\n disabled\n peer A 127.0.0.1:21001\n"] {
+        let c = config(&format!("{section} table t type ip size 1k\n{RULE}"));
+        c.check_references().expect("the rule finds it");
+        assert!(c.peers.is_empty());
+        assert_eq!((c.section_tables.len(), &c.section_tables[0].table.peers), (1, &None));
+    }
+}
+
+#[test]
+fn what_haproxy_refuses_of_a_table() {
+    let a = "peers p\n peer A 127.0.0.1:21001\n";
+    for (line, why) in [
+        ("table", "table: missing size."),
+        ("table t", "table: missing size."),
+        ("table t type ip", "table: missing size."),
+        ("table t size 10", "table: missing type."),
+        ("table t type foo size 1k", "table: unknown type 'foo'."),
+        ("table type string size 1k", "table: unknown argument 'string'."),
+        ("table t type ip size 1k peers p", "table: unknown argument 'peers'."),
+        ("table t type ip size", "table: missing argument after 'size'."),
+        ("table t type ip size 1k expire 99d", "table: timer overflow in argument <99d> to <expire>"),
+        ("table t type ip size 1k store foo", "table: unknown store option 'foo'."),
+        ("table t type ip size 1\n table t type ip size 1", "stick-table name 't' conflicts with table declared in peers 'p' at {file}:5."),
+    ] {
+        refused(&format!("{a} {line}\n"), why);
+    }
+    // By its short name it is not found.
+    let c = config(&format!("{a} table t type ip size 1k\n{}", RULE.replace("p/t", "t")));
+    let e = c.check_references().expect_err("no such table");
+    assert!(e.to_string().contains("Proxy 'f': unable to find table 't' referenced by track-sc0."), "{e}");
+}
+
 /// `HAProxy` takes these: refused by name, not dropped.
 #[test]
 fn what_alcyon_does_not_do() {
     let a = "peers p\n peer A 127.0.0.1:21001\n";
-    for line in ["shards 2", "table t type ip size 1k", "default-server ssl", "default-bind ssl", "log global"] {
+    for line in ["shards 2", "default-server ssl", "default-bind ssl", "log global"] {
         let word = line.split(' ').next().unwrap_or("");
         refused(&format!("{a} {line}\n"), &format!("'{word}' in a 'peers' section is not supported by Alcyon"));
     }

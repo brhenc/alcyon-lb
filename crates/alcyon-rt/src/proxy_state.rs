@@ -646,6 +646,7 @@ fn has_server(config: &Config, proxy: &str, server: &str) -> bool {
 
 fn has_table(config: &Config, name: &str) -> bool {
     config.backends.iter().any(|b| b.name == name && b.stick_table.is_some())
+        || config.section_tables.iter().any(|t| t.name == name)
         || config.listens.iter().any(|l| l.name == name && l.stick_table.is_some())
         || config.frontends.iter().any(|f| f.name == name && f.stick_table.is_some())
 }

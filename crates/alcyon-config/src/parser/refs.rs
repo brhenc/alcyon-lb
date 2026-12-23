@@ -124,6 +124,7 @@ pub(crate) fn validate_references(
     backends: &[BackendSection],
     defaults: &[DefaultsSection],
     mailers: &[MailersSection],
+    tables: &[crate::ast::SectionTable],
 ) -> Result<(), ConfigError> {
     let views: Vec<View<'_>> = order
         .iter()
@@ -181,7 +182,7 @@ pub(crate) fn validate_references(
         })
         .collect();
     let backend_exists = |n: &str| views.iter().any(|v| v.is_backend && v.name == n);
-    let table_exists = |n: &str| views.iter().any(|v| v.has_table && v.name == n);
+    let table_exists = |n: &str| views.iter().any(|v| v.has_table && v.name == n) || tables.iter().any(|t| t.name == n);
     let mailers_exists = |n: &str| mailers.iter().any(|m| m.name == n);
 
     // The `defaults` sections, in the order they were written. None of them can hold a

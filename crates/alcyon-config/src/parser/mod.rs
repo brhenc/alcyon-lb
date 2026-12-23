@@ -853,9 +853,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         apply_ssl_extra_files(g, &mut listens, &mut frontends, &mut backends);
     }
 
-    let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends)?;
-    stick::allocate_server_id(&mut listens, &mut frontends, &mut backends);
-    validate_config(global.as_ref(), &listens, &frontends, &backends)?;
+    let mut section_tables = peers::take_tables(&mut peers);
+    let peers = peers::finish(peers, &mut listens, &mut frontends, &mut backends, &mut section_tables)?;
+    stick::allocate_server_id(&mut listens, &mut frontends, &mut backends, &mut section_tables);
+    validate_config(global.as_ref(), &listens, &frontends, &backends, &section_tables)?;
     stats::finish_stats_auth(&mut listens, &mut frontends, &mut backends)?;
     let mut userlists = take_userlists();
     for list in &mut userlists {
@@ -887,6 +888,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         crt_stores,
         mailers,
         peers,
+        section_tables,
         sample_refs,
         userlists,
         proxy_order,
@@ -2622,6 +2624,7 @@ pub(crate) fn validate_config(
     listens: &[ListenSection],
     frontends: &[FrontendSection],
     backends: &[BackendSection],
+    tables: &[crate::ast::SectionTable],
 ) -> Result<(), ConfigError> {
     // `option allbackups` is implemented for `roundrobin`, `static-rr`, `leastconn`,
     // `first` and `random` (any `hash-type`): another algorithm would still send
@@ -2964,7 +2967,7 @@ pub(crate) fn validate_config(
     }
     validate_tracking(listens, backends)?;
     validate_guids(listens, frontends, backends)?;
-    stick::validate_stick_rules(listens, frontends, backends)?;
+    stick::validate_stick_rules(listens, frontends, backends, tables)?;
     for proxy in listens {
         if proxy.mode == Mode::Http && proxy.cookie.is_some() && proxy.servers.is_empty() {
             return Err(ConfigError::new(

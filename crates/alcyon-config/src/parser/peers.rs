@@ -7,7 +7,7 @@
 use super::address::{libc_resolve_family, parse_bind_addr, parse_server_addr};
 use super::warn;
 use crate::ast::global::WarnStyle;
-use crate::ast::{BackendSection, FrontendSection, ListenSection, Peer, PeersSection, StickTableConfigAst};
+use crate::ast::{BackendSection, FrontendSection, ListenSection, Peer, PeersSection, SectionTable, StickTableConfigAst};
 use crate::error::ConfigError;
 use crate::lexer::Token;
 use std::net::SocketAddr;
@@ -24,6 +24,7 @@ pub(crate) struct Reading {
     /// The line that names the local peer.
     named: Option<usize>,
     remotes: Vec<Peer>,
+    tables: Vec<SectionTable>,
     /// `bind` and `peer` lines exclude each other.
     bind_line: bool,
     peer_line: bool,
@@ -70,6 +71,7 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         listen: None,
         named: None,
         remotes: Vec::new(),
+        tables: Vec::new(),
         bind_line: false,
         peer_line: false,
         disabled: false,
@@ -81,11 +83,12 @@ pub(crate) fn parse_directive(p: &mut Reading, tokens: &[Token], kw: &Token) -> 
     match kw.text.as_str() {
         "bind" => p.bind(tokens, kw)?,
         "peer" | "server" => p.peer(tokens, kw)?,
+        "table" => p.table(tokens, kw)?,
         "disabled" | "enabled" => {
             p.disabled = kw.text == "disabled";
             return Ok(());
         }
-        "default-bind" | "default-server" | "log" | "shards" | "table" => {
+        "default-bind" | "default-server" | "log" | "shards" => {
             return Err(err(kw, format!("'{}' in a 'peers' section is not supported by Alcyon (see docs/differences.md)", kw.text)));
         }
         other => return Err(err(kw, format!("unknown keyword '{other}' in 'peers' section"))),
@@ -95,6 +98,23 @@ pub(crate) fn parse_directive(p: &mut Reading, tokens: &[Token], kw: &Token) -> 
 }
 
 impl Reading {
+    fn table(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+        let short = arg(tokens, 1);
+        let name = format!("{}/{short}", self.name);
+        if let Some(first) = self.tables.iter().find(|t| t.name == name) {
+            return Err(naming_file(kw, &format!("stick-table name '{short}' conflicts with table declared in peers '{}' at {{file}}:{}.", self.name, first.line)));
+        }
+        let mut table = None;
+        super::stick::parse_stick_table(&mut table, tokens, kw)?;
+        self.tables.extend(table.map(|table| SectionTable {
+            name,
+            prefix: self.name.len(),
+            line: kw.line,
+            table: StickTableConfigAst { peers: Some(self.name.clone()), ..table },
+        }));
+        Ok(())
+    }
+
     fn bind(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
         if self.peer_line {
             return Err(err(kw, "mixing \"peer\" and \"bind\" line is forbidden"));
@@ -204,6 +224,11 @@ fn remote_addr(tok: &Token, who: &str) -> Result<SocketAddr, ConfigError> {
     Ok(addr)
 }
 
+/// The tables of the sections, in the order written.
+pub(crate) fn take_tables(sections: &mut [Reading]) -> Vec<SectionTable> {
+    sections.iter_mut().flat_map(|s| std::mem::take(&mut s.tables)).collect()
+}
+
 /// What is left once everything is read: a table's `peers` names a section, and a section
 /// without a local peer, or disabled, is dropped with the references to it.
 pub(crate) fn finish(
@@ -211,6 +236,7 @@ pub(crate) fn finish(
     listens: &mut [ListenSection],
     frontends: &mut [FrontendSection],
     backends: &mut [BackendSection],
+    section_tables: &mut [SectionTable],
 ) -> Result<Vec<PeersSection>, ConfigError> {
     let mut alerts = Vec::new();
     let mut tables: Vec<(&str, bool, &mut StickTableConfigAst)> = Vec::new();
@@ -229,6 +255,13 @@ pub(crate) fn finish(
             }
             Some(s) if s.named.is_none() => table.peers = None,
             Some(_) => {}
+        }
+    }
+    for t in section_tables {
+        // Whatever is wrong with the section was said of it, or is said below.
+        let works = |s: &Reading| !s.disabled && s.named.is_some() && Some(&s.name) == t.table.peers.as_ref();
+        if !sections.iter().any(works) {
+            t.table.peers = None;
         }
     }
     let mut out = Vec::new();

@@ -6,8 +6,12 @@ use super::*;
 pub(crate) fn parse_stick_table(
     table: &mut Option<StickTableConfigAst>,
     tokens: &[Token],
-    _kw: &Token,
+    kw: &Token,
 ) -> Result<(), ConfigError> {
+    // On a `table` line of a `peers` section the name comes first, and the section says who
+    // the table is shared with.
+    let named = kw.text == "table";
+    let what = kw.text.as_str();
     // `HAProxy`'s words (`parse_stick_table`, `stktable_parse_type`, `src/stick_table.c`).
     let fail = |at: &Token, msg: String| Err(ConfigError::new(at.line, at.col, msg));
     let mut key_type: Option<String> = None;
@@ -19,7 +23,7 @@ pub(crate) fn parse_stick_table(
     let mut store_fields = Vec::new();
     let mut peers = None;
 
-    let mut i = 1;
+    let mut i = 1 + usize::from(named);
     while i < tokens.len() {
         let word = tokens[i].text.as_str();
         match word {
@@ -27,7 +31,7 @@ pub(crate) fn parse_stick_table(
                 let ty = tokens.get(i + 1).map_or("", |t| t.text.as_str());
                 let ty = if ty == "ipv4" { "ip" } else { ty };
                 if !matches!(ty, "ip" | "ipv6" | "integer" | "string" | "binary") {
-                    return fail(tokens.get(i + 1).unwrap_or(_kw), format!("stick-table: unknown type '{ty}'."));
+                    return fail(tokens.get(i + 1).unwrap_or(kw), format!("{what}: unknown type '{ty}'."));
                 }
                 key_type = Some(ty.to_string());
                 i += 2;
@@ -41,16 +45,16 @@ pub(crate) fn parse_stick_table(
                 }
                 continue;
             }
-            "size" | "expire" | "store" | "peers" => {
+            "size" | "expire" | "store" | "peers" if word != "peers" || !named => {
                 let Some(arg) = tokens.get(i + 1) else {
-                    return fail(&tokens[i], format!("stick-table: missing argument after '{word}'."));
+                    return fail(&tokens[i], format!("{what}: missing argument after '{word}'."));
                 };
                 match word {
                     "size" => size = parse_size(arg)?,
                     "peers" => peers = Some(arg.text.clone()),
                     "expire" => {
                         expire = parse_timer(arg, "expire", |a| {
-                            format!("stick-table: timer overflow in argument <{a}> to <expire>, maximum value is 2147483647 ms (~24.8 days).")
+                            format!("{what}: timer overflow in argument <{a}> to <expire>, maximum value is 2147483647 ms (~24.8 days).")
                         })?;
                     }
                     _ => store_fields.extend(split_store_fields(&arg.text)),
@@ -58,17 +62,17 @@ pub(crate) fn parse_stick_table(
                 i += 2;
                 continue;
             }
-            _ => return fail(&tokens[i], format!("stick-table: unknown argument '{word}'.")),
+            _ => return fail(&tokens[i], format!("{what}: unknown argument '{word}'.")),
         }
     }
     if size == 0 {
-        return fail(_kw, "stick-table: missing size.".to_string());
+        return fail(kw, format!("{what}: missing size."));
     }
     let Some(key_type) = key_type else {
-        return fail(_kw, "stick-table: missing type.".to_string());
+        return fail(kw, format!("{what}: missing type."));
     };
 
-    check_store_fields(&store_fields).map_err(|m| ConfigError::new(_kw.line, _kw.col, format!("stick-table: {m}")))?;
+    check_store_fields(&store_fields).map_err(|m| ConfigError::new(kw.line, kw.col, format!("{what}: {m}")))?;
 
     *table = Some(StickTableConfigAst {
         key_type,
@@ -133,9 +137,11 @@ pub(crate) fn validate_stick_rules(
     listens: &[ListenSection],
     frontends: &[FrontendSection],
     backends: &[BackendSection],
+    tables: &[crate::ast::SectionTable],
 ) -> Result<(), ConfigError> {
     let has_table = |name: &str| {
-        listens.iter().any(|p| p.name == name && p.stick_table.is_some())
+        tables.iter().any(|t| t.name == name)
+            || listens.iter().any(|p| p.name == name && p.stick_table.is_some())
             || frontends.iter().any(|p| p.name == name && p.stick_table.is_some())
             || backends.iter().any(|p| p.name == name && p.stick_table.is_some())
     };
@@ -160,6 +166,7 @@ pub(crate) fn allocate_server_id(
     listens: &mut [ListenSection],
     frontends: &mut [FrontendSection],
     backends: &mut [BackendSection],
+    tables: &mut [crate::ast::SectionTable],
 ) {
     let mut used: Vec<String> = Vec::new();
     let sections = listens
@@ -169,19 +176,22 @@ pub(crate) fn allocate_server_id(
     for (name, rules) in sections {
         used.extend(rules.iter().filter(|r| is_sticking(r)).map(|r| r.table.clone().unwrap_or_else(|| name.clone())));
     }
-    let add = |name: &str, table: &mut Option<StickTableConfigAst>| {
-        if let Some(t) = table.as_mut().filter(|t| used.iter().any(|u| u == name) && !t.store_fields.iter().any(|f| f == "server_id")) {
+    let add = |name: &str, table: Option<&mut StickTableConfigAst>| {
+        if let Some(t) = table.filter(|t| used.iter().any(|u| u == name) && !t.store_fields.iter().any(|f| f == "server_id")) {
             t.store_fields.push("server_id".to_string());
         }
     };
+    for t in tables {
+        add(&t.name, Some(&mut t.table));
+    }
     for p in listens.iter_mut() {
-        add(&p.name.clone(), &mut p.stick_table);
+        add(&p.name, p.stick_table.as_mut());
     }
     for p in frontends.iter_mut() {
-        add(&p.name.clone(), &mut p.stick_table);
+        add(&p.name, p.stick_table.as_mut());
     }
     for p in backends.iter_mut() {
-        add(&p.name.clone(), &mut p.stick_table);
+        add(&p.name, p.stick_table.as_mut());
     }
 }
 

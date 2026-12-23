@@ -1973,6 +1973,11 @@ pub struct ProxyStats {
 }
 
 impl Proxy {
+    /// Whether it only holds a table of a `peers` section (see [`section_tables`]).
+    pub(crate) fn is_table(&self) -> bool {
+        !self.has_frontend && !self.has_backend && self.stick_table.is_some()
+    }
+
     /// The proxy's transaction counters, made when first needed.
     pub fn txn_counters(&self) -> &crate::statcnt::ProxyCounters {
         self.ids.tc.get_or_init(|| Arc::new(crate::statcnt::ProxyCounters::new(self.srv_set().base_len())))
@@ -7235,6 +7240,21 @@ pub(crate) fn empty_proxy() -> Proxy {
         .expect("no use_backend rules")
 }
 
+/// The tables of the `peers` sections: each in a proxy of its own that neither listens nor has
+/// servers, as everything that uses a table finds it through its proxy. It is linked into no
+/// list and found by no route ([`Proxy::is_table`]).
+fn section_tables(config: &alcyon_config::Config, first: usize) -> impl Iterator<Item = Proxy> + '_ {
+    config.section_tables.iter().enumerate().map(move |(i, t)| {
+        let mut p = empty_proxy();
+        p.name.clone_from(&t.name);
+        p.id = usize_to_u32(first + i);
+        p.ids.decl = u32::MAX;
+        p.maxconn = 0.into();
+        p.stick_table = Some(Arc::new(init_stick_table(&t.table, &t.name)));
+        p
+    })
+}
+
 /// `PR_FL_NON_PURGEABLE` on every backend another section's `use_backend` or `default_backend`
 /// names, and on every one a fetch argument names (`nbsrv(be)`): `del backend` refuses them
 /// (T637 S6a; the line where the load reaches the command's checks).
@@ -8267,7 +8287,8 @@ impl Engine {
     let mut proxies = Vec::with_capacity(
         config.listens.iter().filter(|l| !l.disabled).count()
             + config.backends.iter().filter(|b| !b.disabled).count()
-            + config.frontends.iter().filter(|f| !f.disabled).count(),
+            + config.frontends.iter().filter(|f| !f.disabled).count()
+            + config.section_tables.len(),
     );
     let ids = config.proxy_ids();
     // The backends' `fullconn`: a backend without one is derived from the `maxconn` of the
@@ -8370,6 +8391,8 @@ impl Engine {
     mark_referenced_backends(&mut proxies, &fetch_refs.backends);
     crate::track::attach(&mut proxies, config);
     link_declaration_order(&mut proxies);
+    let first = proxies.len();
+    proxies.extend(section_tables(config, first));
     crate::logfwd::start(config)?;
     let _ = resolve_log_targets(config, &mut proxies, None).targets;
     crate::peers::start(config, &proxies)?;

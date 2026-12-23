@@ -3,6 +3,7 @@
 
 //! `peers` sections: who the stick tables are shared with.
 
+use super::StickTableConfigAst;
 use std::net::SocketAddr;
 
 /// Another process a `peers` section names.
@@ -24,4 +25,24 @@ pub struct PeersSection {
     pub listen: SocketAddr,
     /// The other peers, in the order written.
     pub remotes: Vec<Peer>,
+}
+
+/// A `table` line of a `peers` section: a table that belongs to no proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionTable {
+    /// `<section>/<name>`: how rules, fetches and the CLI call it.
+    pub name: String,
+    /// The length of `<section>`.
+    pub(crate) prefix: usize,
+    pub line: usize,
+    /// Its `peers` is the section, or nothing when that was dropped.
+    pub table: StickTableConfigAst,
+}
+
+impl SectionTable {
+    /// What the peers call it: `/<name>`, whatever the section is called on either side.
+    #[must_use]
+    pub fn wire_name(&self) -> &str {
+        &self.name[self.prefix..]
+    }
 }

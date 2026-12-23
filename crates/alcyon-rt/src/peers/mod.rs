@@ -154,8 +154,11 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
         let shared = |name: &str| {
             asts.iter().any(|(n, t)| *n == name && t.as_ref().and_then(|t| t.peers.as_ref()) == Some(&section.name))
         };
-        let tables = proxies.iter().filter(|p| shared(&p.name));
-        let tables = tables.filter_map(|p| Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: p.name.to_string() }));
+        let own = |name: &str| config.section_tables.iter().find(|t| t.name == name && t.table.peers.as_ref() == Some(&section.name));
+        let tables = proxies.iter().filter_map(|p| {
+            let name = own(&p.name).map(|t| t.wire_name()).or_else(|| shared(&p.name).then_some(p.name.as_str()))?;
+            Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: name.to_owned() })
+        });
         let started = start_section(section, tables.collect(), updates_at_once)?;
         lock(&SECTIONS).push(started);
     }

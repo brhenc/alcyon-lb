@@ -149,6 +149,8 @@ pub struct Config {
     pub mailers: Vec<MailersSection>,
     /// `peers` sections this process has a part in, in the order written.
     pub peers: Vec<PeersSection>,
+    /// The `table` lines of all `peers` sections, dropped ones too.
+    pub section_tables: Vec<SectionTable>,
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,
@@ -240,7 +242,7 @@ impl Config {
         } else {
             self.proxy_order.clone()
         };
-        crate::parser::refs::validate_references(&order, &self.listens, &self.frontends, &self.backends, &self.defaults_sections, &self.mailers)
+        crate::parser::refs::validate_references(&order, &self.listens, &self.frontends, &self.backends, &self.defaults_sections, &self.mailers, &self.section_tables)
     }
 
     /// What `HAProxy` warns about once the whole configuration is read, in proxy order
