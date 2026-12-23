@@ -1593,7 +1593,7 @@ mod tests {
 
         // 1. Expired CRL ignored by crt-ignore-err 12: valid leaf passes (12/12/0), while revoked leaf
         //    in that same expired CRL is STILL rejected (Revoked)!
-        let exp_crl_ders = crate::config::load_crl_file(&fx.join("crl-root-expired.pem")).expect("exp crl");
+        let exp_crl_ders = crate::config::load_crl_file(&fx.join("crl-root-expired.pem"), true).expect("exp crl");
         let exp_crls: Vec<CertRevocationList<'static>> = exp_crl_ders
             .into_iter()
             .map(|d| CertRevocationList::Owned(webpki::OwnedCertRevocationList::from_der(d.as_ref()).expect("der")))
@@ -1623,7 +1623,7 @@ mod tests {
 
         // 2. Missing root CRL (ca_err=3 ignored by ca-ignore-err 3) + revoked leaf (crt_err=23 NOT ignored):
         //    exercises `RevMode::Chain -> EndEntity` then `EndEntity` rejecting leaf!
-        let inter1_crl_ders = crate::config::load_crl_file(&fx.join("crl-inter1.pem")).expect("i1 crl");
+        let inter1_crl_ders = crate::config::load_crl_file(&fx.join("crl-inter1.pem"), true).expect("i1 crl");
         let inter1_crls: Vec<CertRevocationList<'static>> = inter1_crl_ders
             .into_iter()
             .map(|d| CertRevocationList::Owned(webpki::OwnedCertRevocationList::from_der(d.as_ref()).expect("der")))

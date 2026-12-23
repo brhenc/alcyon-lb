@@ -2046,6 +2046,23 @@ pub(crate) fn parse_global_directive(
             global.peers_lanes = Some(n);
             Ok(())
         }
+        // Alcyon only: read by `show info` and `show version` (`stats::reported_version`).
+        "tune.alcyon.reported-version" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.alcyon.reported-version' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let is_version = |v: &str| {
+                let (numbers, text) = v.split_once('-').map_or((v, None), |(n, t)| (n, Some(t)));
+                numbers.split('.').count() == 3
+                    && numbers.split('.').all(|n| (1..=5).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+                    && text.is_none_or(|t| !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+            };
+            let Some(v) = tokens.get(1).filter(|t| is_version(&t.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.alcyon.reported-version' expects a version such as '3.6.0' or '3.6.0-alcyon'."));
+            };
+            global.reported_version = Some(v.text.clone());
+            Ok(())
+        }
         // `cfg_parse_global` (src/cfgparse-global.c); reaches `show info` and the stats page
         // through `GlobalSection::node` / `description` (`alcyon-rt` `stats.rs`).
         "node" => {

@@ -447,6 +447,9 @@ pub struct GlobalSection {
     /// `tune.alcyon.peers-lanes <n>`: how many connections at most share the tables between this
     /// process and another Alcyon; `None` is 1.
     pub peers_lanes: Option<usize>,
+    /// `tune.alcyon.reported-version <x.y.z[-text]>`: the version `show info` and `show version`
+    /// give; `None` is Alcyon's own.
+    pub reported_version: Option<String>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
     /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
@@ -1046,6 +1049,7 @@ impl Default for GlobalSection {
             extra_stats_sockets: Default::default(),
             peers_updates_at_once: Default::default(),
             peers_lanes: Default::default(),
+            reported_version: Default::default(),
             maxrewrite: Default::default(),
             logurilen: Default::default(),
             cookielen: Default::default(),

@@ -390,6 +390,21 @@ pub fn set_identity(node: Option<&str>, description: Option<&str>) {
     }
 }
 
+/// `tune.alcyon.reported-version`, set once at startup.
+static REPORTED_VERSION: std::sync::OnceLock<Box<str>> = std::sync::OnceLock::new();
+
+/// Records `tune.alcyon.reported-version`: `show info` and `show version` give it instead of
+/// Alcyon's own version, for tools that decide by HAProxy's.
+pub fn set_reported_version(version: &str) {
+    let _ = REPORTED_VERSION.set(version.into());
+}
+
+/// `tune.alcyon.reported-version`, if it was given.
+#[must_use]
+pub fn reported_version() -> Option<&'static str> {
+    REPORTED_VERSION.get().map(|v| &**v)
+}
+
 /// `global node`, or the host name (HAProxy: `gethostname()`) when none was given.
 #[must_use]
 pub fn node_name() -> String {
@@ -783,7 +798,7 @@ fn fill_info_pairs(
     let idle_pct = cpu::get_idle_pct();
     let (pool_alloc, pool_used) = alcyon_alloc::global_pool_registry().totals();
     p.put("Name", format_args!("{}", "Alcyon"));
-    p.put("Version", format_args!("{}", crate::version::VERSION));
+    p.put("Version", format_args!("{}", reported_version().unwrap_or(crate::version::VERSION)));
     p.put("Release_date", format_args!("{}", crate::version::DATE));
     p.put("Nbthread", format_args!("{}", nbthread));
     p.put("Nbproc", format_args!("{}", "1"));

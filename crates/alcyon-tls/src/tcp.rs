@@ -632,7 +632,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
             }
             let mut crls = Vec::new();
             if let Some(crl_path) = plan.crl_file.as_deref() {
-                let ders = load_crl_file(crl_path)
+                let ders = load_crl_file(crl_path, true)
                     .map_err(|_| format!("'crl-file' : unable to load {}", crl_path.display()))?;
                 for der in ders {
                     let parsed = webpki::OwnedCertRevocationList::from_der(der.as_ref()).map_err(|e| {
@@ -781,7 +781,7 @@ impl ServerVerifier {
         let roots = load_server_ca(ca_path)?;
         let mut builder = rustls24::client::WebPkiServerVerifier::builder(Arc::new(roots), provider);
         if let Some(crl_path) = options.crl_file.as_deref() {
-            builder = builder.with_crls(load_crl_file(crl_path)?);
+            builder = builder.with_crls(load_crl_file(crl_path, false)?);
         }
         let inner = builder.build().map_err(|e| format!("unable to set up certificate verification: {e}"))?;
         Ok(Arc::new(Self { inner }))

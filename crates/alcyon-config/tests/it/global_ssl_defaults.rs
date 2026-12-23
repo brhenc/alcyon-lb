@@ -116,3 +116,16 @@ fn per_line_cipher_keywords_are_refused() {
     let e = parse_str(&format!("{TAIL}backend b\n  default-server ssl curves NOPE\n  server s 127.0.0.1:3\n")).expect_err("curves").to_string();
     assert!(e.contains("unable to set SSL curves list to 'NOPE'"), "default-server curves: {e}");
 }
+
+/// `tune.alcyon.reported-version` takes what the readers of `show info` can parse.
+#[test]
+fn the_reported_version_is_a_version() {
+    for v in ["3.6.0", "3.6.0-alcyon", "10.0.12-dev1-c28e77"] {
+        let cfg = global(&format!("tune.alcyon.reported-version {v}")).unwrap();
+        assert_eq!(cfg.global.unwrap().reported_version.as_deref(), Some(v));
+    }
+    for v in ["", "3.6", "3.6.0.1", "3..0", "v3.6.0", "3.6.x", "3.6.0-", "3.6.0-a_b", "3.6.123456"] {
+        refused(&format!("tune.alcyon.reported-version {v}"), "'tune.alcyon.reported-version' expects a version such as '3.6.0'");
+    }
+    refused("tune.alcyon.reported-version 3.6.0 x", "unexpected argument 'x'");
+}

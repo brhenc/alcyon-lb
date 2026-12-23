@@ -543,16 +543,40 @@ pub fn load_server_ca(path: &std::path::Path) -> Result<rustls24::RootCertStore,
     load_ca_file(path)
 }
 
+/// What `show ssl crl-file` remembers about one CRL file: the DER of its lists, in file order,
+/// and whether a `bind` uses it.
+#[derive(Clone)]
+struct CrlFileEntry {
+    lists: Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>,
+    used_by_bind: bool,
+}
+
 /// The CRL files read since the start.
-static CRL_FILES: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+static CRL_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn crl_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> {
+    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Whether a line of the configuration names the `crl-file` `path`.
 pub(crate) fn crl_file_known(path: &std::path::Path) -> bool {
-    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(path)
+    crl_files().contains_key(path)
 }
 
-/// Loads the PEM-encoded CRLs of a `crl-file`.
-pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
+/// The names of every CRL file loaded, sorted.
+#[must_use]
+pub fn crl_file_names() -> Vec<std::path::PathBuf> {
+    crl_files().keys().cloned().collect()
+}
+
+/// The DER of every list in a loaded CRL file, in file order, and whether a `bind` uses it.
+#[must_use]
+pub fn crl_file_lists(path: &std::path::Path) -> Option<(Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, bool)> {
+    crl_files().get(path).map(|e| (e.lists.clone(), e.used_by_bind))
+}
+
+/// Loads the PEM-encoded CRLs of the `crl-file` of a `bind` or of a server.
+pub(crate) fn load_crl_file(path: &std::path::Path, for_bind: bool) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't open the crl-file '{}' ({e})", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut crls = Vec::new();
@@ -565,7 +589,10 @@ pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_
     if crls.is_empty() {
         return Err(format!("No CRL found in {}", path.display()));
     }
-    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_path_buf());
+    let mut files = crl_files();
+    let entry = files.entry(path.to_path_buf()).or_insert_with(|| CrlFileEntry { lists: Vec::new(), used_by_bind: false });
+    entry.lists.clone_from(&crls);
+    entry.used_by_bind |= for_bind;
     Ok(crls)
 }
 

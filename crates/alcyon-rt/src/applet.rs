@@ -1131,7 +1131,7 @@ impl CliApplet {
             let msg = format!("# socket lvl processes\n{}", self.socket_list);
             self.finish_raw(&msg);
         } else if cmd == "show version" {
-            self.finish_msg(env!("CARGO_PKG_VERSION"));
+            self.finish_msg(crate::stats::reported_version().unwrap_or(env!("CARGO_PKG_VERSION")));
         } else if cmd == "prompt" {
             self.interactive = true;
             self.out_buf.extend_from_slice(b"\n> ");
@@ -1431,6 +1431,21 @@ impl CliApplet {
             // `show ssl ca-file <file>[:<index>]` shows one. The details come from the
             // in-memory certificates loaded at load time, not a re-read of the disk.
             self.handle_show_ssl_cafile(cmd["show ssl ca-file".len()..].trim());
+        } else if cmd == "show ssl crl-file" || cmd.starts_with("show ssl crl-file ") {
+            self.handle_show_ssl_crlfile(cmd["show ssl crl-file".len()..].trim());
+        } else if cmd == "acme status" {
+            // Alcyon has no ACME client (the parser refuses its sections), so no certificate is
+            // ever listed.
+            self.finish_raw("# certificate\tsection\tstate\texpiration date (UTC)\texpires in\tscheduled date (UTC)\tscheduled in");
+        } else if cmd == "show profiling" || cmd.starts_with("show profiling ") {
+            if cmd["show profiling".len()..].trim() == "status" {
+                self.finish_raw(
+                    "Per-task CPU profiling              : off           # set profiling tasks {on|auto|off}\n\
+                     Memory usage profiling              : off           # set profiling memory {on|off}",
+                );
+            } else {
+                self.finish_err("Alcyon has no profiler: only 'show profiling status' is supported.");
+            }
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
@@ -4381,6 +4396,45 @@ impl CliApplet {
             shown += 1;
         }
         self.finish_raw(&out.trim_end_matches('\n'));
+    }
+
+    /// `show ssl crl-file` lists the CRL files a `bind` or `server` loaded; `show ssl crl-file
+    /// <file>[:<index>]` prints its lists, or one of them (`show_crl_detail`). There are no
+    /// transactions on them, so a name with a `*` is never found.
+    fn handle_show_ssl_crlfile(&mut self, target: &str) {
+        use alcyon_tls::x509;
+        use std::fmt::Write as _;
+        if target.is_empty() {
+            let names = alcyon_tls::config::crl_file_names();
+            self.finish_raw(&names.iter().fold(String::from("# filename\n"), |out, n| out + &n.display().to_string() + "\n"));
+            return;
+        }
+        let (file, index) = match target.split_once(':') {
+            Some((file, index)) => match index.parse::<usize>() {
+                Ok(i) if i > 0 => (file, Some(i)),
+                _ => return self.finish_err(&format!("wrong CRL index after colons in '{target}'!")),
+            },
+            None => (target, None),
+        };
+        let file = file.strip_prefix('\\').unwrap_or(file);
+        let Some((lists, used)) = alcyon_tls::config::crl_file_lists(std::path::Path::new(file)) else {
+            return self.finish_err("Can't display the CRL file : Not found!");
+        };
+        let mut out = format!("Filename: {file}\nStatus: {}\n", if used { "Used" } else { "Unused" });
+        let date = |t| x509::asn1_time_text(t).unwrap_or_else(|| "Bad time value".into());
+        for (n, der) in (1..).zip(&lists).filter(|(n, _)| index.is_none_or(|i| i == *n)) {
+            let _ = writeln!(out, " \nCertificate Revocation List #{n}:");
+            let Some(crl) = x509::Crl::parse(der.as_ref()) else { continue };
+            let issuer = x509::dn_oneline(crl.issuer).unwrap_or_default();
+            let _ = writeln!(out, "Version {}\nSignature Algorithm: {}", u16::from(crl.version) + 1, x509::sig_alg_long_name(crl.sig_oid));
+            let _ = writeln!(out, "Issuer: {}\nLast Update: {}", String::from_utf8_lossy(&issuer), date(crl.last_update));
+            let _ = writeln!(out, "Next Update: {}", crl.next_update.map(date).unwrap_or_default());
+            out.push_str(if crl.revoked.is_empty() { "No Revoked Certificates.\n" } else { "Revoked Certificates:\n" });
+            for (serial, at) in &crl.revoked {
+                let _ = writeln!(out, "    Serial Number: {}\n        Revocation Date: {}", x509::serial_hex(serial), date(*at));
+            }
+        }
+        self.finish_raw(&out);
     }
 
     /// One connection as `dump_quic_oneline` prints it: `%p[%02u]/%-.12s ` padded to 36

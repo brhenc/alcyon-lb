@@ -79,6 +79,56 @@ impl<'a> Cert<'a> {
     }
 }
 
+/// A revocation list as `show ssl crl-file` prints it. Everything borrows from the DER.
+#[derive(Debug, Clone)]
+pub struct Crl<'a> {
+    /// `X509_CRL_get_version`: 0 for v1, 1 for v2.
+    pub version: u8,
+    /// The signature algorithm OID (content octets).
+    pub sig_oid: &'a [u8],
+    /// The issuer `Name` (the SEQUENCE's content).
+    pub issuer: &'a [u8],
+    /// `thisUpdate`: ASN.1 tag and content.
+    pub last_update: (u8, &'a [u8]),
+    /// `nextUpdate`, which a list may leave out.
+    pub next_update: Option<(u8, &'a [u8])>,
+    /// The serial number and the revocation date of each revoked certificate, in order.
+    pub revoked: Vec<(&'a [u8], (u8, &'a [u8]))>,
+}
+
+impl<'a> Crl<'a> {
+    /// Parses a DER `CertificateList` (RFC 5280, 5.1); `None` for anything malformed.
+    #[must_use]
+    pub fn parse(der: &'a [u8]) -> Option<Self> {
+        let is_time = |tag: u8| tag == 0x17 || tag == 0x18;
+        let mut tbs = Der::new(der).child()?.child()?;
+        let mut next = tbs.tlv()?;
+        let mut version = 0;
+        if next.tag == 0x02 {
+            version = *next.value.last()?;
+            next = tbs.tlv()?;
+        }
+        let sig_oid = Der::new(next.value).tlv()?.value;
+        let issuer = tbs.tlv()?.value;
+        let last = tbs.tlv().filter(|t| is_time(t.tag))?;
+        let mut crl = Self { version, sig_oid, issuer, last_update: (last.tag, last.value), next_update: None, revoked: Vec::new() };
+        let mut rest = tbs.tlv();
+        if let Some(t) = rest.as_ref().filter(|t| is_time(t.tag)) {
+            crl.next_update = Some((t.tag, t.value));
+            rest = tbs.tlv();
+        }
+        if let Some(list) = rest.filter(|t| t.tag == 0x30) {
+            let mut list = Der::new(list.value);
+            while let Some(mut entry) = list.child() {
+                let serial = strip_sign_padding(entry.tlv()?.value);
+                let date = entry.tlv()?;
+                crl.revoked.push((serial, (date.tag, date.value)));
+            }
+        }
+        Some(crl)
+    }
+}
+
 /// The DER certificate inside a PEM block, or the bytes themselves if they are DER.
 /// `None` for anything that is neither.
 #[must_use]
@@ -168,6 +218,22 @@ pub fn sig_alg_name(oid: &[u8]) -> &'static str {
         [0x2B, 0x65, 0x70] => "ED25519",
         [0x2B, 0x65, 0x71] => "ED448",
         _ => "UNDEF",
+    }
+}
+
+/// `OBJ_nid2ln(X509_CRL_get_signature_nid())`; `undefined` for what the table lacks.
+#[must_use]
+pub fn sig_alg_long_name(oid: &[u8]) -> &'static str {
+    match sig_alg_name(oid) {
+        "RSA-MD5" => "md5WithRSAEncryption",
+        "RSA-SHA1" => "sha1WithRSAEncryption",
+        "RSASSA-PSS" => "rsassaPss",
+        "RSA-SHA256" => "sha256WithRSAEncryption",
+        "RSA-SHA384" => "sha384WithRSAEncryption",
+        "RSA-SHA512" => "sha512WithRSAEncryption",
+        "RSA-SHA224" => "sha224WithRSAEncryption",
+        "UNDEF" => "undefined",
+        same => same,
     }
 }
 
@@ -1448,6 +1514,21 @@ mod tests {
         assert!(got.starts_with(b"CN=#04810082") || got.starts_with(b"CN=#048182"), "{}", String::from_utf8_lossy(&got));
         // '#' leads a string value: escaped.
         assert_eq!(dn_rfc2253(&name(&[&[(CN, 0x0C, b"#x")]])).unwrap(), b"CN=\\#x");
+    }
+
+    #[test]
+    fn a_cut_or_damaged_crl_is_refused_not_panicked_on() {
+        let pem = include_bytes!("../../alcyon-rt/tests/data/client_auth/crl-root.pem");
+        let der = rustls_pemfile::crls(&mut &pem[..]).next().unwrap().unwrap();
+        let crl = Crl::parse(&der).unwrap();
+        assert_eq!((crl.version, crl.revoked.len()), (1, 2));
+        assert_eq!(crl.revoked.iter().map(|r| serial_hex(r.0)).collect::<Vec<_>>(), ["1001", "1004"]);
+        for n in 0..der.len() {
+            assert!(Crl::parse(&der[..n]).is_none(), "cut at {n}");
+            let mut bad = der.to_vec();
+            bad[n] ^= 0xff;
+            let _ = Crl::parse(&bad);
+        }
     }
 
     #[test]
