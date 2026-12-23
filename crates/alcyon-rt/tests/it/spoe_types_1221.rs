@@ -289,10 +289,14 @@ fn spawn_python(script: &Path, args: &[String]) -> Child {
 
 /// One request; the response body and the marker line the agent wrote.
 fn exchange(fx: &Fixture, ip: &str) -> (String, String) {
+    exchange_with(fx, ip, "GET /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+}
+
+fn exchange_with(fx: &Fixture, ip: &str, req: &str) -> (String, String) {
     let mut s = TcpStream::connect((ip, fx.fe_port)).expect("connect frontend");
     s.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("read timeout");
-    s.write_all(b"GET /p HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    s.write_all(req.as_bytes())
         .expect("write");
     let mut raw = String::new();
     s.read_to_string(&mut raw).expect("read response");
@@ -321,6 +325,22 @@ fn a_bool_ipv4_bin_and_method_args_go_out_typed_and_come_back() {
         body, "b=1 i=127.0.0.1 x=hello m=GET",
         "variables the ACK set"
     );
+}
+
+/// `req.body` in a message is the body that came with the head, not the head (C0414), by the
+/// request event and by `send-spoe-group`, and `req.len` is what the buffer holds.
+#[test]
+fn b_req_body_goes_out_without_the_head() {
+    let args = "x=req.body l=req.body_len s=req.body_size m=req.len";
+    let show = "x=%[var(txn.spoe.x)] l=%[var(txn.spoe.l)]";
+    let post = "POST /p HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+    for fx in [start("body", "127.0.0.1", args, "", show), start_group("bodygrp", args, "", show, Agent::Answers)] {
+        let (body, marker) = exchange_with(&fx, "127.0.0.1", post);
+        let (args, len) = marker.split_once(" m=4:").unwrap_or_else(|| panic!("NOTIFY args: {marker:?}"));
+        assert_eq!(args, "x=9:0568656c6c6f l=4:05 s=4:05", "NOTIFY args");
+        assert!(len != "00" && len != "05", "req.len: {len}");
+        assert_eq!(body, "x=hello l=5", "variables the ACK set");
+    }
 }
 
 /// An IPv6 source goes out as IPV6 and comes back as an address.

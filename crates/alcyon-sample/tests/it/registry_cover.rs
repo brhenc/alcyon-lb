@@ -158,6 +158,39 @@ fn req_body_param_from_the_htx_buffer() {
     assert_eq!(reg.eval("req.body_param", &["b".to_string()], &[], &SampleContext::default()), None);
 }
 
+/// A request on its way to the server has no body to read any more, and a context prints
+/// without printing the request (C0414).
+#[test]
+fn a_request_entity_that_gave_its_body_away_has_no_value() {
+    struct Gone;
+    impl alcyon_sample::RequestEntity for Gone {
+        fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+            None
+        }
+        fn body_size(&self) -> Option<u64> {
+            None
+        }
+        fn buffered(&self) -> usize {
+            7
+        }
+    }
+    let reg = Registry::new();
+    let phase = alcyon_sample::PhaseCtx { req_entity: Some(&Gone), req_body: Some(b"GET / HTTP/1.1\r\n"), ..Default::default() };
+    let ctx = SampleContext { phase: &phase, live: None };
+    for f in ["req.body", "req.body_len", "req.body_size", "req.body_param", "req.payload"] {
+        assert_eq!(reg.eval(f, &[], &[], &ctx), None, "{f}");
+    }
+    assert_eq!(reg.eval("req.len", &[], &[], &ctx), Some(Sample::Sint(7)));
+    assert!(format!("{phase:?}").contains("RequestEntity { buffered: 7, .. }"));
+
+    // A context with no request of its own answers from the bytes it was given.
+    let phase = alcyon_sample::PhaseCtx { req_body: Some(b"abc"), ..Default::default() };
+    let ctx = SampleContext { phase: &phase, live: None };
+    for f in ["req.len", "req_len", "req.body_len", "req.body_size"] {
+        assert_eq!(reg.eval(f, &[], &[], &ctx), Some(Sample::Sint(3)), "{f}");
+    }
+}
+
 /// Every converter that takes a binary input declares it as `Exact(Bin)`, so the cast to it
 /// runs first and no configuration passes it anything else. The arm for another type is a
 /// defensive `None`; there is no oracle value to measure, only that it does not panic or

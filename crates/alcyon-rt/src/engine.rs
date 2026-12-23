@@ -4754,8 +4754,8 @@ impl<'a> LiveParts<'a> {
         self.core.req_headers.as_deref()
     }
     #[inline(always)]
-    fn req_body(&self) -> Option<&'a [u8]> {
-        txn_req_body(self.core)
+    fn req_entity(&self) -> Option<&'a dyn alcyon_sample::RequestEntity> {
+        Some(self.core)
     }
     #[inline(always)]
     fn captures_req_hdr(&self) -> Option<&'a [Option<Vec<u8>>]> {
@@ -4804,7 +4804,7 @@ impl alcyon_sample::LiveReq for LiveStream<'_> {
     fn req_headers(&self) -> Option<&[(String, String)]> {
         None
     }
-    fn req_body(&self) -> Option<&[u8]> {
+    fn req_entity(&self) -> Option<&dyn alcyon_sample::RequestEntity> {
         None
     }
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
@@ -4876,8 +4876,8 @@ impl alcyon_sample::LiveReq for TcpSession {
         self.live_parts().req_headers()
     }
     #[inline]
-    fn req_body(&self) -> Option<&[u8]> {
-        self.live_parts().req_body()
+    fn req_entity(&self) -> Option<&dyn alcyon_sample::RequestEntity> {
+        self.live_parts().req_entity()
     }
     #[inline]
     fn captures_req_hdr(&self) -> Option<&[Option<Vec<u8>>]> {
@@ -5632,17 +5632,6 @@ const STEP_LOG_CLOSE_SKIP: u8 = 1 << 4;
 const STEP_LOG_RES_DO_LOG: u8 = 1 << 5;
 const STEP_LOG_ANY_DO_LOG: u8 = 1 << 6;
 const STEP_LOG_STREAM_LINE: u8 = 1 << 7;
-
-/// Precomputed bitmask of the stick-counter slots a proxy's `http-request` rules track.
-fn rule_sc_deferred(http_req: &[alcyon_config::Located<alcyon_config::HttpReqRule>]) -> u128 {
-    let mut mask = 0u128;
-    for r in http_req {
-        if let alcyon_config::HttpReqAction::TrackSc { slot, .. } = r.action {
-            mask |= 1u128 << slot;
-        }
-    }
-    mask
-}
 
 fn rule_step_log_flags(
     http_req: &[alcyon_config::Located<alcyon_config::HttpReqRule>],
@@ -7070,7 +7059,6 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&listen.http_res_rules, &listen.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&listen.servers, &listen.server_extras, listen.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
@@ -7313,7 +7301,6 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&fe.http_res_rules, &fe.http_after_res_rules));
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
@@ -7503,7 +7490,6 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         req_stream: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-        sc_deferred: rule_sc_deferred(&http_req_rules),
     }.finish().with_res_actions(&be.http_res_rules, &be.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&be.servers, &be.server_extras, be.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
@@ -11964,6 +11950,8 @@ fn eval_tcp_req_content_rules(
     }
 
     let stick = StickView::new(proxies, &sess.tracked_sc);
+    // Built from the fields, as the headers below are: the rules change `vars` while this borrows.
+    let entity = ReqEntity { req: &sess.core.req, txn: sess.core.strm.txn.as_ref(), head_pending: sess.req_head_pending, htx_tail: sess.core.htx_tail };
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
         stick: Some(&stick),
@@ -11984,6 +11972,7 @@ fn eval_tcp_req_content_rules(
         ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.core.srv_xprt.peer_chain(),
         req_body: if has_content { Some(req_bytes) } else { None },
+        req_entity: (sess.facts.mode == Mode::Http).then_some(&entity as &dyn alcyon_sample::RequestEntity),
         raw_req: (sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
         bc_tcp_fd: sess.core.srv.as_ref().map(|f| f.as_raw_fd()),
@@ -12052,8 +12041,13 @@ fn eval_tcp_req_content_rules(
                         if sess.core.tracked_sc.get(slot).is_none() && (sess.h2_role.is_none() || !crate::proxy::owner_sc_has(slot)) {
                             let mut handle = None;
                             let _ = tbl.track_entry_h(&key, false, &mut handle);
+                            // A backend's rules run after the request was counted in the entries
+                            // tracked by then: its own entry counts it here.
+                            if sess.facts.mode == Mode::Http && !std::ptr::eq(proxy, &proxies[fe_idx]) {
+                                let _ = tbl.record_request_h(&key, 0, 0, &mut handle);
+                            }
                             stick.track(slot, t_idx, &key);
-                            sess.core.tracked_sc.set(slot, Some((t_idx, key, handle)));
+                            sess.core.tracked_sc.set_content(slot, (t_idx, key, handle));
                         }
                     }
                 }
@@ -15384,12 +15378,8 @@ impl EngineDispatcher<'_> {
             ssl_bc: core.srv_xprt.ssl_facts(),
             ssl_s_leaf: core.srv_xprt.peer_leaf(),
             ssl_s_chain: core.srv_xprt.peer_chain(),
-            // The body a `wait-for-body` saw; otherwise the bytes in the buffer.
-            req_body: match txn_req_body(core) {
-                Some(body) => Some(body),
-                None if core.req.readable().is_empty() => None,
-                None => Some(core.req.readable()),
-            },
+            req_body: Some(core.req.readable()).filter(|b| !b.is_empty()),
+            req_entity: request_entity(core, facts.mode),
             raw_req: (facts.mode == Mode::Tcp).then(|| core.req.readable()),
             htx: None,
             htx_slice: core.htx_slice(),
@@ -16612,6 +16602,7 @@ impl EngineDispatcher<'_> {
         // Connection-only: a child stream returned above, so this is a session.
         if let Some(entry) = s.as_session_entry_mut() {
             entry.sess.reset_for_next_request();
+            settle_request_sc(proxies, &mut entry.sess);
             // The wait for the next request starts with the response's end
             // (`timeout http-keep-alive`).
             entry.sess.arm_request(now);
@@ -18283,7 +18274,7 @@ impl EngineDispatcher<'_> {
             // violation (`http_ana.c`): a 502 unless the backend relaxes it. This is
             // before the interim branch, so `101` is judged here too.
             if has_observe {
-                observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                observe_http(&entry.route, proxies, crate::check::HanaStatus::HttpHdrRsp);
             }
             entry.sess.rep.clear();
             entry.sess.strm.log.term.get_or_insert(*b"PH");
@@ -20280,12 +20271,10 @@ impl EngineDispatcher<'_> {
         // an earlier rewrite is seen by its key and condition). A proxy without one pays nothing.
 
         // Count HTTP request into all active tracked slots, and credit them the bytes of the
-        // requests that are over. A slot that a `track-sc` rule of the frontend decides is
-        // counted where the rule runs (or, none having run, after the list): it still holds the
-        // entry of the previous request of the connection until then, which is not this one's.
+        // requests that are over. A slot that an `http-request track-sc` rule takes is counted
+        // where the rule runs: until then it is free, the previous request of the connection
+        // having let go of its own (`settle_request_sc`).
         let mut due = (0, 0);
-        let deferred = if resume.is_none() { proxies[proxy_idx].rules.sc_deferred } else { 0 };
-        let mut counted_init = 0u128;
         if resume.is_none() {
             // One update per slot: the request, and the bytes of the ones that are over.
             let (din, dout) = stick_bytes_due(&entry.sess.core, entry.sess.conn_ref(), false);
@@ -20294,8 +20283,7 @@ impl EngineDispatcher<'_> {
             entry.sess.local.stick_out_pending = 0;
             // The common case (nothing tracked, or slots 0..3 only) is a plain inline loop;
             // the box of slots above 2 is only walked when one is allocated.
-            entry.sess.tracked_sc.for_each(|slot, (t_idx, key, handle)| {
-                if deferred & (1u128 << slot) != 0 { return; }
+            entry.sess.tracked_sc.for_each(|_, (t_idx, key, handle)| {
                 if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
                     let _ = table.record_request_h(key, din, dout, &mut { *handle });
                 }
@@ -20310,12 +20298,10 @@ impl EngineDispatcher<'_> {
                         if let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) {
                             let _ = table.record_request_h(key, din, dout, &mut { *handle });
                         }
-                        counted_init |= 1u128 << slot;
                     });
                 });
             }
         }
-        let counted = std::cell::Cell::new(counted_init);
 
         let stick = StickView::new(proxies, &entry.sess.tracked_sc);
         let act_conn = proxies[proxy_idx].listener_act_conn(entry.sess.so_id_opt());
@@ -21243,25 +21229,20 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::TrackSc { slot: slot_n, table, .. } => {
                         let slot = *slot_n as usize;
-                        // Session-level `track-sc*` on an H2/H3 owner connection cannot be
-                        // overridden by a stream-level `http-request track-sc*` (E3-2).
-                        // Skip the TLS lookup outright on H1 connections.
-                        if entry.sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
+                        // `http_action_track_sc`: a slot that tracks already keeps its entry,
+                        // the connection's too, which on H2/H3 is the owner's (E3-2; the TLS
+                        // lookup is skipped outright on H1 connections).
+                        if entry.sess.tracked_sc.get(slot).is_some() || entry.sess.h2_role.is_some() && crate::proxy::owner_sc_has(slot) {
                             continue;
                         }
                         let t_idx = table.as_ref().map_or(pages_idx, |tname| proxies.iter().position(|p| p.name == *tname).unwrap_or(pages_idx));
                         let tbl = proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                         if let (Some(k), Some(table)) = (resolve_stick_key(rc.expr.as_ref(), registry, &make_ctx!(&entry.sess), tbl), tbl) {
                             let mut h = None;
-                            let changed = track_http_slot(proxies, &mut entry.sess.tracked_sc, slot, t_idx, k.clone(), &mut h);
-                            // The request is counted in the entry the slot ends on, once.
-                            let mut c = counted.get();
-                            if changed || (deferred & (1u128 << slot) != 0 && c & (1u128 << slot) == 0) {
-                                stick.track(slot, t_idx, &k);
-                                let _ = table.record_request_h(&k, due.0, due.1, &mut h);
-                                c |= 1u128 << slot;
-                                counted.set(c);
-                            }
+                            let _ = table.track_entry_h(&k, false, &mut h);
+                            let _ = table.record_request_h(&k, due.0, due.1, &mut h);
+                            stick.track(slot, t_idx, &k);
+                            entry.sess.tracked_sc.set_content(slot, (t_idx, k, h));
                         }
                     }
                     alcyon_config::HttpReqAction::DoLog => {
@@ -21293,16 +21274,6 @@ impl EngineDispatcher<'_> {
             }
             Ok(RuleFlow::Next)
         };
-        // No `track-sc` rule of a slot ran (its condition did not hold, or an earlier `return`,
-        // `deny` or `allow` ended the list): it keeps its entry, which counts the request.
-        let count_deferred = |sess: &TcpSession| {
-            let c = counted.get();
-            sess.core.tracked_sc.for_each(|slot, (t_idx, key, handle)| {
-                if deferred & (1u128 << slot) == 0 || c & (1u128 << slot) != 0 { return; }
-                let Some(table) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { return };
-                let _ = table.record_request_h(key, due.0, due.1, &mut { *handle });
-            });
-        };
         // The rules edit the HTX alone: the head is written out of it once, at the server send
         // (`encode_if_modified`, X2).
         let mut eval_http_rules = eval_http_rules_held;
@@ -21321,9 +21292,6 @@ impl EngineDispatcher<'_> {
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
             let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
-            if deferred != 0 && !matches!(flow, Ok(RuleFlow::Suspend)) {
-                count_deferred(&entry.sess);
-            }
             match flow {
                 Ok(RuleFlow::Replied) => {
                     entry.sess.core.strm.log.term.get_or_insert(*b"LR");
@@ -24047,16 +24015,80 @@ fn wait_for_request_body<S: StreamSlot>(
     outcome
 }
 
-/// The body a `wait-for-body` saw (X6): a view into the request buffer, behind the head as it is
-/// now (the rules after the wait may have rewritten the head), or the un-framed copy.
-fn txn_req_body(sess: &crate::proxy::StreamCore) -> Option<&[u8]> {
-    match sess.strm.txn.as_ref()?.req_body.as_ref()? {
-        crate::txn::ReqBody::Owned(b) => Some(b),
-        crate::txn::ReqBody::InPlace(len) => {
-            let data = sess.req.readable();
-            let head = req_head_len(sess);
-            Some(&data[head..(head + len).min(data.len())])
-        }
+/// The parts of a stream its request's body is read from, apart from those a rule changes
+/// while its context stands (the variables, the tracked entries).
+struct ReqEntity<'a> {
+    req: &'a crate::buf::Buf,
+    txn: Option<&'a crate::txn::HttpTxn>,
+    head_pending: bool,
+    htx_tail: usize,
+}
+
+/// The request whose body the fetches read, in HTTP mode; a TCP stream has bytes alone.
+fn request_entity(core: &crate::proxy::StreamCore, mode: Mode) -> Option<&dyn alcyon_sample::RequestEntity> {
+    (mode == Mode::Http).then_some(core as &dyn alcyon_sample::RequestEntity)
+}
+
+impl alcyon_sample::RequestEntity for crate::proxy::StreamCore {
+    fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        req_entity(self).body()
+    }
+    fn body_size(&self) -> Option<u64> {
+        req_entity(self).body_size()
+    }
+    fn buffered(&self) -> usize {
+        req_entity(self).buffered()
+    }
+}
+
+fn req_entity(core: &crate::proxy::StreamCore) -> ReqEntity<'_> {
+    ReqEntity { req: &core.req, txn: core.strm.txn.as_ref(), head_pending: core.req_head_pending, htx_tail: core.htx_tail }
+}
+
+impl<'a> ReqEntity<'a> {
+    /// The bytes behind the request's head, and how they are framed; `None` once the request
+    /// is on its way.
+    fn held(&self) -> Option<(crate::txn::Framing, &'a [u8])> {
+        let MsgState::Head { body, .. } = self.txn?.req else { return None };
+        Some((body, &self.req.readable()[head_len_in(self.req, self.head_pending)..]))
+    }
+
+    /// What a wait for the body saw (X6), or, when no rule waited, what came with the head so
+    /// far (C0414): a view into the request buffer, behind the head as it is now (the rules
+    /// may have rewritten it) and up to where the framing ends the body, or the un-framed copy.
+    fn body(&self) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let (framing, data) = self.held()?;
+        let len = match (self.txn.and_then(|t| t.req_body.as_ref()), framing) {
+            (Some(crate::txn::ReqBody::Owned(b)), _) => return Some(b.into()),
+            (Some(crate::txn::ReqBody::InPlace(len)), _) => *len,
+            (None, crate::txn::Framing::Length(n)) => usize::try_from(n).unwrap_or(usize::MAX),
+            (None, framing) => {
+                let mut body = Vec::new();
+                crate::txn::read_body(framing, data, &mut body);
+                return Some(body.into());
+            }
+        };
+        Some(data[..len.min(data.len())].into())
+    }
+
+    fn body_size(&self) -> Option<u64> {
+        self.held().map(|(framing, data)| crate::txn::announced_size(framing, data))
+    }
+
+    fn buffered(&self) -> usize {
+        self.req.len() + if self.head_pending { self.htx_tail } else { 0 }
+    }
+}
+
+impl alcyon_sample::RequestEntity for ReqEntity<'_> {
+    fn body(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        ReqEntity::body(self)
+    }
+    fn body_size(&self) -> Option<u64> {
+        ReqEntity::body_size(self)
+    }
+    fn buffered(&self) -> usize {
+        ReqEntity::buffered(self)
     }
 }
 
@@ -24064,8 +24096,12 @@ fn txn_req_body(sess: &crate::proxy::StreamCore) -> Option<&[u8]> {
 /// still in its HTX alone (X4, `TcpSession::req_head_pending`), all of the buffer for one
 /// not yet whole.
 fn req_head_len(sess: &crate::proxy::StreamCore) -> usize {
-    let data = sess.req.readable();
-    if sess.req_head_pending {
+    head_len_in(&sess.req, sess.req_head_pending)
+}
+
+fn head_len_in(req: &crate::buf::Buf, head_pending: bool) -> usize {
+    let data = req.readable();
+    if head_pending {
         0
     } else {
         crate::proxy::find_eoh(data).map_or(data.len(), |(h, e)| h + e)
@@ -25902,8 +25938,10 @@ fn run_res_rules_in<'a>(
                     let t_idx = table.map_or(c.px_idx, |t| c.proxies.iter().position(|p| p.name == t).unwrap_or(c.px_idx));
                     let t = c.proxies.get(t_idx).and_then(|p| p.stick_table.as_ref());
                     if let (Some(k), Some(t)) = (resolve_stick_key(expr, registry, ctx, t), t) {
-                        track_http_slot(c.proxies, c.tracked, slot, t_idx, k.clone(), &mut None);
+                        let mut h = None;
+                        let _ = t.track_entry_h(&k, false, &mut h);
                         c.stick.track(slot, t_idx, &k);
+                        c.tracked.set_content(slot, (t_idx, k.clone(), h));
                         let (is_err, is_fail) = response_class(*status);
                         let _ = t.count(&k, |data| {
                             data.count_request();
@@ -26023,30 +26061,18 @@ fn untrack_slots(proxies: &crate::table::Table, tracked: &crate::proxy::TrackedS
     });
 }
 
-/// Tracks `(t_idx, key)` in `slot`, untracking any previous entry first.
-/// Returns `true` if the slot changed (`handle` is then the entry's, which spares its next use a
-/// lookup), `false` if it already tracked `(t_idx, key)`.
-fn track_http_slot(
-    proxies: &crate::table::Table,
-    tracked: &mut crate::proxy::TrackedSc,
-    slot: usize,
-    t_idx: usize,
-    key: StickKey,
-    handle: &mut Option<EntryHandle>,
-) -> bool {
-    if tracked.get(slot).is_some_and(|(old_idx, old_key, _)| *old_idx == t_idx && *old_key == key) {
-        return false;
-    }
-    if let Some((old_idx, old_key, old_handle)) = tracked.get(slot).cloned() {
-        proxies.get(old_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
-            let _ = t.untrack_entry_h(&old_key, old_handle);
-        });
-    }
-    proxies.get(t_idx).and_then(|p| p.stick_table.as_ref()).into_iter().for_each(|t| {
-        let _ = t.track_entry_h(&key, false, handle);
+/// The request of a kept-alive connection is over: its bytes are credited to the entries it was
+/// counted in, and those a rule of the request tracked are let go
+/// (`stream_stop_content_counters`). The next request tracks its own; what a `tcp-request
+/// connection` or `session` rule tracked stays until the connection closes.
+fn settle_request_sc(proxies: &crate::table::Table, sess: &mut TcpSession) {
+    let (din, dout) = stick_bytes_due(&sess.core, sess.conn_ref(), false);
+    sess.local.stick_acct_in += din;
+    sess.local.stick_out_pending = 0;
+    sess.core.tracked_sc.end_request(|(t_idx, key, handle), over| {
+        let Some(t) = proxies.get(*t_idx).and_then(|p| p.stick_table.as_ref()) else { return };
+        let _ = if over { t.release_entry_h(key, din, dout, *handle) } else { t.add_bytes_h(key, din, dout, &mut { *handle }) };
     });
-    tracked.set(slot, Some((t_idx, key, *handle)));
-    true
 }
 
 /// What a `sc-inc-gpc*`, `sc-add-gpc` or `sc-set-gpt*` rule does to the entry tracked in slot
@@ -27711,6 +27737,22 @@ mod add_req_connection_tests {
         del_req_header(&mut s, "host");
         encode_if_modified(&mut s, false, None);
         assert_eq!(s.req.readable(), b"GET / HTTP/1.1\r\nx-a: 2\r\n\r\n");
+    }
+
+    /// The body is read while the request is held for its rules: what is in the buffer after
+    /// that is another request's (C0414).
+    #[test]
+    fn a_forwarded_request_has_no_body_to_read() {
+        use crate::txn::{Framing, HttpTxn};
+        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let mut s = TcpSession::new(OwnedFd::from(a), Default::default(), 0, Tick::ETERNITY);
+        s.req.replace_prefix(0, b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab");
+        let read = |s: &TcpSession| (req_entity(&s.core).body().map(|b| b.to_vec()), req_entity(&s.core).body_size());
+        assert_eq!(read(&s), (None, None), "no transaction");
+        s.core.strm.txn = Some(HttpTxn::new(Framing::Length(2), false));
+        assert_eq!(read(&s), (Some(b"ab".to_vec()), Some(2)));
+        s.core.strm.txn.as_mut().expect("txn").req = MsgState::Done;
+        assert_eq!(read(&s), (None, None), "forwarded");
     }
 }
 

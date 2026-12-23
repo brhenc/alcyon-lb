@@ -323,10 +323,6 @@ pub struct Rules {
     pub res_uses_log_level: bool,
     /// Some `http-response` rule sets task nice (`set-nice`).
     pub res_has_set_nice: bool,
-    /// The stick-counter slots the `http-request` rules track (`track-sc<n>`), one bit per
-    /// slot: the request path tests one bit instead of scanning the rule list. Here rather
-    /// than on `Proxy`, whose size is bounded (`tests/it/struct_sizes.rs`).
-    pub sc_deferred: u128,
 }
 
 impl Rules {

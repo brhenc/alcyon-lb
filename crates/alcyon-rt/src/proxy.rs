@@ -1296,6 +1296,9 @@ pub type ScSlot = Option<Tracked>;
 pub struct TrackedScInner {
     inline: [ScSlot; 2],
     high: HighSc,
+    /// The slots a rule of the stream took (`STKCTR_TRACK_CONTENT`), one bit each: they are let
+    /// go when their request ends; the others are the connection's.
+    content: u128,
 }
 
 /// Slot 2, or slots 2..=100 once a slot above 2 is tracked.
@@ -1400,6 +1403,36 @@ impl TrackedSc {
         }
         if let Some(t) = self.0.get_or_init(&TRACKED_SC_POOL) {
             t.set(slot, v);
+        }
+    }
+
+    /// [`Self::set`] for a rule of the stream (`tcp-request content`, `http-request`,
+    /// `http-response track-sc*`): [`Self::end_request`] lets go of the slot.
+    #[inline]
+    pub fn set_content(&mut self, slot: usize, v: Tracked) {
+        if let Some(t) = self.0.get_or_init(&TRACKED_SC_POOL) {
+            t.set(slot, Some(v));
+            t.content |= 1u128 << slot;
+        }
+    }
+
+    /// The request is over (`stream_stop_content_counters`): `f(tracked, true)` for each slot
+    /// the stream took, which is then free, and `f(tracked, false)` for each of the connection's.
+    /// The box goes back to [`TRACKED_SC_POOL`] when nothing is left in it.
+    #[inline]
+    pub fn end_request(&mut self, mut f: impl FnMut(&Tracked, bool)) {
+        let Some(t) = self.0.as_mut() else { return };
+        let content = std::mem::take(&mut t.content);
+        let mut left = false;
+        t.for_each(|slot, v| {
+            let mine = content & (1u128 << slot) != 0;
+            left |= !mine;
+            f(v, mine);
+        });
+        if left {
+            (0..=100).filter(|slot| content & (1u128 << slot) != 0).for_each(|slot| t.set(slot, None));
+        } else {
+            self.clear();
         }
     }
 
@@ -1562,6 +1595,7 @@ impl TrackedScInner {
     /// Clear every slot, keeping an allocated box (the common case never allocates).
     pub fn clear(&mut self) {
         self.inline = [None, None];
+        self.content = 0;
         match &mut self.high {
             HighSc::Boxed(b) => b.iter_mut().for_each(|s| *s = None),
             high => *high = HighSc::Empty,
@@ -7958,11 +7992,11 @@ mod tests {
     }
 
     /// `TrackedSc` is a single cold pointer (8 bytes on 64-bit, E3-2); `TrackedScInner` is
-    /// three inline slots wide.
+    /// three inline slots wide, and the mask of the slots the current request took.
     #[test]
     fn tracked_sc_is_cold_pointer_wide() {
         assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());
-        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>());
+        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>() + 24);
     }
 
     /// `TrackedSc::get_mut`, `set(_, None)`, and `has_high` work across empty, inline, and
@@ -7995,6 +8029,32 @@ mod tests {
         assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50), None)));
         t.set(5, None);
         assert!(t.get(5).is_none());
+    }
+
+    /// The end of a request frees the slots its rules took, those above the inline ones too,
+    /// and leaves the connection's; the box goes back once nothing is left in it.
+    #[test]
+    fn the_end_of_a_request_frees_its_own_slots_only() {
+        use alcyon_stick_table::entry::StickKey;
+        let entry = |n: u64| (1, StickKey::Integer(n), None);
+        let ended = |t: &mut super::TrackedSc| {
+            let mut seen = Vec::new();
+            t.end_request(|v, over| seen.push((v.1.clone(), over)));
+            seen
+        };
+        let mut t = super::TrackedSc::default();
+        assert!(ended(&mut t).is_empty());
+        t.set(1, Some(entry(1)));
+        t.set_content(0, entry(0));
+        t.set_content(7, entry(7));
+        let key = StickKey::Integer;
+        assert_eq!(ended(&mut t), [(key(0), true), (key(1), false), (key(7), true)]);
+        assert_eq!((t.get(0), t.get(1), t.get(7)), (None, Some(&entry(1)), None));
+        assert_eq!(ended(&mut t), [(key(1), false)]);
+        t.clear();
+        t.set_content(2, entry(2));
+        assert_eq!(ended(&mut t), [(key(2), true)]);
+        assert!(t.is_empty() && t.0.as_ref().is_none());
     }
 
     /// E3-3 covercheck: `PooledRspHead::deref_mut` / `try_new`, `H2Child::set_rsp_head`

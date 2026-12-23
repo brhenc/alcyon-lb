@@ -401,6 +401,9 @@ fn a_track_sc_rule_naming_an_undefined_table_is_refused() {
 /// The rules are parsed, stored on the backend's `Proxy` (`init_proxy_from_backend`), and
 /// never read: evaluation only ever runs against the frontend's proxy index. A rule
 /// placed in a backend therefore has no effect at all, with no diagnostic.
+///
+/// The condition reads the path: `req.payload` has no value on an HTTP stream, so a rule on
+/// it lets this request through in `HAProxy` 3.6-dev1 too (C0414).
 #[test]
 fn backend_tcp_request_content_rules_are_evaluated() {
     let be = Backend::spawn(1, HTTP_OK);
@@ -412,7 +415,7 @@ fn backend_tcp_request_content_rules_are_evaluated() {
              timeout server 5s\n\n\
              frontend fe\n\tbind 127.0.0.1:{port}\n\tdefault_backend be\n\n\
              backend be\n\t\
-             tcp-request content reject if {{ req.payload(0,0) -m sub FORBIDDEN }}\n\t\
+             tcp-request content reject if {{ path -m sub FORBIDDEN }}\n\t\
              server s1 127.0.0.1:{}\n",
             be.port
         ),

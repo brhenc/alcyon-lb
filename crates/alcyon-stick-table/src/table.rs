@@ -1241,6 +1241,28 @@ impl StickTable {
         Ok(())
     }
 
+    /// [`Self::add_bytes_h`] then [`Self::untrack_entry_h`], as one change of the entry: the end
+    /// of a request that tracked `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn release_entry_h(
+        &self,
+        key: &StickKey,
+        bytes_in: u64,
+        bytes_out: u64,
+        mut handle: Option<EntryHandle>,
+    ) -> Result<(), StickTableError> {
+        let (mut pin, now, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
+        let stored = self.config.flags.conn_cur || self.stores_bytes(bytes_in, bytes_out);
+        let slot = self.change_stored(&mut pin, now_ns, stored);
+        self.credit_bytes(slot, bytes_in, bytes_out, now)?;
+        atomic_sat_dec_u32(&slot.conn_cur);
+        atomic_sat_dec_u32(&slot.trackers);
+        Ok(())
+    }
+
     /// Records a stream stopping tracking of `key` (`conn_cur`, `trackers`), without shard write lock.
     ///
     /// # Errors
@@ -1319,6 +1341,10 @@ impl StickTable {
         let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
         let stored = self.stores_bytes(bytes_in, bytes_out);
         let slot = self.change_stored(&mut pin, now_ns, stored);
+        self.credit_bytes(slot, bytes_in, bytes_out, now)
+    }
+
+    fn credit_bytes(&self, slot: &StickSlot, bytes_in: u64, bytes_out: u64, now: Instant) -> Result<(), StickTableError> {
         if bytes_in > 0 {
             slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
         }
