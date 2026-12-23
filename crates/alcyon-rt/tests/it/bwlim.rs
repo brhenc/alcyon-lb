@@ -53,10 +53,15 @@ fn serve_backend() -> std::net::SocketAddr {
 /// Starts the proxy on `body` (frontend lines after the filter), and returns it with
 /// the frontend address.
 fn start(body: &str, be: std::net::SocketAddr) -> (std::process::Child, std::net::SocketAddr) {
+    start_with(body, "", be)
+}
+
+/// [`start`] with `be_body`, the backend's lines before its server.
+fn start_with(body: &str, be_body: &str, be: std::net::SocketAddr) -> (std::process::Child, std::net::SocketAddr) {
     let fe = common::reserve_addr();
     let cfg = format!(
         "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 30s\n  timeout server 30s\n\
-         frontend f\n  bind {fe}\n{FILTER}{body}  default_backend b\nbackend b\n  server s {be}\n"
+         frontend f\n  bind {fe}\n{FILTER}{body}  default_backend b\nbackend b\n{be_body}  server s {be}\n"
     );
     let mut f = NamedTempFile::new().expect("tmp");
     f.write_all(cfg.as_bytes()).expect("write cfg");
@@ -127,6 +132,22 @@ fn set_bandwidth_limit_in_http_response_throttles() {
 fn set_bandwidth_limit_in_tcp_request_content_throttles() {
     let be = serve_backend();
     let (mut child, fe) = start("  tcp-request content set-bandwidth-limit lim limit 1k period 1s\n", be);
+    let (elapsed, bytes) = fetch(fe);
+    common::stop(&mut child);
+    assert_eq!(bytes, HEAD.len() + BODY, "head + body: {bytes}");
+    assert!(elapsed >= Duration::from_secs(4), "limited response took {elapsed:?}");
+}
+
+/// TCP mode with a `tcp-response content` rule: the request is flushed to the server at the
+/// connect, before the first forwarding pass, with the limiter already armed.
+#[test]
+fn a_tcp_mode_limit_holds_with_a_tcp_response_rule() {
+    let be = serve_backend();
+    let (mut child, fe) = start_with(
+        "  mode tcp\n  tcp-request content set-bandwidth-limit lim limit 1k period 1s\n",
+        "  mode tcp\n  tcp-response content accept\n",
+        be,
+    );
     let (elapsed, bytes) = fetch(fe);
     common::stop(&mut child);
     assert_eq!(bytes, HEAD.len() + BODY, "head + body: {bytes}");
