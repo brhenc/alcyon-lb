@@ -242,6 +242,10 @@ pub struct TlsConn {
     /// `verifyhost` name is checked, not sent): `HAProxy` keys the connection by the
     /// expression's value (`conn_hash` of the SNI sample), sent or not (T538).
     key_name: Option<Box<str>>,
+    /// The stream layer above reads HTTP requests: it may have early data before the handshake
+    /// is done (`allow-0rtt`). `HAProxy` starts its mux early only once ALPN chose one; HTTP/2
+    /// and TCP proxies get the early data with the end of the handshake.
+    early_http: bool,
 }
 
 impl TlsConn {
@@ -272,6 +276,7 @@ impl TlsConn {
             tap: Vec::new(),
             rx_err: None,
             key_name: None,
+            early_http: false,
         }
     }
 
@@ -317,6 +322,12 @@ impl TlsConn {
     #[must_use]
     pub const fn handshake_done(&self) -> bool {
         self.ctx.handshake_done
+    }
+
+    /// Early data reaches the stream layer although the handshake is not done.
+    #[inline]
+    fn early_open(&self) -> bool {
+        self.early_http && self.ctx.tls_info.early_pending && self.alpn().is_some_and(|a| a != b"h2")
     }
 
     #[must_use]
@@ -541,8 +552,18 @@ impl TlsConn {
     /// Reads plaintext, mirroring [`raw::recv`].
     fn recv(&mut self, fd: BorrowedFd<'_>, dst: &mut [u8]) -> io::Result<Io> {
         // Past the handshake the session stays (only a failed handshake loses it).
-        if !self.handshake(fd)? {
-            return Ok(Io::WouldBlock);
+        if !self.ctx.handshake_done {
+            match self.handshake(fd) {
+                Ok(true) => {}
+                Ok(false) if self.early_open() => {
+                    let n = self.ctx.read_early(dst);
+                    return Ok(if n == 0 { Io::WouldBlock } else { Io::Done(n) });
+                }
+                Ok(false) => return Ok(Io::WouldBlock),
+                // A request was taken already: its client is gone, whatever ended the handshake.
+                Err(_) if self.early_open() => return Ok(Io::Closed),
+                Err(e) => return Err(e),
+            }
         }
         if dst.is_empty() {
             // Nowhere to put a byte: decrypting a record now would only leave it pending.
@@ -552,10 +573,12 @@ impl TlsConn {
         if let Some(e) = self.rx_err.take() {
             return Err(e);
         }
+        // The rest of the early data goes in front of what the records behind it hold.
+        let early = if self.ctx.has_early() { self.ctx.read_early(dst) } else { 0 };
         let mut open = !rustls24::TlsInputBuffer::has_seen_eof(&self.rx);
         let mut short = false;
         loop {
-            let got = self.read_records(dst);
+            let got = self.read_records(dst, early);
             // Always flush: a record can queue a key update or an alert, which the stream
             // layer does not know to ask for.
             self.flush(fd)?;
@@ -590,17 +613,11 @@ impl TlsConn {
 
     /// Copies the plaintext of as many complete records as `dst` takes. A short count means
     /// the input holds no other complete record (as a short read of a socket means it is
-    /// empty: [`ClientXprt::drained`]). An error after some data is reported by the next call.
-    fn read_records(&mut self, dst: &mut [u8]) -> Result<Plain, rustls24::Error> {
-        let mut n = 0;
-        loop {
+    /// empty: [`ClientXprt::drained`]). The first `n` bytes are there already. An error after some data is reported by the next call.
+    fn read_records(&mut self, dst: &mut [u8], mut n: usize) -> Result<Plain, rustls24::Error> {
+        while n < dst.len() {
             match self.ctx.read_plain(&mut self.rx, &mut dst[n..]) {
-                Ok(Plain::Data(k)) => {
-                    n += k;
-                    if n == dst.len() {
-                        return Ok(Plain::Data(n));
-                    }
-                }
+                Ok(Plain::Data(k)) => n += k,
                 Ok(_) if n > 0 => return Ok(Plain::Data(n)),
                 Err(e) if n > 0 => {
                     self.rx_err = Some(io::Error::new(io::ErrorKind::InvalidData, e));
@@ -609,12 +626,16 @@ impl TlsConn {
                 other => return other,
             }
         }
+        Ok(Plain::Data(n))
     }
 
     /// Writes plaintext, mirroring [`raw::send`].
     fn send(&mut self, fd: BorrowedFd<'_>, src: &[u8]) -> io::Result<Io> {
-        if !self.handshake(fd)? {
-            return Ok(Io::WouldBlock);
+        match self.handshake(fd) {
+            Ok(true) => {}
+            // A response waits for the client's `Finished`, early data or not.
+            Ok(false) => return Ok(Io::WouldBlock),
+            Err(e) => return if self.early_open() { Ok(Io::Closed) } else { Err(e) },
         }
         self.flush(fd)?;
         let taken = self.ctx.write_plain(src).map_err(io::Error::other)?;
@@ -753,7 +774,24 @@ impl ClientXprt {
     pub fn is_ready(&self) -> bool {
         match self {
             ClientXprt::Plain => true,
-            ClientXprt::Tls(t) => t.handshake_done(),
+            ClientXprt::Tls(t) => t.handshake_done() || t.early_open(),
+        }
+    }
+
+    /// The stream layer reads HTTP requests: it takes early data as it comes ([`TlsConn`]).
+    pub fn set_early_http(&mut self) {
+        if let ClientXprt::Tls(t) = self {
+            t.early_http = true;
+        }
+    }
+
+    /// Bytes flow, and the handshake is not done: what was read is early data.
+    #[must_use]
+    #[inline]
+    pub fn early_pending(&self) -> bool {
+        match self {
+            ClientXprt::Plain => false,
+            ClientXprt::Tls(t) => t.early_open(),
         }
     }
 

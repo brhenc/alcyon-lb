@@ -11,9 +11,10 @@
 //! between two sends is pushed once.
 //!
 //! **Order.** [`StickTable::collect`] moves a shard's stack to its *log*, where every entry has
-//! one position, the newest last. A peer keeps the last position it was sent and asks for the
-//! next one ([`StickTable::next_change`]). Each shard counts its positions for itself: nothing
-//! is shared between two shards.
+//! one position, the newest last. A peer keeps the last position it was sent and asks for those
+//! after it, several at a time ([`StickTable::changes`]). Each shard counts its positions for
+//! itself: nothing is shared between two shards. A shard with nothing new is passed without its
+//! lock: [`SyncShard::last`] tells.
 //!
 //! **No change is lost.** The thread writes the counters, then sets `PENDING`; the sender clears
 //! `PENDING`, then reads the counters. Both are read-modify-writes of one word, so they are
@@ -29,7 +30,7 @@
 //! position in a log is that of a live entry.
 
 use super::{
-    EntryFine, EntryPin, KeyType, SlotSlab, StickKey, StickSlot, StickTable, StickTableError, LIVE_BIT, NO_NODE,
+    state_gen, EntryFine, EntryHandle, EntryPin, KeyType, SlotSlab, StickKey, StickSlot, StickTable, StickTableError, LIVE_BIT, NO_NODE,
     NO_SERVER_ID, SHARDS,
 };
 use crate::entry::KeyBytes;
@@ -39,7 +40,7 @@ use alcyon_peers::table::{Key, KeyType as WireKeyType, Stored};
 use alcyon_peers::wire::Malformed;
 use ebtree::Eb32Tree;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -74,8 +75,14 @@ impl SlotSync {
 struct SyncShard {
     /// The last slot pushed.
     stack: AtomicU32,
+    /// The last position of the log, or [`FILING`].
+    last: AtomicU64,
     log: Mutex<Log>,
 }
+
+/// The stack was taken and is not in the log yet: only the lock tells the last position. A peer
+/// that finds the stack empty would otherwise take it that nothing changed, and sleep.
+const FILING: u64 = u64::MAX;
 
 #[derive(Debug)]
 struct Log {
@@ -114,6 +121,7 @@ impl SyncState {
     fn new(first: u64, window: u64, stored: Stored) -> Self {
         let shard = || SyncShard {
             stack: AtomicU32::new(NO_NODE),
+            last: AtomicU64::new(first),
             log: Mutex::new(Log { order: Eb32Tree::with_capacity(0), last: first, window }),
         };
         let values = DataType::ALL.into_iter().flat_map(|d| (0..stored.elements(d) as usize).map(move |i| (d, i))).collect();
@@ -175,11 +183,13 @@ impl SyncState {
     }
 
     fn collect(&self, shard: usize, slab: &SlotSlab) {
-        let stack = &self.shards[shard].stack;
-        if stack.load(Ordering::Relaxed) == NO_NODE {
+        let SyncShard { stack, last, .. } = &self.shards[shard];
+        // With the exchange below: whoever sees it empty sees `FILING`, or what came after.
+        if stack.load(Ordering::Acquire) == NO_NODE {
             return;
         }
         let mut log = self.log(shard);
+        last.store(FILING, Ordering::Relaxed);
         // Oldest first: the links are turned round while the slots are still stacked, which keeps
         // everyone else off them.
         let mut idx = stack.swap(NO_NODE, Ordering::AcqRel);
@@ -213,6 +223,15 @@ impl SyncState {
             debug_assert_eq!(slot.sync.node.load(Ordering::Relaxed), node);
             log.append(old, slot);
         }
+        last.store(log.last, Ordering::Release);
+    }
+
+    /// The last position of `shard`.
+    fn last(&self, shard: usize) -> u64 {
+        match self.shards[shard].last.load(Ordering::Acquire) {
+            FILING => self.log(shard).last,
+            last => last,
+        }
     }
 }
 
@@ -239,19 +258,32 @@ impl Log {
         (behind > self.window).then(|| (node, self.order.data_of(node)))
     }
 
-    /// The first position after `after`, and its slot.
-    fn next(&self, after: u64) -> Option<(u64, u32)> {
+    /// The positions after `after` and their slots, in order.
+    fn from(&self, after: u64) -> impl Iterator<Item = (u64, u32)> + '_ {
         // Nothing is further behind, and the low bits would not tell.
-        let after = after.max(self.last.saturating_sub(self.window + 1));
-        let (node, behind) = self.after(after)?;
-        let position = self.last.checked_sub(behind)?;
-        (position > after).then(|| (position, self.order.data_of(node)))
+        let mut after = after.max(self.last.saturating_sub(self.window + 1));
+        let mut node = self.after(after).map(|(node, _)| node);
+        std::iter::from_fn(move || {
+            let this = node?;
+            let behind = low(self.last).wrapping_sub(self.order.key_of(this));
+            let position = self.last.checked_sub(behind.into()).filter(|&p| p > after)?;
+            after = position;
+            node = self.order.next(this).or_else(|| self.order.first());
+            Some((position, self.order.data_of(this)))
+        })
     }
 }
 
 #[allow(clippy::cast_possible_truncation)]
 fn low(position: u64) -> u32 {
     position as u32
+}
+
+/// An entry that changed, by its position in its shard's log.
+#[derive(Debug, Clone, Copy)]
+pub struct Change {
+    pub position: u64,
+    entry: EntryHandle,
 }
 
 /// An entry to send. Holding it does not keep the entry from changing.
@@ -299,17 +331,32 @@ impl StickTable {
     pub fn collect(&self, shard: usize) -> u64 {
         let Some(sync) = &self.sync else { return 0 };
         sync.collect(shard, &self.slab);
-        sync.log(shard).last
+        sync.last(shard)
     }
 
-    /// The first entry of `shard` after position `after`, and its position. A peer that was sent
-    /// nothing yet is at 0.
+    /// Fills `changes` with the first `max` entries of `shard` that changed after position
+    /// `after`, in order; a peer that was sent nothing yet is at 0. Returns the position a peer
+    /// is at once it has read them all, or `None` when there are more.
+    pub fn changes(&self, shard: usize, after: u64, max: usize, changes: &mut Vec<Change>) -> Option<u64> {
+        changes.clear();
+        let sync = self.sync.as_ref()?;
+        if self.collect(shard) <= after {
+            return Some(after);
+        }
+        let log = sync.log(shard);
+        let mut from = log.from(after);
+        for (position, slot) in from.by_ref().take(max) {
+            // Live, as all that is in the log.
+            let gen = state_gen(self.slab.slot_if_inited(slot)?.state.load(Ordering::Acquire));
+            changes.push(Change { position, entry: EntryHandle { slot, gen } });
+        }
+        from.next().is_none().then_some(log.last)
+    }
+
+    /// The entry of `change`, unless it is gone.
     #[must_use]
-    pub fn next_change(&self, shard: usize, after: u64) -> Option<(u64, SharedEntry<'_>)> {
-        let log = self.sync.as_ref()?.log(shard);
-        let (position, idx) = log.next(after)?;
-        let pin = self.slab.try_pin_live(idx)?;
-        Some((position, SharedEntry { table: self, pin }))
+    pub fn changed(&self, change: &Change) -> Option<SharedEntry<'_>> {
+        Some(SharedEntry { table: self, pin: self.slab.try_pin_handle(change.entry)? })
     }
 
     /// The first entry at or after `from`, and where to go on: a walk over the whole table, for

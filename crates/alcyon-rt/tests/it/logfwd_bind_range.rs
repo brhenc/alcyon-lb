@@ -113,6 +113,7 @@ fn start(cfg: &str, sock: &PathBuf, ports: &[u16]) -> (common::Alcyon, PathBuf) 
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(up, "the proxy never listened on all of {ports:?}");
+    assert!(common::wait_config(&std::fs::read_to_string(&path).unwrap()), "the proxy never listened on all of its sockets");
     (child, path)
 }
 

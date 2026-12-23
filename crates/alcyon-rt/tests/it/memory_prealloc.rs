@@ -279,8 +279,13 @@ fn a_thread_out_of_its_share_uses_the_buffers_other_threads_hold() {
             clients.push(c);
         }
     }
-    std::thread::sleep(Duration::from_millis(1000));
-    let held = in_use(&sock, "buffer");
+    // The last connections may still be on their way to the server.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut held = in_use(&sock, "buffer");
+    while held < HELD && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        held = in_use(&sock, "buffer");
+    }
     let n = clients.len();
     assert!(held >= HELD && n == HELD && refused == 0, "{n} connections held on thread {target:?} hold {held} buffers, {refused} refused");
     assert_eq!(seen.len(), 4, "every thread accepts: {seen:?}");

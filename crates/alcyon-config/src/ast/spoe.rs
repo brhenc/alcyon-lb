@@ -35,6 +35,8 @@ pub struct SpoeFilter {
 pub struct SpoeAgent {
     /// The section's name.
     pub id: String,
+    /// Its line in the SPOE file.
+    pub line: usize,
     /// `messages <list>`: the message names this agent sends.
     pub messages: Vec<String>,
     /// `groups <list>`: the group names this agent sends (`send-spoe-group`, C0389).

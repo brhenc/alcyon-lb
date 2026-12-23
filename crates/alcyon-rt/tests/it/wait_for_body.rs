@@ -425,7 +425,9 @@ fn the_option_waits_like_a_wait_for_body_ahead_of_the_rules() {
     // backend alone each hold the request for its body (x-len: 10 at +0.50 s).
     let in_fe = cfg("option http-buffer-request", "");
     let in_defaults = cfg("", "").replacen(DEFAULTS, &format!("{DEFAULTS}  option http-buffer-request\n"), 1);
-    let in_be = cfg("", "option http-buffer-request");
+    // The frontend's rules run before a backend's wait: there they see what came with the head
+    // (5 on HAProxy), so the backend's own rule says what the wait gave.
+    let in_be = cfg("", "option http-buffer-request\n  http-request set-header X-Len %[req.body_len]");
     for (what, conf) in [("frontend", in_fe), ("defaults", in_defaults), ("backend", in_be)] {
         let srv = server();
         let (_i, fe) = start(&conf, srv.addr, None);

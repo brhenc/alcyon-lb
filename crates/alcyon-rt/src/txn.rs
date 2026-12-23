@@ -1025,6 +1025,23 @@ pub fn read_body(framing: Framing, data: &[u8], out: &mut Vec<u8>) -> BodyProgre
     }
 }
 
+/// The length announced for the body of a request framed `framing`, `data` being the bytes
+/// after its head: its `Content-Length`, or what has come of a chunked body and the rest of
+/// the chunk that is arriving.
+pub fn announced_size(framing: Framing, data: &[u8]) -> u64 {
+    if let Framing::Length(n) = framing {
+        return n;
+    }
+    if framing != Framing::Chunked {
+        return 0;
+    }
+    let mut state = MsgState::Body(Body::Chunked(CHUNK_START));
+    let mut body = Vec::new();
+    state.take_body(data, usize::MAX, &mut body);
+    let rest = if let MsgState::Body(Body::Chunked(Chunk::Data(n))) = state { n } else { 0 };
+    body.len() as u64 + rest
+}
+
 /// The header fields of a raw head, in order, an obs-fold continuation line joined to the
 /// field it continues. A line that is neither a field nor a continuation is skipped, and a
 /// continuation still joins the last field before it. Borrowed from the head: only a folded

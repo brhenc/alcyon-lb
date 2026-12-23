@@ -225,7 +225,8 @@ pub(crate) fn parse_slowstart(arg: &Token, server: Option<&str>) -> Result<u32, 
 }
 
 /// C's `atol`: leading blanks, a sign, then the digits there are; anything else is 0.
-pub(crate) fn atol(s: &str) -> i64 {
+#[must_use]
+pub fn atol(s: &str) -> i64 {
     let t = s.trim_start();
     let (neg, rest) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),

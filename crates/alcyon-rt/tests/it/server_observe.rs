@@ -216,7 +216,7 @@ fn spawn_proxy(cfg: &str) -> (tempfile::TempDir, std::path::PathBuf, Proc) {
     let sock = dir.path().join("stats.sock");
     let cfg_path = dir.path().join("haproxy.cfg");
     let full = cfg.replace("__SOCK__", &sock.display().to_string());
-    std::fs::write(&cfg_path, full).expect("write cfg");
+    std::fs::write(&cfg_path, &full).expect("write cfg");
     let child = Command::new(bin())
         .arg("-f")
         .arg(&cfg_path)
@@ -225,6 +225,7 @@ fn spawn_proxy(cfg: &str) -> (tempfile::TempDir, std::path::PathBuf, Proc) {
         .spawn()
         .expect("spawn");
     wait_ready(&sock);
+    assert!(common::wait_config(&full), "never listened:\n{full}");
     (dir, sock, Proc(child))
 }
 

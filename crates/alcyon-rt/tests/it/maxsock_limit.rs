@@ -283,6 +283,8 @@ fn inherited_run(bin: &str) -> ((String, String), usize, usize, bool) {
     let (be, accepted) = holding_backend();
     let alcyon = spawn_with(bin, true, h2, h1, be);
     assert!(common::wait_listening(h2) && common::wait_listening(h1), "{bin} never listened");
+    // HAProxy listens on its stats socket after its frontends.
+    assert!(common::wait_bound(&[], &[&alcyon.dir.join("sock")]), "{bin}: no stats socket");
     let limits = info_limits(&alcyon.dir);
     let mut s = hold_streams(h2);
     let (_, saw_503) = answers_until(&mut s, Duration::from_secs(30), 50);

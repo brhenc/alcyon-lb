@@ -96,9 +96,11 @@ fn spawn_listeners(count: u32, delay: Duration, t0: Instant) -> CheckListeners {
                             }
                         }
                         thread::sleep(delay);
+                        // Before the answer: it ends the check, and the next one may be here
+                        // before this thread runs again.
+                        let _ = cur.fetch_sub(1, Ordering::SeqCst);
                         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                         drop(s);
-                        let _ = cur.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
             }

@@ -9,13 +9,18 @@
 use super::ConfigError;
 use crate::ast::{
     BackendSection, DefaultsSection, FrontendSection, HttpReqAction, HttpReqRule, HttpResAction, HttpResRule, ListenSection, Located, MailersSection,
-    ProxyKind,
+    Mode, ProxyKind,
     TcpReqConnAction, TcpReqConnRule, TcpReqContentAction, TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, UseBackendRule,
 };
 
 /// What the checks read of one proxy, whatever its kind.
 struct View<'a> {
     name: &'a str,
+    /// What `HAProxy` calls the section (`proxy_type_str`).
+    kind: &'static str,
+    mode: Mode,
+    /// The line the section starts on.
+    line: usize,
     disabled: bool,
     /// A listen or a backend can be the target of `use_backend`.
     is_backend: bool,
@@ -34,6 +39,27 @@ struct View<'a> {
     bwlim_filters: Vec<&'a str>,
     /// The filter names its `set-bandwidth-limit` rules reference, in rule order.
     bwlim_refs: Vec<&'a str>,
+}
+
+impl View<'_> {
+    /// Whether this proxy may name `be`: the same mode, or `tcp` to `http`, which upgrades the
+    /// connection (`proxy_finalize`).
+    fn can_use(&self, be: &View<'_>) -> bool {
+        self.mode == be.mode || (self.mode == Mode::Tcp && be.mode == Mode::Http)
+    }
+
+    /// The alert for a backend this proxy may not name; `{at:<line>}` stands for `file:line`.
+    fn incompatible(&self, be: &View<'_>, how: &str) -> String {
+        format!(
+            "{} {} '{}' ({{at:{}}}) tries to use incompatible {} {} '{}' ({{at:{}}}) {how} (see 'mode').",
+            mode_str(self.mode), self.kind, self.name, self.line, mode_str(be.mode), be.kind, be.name, be.line
+        )
+    }
+}
+
+/// What this alert calls a mode: `HAProxy` prints `syslog` for `mode log` here.
+fn mode_str(mode: Mode) -> &'static str {
+    if mode == Mode::Log { "syslog" } else { mode.name() }
 }
 
 fn tracks<'a>(
@@ -119,6 +145,7 @@ fn bwlim_refs<'a>(
 /// tells the copies apart, by the line each was written on.
 pub(crate) fn validate_references(
     order: &[(ProxyKind, usize)],
+    lines: &[usize],
     listens: &[ListenSection],
     frontends: &[FrontendSection],
     backends: &[BackendSection],
@@ -128,12 +155,17 @@ pub(crate) fn validate_references(
 ) -> Result<(), ConfigError> {
     let views: Vec<View<'_>> = order
         .iter()
-        .filter_map(|&(kind, i)| {
+        .enumerate()
+        .filter_map(|(n, &(kind, i))| {
+            let line = lines.get(n).copied().unwrap_or_default();
             Some(match kind {
                 ProxyKind::Listen => {
                     let p = listens.get(i)?;
                     View {
                         name: &p.name,
+                        kind: "proxy",
+                        mode: p.mode,
+                        line,
                         disabled: p.disabled,
                         is_backend: true,
                         default_backend: p.default_backend.as_deref(),
@@ -150,6 +182,9 @@ pub(crate) fn validate_references(
                     let p = frontends.get(i)?;
                     View {
                         name: &p.name,
+                        kind: "frontend",
+                        mode: p.mode,
+                        line,
                         disabled: p.disabled,
                         is_backend: false,
                         default_backend: p.default_backend.as_deref(),
@@ -166,6 +201,9 @@ pub(crate) fn validate_references(
                     let p = backends.get(i)?;
                     View {
                         name: &p.name,
+                        kind: "backend",
+                        mode: p.mode,
+                        line,
                         disabled: p.disabled,
                         is_backend: true,
                         default_backend: None,
@@ -181,7 +219,7 @@ pub(crate) fn validate_references(
             })
         })
         .collect();
-    let backend_exists = |n: &str| views.iter().any(|v| v.is_backend && v.name == n);
+    let backend = |n: &str| views.iter().find(|v| v.is_backend && v.name == n);
     let table_exists = |n: &str| views.iter().any(|v| v.has_table && v.name == n) || tables.iter().any(|t| t.name == n);
     let mailers_exists = |n: &str| mailers.iter().any(|m| m.name == n);
 
@@ -213,11 +251,19 @@ pub(crate) fn validate_references(
 
     for v in views.iter().filter(|v| !v.disabled) {
         let mut proxy_alerts: Vec<(usize, String)> = Vec::new();
-        if let Some(d) = v.default_backend.filter(|d| !backend_exists(d)) {
-            proxy_alerts.push((0, format!("Proxy '{}': unable to find required default_backend: '{d}'.", v.name)));
+        if let Some(d) = v.default_backend {
+            match backend(d) {
+                None => proxy_alerts.push((0, format!("Proxy '{}': unable to find required default_backend: '{d}'.", v.name))),
+                Some(be) if !v.can_use(be) => proxy_alerts.push((0, v.incompatible(be, "as its default backend"))),
+                Some(_) => {}
+            }
         }
-        for r in v.use_backends.iter().filter(|r| !r.backend.contains('%') && !backend_exists(&r.backend)) {
-            proxy_alerts.push((0, format!("Proxy '{}': unable to find required use_backend: '{}'.", v.name, r.backend)));
+        for r in v.use_backends.iter().filter(|r| !r.backend.contains('%')) {
+            match backend(&r.backend) {
+                None => proxy_alerts.push((0, format!("Proxy '{}': unable to find required use_backend: '{}'.", v.name, r.backend))),
+                Some(be) if !v.can_use(be) => proxy_alerts.push((0, v.incompatible(be, "in a 'use_backend' rule"))),
+                Some(_) => {}
+            }
         }
         // `email-alert mailers <name>`: the reference is resolved only for a complete alert;
         // an incomplete one is already warned about (and dropped) by `check_warnings`.

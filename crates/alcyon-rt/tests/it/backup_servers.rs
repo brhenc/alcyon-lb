@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 struct Alcyon {
@@ -93,6 +93,19 @@ pub(crate) fn served_by(fe: SocketAddr, path: &str) -> String {
 
 const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n";
 
+/// Which server gives the first answer that is one: until the checks have marked the dead
+/// servers down, a request finds one of them refusing and is a 503.
+fn first_answer(fe: SocketAddr) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let by = served_by(fe, "/first");
+        if !by.starts_with("<no X-Server") || Instant::now() > deadline {
+            return by;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn only_the_first_backup_takes_traffic_under_every_algorithm() {
     for algo in ["roundrobin", "static-rr", "leastconn", "first", "uri", "source", "random"] {
@@ -101,7 +114,7 @@ fn only_the_first_backup_takes_traffic_under_every_algorithm() {
              server p 127.0.0.1:1 check inter 100ms fall 1\n  \
              server s1 {{s1}} backup\n  server s2 {{s2}} backup\n  server s3 {{s3}} backup\n"
         ));
-        thread::sleep(Duration::from_millis(1000));
+        assert_eq!(first_answer(fe), "s1", "balance {algo}: the first answer");
         let got: Vec<String> = (0..6).map(|i| served_by(fe, &format!("/p{i}"))).collect();
         assert!(got.iter().all(|s| s == "s1"), "balance {algo}: {got:?}");
     }
@@ -114,7 +127,7 @@ fn the_next_backup_takes_over_when_the_first_is_down() {
          server p 127.0.0.1:1 check inter 100ms fall 1\n  \
          server s1 127.0.0.1:2 backup check inter 100ms fall 1\n  server s2 {{s2}} backup\n  server s3 {{s3}} backup\n"
     ));
-    thread::sleep(Duration::from_millis(1000));
+    assert_eq!(first_answer(fe), "s2", "the first answer");
     let got: Vec<String> = (0..4).map(|i| served_by(fe, &format!("/p{i}"))).collect();
     assert!(got.iter().all(|s| s == "s2"), "{got:?}");
 }

@@ -103,10 +103,15 @@ fn backing_file_wraps_in_place_and_does_not_grow() {
     msg.extend_from_slice(b"<134>Jan  1 00:00:00 host app: final-wrap-marker\n");
     assert!(msg.len() > 4096, "the message exceeds the ring size");
     run.send(&msg);
-    std::thread::sleep(Duration::from_millis(400));
-    let bf = std::fs::read(&run.bf).expect("backing file");
+    let marked = |bf: &[u8]| bf.windows("final-wrap-marker".len()).any(|w| w == b"final-wrap-marker");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut bf = std::fs::read(&run.bf).expect("backing file");
+    while !marked(&bf) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        bf = std::fs::read(&run.bf).expect("backing file");
+    }
     assert_eq!(bf.len(), 4096, "the backing file does not grow past the ring's size");
-    assert!(bf.windows("final-wrap-marker".len()).any(|w| w == b"final-wrap-marker"), "the backing file wraps and carries the last event");
+    assert!(marked(&bf), "the backing file wraps and carries the last event");
     run.stop();
 }
 

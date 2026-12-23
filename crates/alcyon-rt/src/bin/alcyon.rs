@@ -499,6 +499,18 @@ fn locate(starts: &[(u32, String)], line: usize) -> (&str, usize) {
         .map_or(("", line as usize), |(first, path)| (path.as_str(), (line - first + 1) as usize))
 }
 
+/// `text` with each `{at:<line>}`, a line of the merged configuration, as `<file>:<line>`.
+fn name_places(starts: &[(u32, String)], text: &str) -> String {
+    let mut parts = text.split("{at:");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let (line, rest) = part.split_once('}').unwrap_or(("", part));
+        let (file, line) = locate(starts, line.parse().unwrap_or(1));
+        out.push_str(&format!("{file}:{line}{rest}"));
+    }
+    out
+}
+
 /// Reports a configuration that does not load as `HAProxy` does and exits 1: the alerts, then
 /// the file the errors are in.
 fn config_failed(starts: &[(u32, String)], at: Option<usize>, msg: &str) -> ! {
@@ -882,7 +894,7 @@ fn main() {
     //     `HAProxy` checks once everything is read, after the rules' expressions.
     if let Err(err) = config.check_references() {
         for (_, text) in &err.alerts {
-            alcyon_rt::stderr_line!("[ALERT]    ({}) : {text}", process::id());
+            alcyon_rt::stderr_line!("[ALERT]    ({}) : {}", process::id(), name_places(&config_starts, text));
         }
         process::exit(1);
     }

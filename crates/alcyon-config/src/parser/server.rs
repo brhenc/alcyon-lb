@@ -715,12 +715,12 @@ pub(crate) fn parse_server(
             format!("server {} does not have agent port. Agent check has been disabled.", tokens[1].text),
         ));
     }
-    if let Some(prefix) = validate_server_ssl(&ssl, check_port, kw, who)? {
+    if validate_server_ssl(&ssl, check_port, kw, who)? {
         // Whether this is an error waits for the global `ssl-server-verify` (`apply_ssl_server_verify`).
         extras.no_ca.push(crate::ast::NoCa {
             line: kw.line,
             col: kw.col,
-            prefix,
+            server: tokens[1].text.clone(),
             explicit: ssl.verify == Some(SslVerify::Required),
         });
     }
@@ -1417,16 +1417,10 @@ fn parse_tls_version(t: &Token, who: Option<&str>) -> Result<TlsVersion, ConfigE
 /// What `HAProxy` checks once a server line is complete (`ssl_sock_prepare_srv_ctx`):
 /// a TLS server, or a TLS check, verifies the certificate unless told not to, and that
 /// needs trust anchors. The alert is `HAProxy`'s, and whether it is raised depends on the
-/// global `ssl-server-verify`, which may come later in the file: `Ok(Some(start))` is a
-/// line that needs a CA it has not got, with the start of the alert for
-/// `apply_ssl_server_verify` to finish.
-fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who: Option<&str>) -> Result<Option<String>, ConfigError> {
+/// global `ssl-server-verify`, which may come later in the file: `Ok(true)` is a
+/// line that needs a CA it has not got, for `apply_ssl_server_verify` to judge.
+fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who: Option<&str>) -> Result<bool, ConfigError> {
     let prefix = server_prefix(who);
-    let mut no_ca = None;
-    if (ssl.ssl || ssl.check_uses_tls(check_port)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none() {
-        let turned_on = if ssl.ssl { "ssl" } else { "check-ssl" };
-        no_ca = Some(format!("{prefix}'{turned_on}' : "));
-    }
     if let (Some(min), Some(max)) = (ssl.min_ver, ssl.max_ver) {
         if min > max {
             return Err(ConfigError::new(
@@ -1436,7 +1430,7 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
             ));
         }
     }
-    Ok(no_ca)
+    Ok((ssl.ssl || ssl.check_uses_tls(check_port)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none())
 }
 
 /// `server ... http-hardening <name>`: the profile index, as on a `bind` line.
@@ -3021,11 +3015,11 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     }
 
     let mut extras = ServerExtras::default();
-    if let Some(prefix) = validate_server_ssl(&ssl, check_port, &kw_tok, None).map_err(|e| e.message)? {
+    if validate_server_ssl(&ssl, check_port, &kw_tok, None).map_err(|e| e.message)? {
         extras.no_ca.push(crate::ast::NoCa {
             line: 1,
             col: 1,
-            prefix,
+            server: srv_name.to_string(),
             explicit: ssl.verify == Some(SslVerify::Required),
         });
     }

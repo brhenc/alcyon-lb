@@ -1507,6 +1507,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         min_ver: None,
         max_ver: None,
         tls_tickets: None,
+        allow_0rtt: None,
         tls_ticket_keys: None,
         no_alpn: false,
         ssl_maxrecord: 0,
@@ -1621,6 +1622,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             }
             "no-alpn" => {
                 bind.no_alpn = true;
+            }
+            "allow-0rtt" => {
+                bind.allow_0rtt = Some(super::EARLY_DATA_DEFAULT);
             }
             "no-tls-tickets" => {
                 bind.tls_tickets = Some(false);

@@ -384,5 +384,12 @@ User instructions per request (`tools/measure/insreq.sh`, one thread, 50 connect
 The two figures are the lows of two runs; one run differs from the next by up to 2000. These count the process as a whole, the peer's thread included. They say nothing about throughput with many cores: that
 is the benchmark of 6.1, in P8.
 
-With random keys a connected peer costs Alcyon 3 to 9% and HAProxy up to 1%. Most of it is the peer's thread reading the
-log one entry at a time under the lock of its shard; reading several per lock is the next step there.
+With random keys a connected peer cost Alcyon 3 to 9% and HAProxy up to 1%. More than half of the peer thread's share was
+visiting shards, three times for each that had a change, under its lock. Since then the changes of a shard are read
+together and a shard with nothing new is passed without its lock (`StickTable::changes`): lows of 34762 before and
+33640 after, against 33385 to 33431 with no peer; three runs each, which spread over 5%.
+
+**The limit of one connection**, without the socket, on one core with an address as key, a request counter, its rate and
+`conn_cur`: 0.9 us to send an update and 0.7 us to receive one with 100k entries, 0.9 and 1.4 us with 1M (most of it cache
+misses in the table). A peer has one thread for both ways: about 1.1M updates per second one way, 0.6M each way. That is
+what lanes multiply.

@@ -1296,6 +1296,9 @@ pub type ScSlot = Option<Tracked>;
 pub struct TrackedScInner {
     inline: [ScSlot; 2],
     high: HighSc,
+    /// The slots a rule of the stream took (`STKCTR_TRACK_CONTENT`), one bit each: they are let
+    /// go when their request ends; the others are the connection's.
+    content: u128,
 }
 
 /// Slot 2, or slots 2..=100 once a slot above 2 is tracked.
@@ -1400,6 +1403,36 @@ impl TrackedSc {
         }
         if let Some(t) = self.0.get_or_init(&TRACKED_SC_POOL) {
             t.set(slot, v);
+        }
+    }
+
+    /// [`Self::set`] for a rule of the stream (`tcp-request content`, `http-request`,
+    /// `http-response track-sc*`): [`Self::end_request`] lets go of the slot.
+    #[inline]
+    pub fn set_content(&mut self, slot: usize, v: Tracked) {
+        if let Some(t) = self.0.get_or_init(&TRACKED_SC_POOL) {
+            t.set(slot, Some(v));
+            t.content |= 1u128 << slot;
+        }
+    }
+
+    /// The request is over (`stream_stop_content_counters`): `f(tracked, true)` for each slot
+    /// the stream took, which is then free, and `f(tracked, false)` for each of the connection's.
+    /// The box goes back to [`TRACKED_SC_POOL`] when nothing is left in it.
+    #[inline]
+    pub fn end_request(&mut self, mut f: impl FnMut(&Tracked, bool)) {
+        let Some(t) = self.0.as_mut() else { return };
+        let content = std::mem::take(&mut t.content);
+        let mut left = false;
+        t.for_each(|slot, v| {
+            let mine = content & (1u128 << slot) != 0;
+            left |= !mine;
+            f(v, mine);
+        });
+        if left {
+            (0..=100).filter(|slot| content & (1u128 << slot) != 0).for_each(|slot| t.set(slot, None));
+        } else {
+            self.clear();
         }
     }
 
@@ -1562,6 +1595,7 @@ impl TrackedScInner {
     /// Clear every slot, keeping an allocated box (the common case never allocates).
     pub fn clear(&mut self) {
         self.inline = [None, None];
+        self.content = 0;
         match &mut self.high {
             HighSc::Boxed(b) => b.iter_mut().for_each(|s| *s = None),
             high => *high = HighSc::Empty,
@@ -3693,6 +3727,7 @@ impl TcpSession {
 
     /// Whether the client connection is TLS and its handshake is not done yet.
     #[must_use]
+    #[inline]
     pub fn cli_tls_handshaking(&self) -> bool {
         matches!(&self.cli_xprt, ClientXprt::Tls(t) if !t.handshake_done())
     }
@@ -5136,6 +5171,82 @@ impl TcpSession {
         self.h2_ctx.is_none() && (self.facts.client_proto == ClientProto::H2 || self.cli_xprt.alpn() == Some(b"h2".as_slice()))
     }
 
+    /// Starts the HTTP/2 mux when the request bytes in hand are its preface, or fails the
+    /// connection when they had to be and are not. A PROXY or NetScaler header still to come
+    /// is not the preface: the bytes are looked at once the header is taken off them, and
+    /// that may be the only time, everything having come in one read.
+    fn detect_h2_preface(&mut self) -> bool {
+        if self.req.readable().starts_with(H2_CONN_PREFACE) && !self.handshake_pending() {
+            // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
+            // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
+            // preface is not an HTTP/1 request, so it is refused with the 405 page and
+            // the connection closes (3.5-dev11 sends the page and closes).
+            if self.flags.has(sess_flags::H2_UPGRADE_DISABLED)
+                && !(self.facts.client_proto == ClientProto::H2 || self.cli_xprt.alpn() == Some(b"h2".as_slice()))
+            {
+                // Refused as a bad request is, so that it is logged as HAProxy logs it
+                // (`405`, `PR--`, `<BADREQ>`): the engine answers with the 405 page.
+                self.strm.log.first_byte_now();
+                self.fail_request(405);
+            } else {
+                // The preface is the first request byte of the connection (t_idle, %Ti,
+                // runs from it, as the TLS owner read does); stamp it before the
+                // streams are created from it and clone the owner log.
+                self.strm.log.first_byte_now();
+                let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
+                // The global H2 tunables are fixed at load and shared through the engine's
+                // `Arc`; the engine set `self.h2_flood_config` when it admitted this
+                // connection. A session built without the engine (unit tests) falls back to
+                // the defaults, as the by-value field used to. `H2FloodConfig` is `Copy`, so
+                // this reads the value with no allocation.
+                let flood = match self.h2_flood_config.as_ref() {
+                    Some(a) => a.as_ref().clone(),
+                    None => alcyon_proto::H2FloodConfig::default(),
+                };
+                h2.flood_config = flood;
+                // The global H2 tunables, fixed at load, reach the frontend's SETTINGS
+                // frame and the HPACK decoder here (the peer SETTINGS at parse time still
+                // apply to the encoder).
+                h2.local_initial_window = flood.initial_window_size as i32;
+                h2.local_max_frame_size = flood.max_frame_size;
+                h2.header_table_size = flood.header_table_size;
+                h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
+                h2.relaxed_path = self.facts.accept_unsafe_request;
+                // The global `h2-workaround-bogus-websocket-clients` is fixed at load
+                // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
+                // mux does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` and refuses an
+                // extended `CONNECT`.
+                h2.enable_connect_protocol = !crate::engine::h2_workaround_bogus_websocket_clients();
+                // The request heads go into the buffers their streams adopt (CP2a).
+                h2.take_rx_head = Buf::take_rx_head;
+                // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.
+                h2.ws_key = crate::websocket::fresh_key;
+                if let Some(m) = flood.max_concurrent_streams {
+                    h2.max_concurrent_streams = m;
+                }
+                let to_parse = self.req.readable().to_vec();
+                let _ = MuxH2.parse(&mut h2, &to_parse).map_err(|_| h2.ensure_goaway());
+                self.req.clear();
+                self.h2_ctx = Some(Box::new(h2));
+                self.flags.clear(sess_flags::H2_IDLE_GOAWAY);
+            }
+        } else if self.h2_preface_pending() && !self.req.is_empty() && !H2_CONN_PREFACE.starts_with(self.req.readable()) && !self.handshake_pending() {
+            // ALPN `h2` and not the preface: `HAProxy`'s h2 mux fails the connection
+            // ("invalid preface received"), logs it and closes, sending nothing (the
+            // GOAWAY may be omitted); it is no HTTP/1 request. The mux holds the error,
+            // as one it raised itself, for the log (T272).
+            self.req.clear();
+            let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
+            h2.goaway_sent = Some((0, alcyon_proto::h2::H2Error::ProtocolError));
+            self.h2_ctx = Some(Box::new(h2));
+            self.cli_state = ScState::Closed;
+            self.ending.get_or_insert(Ending::ClientAbort);
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// The client connection failed: it is closed, as one the client reset.
     fn client_conn_failed(&mut self) {
         self.flags.set(sess_flags::CLI_FAILED);
@@ -5482,12 +5593,12 @@ impl TcpSession {
                 // The transport handshake (the TLS accept) can complete while no plaintext
                 // byte is returned; that is a state change, so the pass re-arms the client
                 // deadline with `timeout client` (R6).
-                let hs_done = self.cli_xprt.is_ready();
+                let hs_done = !self.cli_tls_handshaking();
                 let dst = self.core.req.writable();
                 let asked = dst.len();
                 let r = self.cli.recv(&mut self.cli_xprt, dst)?;
                 self.cli_cant_recv = self.polls_cli() && self.cli_xprt.drained(r, asked);
-                if !hs_done && self.cli_xprt.is_ready() {
+                if !hs_done && !self.cli_tls_handshaking() {
                     changed = true;
                 }
                 match r {
@@ -5546,76 +5657,7 @@ impl TcpSession {
                 }
             }
 
-            // Check for cleartext H2 preface in self.req
-            if self.req.readable().starts_with(H2_CONN_PREFACE) {
-                // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
-                // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
-                // preface is not an HTTP/1 request, so it is refused with the 405 page and
-                // the connection closes (3.5-dev11 sends the page and closes).
-                if self.flags.has(sess_flags::H2_UPGRADE_DISABLED)
-                    && !(self.facts.client_proto == ClientProto::H2 || self.cli_xprt.alpn() == Some(b"h2".as_slice()))
-                {
-                    // Refused as a bad request is, so that it is logged as HAProxy logs it
-                    // (`405`, `PR--`, `<BADREQ>`): the engine answers with the 405 page.
-                    self.strm.log.first_byte_now();
-                    self.fail_request(405);
-                    changed = true;
-                } else {
-                    // The preface is the first request byte of the connection (t_idle, %Ti,
-                    // runs from it, as the TLS owner read does); stamp it before the
-                    // streams are created from it and clone the owner log.
-                    self.strm.log.first_byte_now();
-                    let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
-                    // The global H2 tunables are fixed at load and shared through the engine's
-                    // `Arc`; the engine set `self.h2_flood_config` when it admitted this
-                    // connection. A session built without the engine (unit tests) falls back to
-                    // the defaults, as the by-value field used to. `H2FloodConfig` is `Copy`, so
-                    // this reads the value with no allocation.
-                    let flood = match self.h2_flood_config.as_ref() {
-                        Some(a) => a.as_ref().clone(),
-                        None => alcyon_proto::H2FloodConfig::default(),
-                    };
-                    h2.flood_config = flood;
-                    // The global H2 tunables, fixed at load, reach the frontend's SETTINGS
-                    // frame and the HPACK decoder here (the peer SETTINGS at parse time still
-                    // apply to the encoder).
-                    h2.local_initial_window = flood.initial_window_size as i32;
-                    h2.local_max_frame_size = flood.max_frame_size;
-                    h2.header_table_size = flood.header_table_size;
-                    h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
-                    h2.relaxed_path = self.facts.accept_unsafe_request;
-                    // The global `h2-workaround-bogus-websocket-clients` is fixed at load
-                    // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
-                    // mux does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` and refuses an
-                    // extended `CONNECT`.
-                    h2.enable_connect_protocol = !crate::engine::h2_workaround_bogus_websocket_clients();
-                    // The request heads go into the buffers their streams adopt (CP2a).
-                    h2.take_rx_head = Buf::take_rx_head;
-                    // An extended CONNECT to a websocket gets the key an HTTP/2 client does not send.
-                    h2.ws_key = crate::websocket::fresh_key;
-                    if let Some(m) = flood.max_concurrent_streams {
-                        h2.max_concurrent_streams = m;
-                    }
-                    let to_parse = self.req.readable().to_vec();
-                    let _ = MuxH2.parse(&mut h2, &to_parse).map_err(|_| h2.ensure_goaway());
-                    self.req.clear();
-                    self.h2_ctx = Some(Box::new(h2));
-                    self.flags.clear(sess_flags::H2_IDLE_GOAWAY);
-                    changed = true;
-                }
-            } else if self.h2_preface_pending() && !self.req.is_empty() && !H2_CONN_PREFACE.starts_with(self.req.readable()) {
-                // ALPN `h2` and not the preface: `HAProxy`'s h2 mux fails the connection
-                // ("invalid preface received"), logs it and closes, sending nothing (the
-                // GOAWAY may be omitted); it is no HTTP/1 request. The mux holds the error,
-                // as one it raised itself, for the log (T272).
-                self.req.clear();
-                let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
-                h2.goaway_sent = Some((0, alcyon_proto::h2::H2Error::ProtocolError));
-                self.h2_ctx = Some(Box::new(h2));
-                self.cli_state = ScState::Closed;
-                self.ending.get_or_insert(Ending::ClientAbort);
-                changed = true;
-            }
+            changed |= self.detect_h2_preface();
         }
 
         if self.facts.mode == Mode::Http {
@@ -5632,6 +5674,7 @@ impl TcpSession {
                     Ok((src, dst, consumed)) => {
                         self.apply_cip_header(src, dst);
                         self.req.consume(consumed);
+                        self.detect_h2_preface();
                         changed = true;
                     }
                     Err(e) => {
@@ -5658,6 +5701,7 @@ impl TcpSession {
                             return Ok(true);
                         }
                         self.req.consume(consumed);
+                        self.detect_h2_preface();
                         changed = true;
                     }
                     Ok(None) => {
@@ -6743,6 +6787,9 @@ impl TcpSession {
     fn cli_timer_live(&self) -> bool {
         let owner_busy = self.h2_owner().is_some_and(|o| !o.children.is_empty());
         self.core.cli_timer_live(&self.facts, owner_busy, self.mux_pending_output())
+            // A whole request held by `wait-for-handshake`: the client owes its `Finished`.
+            || (self.cli_xprt.early_pending()
+                && self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)))
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
@@ -6795,6 +6842,9 @@ impl TcpSession {
         } else {
             self.has_pending_output()
         };
+        // A response to a request in early data cannot be written before the client's `Finished`
+        // is read: polling a writable socket for it would spin.
+        let writable = has_pending && !self.cli_xprt.early_pending();
         // `cli_xprt.wants_write()` is the TLS term. A handshake is mostly the server
         // talking, and the condition below it -- "we have a response queued" -- is false
         // throughout one, so without this the connection is never polled for writability
@@ -6804,7 +6854,7 @@ impl TcpSession {
             // for readability then, the level-triggered poller woke the session for the
             // bytes left in the socket over and over, a core spinning (T235).
             read: self.cli_state.can_read() && !self.req.is_full() && self.h2_ctx.as_ref().is_none_or(|h| h.wants_input()),
-            write: self.cli_state.can_write() && (has_pending || self.cli_xprt.wants_write()),
+            write: self.cli_state.can_write() && (writable || self.cli_xprt.wants_write()),
         }
     }
 
@@ -7942,11 +7992,11 @@ mod tests {
     }
 
     /// `TrackedSc` is a single cold pointer (8 bytes on 64-bit, E3-2); `TrackedScInner` is
-    /// three inline slots wide.
+    /// three inline slots wide, and the mask of the slots the current request took.
     #[test]
     fn tracked_sc_is_cold_pointer_wide() {
         assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());
-        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>());
+        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>() + 24);
     }
 
     /// `TrackedSc::get_mut`, `set(_, None)`, and `has_high` work across empty, inline, and
@@ -7979,6 +8029,32 @@ mod tests {
         assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50), None)));
         t.set(5, None);
         assert!(t.get(5).is_none());
+    }
+
+    /// The end of a request frees the slots its rules took, those above the inline ones too,
+    /// and leaves the connection's; the box goes back once nothing is left in it.
+    #[test]
+    fn the_end_of_a_request_frees_its_own_slots_only() {
+        use alcyon_stick_table::entry::StickKey;
+        let entry = |n: u64| (1, StickKey::Integer(n), None);
+        let ended = |t: &mut super::TrackedSc| {
+            let mut seen = Vec::new();
+            t.end_request(|v, over| seen.push((v.1.clone(), over)));
+            seen
+        };
+        let mut t = super::TrackedSc::default();
+        assert!(ended(&mut t).is_empty());
+        t.set(1, Some(entry(1)));
+        t.set_content(0, entry(0));
+        t.set_content(7, entry(7));
+        let key = StickKey::Integer;
+        assert_eq!(ended(&mut t), [(key(0), true), (key(1), false), (key(7), true)]);
+        assert_eq!((t.get(0), t.get(1), t.get(7)), (None, Some(&entry(1)), None));
+        assert_eq!(ended(&mut t), [(key(1), false)]);
+        t.clear();
+        t.set_content(2, entry(2));
+        assert_eq!(ended(&mut t), [(key(2), true)]);
+        assert!(t.is_empty() && t.0.as_ref().is_none());
     }
 
     /// E3-3 covercheck: `PooledRspHead::deref_mut` / `try_new`, `H2Child::set_rsp_head`

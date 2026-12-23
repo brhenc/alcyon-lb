@@ -101,7 +101,8 @@ fn start(global_line: &str) -> Daemon {
         .spawn()
         .unwrap();
     for _ in 0..200 {
-        if UnixStream::connect(&s_sock).is_ok() {
+        // Bound one after the other: the first there does not mean the last is.
+        if [&s_sock, &o_sock, &u_sock].iter().all(|s| UnixStream::connect(s).is_ok()) {
             return Daemon { child, s_sock, o_sock, u_sock, port2 };
         }
         std::thread::sleep(Duration::from_millis(10));

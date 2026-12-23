@@ -563,9 +563,11 @@ fn test_canonical_haproxy_35_security_rate_limiting() {
     assert!(normal_resp.starts_with("HTTP/1.1 200 OK"));
 
     // 2. Exceed L7 request rate threshold: `http-request deny deny_status 429 if { sc_http_req_rate(0) gt 50 }`
-    // `st_rate_limit` is an `ipv6` table, so `track-sc0 src` keys it by the `::ffff:` form of
-    // the client's address, as HAProxy does (measured: `src,in_table` finds it there).
-    let key = StickKey::Ip(IpAddr::V6(attacker_ip.parse::<Ipv4Addr>().unwrap().to_ipv6_mapped()));
+    // `tcp-request connection track-sc0 src` runs ahead of the PROXY header and takes slot 0 for
+    // the connection: its key is the peer's own address, and the `http-request track-sc0` below
+    // it leaves an occupied slot alone (measured on HAProxy: the table holds `::ffff:127.0.0.1`
+    // only, and the request is counted there).
+    let key = StickKey::Ip(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()));
     st.update_entry(&key, |data| {
         if let Some(ref mut rate) = data.http_req_rate {
             rate.tick(60);

@@ -393,7 +393,8 @@ pub fn from_bind_config_with_stores(
     // (so `shared_key` cannot see it), so each `crt` is folded into the key with a marker that
     // distinguishes a store reference from a file path -- keeping two binds that name different
     // store entries distinct, and a store reference distinct from a file of the same name.
-    let mut key = format!("{}\0{}", kind.name(), shared_key(bind).unwrap_or_default());
+    // `allow-0rtt` is in it whether or not `shared_key` gives one: a bind never gets another's.
+    let mut key = format!("{}\0{:?}\0{}", kind.name(), bind.allow_0rtt, shared_key(bind).unwrap_or_default());
     for crt in &bind.crt {
         let part = if stores.get(crt).is_some() {
             format!("s:{crt}")
@@ -627,7 +628,11 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // session-ID cache above keeps session-ID resumption working.
     // The keys rotate every half lifetime, at least every second: a period of 0 would rotate on
     // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
-    if plan.tls_tickets {
+    // `allow-0rtt`: no stateless ticket either. rustls takes early data only with a session of
+    // the storage above, which it removes at the first use: that is the replay protection.
+    if let Some(limit) = plan.early_data {
+        config.max_early_data_size = limit;
+    } else if plan.tls_tickets {
         if let Some(ring) = plan.ticket_keys.as_ref() {
             config.ticketer = Some(Arc::new(FileRingTicketer {
                 // tune.ssl.lifetime: the hint, and the age past which a ticket is refused.

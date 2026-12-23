@@ -101,13 +101,22 @@ fn wait_port(port: u16) -> bool {
     false
 }
 
-fn ring_events(sock: &std::path::Path, ring: &str) -> Vec<String> {
-    let mut c = UnixStream::connect(sock).expect("stats socket");
-    c.write_all(format!("show events {ring}\n").as_bytes()).expect("ask");
-    let mut text = String::new();
-    c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
-    let _ = c.read_to_string(&mut text);
-    text.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect()
+/// The events of `ring`, once one of them contains `want` or five seconds have gone.
+fn ring_events(sock: &std::path::Path, ring: &str, want: &str) -> Vec<String> {
+    // The line of a request is written once it is over, which its client may see first.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut c = UnixStream::connect(sock).expect("stats socket");
+        c.write_all(format!("show events {ring}\n").as_bytes()).expect("ask");
+        let mut text = String::new();
+        c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        let _ = c.read_to_string(&mut text);
+        let events: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+        if events.iter().any(|e| e.contains(want)) || Instant::now() > deadline {
+            return events;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn response_headers(sock: &mut TcpStream) -> String {
@@ -165,7 +174,7 @@ fn v1_h1_normal_200() {
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     c.write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("send");
     let head = response_headers(&mut c);
-    let events = ring_events(&sock, "r1");
+    let events = ring_events(&sock, "r1", "h1 p=/ok fs=0/- bs=0/-");
     drop(c);
     common::stop(&mut proxy.0);
     let _ = std::fs::remove_file(&sock);
@@ -184,7 +193,7 @@ fn v2_h1_backend_eof() {
     let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     c.write_all(b"GET /srveof HTTP/1.1\r\nHost: localhost\r\n\r\n").expect("send");
     let _ = response_headers(&mut c);
-    let events = ring_events(&sock, "r1");
+    let events = ring_events(&sock, "r1", "h1 p=/srveof fs=0/- bs=0/-");
     drop(c);
     common::stop(&mut proxy.0);
     let _ = std::fs::remove_file(&sock);
@@ -341,7 +350,6 @@ fn v3_h2_normal_200() {
     }
     // Print the raw bytes for debugging
     eprintln!("raw got: {:?}", got);
-    let events = ring_events(&sock, "r1");
     drop(c);
     common::stop(&mut proxy.0);
     let _ = std::fs::remove_file(&sock);
@@ -349,7 +357,6 @@ fn v3_h2_normal_200() {
     let stderr = proxy.2.lock().unwrap().take().map(|h| h.join().unwrap_or_default()).unwrap_or_default();
     assert!(text.contains("x-abrt"), "expected x-abrt in response headers: {text:?}; proxy stderr: {stderr}");
     assert!(text.contains("fs=0") && text.contains("bs=0"), "expected fs=0/bs=0 in response headers: {text:?}");
-    let _ = events;
 }
 
 #[test]
@@ -366,7 +373,7 @@ fn v4_h2_client_rst_stream() {
     // 8 = CANCEL
     c.write_all(&frame(0x3, 0x0, 1, &8u32.to_be_bytes())).expect("rst");
     thread::sleep(Duration::from_millis(500));
-    let events = ring_events(&sock, "r1");
+    let events = ring_events(&sock, "r1", "fe2 fs=1/8 bs=0/-");
     drop(c);
     common::stop(&mut proxy.0);
     let _ = std::fs::remove_file(&sock);
@@ -387,7 +394,7 @@ fn v5_h2_server_rst_stream() {
     let mut buf = [0u8; 4096];
     let _ = c.read(&mut buf);
     thread::sleep(Duration::from_millis(500));
-    let events = ring_events(&sock, "r1");
+    let events = ring_events(&sock, "r1", "fe3 fs=0/- bs=1/2");
     drop(c);
     common::stop(&mut proxy.0);
     let _ = std::fs::remove_file(&sock);

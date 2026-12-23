@@ -60,7 +60,7 @@ pub use registry::{map_ref_lookups_on_this_thread, name_lookups_on_this_thread, 
     enter_owner_proxy_tlvs, leave_owner_proxy_tlvs, with_owner_proxy_tlvs,
     check_converter_args, check_dump_all_vars_args, get_proc_var, needs_keylog, not_implemented, not_implemented_message, sample_registry, set_proc_var, unset_proc_var, var_conds_hold, ConvDesc,
     ConvFn, CtxConvDesc, CtxConvFn, FetchDesc, FetchFn, FrontConnState, FrontendCounter, ProxyState, Registry,
-    ServerState, SampleContext, PhaseCtx, WaitEntity, LiveReq, ConnErr, QuicAckFacts, SslFacts, StickData, StickGpc, StickOp, StickState, StreamFacts, StreamTimeouts, TimeoutKind, CURRENT_VARS, CPU_USAGE_SOURCE, STOPPING, THREAD_ID, GLOBAL_PROC_VARS, SAMPLE_REGISTRY,
+    ServerState, SampleContext, PhaseCtx, WaitEntity, LiveReq, RequestEntity, ConnErr, QuicAckFacts, SslFacts, StickData, StickGpc, StickOp, StickState, StreamFacts, StreamTimeouts, TimeoutKind, CURRENT_VARS, CPU_USAGE_SOURCE, STOPPING, THREAD_ID, GLOBAL_PROC_VARS, SAMPLE_REGISTRY,
 };
 pub use rawpayload::{check_args as check_raw_fetch_args, raw_may_change};
 pub use vars::{Scope as VarScope, VarStore};

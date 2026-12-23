@@ -70,6 +70,7 @@ pub use parser::parse_str;
 pub use parser::checks::resolve_check_for_server;
 pub use parser::server::{parse_dynamic_server, DYNAMIC_SERVER_HELP_KEYWORDS};
 pub use parser::{backend_from_defaults, invalid_name_char, validate_guid_fmt};
+pub use parser::server_keywords::atol;
 pub use parser::set_resolve_dontfail;
 pub use parser::set_master_process;
 pub use parser::resolvers::{parse_resolv_conf, RESOLV_CONF};

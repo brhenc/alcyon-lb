@@ -959,7 +959,29 @@ and socket-per-connection are not exposed).
 | `tune.quic.fe.tx.pacing`, `tune.quic.fe.tx.udp-gso` | pacing, GSO | not switchable |
 | `tune.quic.mem.tx-max`, `tune.quic.sec.stateless-reset-rate`, `tune.quic.zero-copy-fwd-send` | memory cap, reset rate limit, zero copy | not implemented |
 | `tune.quic.be.*` (`cc.*`, `max-idle-timeout`, `sec.glitches-threshold`, `stream.data-ratio`, `stream.max-concurrent`, `stream.rxbuf`, `tx.pacing`, `tx.udp-gso`) | QUIC to servers | no QUIC backend (T461) |
-| bind `quic-cc-algo`, `quic-socket`, `allow-0rtt` | congestion algorithm, socket mode, 0-RTT | refused as before |
+| bind `quic-cc-algo`, `quic-socket`, `allow-0rtt` (on a QUIC bind) | congestion algorithm, socket mode, 0-RTT | refused as before |
+
+## TLS 1.3 early data: `allow-0rtt` (C0357)
+
+`allow-0rtt` works on a TCP `bind ... ssl` as in HAProxy: the same limit (`tune.bufsize` less
+`tune.maxrewrite`), the request goes to the server before the handshake is over with
+`Early-Data: 1`, the response waits for the client's `Finished`, and `ssl_fc_has_early`,
+`ssl_fc_early_rcvd` and the empty `ssl_c_*` fetches agree. What differs:
+
+* **A first flight is accepted once.** HAProxy turns OpenSSL's replay protection off: the same
+  bytes sent twice are two requests at the server. Alcyon takes early data only with a session it
+  holds in memory and forgets at its first use, so a copy is refused and served, if at all, only
+  after a full handshake. Hence such a bind issues no stateless tickets, its sessions do not
+  survive a reload or reach another process, and `allow-0rtt` is refused with `tls-tickets`,
+  `tls-ticket-keys` or `tune.ssl.cachesize 0`.
+* **HTTP/2 and `mode tcp` get early data when the handshake is over**: accepted, but no round
+  trip is saved, and neither fetch calls it pending. In HTTP/1 the client must offer ALPN for the
+  request to go early, as in HAProxy.
+* **`http-request wait-for-handshake` resumes** when the `Finished` comes later than the request.
+  HAProxy 3.5-dev holds such a request until `timeout client` (measured). A client that never
+  finishes gets the 408 of `timeout client`.
+* `tune.bufsize` above 34 kB does not raise the limit past 33792 bytes.
+* `allow-0rtt` on a `server` line stays refused.
 
 ## `del backend` answers one line (T637, decision D3)
 
@@ -1317,7 +1339,7 @@ secrets, as HAProxy does; off, the default, they load and give no sample. These 
 the connection: whoever can read the log or header they are written to can read its traffic.
 
 - `ssl_fc_client_early_traffic_secret` and `ssl_fc_early_exporter_secret` never give a sample:
-  Alcyon has no 0-RTT.
+  the early secrets are not kept, also with `allow-0rtt`.
 - **A QUIC connection gives no sample.**
 - The `ssl_bc_*` fetches of the same names (towards the server) are refused.
 - **`ssl_fc_session_key` and `ssl_fc_client_random` are refused at load without

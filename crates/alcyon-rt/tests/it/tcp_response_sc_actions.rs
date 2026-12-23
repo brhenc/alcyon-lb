@@ -163,7 +163,7 @@ fn one_row(
         .replace("{srv}", &srv.to_string())
         .replace("{rules}", &rules);
     let cfg = dir.path().join("cfg");
-    std::fs::write(&cfg, cfg_text).expect("cfg");
+    std::fs::write(&cfg, &cfg_text).expect("cfg");
     let mut child = Command::new(bin)
         .arg("-f")
         .arg(&cfg)
@@ -201,6 +201,8 @@ fn one_row(
         );
         thread::sleep(Duration::from_millis(20));
     }
+    // The frontend listens after it.
+    assert!(common::wait_config(&cfg_text), "row {i}: never listened:\n{cfg_text}");
     for _ in 0..3 {
         hit(fport, req, want);
     }

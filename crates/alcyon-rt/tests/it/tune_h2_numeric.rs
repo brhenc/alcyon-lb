@@ -244,3 +244,38 @@ fn l19_fe_glitches_threshold_unexpected_argument_refused() {
         "{err}"
     );
 }
+
+/// L20 (C0420): the keywords read with `str2irc` (`strtol`, then a range from 0) accept a
+/// minus sign in front of zero; no other sign, and no other negative number.
+#[test]
+fn l20_minus_zero_is_zero_for_the_signed_keywords() {
+    for kw in ["tune.h2.fe.glitches-threshold", "tune.h2.initial-window-size", "tune.h2.fe.initial-window-size"] {
+        for ok in ["0", "-0", "-000", "5"] {
+            let (code, err) = run(&format!("{kw} {ok}"));
+            assert_eq!(code, 0, "{kw} {ok}: {err}");
+        }
+        for bad in ["-1", "+0", "-", "--0", "-+0", "-0x", "abc", "4294967296"] {
+            let (code, err) = run(&format!("{kw} {bad}"));
+            assert_eq!(code, 1, "{kw} {bad}: {err}");
+            assert!(err.contains(&format!("'{kw}' expects a positive numeric value.")), "{kw} {bad}: {err}");
+        }
+    }
+}
+
+/// L21 (C0420): the unsigned ones (`str2uirc`) take no sign, not even in front of zero.
+#[test]
+fn l21_minus_zero_is_refused_by_the_unsigned_keywords() {
+    for kw in [
+        "tune.h2.max-concurrent-streams",
+        "tune.h2.fe.max-concurrent-streams",
+        "tune.h2.fe.max-total-streams",
+        "tune.h2.fe.max-rst-at-once",
+        "tune.h2.fe.max-frames-at-once",
+    ] {
+        let (code, err) = run(&format!("{kw} 0"));
+        assert_eq!(code, 0, "{kw} 0: {err}");
+        let (code, err) = run(&format!("{kw} -0"));
+        assert_eq!(code, 1, "{kw} -0: {err}");
+        assert!(err.contains(&format!("'{kw}' expects a positive numeric value.")), "{kw} -0: {err}");
+    }
+}

@@ -608,6 +608,9 @@ pub struct BindConfig {
     /// issues TLS 1.2 session tickets (RFC 5077). The last one given wins; `ssl-default-bind-options`
     /// fills in the `None` case in `apply_ssl_default_versions`.
     pub tls_tickets: Option<bool>,
+    /// `allow-0rtt`: how many bytes of TLS 1.3 early data the bind takes from one connection
+    /// (`tune.bufsize` less `tune.maxrewrite`, as `HAProxy`), or `None` when it takes none.
+    pub allow_0rtt: Option<u32>,
     /// `tls-ticket-keys <file>`: the file holding the TLS session-ticket keys (one base64
     /// 48-byte key per line, at least 3). `None` when the bind does not name one. The file is
     /// validated at parse time (as HAProxy does); the ring is loaded from it at bind-build.

@@ -817,13 +817,13 @@ impl ServerArrays {
             c.rate.reset();
             // A re-added server restarts its `slowstart` warm-up from nothing.
             if let Some(arr) = &self.cells.slowstart {
-                if let Some(v) = arr.get(slot) {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                    v.store(slowstart, Ordering::Relaxed);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                if let Some(v) = arr.get(slot) {
+                    v.store(slowstart, Ordering::Relaxed);
                 }
             }
             if let Some(arr) = &self.cells.up_since {
-                if let Some(v) = arr.get(slot) {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                    v.store(0, Ordering::Relaxed);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                if let Some(v) = arr.get(slot) {
+                    v.store(0, Ordering::Relaxed);
                 }
             }
             let _ = self.servers.set(slot, s.addr);
@@ -2096,7 +2096,7 @@ impl<'a> ServerSet<'a> {
                 let fullconn = self.0.srv.cells.fullconn;
                 // `minconn` unset or equal to `maxconn`: static, and the backend count is not read.
                 if minconn == 0 || minconn == mc || fullconn == 0 {
-                    mc  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+                    mc
                 } else {
                     // `beconn` counts the backend's streams, queued ones included
                     // (`be_streams`, what `show stat` prints in the BACKEND row's `scur`).
@@ -2114,7 +2114,7 @@ impl<'a> ServerSet<'a> {
         let Some(ratio) = slowstart_ratio(self.slowstart_at(i), self.up_since_at(i), crate::statcnt::now_ms()) else {
             return Some(max);
         };
-        Some((max * ratio / 100).max(1))  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        Some((max * ratio / 100).max(1))
     }
 
     /// Slot `i`'s `maxqueue`: 0 when it is unlimited (the default) or the proxy keeps no

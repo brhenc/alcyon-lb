@@ -572,7 +572,6 @@ fn bind_client_auth_config_checks_match_oracle() {
         for kw in [
             format!("ssl crt {} ca-sign-file {}", srv_crt.display(), ca_file.display()),
             format!("ssl crt {} generate-certificates", srv_crt.display()),
-            format!("ssl crt {} allow-0rtt", srv_crt.display()),
         ] {
             let (code, text, _) = run_check("unimpl_refused", &kw);
             assert_eq!(code, 1, "unimplemented TLS keyword must stay refused ({kw}):\n{text}");
