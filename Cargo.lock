@@ -164,6 +164,7 @@ dependencies = [
  "alcyon-config",
  "alcyon-dns",
  "alcyon-mmsg",
+ "alcyon-peers",
  "alcyon-proto",
  "alcyon-quic",
  "alcyon-regex",

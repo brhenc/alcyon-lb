@@ -57,6 +57,7 @@ pub mod loghdr;
 pub mod logfwd;
 pub mod ring;
 pub mod syslog;
+pub(crate) mod peers;
 pub mod poller;
 pub mod proxy;
 pub mod proxy_state;
