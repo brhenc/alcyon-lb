@@ -154,6 +154,7 @@ fn parse_spoe_file(
                 agent_line = first.line;
                 agent = Some(SpoeAgent {
                     id: name.text.clone(),
+                    line: first.line,
                     messages: Vec::new(),
                     groups: Vec::new(),
                     var_prefix: name.text.clone(),

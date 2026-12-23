@@ -504,12 +504,18 @@ fn the_master_cli_needs_master_worker_mode() {
         format!("{},mode,9z", dir.join("m.sock").display()),
         "/nonexistent-t200/m.sock".to_string(),
     ] {
+        // A socket that cannot be bound is a listener that did not start, as on the oracle.
+        let end = if bad.starts_with("/nonexistent") {
+            " : [haproxy.main()] Some protocols failed to start their listeners! Exiting."
+        } else {
+            "Can't create the master's CLI."
+        };
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_alcyon"));
         cmd.args(["-W", "-S", &bad, "-f"]).arg(&cfg);
         let out = run_briefly(&mut cmd);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "-S {bad}: {err}");
-        assert!(err.contains("Can't create the master's CLI."), "-S {bad}: {err:?}");
+        assert!(err.contains(end), "-S {bad}: {err:?}");
     }
     // `-s <path>` (Alcyon's command-line stats socket, not the master CLI) is an admin stats
     // socket in a single process.

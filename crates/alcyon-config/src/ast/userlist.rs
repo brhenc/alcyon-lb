@@ -22,8 +22,6 @@ pub struct UserlistUser {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Userlist {
     pub name: String,
-    /// The line of its header, where a reference to a missing user or group is reported.
-    pub line: usize,
     pub groups: Vec<String>,
     pub users: Vec<UserlistUser>,
     /// `group <g> users <u>,...`, resolved when the section ends: (group, user, line).
@@ -43,17 +41,17 @@ impl Userlist {
     /// every user of a group must exist (`HAProxy` refuses both at load).
     ///
     /// # Errors
-    /// `HAProxy`'s message and the line of the section's header.
-    pub fn resolve(&mut self) -> Result<(), (usize, String)> {
+    /// `HAProxy`'s message.
+    pub fn resolve(&mut self) -> Result<(), String> {
         for (user, group, _) in std::mem::take(&mut self.user_groups) {
             if !self.groups.contains(&group) {
-                return Err((self.line, format!("userlist '{}': no such group '{group}' specified in user '{user}'", self.name)));
+                return Err(format!("userlist '{}': no such group '{group}' specified in user '{user}'", self.name));
             }
             self.add_to_group(&user, group);
         }
         for (group, user, _) in std::mem::take(&mut self.members) {
             if !self.users.iter().any(|u| u.name == user) {
-                return Err((self.line, format!("userlist '{}': no such user '{user}' specified in group '{group}'", self.name)));
+                return Err(format!("userlist '{}': no such user '{user}' specified in group '{group}'", self.name));
             }
             self.add_to_group(&user, group);
         }

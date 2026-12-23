@@ -38,6 +38,13 @@ impl ConfigError {
         }
     }
 
+    /// The error of a check made once everything is read, which has no place: `HAProxy` prints
+    /// the text alone, with no `config : parsing [file:line]` in front.
+    #[must_use]
+    pub fn after_parse(message: String) -> Self {
+        Self::alerts(vec![(0, message)])
+    }
+
     /// An error reported as `alerts` (see the field), the first one's line as its own.
     #[must_use]
     pub fn alerts(alerts: Vec<(usize, String)>) -> Self {
