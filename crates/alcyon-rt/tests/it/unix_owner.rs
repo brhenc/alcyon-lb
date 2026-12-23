@@ -211,35 +211,132 @@ fn u6_log_forward_bind_mode() {
     common::stop(&mut child);
 }
 
-/// U7: `-W -S <dir>/m,mode,600` starts and the master CLI socket is 0600.
-#[test]
-fn u7_master_cli_mode() {
-    let dir = TempDir::new().expect("temp dir");
-    let sock = dir.path().join("m");
-    let cfg = dir.path().join("c.cfg");
+/// Writes a configuration for the `-S` rows in `dir` and starts it under a master with
+/// `-S <dir>/m,<opts>`.
+fn start_master(dir: &std::path::Path, opts: &str) -> common::Alcyon {
+    let cfg = dir.join("c.cfg");
     std::fs::write(
         &cfg,
         format!(
             "global\n  nbthread 1\n  maxconn 100\ndefaults\n  mode http\n  timeout connect 10\n  timeout client 10\n  timeout server 10\nfrontend f\n  bind {}/fe.sock\n",
-            dir.path().display()
+            dir.display()
         ),
     )
     .expect("write cfg");
-    let mut child = Command::new(bin())
+    Command::new(bin())
         .arg("-W")
         .arg("-S")
-        .arg(format!("{},mode,600", sock.display()))
+        .arg(format!("{},{opts}", dir.join("m").display()))
         .arg("-f")
         .arg(&cfg)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(std::fs::File::create(dir.join("err")).expect("stderr file"))
         .spawn()
-        .expect("spawn master");
+        .map(common::Alcyon)
+        .expect("spawn master")
+}
+
+/// Starts with `-S <dir>/m,<opts>` and returns the socket's owner and mode while it runs.
+fn master_socket(opts: &str) -> ((u32, u32), u32) {
+    let dir = TempDir::new().expect("temp dir");
+    let mut child = start_master(dir.path(), opts);
+    let sock = dir.path().join("m");
     let end = Instant::now() + Duration::from_secs(30);
     while !sock.exists() {
-        assert!(Instant::now() < end, "socket {} never appeared", sock.display());
+        let err = std::fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        assert!(child.try_wait().expect("try_wait").is_none(), "-S m,{opts} did not start: {err}");
+        assert!(Instant::now() < end, "socket {} never appeared: {err}", sock.display());
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(mode_of(&sock), 0o600);
+    let got = (owner_of(&sock), mode_of(&sock));
+    common::stop(&mut child);
+    got
+}
+
+/// U7: `-W -S <dir>/m,mode,600` starts and the master CLI socket is 0600.
+#[test]
+fn u7_master_cli_mode() {
+    assert_eq!(master_socket("mode,600").1, 0o600);
+}
+
+/// U8 (C0419): `uid` and `gid` of `-S` are read with `atol`: the leading number, whatever
+/// follows it, cut to 32 bits; -1 leaves the owner alone.
+#[test]
+fn u8_master_cli_uid_gid_are_atol() {
+    let me = current_uid_gid();
+    let (uid, gid) = me;
+    for opts in [
+        format!("uid,{uid}"),
+        format!("uid,{uid}abc"),
+        format!("gid,{gid}x"),
+        format!("uid, {uid},gid,+{gid}"),
+        format!("gid,{}", (1u64 << 32) + u64::from(gid)),
+        "uid,-1x".to_string(),
+    ] {
+        assert_eq!(master_socket(&opts).0, me, "-S m,{opts}");
+    }
+}
+
+/// The alerts of a `-S <dir>/m,<opts>` that must exit 1, less the PID; `{m}` is the socket.
+fn master_refused(opts: &str) -> Vec<String> {
+    let dir = TempDir::new().expect("temp dir");
+    let mut child = start_master(dir.path(), opts);
+    let status = child.wait().expect("wait");
+    let err = std::fs::read_to_string(dir.path().join("err")).expect("stderr");
+    assert_eq!(status.code(), Some(1), "-S m,{opts}: {err}");
+    assert!(!dir.path().join("m").exists(), "-S m,{opts}: a socket is left");
+    let m = dir.path().join("m").display().to_string();
+    // The oracle's worker may add its own alert about the sockpair when the master goes first.
+    err.lines()
+        .filter(|l| l.starts_with("[ALERT]") && !l.contains("Cannot transfer connection fd"))
+        .map(|l| l.split_once(") : ").expect("a PID in the alert").1.replace(&m, "{m}"))
+        .collect()
+}
+
+/// U9 (C0419): a word with no number is 0, root, whom an ordinary user cannot give the socket
+/// to: the bind fails as any other does.
+#[test]
+fn u9_master_cli_uid_without_a_number_is_root() {
+    if current_uid_gid().0 == 0 {
+        return;
+    }
+    for opts in ["uid,abc", "gid,abc", "uid,0"] {
+        assert_eq!(
+            master_refused(opts),
+            [
+                "Binding [master-socket:0] for proxy MASTER: protocol unix_stream: cannot change UNIX socket ownership (Operation not permitted) [{m}].",
+                "[haproxy.main()] Some protocols failed to start their listeners! Exiting.",
+            ],
+            "-S m,{opts}"
+        );
+    }
+}
+
+/// U10 (C0419): no word at all is still an error, before anything is bound.
+#[test]
+fn u10_master_cli_uid_needs_a_value() {
+    for kw in ["uid", "gid"] {
+        assert_eq!(master_refused(kw), [format!("'{{m}} {kw}' : ''{kw}' : missing value'"), "Can't create the master's CLI.".to_string()]);
+    }
+}
+
+/// U11 (C0419): `stats socket` in `global` reads its `uid` the same way.
+#[test]
+fn u11_stats_socket_uid_is_atol() {
+    let me = current_uid_gid();
+    let dir = TempDir::new().expect("temp dir");
+    let sock = dir.path().join("s");
+    let mut child = start_waiting(
+        &format!(
+            "global\n  stats socket {} uid {}abc gid {}x\ndefaults\n  timeout client 2s\nfrontend f\n  bind {}/fe.sock\n",
+            sock.display(),
+            me.0,
+            me.1,
+            dir.path().display()
+        ),
+        dir.path(),
+        &sock,
+    );
+    assert_eq!(owner_of(&sock), me);
     common::stop(&mut child);
 }

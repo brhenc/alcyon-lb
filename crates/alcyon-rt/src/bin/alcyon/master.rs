@@ -110,14 +110,15 @@ pub fn parse_socket(raw: &str) -> Result<MasterSocket, String> {
                 }
             }
             // `bind_parse_uid`/`bind_parse_gid`/`bind_parse_user`/`bind_parse_group`,
-            // as on a `bind` line: applied on the temporary name before the rename.
-            "uid" => {
+            // as on a `bind` line: applied on the temporary name before the rename. The
+            // number is what `atol` makes of the word, cut to 32 bits.
+            "uid" | "gid" => {
                 let v = parts.next().unwrap_or_default();
-                sock.uid = Some(v.parse::<i32>().map_err(|_| format!("'{path} uid' : '{v}' is not an integer."))?);
-            }
-            "gid" => {
-                let v = parts.next().unwrap_or_default();
-                sock.gid = Some(v.parse::<i32>().map_err(|_| format!("'{path} gid' : '{v}' is not an integer."))?);
+                if v.is_empty() {
+                    return Err(format!("'{path} {kw}' : ''{kw}' : missing value'"));
+                }
+                let id = Some(alcyon_config::atol(&v) as i32);
+                if kw == "uid" { sock.uid = id } else { sock.gid = id }
             }
             "user" => {
                 let v = parts.next().unwrap_or_default();
@@ -285,6 +286,7 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
         .install_signal_handlers()
         .and_then(|()| lifecycle.install_term_handler())
         .and_then(|()| private_dir())
+        .map_err(|e| (e, "Can't create the master's CLI."))
         .and_then(|dir| {
             let Some(sock) = sock else { return Ok((dir, None)) };
             // Bind a temporary name, apply `mode`/`uid`/`gid` on it and rename into
@@ -309,12 +311,15 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
                     proto: "unix_stream",
                     errmsg: alcyon_rt::listener::unix_bind_errmsg(&e, &sock.path),
                 };
-                io::Error::new(e.kind(), failure.sentence("master-socket", 0))
+                (
+                    io::Error::new(e.kind(), failure.sentence("master-socket", 0)),
+                    "[haproxy.main()] Some protocols failed to start their listeners! Exiting.",
+                )
             })
         });
-    let (dir, listener) = setup.unwrap_or_else(|e| {
+    let (dir, listener) = setup.unwrap_or_else(|(e, end)| {
         let _ = writeln!(io::stderr(), "[ALERT]    ({}) : {e}", process::id());
-        let _ = writeln!(io::stderr(), "[ALERT]    ({}) : Can't create the master's CLI.", process::id());
+        let _ = writeln!(io::stderr(), "[ALERT]    ({}) : {end}", process::id());
         process::exit(1);
     });
     if let Some(l) = listener.as_ref() {
