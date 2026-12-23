@@ -56,7 +56,7 @@ pub use alcyon_crypt::CryptHash;
 pub use cast::{can_cast, cast};
 pub use expr::Expr;
 pub use matcher::{IntOp, IntRange, Matcher};
-pub use registry::{map_ref_lookups_on_this_thread, name_lookups_on_this_thread, set_debug_sink, take_debug_destinations, DebugSinkFn,
+pub use registry::{raw_http_head, raw_http_head_may_come, RawHttpHead, map_ref_lookups_on_this_thread, name_lookups_on_this_thread, set_debug_sink, take_debug_destinations, DebugSinkFn,
     enter_owner_proxy_tlvs, leave_owner_proxy_tlvs, with_owner_proxy_tlvs,
     check_converter_args, check_dump_all_vars_args, get_proc_var, needs_keylog, not_implemented, not_implemented_message, sample_registry, set_proc_var, unset_proc_var, var_conds_hold, ConvDesc,
     ConvFn, CtxConvDesc, CtxConvFn, FetchDesc, FetchFn, FrontConnState, FrontendCounter, ProxyState, Registry,

@@ -588,6 +588,26 @@ pub(crate) fn set_global_anon_key(key: u32) {
     GLOBAL_ANON_KEY.store(key, std::sync::atomic::Ordering::Release);
 }
 
+/// A key as `show table` prints it (`dump_text`, `src/tools.c`): one word on one line, whatever
+/// a client put in it.
+fn key_text(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for &b in &*alcyon_regex::bytetext::text_to_bytes(key) {
+        match b {
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            0x1b => out.push_str("\\e"),
+            b' ' | b'=' | b'\\' => out.extend(['\\', b as char]),
+            _ if b.is_ascii_graphic() => out.push(b as char),
+            _ => {
+                let _ = write!(out, "\\x{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// `hash_anon` (src/tools.c): `XXH32(word, len, key) & 0xFFFFFF`, printed as six hex digits.
 /// The empty word stays empty.
 fn hash_anon(key: u32, word: &str) -> String {
@@ -3628,7 +3648,7 @@ impl CliApplet {
                 let key_str = match k {
                     alcyon_stick_table::entry::StickKey::Ip(ip) => ip.to_string(),
                     alcyon_stick_table::entry::StickKey::Integer(i) => i.to_string(),
-                    alcyon_stick_table::entry::StickKey::String(s) => s,
+                    alcyon_stick_table::entry::StickKey::String(s) => key_text(&s),
                     alcyon_stick_table::entry::StickKey::Binary(b) => {
                         let mut s = String::new();
                         for byte in b {

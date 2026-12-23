@@ -7062,9 +7062,10 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         reply_pages: crate::rule_compiled::reply_pages(&listen.error_replies),
         res_stream: false,
         req_stream: false,
+        tcp_req_http: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-    }.finish().with_res_actions(&listen.http_res_rules, &listen.http_after_res_rules));
+    }.finish(&acls).with_res_actions(&listen.http_res_rules, &listen.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&listen.servers, &listen.server_extras, listen.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
     let step_log_flags = rule_step_log_flags(
@@ -7319,9 +7320,10 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         reply_pages: crate::rule_compiled::reply_pages(&fe.error_replies),
         res_stream: false,
         req_stream: false,
+        tcp_req_http: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-    }.finish().with_res_actions(&fe.http_res_rules, &fe.http_after_res_rules));
+    }.finish(&acls).with_res_actions(&fe.http_res_rules, &fe.http_after_res_rules));
     let step_log_flags = rule_step_log_flags(
         &http_req_rules,
         &fe.http_res_rules,
@@ -7508,9 +7510,10 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         reply_pages: crate::rule_compiled::reply_pages(&be.error_replies),
         res_stream: false,
         req_stream: false,
+        tcp_req_http: false,
         res_uses_log_level: false,
         res_has_set_nice: false,
-    }.finish().with_res_actions(&be.http_res_rules, &be.http_after_res_rules));
+    }.finish(&acls).with_res_actions(&be.http_res_rules, &be.http_after_res_rules));
     let srv_ids = ServerIdArrays::build(&be.servers, &be.server_extras, be.mode == Mode::Http);
     let has_observe = srv_ids.has_observe();
     let step_log_flags = rule_step_log_flags(
@@ -11972,6 +11975,16 @@ fn eval_tcp_req_content_rules(
         return ContentEvalResult::Waiting;
     }
 
+    // `HAProxy` resumes at the action that waited (`s->current_rule`), so that those before it
+    // do not run twice, and at the first rule after a condition that did.
+    let waited = std::mem::take(&mut sess.core.dr_wait);
+    let resumed = crate::resolvers::dr_wait_unpack(waited);
+    let start = resumed.map_or(start, |(rule, _)| rule.max(start));
+
+    // A TCP proxy has no parsed request: the rules that read one get it from the bytes.
+    let raw_head = if sess.facts.mode == Mode::Tcp && proxy.rules.tcp_req_http { alcyon_sample::raw_http_head(req_bytes) } else { None };
+    let raw_head = raw_head.as_ref();
+
     let stick = StickView::new(proxies, &sess.tracked_sc);
     // Built from the fields, as the headers below are: the rules change `vars` while this borrows.
     let entity = ReqEntity { req: &sess.core.req, txn: sess.core.strm.txn.as_ref(), head_pending: sess.req_head_pending, htx_tail: sess.core.htx_tail };
@@ -11990,7 +12003,7 @@ fn eval_tcp_req_content_rules(
         quic_acks: sess.quic_facts(),
         fc_http_major: sess.fc_http_major(),
         bc_http_major: sess.bc_http_major(),
-        req_version: sess.client_version(),
+        req_version: raw_head.map(|h| h.version.as_str()).or(sess.client_version()),
         ssl_bc: sess.core.srv_xprt.ssl_facts(),
         ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.core.srv_xprt.peer_chain(),
@@ -12004,9 +12017,9 @@ fn eval_tcp_req_content_rules(
         // `hdr()` and the like read it, as they do in `HAProxy`. Built from the fields: the
         // rules change `vars` while this borrows.
         htx_slice: sess.core.has_htx.then(|| alcyon_proto::htx::HtxSliceRef::new(sess.core.htx_buf.raw_slice(), sess.core.htx_blocks)),
-        req_uri: sess.core.req_uri.as_deref(),
-        req_method: sess.core.req_method.as_deref(),
-        req_headers: sess.core.req_headers.as_deref(),
+        req_uri: raw_head.map(|h| h.uri.as_str()).or(sess.core.req_uri.as_deref()),
+        req_method: raw_head.map(|h| h.method.as_str()).or(sess.core.req_method.as_deref()),
+        req_headers: raw_head.map(|h| h.headers.as_slice()).or(sess.core.req_headers.as_deref()),
         act_conn: proxy.listener_act_conn(sess.so_id_opt()),
         unique_id: sess.core.strm.log.unique_id.as_deref(),
         accept_date: Some(sess.core.strm.log.date()),
@@ -12073,6 +12086,10 @@ fn eval_tcp_req_content_rules(
                             sess.core.tracked_sc.set_content(slot, (t_idx, key, handle));
                         }
                     }
+                } else if can_wait && ctx.raw_req.is_some() && rc.expr.as_ref().is_some_and(|e| crate::proxy::waits_for_http_head(e, req_bytes)) {
+                    // `tcp_action_track_sc` yields while the key may still come.
+                    sess.core.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, 0);
+                    return ContentEvalResult::Waiting;
                 }
             }
             alcyon_config::TcpReqContentAction::SetSrc { expr: _ } => {
@@ -12134,8 +12151,7 @@ fn eval_tcp_req_content_rules(
             alcyon_config::TcpReqContentAction::DoResolve(d) => {
                 // T489: as `http-request do-resolve`, within the `inspect-delay`: at its end
                 // (or without one, `ACT_OPT_FINAL`) the rule gives up and nothing is asked.
-                // The rules run again from the first while they wait.
-                let held = crate::resolvers::dr_wait_unpack(sess.core.dr_wait).filter(|w| w.0 == rule_idx);
+                let held = resumed.filter(|w| w.0 == rule_idx);
                 if can_wait {
                     let task = crate::resolvers::dr_task();
                     let step = with_rule_name(rc.expr.as_ref(), registry, &ctx.as_ctx(), |name| match held {
@@ -12144,9 +12160,7 @@ fn eval_tcp_req_content_rules(
                     });
                     match step {
                         crate::resolvers::DrStep::Wait => {
-                            if held.is_none() {
-                                sess.core.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, crate::resolvers::dr_mark());
-                            }
+                            sess.core.dr_wait = if held.is_some() { waited } else { crate::resolvers::dr_wait_pack(rule_idx, crate::resolvers::dr_mark()) };
                             return ContentEvalResult::Waiting;
                         }
                         crate::resolvers::DrStep::Done(ip) => {
@@ -12155,9 +12169,6 @@ fn eval_tcp_req_content_rules(
                             }
                         }
                     }
-                }
-                if held.is_some() {
-                    sess.core.dr_wait = 0;
                 }
             }
             alcyon_config::TcpReqContentAction::SetVarFmt { var_name, fmt: _ } => {
@@ -21451,7 +21462,8 @@ impl EngineDispatcher<'_> {
 
         // Evaluate backend tcp-request content rules
         let inspect_wait = resume.filter(|w| w.inspect);
-        if (!resume_be || inspect_wait.is_some()) && !proxies[be_idx].tcp_req_content_rules.is_empty() {
+        // The frontend's have run; of a `listen`, or of a frontend without a backend, they are the same.
+        if be_idx != proxy_idx && (!resume_be || inspect_wait.is_some()) && !proxies[be_idx].tcp_req_content_rules.is_empty() {
             // The backend's own `inspect-delay`, from the first pass over its rules.
             let deadline = inspect_wait.map_or_else(
                 || proxies[be_idx].tcp_req_inspect_delay.map_or(Tick::ETERNITY, |d| now.add(u32::try_from(d.as_millis()).unwrap_or(u32::MAX))),
@@ -22263,7 +22275,8 @@ impl EngineDispatcher<'_> {
         }
         arm_res_inspect(&proxies[be_idx], &mut entry.sess);
 
-        if !proxies[be_idx].tcp_req_content_rules.is_empty() {
+        // The frontend's have run; of a `listen`, or of a frontend without a backend, they are the same.
+        if be_idx != entry.route.proxy_idx && !proxies[be_idx].tcp_req_content_rules.is_empty() {
             if !resumed {
                 // The backend's own `inspect-delay`, from the first pass over its rules
                 // (`stream_set_backend` clears the analyser's expiry).

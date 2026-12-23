@@ -1207,5 +1207,76 @@ class ProxyVerboseOutputDoesNotDeadlockPipe(unittest.TestCase):
             self.assertEqual(res.status, "PASS", res.error_message)
 
 
+class DeferredStart(unittest.TestCase):
+    """`haproxy h1 -conf {...}` without `-start`, then `haproxy h1 -start` (reg-tests/peers):
+    vtest binds the `fd@` sockets of a block when it reads it, so two nodes can name each
+    other's address, and starts the process at the later line."""
+
+    # Answers its CLI with its arguments and its configuration, without the `stats socket` line.
+    PROXY = (
+        "#!/usr/bin/env python3\n"
+        "import re, socket, sys\n"
+        "cfg = open(sys.argv[sys.argv.index('-f') + 1]).read()\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.bind(re.search(r'stats socket (\\S+)', cfg).group(1))\n"
+        "s.listen(8)\n"
+        "while True:\n"
+        "    conn, _ = s.accept()\n"
+        "    conn.recv(4096)\n"
+        "    conn.sendall((' '.join(sys.argv[1:3]) + '\\n' + cfg.split('prelude line\\n')[1]).encode())\n"
+        "    conn.close()\n"
+    )
+
+    NODES = (
+        'varnishtest "two nodes"\n'
+        'haproxy h1 -arg "-L A" -conf {\n'
+        '  backend be\n'
+        '  peers p\n'
+        '    bind "fd@${A}"\n'
+        '    server A\n'
+        '    server B ${h2_B_addr}:${h2_B_port}\n'
+        '}\n'
+        'haproxy h2 -arg "-L B" -conf {\n'
+        '  peers p\n'
+        '    bind "fd@${B}"\n'
+        '    server A ${h1_A_addr}:${h1_A_port}\n'
+        '    server B\n'
+        '}\n'
+    )
+
+    def run_with_proxy(self, vtc: str):
+        with tempfile.TemporaryDirectory() as tmp:
+            proxy = os.path.join(tmp, "nodeproxy")
+            with open(proxy, "w") as f:
+                f.write(self.PROXY)
+            os.chmod(proxy, 0o755)
+            ex = executor(vtc, proxy)
+            return ex, asyncio.run(ex.execute())
+
+    def test_nodes_that_name_each_other_start_with_both_addresses(self):
+        ex, res = self.run_with_proxy(
+            self.NODES
+            + 'haproxy h1 -start\n'
+              'haproxy h2 -start\n'
+              'haproxy h1 -cli {\n  send "x"\n'
+              '  expect ~ "-L A\\n(.*\\n)*.*bind 127.0.0.1:${h1_A_port}\\n.*server A\\n'
+              '.*server B 127.0.0.1:${h2_B_port}\\n"\n}\n'
+              'haproxy h2 -cli {\n  send "x"\n'
+              '  expect ~ "-L B\\n(.*\\n)*.*bind 127.0.0.1:${h2_B_port}\\n'
+              '.*server A 127.0.0.1:${h1_A_port}\\n"\n}\n'
+        )
+        self.assertEqual(res.status, "PASS", res.error_message)
+        self.assertNotEqual(ex.macro_engine.get("h1_A_port"), ex.macro_engine.get("h2_B_port"))
+
+    def test_a_node_does_not_run_before_its_start_line(self):
+        ex, res = self.run_with_proxy(self.NODES + 'haproxy h1 -start\n')
+        self.assertEqual(sorted(ex.proxies), ["h1"], res.error_message)
+
+    def test_start_of_a_node_without_configuration_fails(self):
+        _, res = self.run_with_proxy('varnishtest "x"\nhaproxy h9 -start\n')
+        self.assertEqual(res.status, "FAIL")
+        self.assertIn("h9", res.error_message)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -238,7 +238,12 @@ fn is_complete_http_head(bytes: &[u8]) -> bool {
     let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
         return false;
     };
-    let mut lines = bytes[..end].split(|&b| b == b'\n');
+    is_http_head(&bytes[..end])
+}
+
+/// Whether `lines`, without the empty one that ends a head, are a request line and headers.
+fn is_http_head(lines: &[u8]) -> bool {
+    let mut lines = lines.split(|&b| b == b'\n');
     let Some(first) = lines.next() else { return false };
     let first = first.strip_suffix(b"\r").unwrap_or(first);
     let mut parts = first.split(|&b| b == b' ');
@@ -263,6 +268,46 @@ fn is_complete_http_head(bytes: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// The request head in the bytes a TCP proxy received ([`raw_http_head`]), in the form
+/// [`PhaseCtx::req_method`] and the fields beside it take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHttpHead {
+    pub method: String,
+    pub uri: String,
+    pub version: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// The HTTP/1 request head `bytes` starts with, which `smp_prefetch_htx` (`src/http_fetch.c`)
+/// parses for the HTTP fetches of a TCP proxy. `None` when it is not whole or not one.
+#[must_use]
+pub fn raw_http_head(bytes: &[u8]) -> Option<RawHttpHead> {
+    if !is_complete_http_head(bytes) {
+        return None;
+    }
+    let text = |v: &[u8]| htx_value_text(v, false).into_owned();
+    let mut lines = bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii);
+    let mut words = lines.next()?.split(|&b| b == b' ').map(text);
+    let (method, uri, version) = (words.next()?, words.next()?, words.next()?);
+    let headers = lines
+        .map_while(|l| l.iter().position(|&b| b == b':').map(|colon| (text(&l[..colon]), text(l[colon + 1..].trim_ascii()))))
+        .collect();
+    Some(RawHttpHead { method, uri, version, headers })
+}
+
+/// Whether `bytes` may still become a request head: the lines received so far belong to one
+/// and its end is missing (`smp_prefetch_htx` then sets `SMP_F_MAY_CHANGE`).
+#[must_use]
+pub fn raw_http_head_may_come(bytes: &[u8]) -> bool {
+    if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+        return false;
+    }
+    match bytes.windows(2).rposition(|w| w == b"\r\n") {
+        Some(end) => is_http_head(&bytes[..end]),
+        None => bytes.split(|&b| b == b' ').next().is_some_and(|method| method.iter().all(u8::is_ascii_uppercase)),
+    }
 }
 
 fn res_pairs(ctx: &SampleContext) -> Vec<(String, String)> {
@@ -11164,6 +11209,30 @@ fn ip_header_length(b: &[u8]) -> Option<usize> {
 mod tests {
     /// `is_complete_http_head` is the boolean form of `smp_prefetch_htx` for a TCP-mode
     /// buffer: a finished, well-formed head counts, a partial or malformed one does not.
+    #[test]
+    fn a_raw_head_is_read_once_it_is_whole() {
+        let bytes = b"POST /a?b HTTP/1.1\r\nHost: h\r\nX-Empty:\r\nx-k: \t v w \r\n\r\nno: header";
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").expect("end") + 4;
+        for n in 1..end {
+            assert_eq!(raw_http_head(&bytes[..n]), None, "{n}");
+            assert!(raw_http_head_may_come(&bytes[..n]), "{n}");
+        }
+        assert!(!raw_http_head_may_come(bytes));
+        let header = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            raw_http_head(bytes),
+            Some(RawHttpHead {
+                method: "POST".into(),
+                uri: "/a?b".into(),
+                version: "HTTP/1.1".into(),
+                headers: vec![header("Host", "h"), header("X-Empty", ""), header("x-k", "v w")],
+            })
+        );
+        for other in [&b"\x16\x03\x01"[..], b"get /", b"GET /\r\nHost", b"GET / HTTP/1.1\r\nno colon\r\n"] {
+            assert!(!raw_http_head_may_come(other), "{other:?}");
+        }
+    }
+
     #[test]
     fn a_complete_http_head_counts_and_a_partial_one_does_not() {
         assert!(super::is_complete_http_head(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"));

@@ -70,6 +70,18 @@ impl Cond {
 }
 
 impl Cond {
+    /// Whether a term reads the HTTP request.
+    fn reads_http_head(&self, acls: &Acls) -> bool {
+        self.suites.iter().flatten().any(|(_, term)| {
+            let expr = match term {
+                Term::Const(_) => None,
+                Term::Acl(r) => acls.at(*r),
+                Term::Expr(e) => Some(&**e),
+            };
+            expr.is_some_and(|e| std::iter::once(e).chain(&e.alternates).any(crate::proxy::reads_http_head))
+        })
+    }
+
     /// [`Cond::eval`] for a `tcp-request content` rule, which may wait for more data
     /// (the payload-aware evaluation, `proxy::eval_expr_extended`).
     #[must_use]
@@ -181,6 +193,11 @@ impl Format {
     #[must_use]
     pub fn uses_request_line(&self) -> bool {
         self.line
+    }
+
+    /// Whether a sample of the format reads the HTTP request.
+    fn reads_http_head(&self) -> bool {
+        self.parts.iter().flatten().any(|p| matches!(p, Part::Sample(e) if crate::proxy::reads_http_head(e)))
     }
 
     /// Whether the format reads the stream's measures ([`LogFormat::needs_stream`]).
@@ -318,6 +335,9 @@ pub struct Rules {
     /// Some `http-request` rule's format or expression reads a stream timer fetch: the
     /// http-request context then carries the timers (five clock reads, not free - T455).
     pub req_stream: bool,
+    /// Some `tcp-request content` rule reads the HTTP request: a TCP proxy then parses it from
+    /// the bytes received.
+    pub tcp_req_http: bool,
     /// Some `http-response` or `http-after-response` rule sets or reads `StreamLog::log_level`
     /// (`set-log-level`, `do-log`).
     pub res_uses_log_level: bool,
@@ -326,9 +346,15 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The rules with `res_stream` worked out from the response rules' formats.
+    /// The rules with `res_stream`, `req_stream` and `tcp_req_http` worked out from their formats,
+    /// expressions and conditions, `acls` being the ones they were compiled with.
     #[must_use]
-    pub fn finish(mut self) -> Self {
+    pub fn finish(mut self, acls: &Acls) -> Self {
+        self.tcp_req_http = self.tcp_req_content.iter().any(|r| {
+            r.expr.as_ref().is_some_and(crate::proxy::reads_http_head)
+                || r.fmt.as_ref().is_some_and(Format::reads_http_head)
+                || r.cond.as_ref().is_some_and(|c| c.reads_http_head(acls))
+        });
         let reads = |r: &Rule| {
             r.fmt.iter().chain(r.fmt2.iter()).any(Format::needs_stream)
                 // A bare expression that is not a format: a `set-var` of a timer fetch
