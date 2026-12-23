@@ -1089,6 +1089,25 @@ fn the_tables_are_taken_over_from_haproxy_in_tls() {
     }
 }
 
+/// The process that stops connects to an address where a PROXY header is to come first.
+#[test]
+fn a_reload_behind_a_proxy_header_keeps_the_tables() {
+    let header = |n: &Node| n.edit(&[("peers mesh\n", "peers mesh\n  default-bind accept-proxy\n")]);
+    over_a_reload_with(&alcyon(), &alcyon(), header);
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        over_a_reload_with(&alcyon(), &haproxy, header);
+    }
+}
+
+#[test]
+fn a_reload_in_tls_behind_a_proxy_header_keeps_the_tables() {
+    let tls = certificates();
+    over_a_reload_with(&alcyon(), &alcyon(), |n| {
+        n.with_tls(&tls);
+        n.edit(&[("peers mesh\n", "peers mesh\n  default-bind accept-proxy\n")]);
+    });
+}
+
 /// Large tables: more than a record, and than what the sockets hold.
 #[test]
 fn a_session_in_tls_carries_more_than_a_buffer() {

@@ -1430,8 +1430,9 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   certificates, `verify`, `ca-file`, client certificates, versions and the global defaults. A constant
   `sni` is sent and checked; one that reads a request finds none. On a reload the old process connects
   to the section's own address as the line of the local peer says: with `ssl` on `bind` that line needs `ssl`
-  too, and both programs warn when only one has it. The connection carries no PROXY header, so with
-  `accept-proxy` the new process does not take it and learns from the other peers only.
+  too, and both programs warn when only one has it. With `accept-proxy` the old process sends a PROXY
+  header first (`PROXY UNKNOWN`), and the tables survive. HAProxy sends none: its new process
+  refuses the connection, and a HAProxy without other peers loses its tables on such a reload.
 - **Reload.** The process that takes over (`-sf`, `-st`, or a reload through the master) is taught by the
   one it replaces, as in HAProxy, and either of the two may be HAProxy. An old process that does not know
   everything itself says so, and the new one then asks the other peers too; HAProxy's teaches nothing

@@ -227,6 +227,11 @@ impl<'a> Peer<'a> {
                 } else if done {
                     let State::Connecting(sock) = std::mem::replace(&mut self.state, State::Idle) else { return Next::Now };
                     let _ = sock.set_nodelay(true);
+                    // The process that takes over waits for a header (`accept-proxy`), and this
+                    // one connects to it straight. A new socket takes that much.
+                    if self.is_local() && self.section.accept_proxy {
+                        let _ = (&sock).write(b"PROXY UNKNOWN\r\n");
+                    }
                     let sock = match &self.peer.tls {
                         Some(tls) => Stream::connected(sock, tls.session(self.peer.addr.ip())),
                         None => Stream::new(sock),
