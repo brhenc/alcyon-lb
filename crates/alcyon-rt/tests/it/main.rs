@@ -92,6 +92,7 @@ mod balance_roundrobin_weights;
 mod balance_source_consistent;
 mod balance_source_map;
 mod server_hash_key;
+mod srvkey;
 mod balance_uri_map;
 mod bind_address_list;
 mod bind_default_crt;

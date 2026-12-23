@@ -11,6 +11,7 @@
 //! to the one that took its address over and teaches it all it knows, and exits only then.
 
 mod accept;
+mod keys;
 mod lanes;
 mod link;
 mod resync;

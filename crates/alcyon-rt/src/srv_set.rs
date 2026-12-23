@@ -30,6 +30,7 @@ use std::time::Duration;
 use crate::check::{ServerCheckConfig, ServerStatus};
 use crate::engine::{Proxy, ProxyIdInfo, RateCtr, SrvPoolCfg};
 use crate::track::Track;
+use alcyon_stick_table::{KeyCell, KeyId, ServerKey, ServerKeyType};
 
 type RetrCounts = std::collections::HashMap<usize, (u64, u64, u64)>;
 
@@ -60,6 +61,22 @@ struct Cell {
     /// Set by `purge server` on a server with active streams: it accepts no new requests and
     /// is deleted once its active stream count drops to zero (`hk::PURGE`).
     to_purge: std::sync::atomic::AtomicBool,
+    /// What the entries of a `stick` rule find the server by ([`ServerSet::key_at`]): its name
+    /// and its address. None until they are asked for, and after they changed.
+    keys: ServerKeys,
+}
+
+#[derive(Debug, Default)]
+struct ServerKeys {
+    name: KeyCell,
+    addr: KeyCell,
+}
+
+impl ServerKeys {
+    fn forget(&self) {
+        self.name.forget();
+        self.addr.forget();
+    }
 }
 
 /// Shared runtime state of one server added after startup (`idx >= base.len()`).
@@ -815,6 +832,7 @@ impl ServerArrays {
             c.status.store(initial_status, Ordering::Relaxed);
             c.actconn.store(0, Ordering::Relaxed);
             c.rate.reset();
+            c.keys.forget();
             // A re-added server restarts its `slowstart` warm-up from nothing.
             if let Some(arr) = &self.cells.slowstart {
                 if let Some(v) = arr.get(slot) {
@@ -853,6 +871,7 @@ impl ServerArrays {
             added.cell.actconn.store(0, Ordering::Relaxed);
             added.cell.rate.reset();
             added.addr.store(s.addr);
+            added.cell.keys.forget();
             added.weight.store(crate::srv_rt::ServerWeights::pack(s.weight.unwrap_or(1)), Ordering::Relaxed);
             added.maxconn.store(s.maxconn.unwrap_or(crate::srv_rt::ServerMaxconns::NONE), Ordering::Relaxed);
             added.queue_max.store(maxqueue, Ordering::Relaxed);
@@ -1558,6 +1577,7 @@ impl Proxy {
         if let Some(f) = self.rmaint_cell(idx) {
             f.store(kept.map_or(0, |k| k as u8 + 1), Ordering::Relaxed);
         }
+        self.srv_set().forget_addr_key(idx);
     }
 
     /// Server `idx`'s transaction counters, initializing on first use.
@@ -2209,6 +2229,7 @@ impl<'a> ServerSet<'a> {
             self.set_added_addr(i, a)
         };
         if ok {
+            self.forget_addr_key(i);
             let key = self.0.dynamic_cookie_key.read().expect("dynamic_cookie_key lock");
             let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
             let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
@@ -2221,6 +2242,57 @@ impl<'a> ServerSet<'a> {
             }
         }
         ok
+    }
+
+    /// What the entries of a table with `srvkey` `kind` find slot `i` by: `srv->id` or
+    /// `srv->addr_key`. `None` for one that has no address yet. It is written once, and read by
+    /// every request that a `stick` rule stores.
+    #[must_use]
+    pub(crate) fn key_at(&self, i: usize, kind: ServerKeyType) -> Option<KeyId> {
+        let keys = &self.cell(i)?.keys;
+        let cell = match kind {
+            ServerKeyType::Name => &keys.name,
+            ServerKeyType::Addr => &keys.addr,
+        };
+        cell.load().or_else(|| self.name_key(i, kind, cell))
+    }
+
+    #[cold]
+    fn name_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
+        let text = || match kind {
+            ServerKeyType::Name => self.name_at(i).map(str::to_owned),
+            ServerKeyType::Addr => self.addr_key(i),
+        };
+        let now = text()?;
+        cell.put(ServerKey::intern(&now));
+        // One that changes meanwhile is written first and forgotten next: either it is seen here,
+        // or it is forgotten after this.
+        if text().as_ref() != Some(&now) {
+            cell.forget();
+        }
+        cell.load()
+    }
+
+    /// Slot `i`'s address as `HAProxy` writes it (`srv_addr_updated`, `sa2str`): with the offset
+    /// where the port is the client's, and no port at all for an offset of -1.
+    fn addr_key(&self, i: usize) -> Option<String> {
+        if let Some(path) = self.unix_path_at(i) {
+            return Some(path.to_owned());
+        }
+        let addr = self.addr_get(i)?;
+        let ip = addr.ip();
+        if ip.is_unspecified() && self.0.server_rmaint(i) {
+            return None;
+        }
+        Some(match (addr.port(), self.port_ofst_at(i)) {
+            (0, -1) => ip.to_string(),
+            (0, ofst) => format!("{ip}:{ofst:+}"),
+            (port, _) => format!("{ip}:{port}"),
+        })
+    }
+
+    fn forget_addr_key(&self, i: usize) {
+        self.cell(i).into_iter().for_each(|c| c.keys.addr.forget());
     }
 
     /// The address of every slot, in order.
@@ -2670,6 +2742,7 @@ impl<'a> Srv<'a> {
         } else {
             self.px.srv_set().rename_slot(self.i, new);
         }
+        self.px.srv_set().cell(self.i).into_iter().for_each(|c| c.keys.name.forget());
     }
 
     /// Whether this server was added dynamically at runtime (`add server`).
@@ -3187,6 +3260,36 @@ mod tests {
         assert!(!p.server_rmaint(0));
         p.set_server_rmaint(9, Some(ServerStatus::Maint));
         assert_eq!(p.server_rmaint_kept(9), ServerStatus::Up);
+    }
+
+    /// As measured on HAProxy 3.6-dev1 (`show table` with `srvkey addr`).
+    #[test]
+    fn a_server_has_a_key_for_its_name_and_one_for_its_address() {
+        let addrs = ["127.0.0.2:18402", "[::1]:18405", "[::ffff:127.0.0.1]:18402", "127.0.0.1:+1", "127.0.0.2", "127.0.0.2:-1", "unix@/tmp/u.sock", "none.test:80 init-addr none"];
+        let servers: String = addrs.iter().enumerate().map(|(i, a)| format!("    server s{i} {a}\n")).collect();
+        let config = alcyon_config::parse_str(&format!("defaults\n    mode http\nbackend b\n{servers}")).expect("config");
+        let all = crate::engine::Engine::build_shared_state(&config).expect("proxies");
+        let p = backend(&all);
+        let set = p.srv_set();
+        let key = |i, kind| set.key_at(i, kind).and_then(KeyId::text).map(|t| t.to_string());
+        let shown: Vec<_> = (0..addrs.len()).map(|i| key(i, ServerKeyType::Addr)).collect();
+        let want = ["127.0.0.2:18402", "::1:18405", "::ffff:127.0.0.1:18402", "127.0.0.1:+1", "127.0.0.2:+0", "127.0.0.2", "/tmp/u.sock"];
+        assert_eq!(shown, want.map(|w| Some(w.to_owned())).into_iter().chain([None]).collect::<Vec<_>>());
+        assert_eq!(set.key_at(99, ServerKeyType::Name), None);
+        // Asked for again it is the same; changed, the next one is another.
+        let before = set.key_at(0, ServerKeyType::Addr);
+        assert_eq!(set.key_at(0, ServerKeyType::Addr), before);
+        assert!(set.set_addr_at(0, "127.0.0.3:1".parse().expect("address")));
+        assert_eq!(key(0, ServerKeyType::Addr).as_deref(), Some("127.0.0.3:1"));
+        assert!(set.set_addr_at(3, "127.0.0.1:18402".parse().expect("address")));
+        assert_eq!(key(3, ServerKeyType::Addr).as_deref(), Some("127.0.0.1:18402"), "it has a port now");
+        assert_eq!(key(1, ServerKeyType::Name).as_deref(), Some("s1"));
+        set.at(1).expect("server").rename("new");
+        assert_eq!(key(1, ServerKeyType::Name).as_deref(), Some("new"));
+        // The name server answers.
+        assert!(set.set_addr_at(7, "192.0.2.1:80".parse().expect("address")));
+        p.set_server_rmaint(7, None);
+        assert_eq!(key(7, ServerKeyType::Addr).as_deref(), Some("192.0.2.1:80"));
     }
 
     #[test]

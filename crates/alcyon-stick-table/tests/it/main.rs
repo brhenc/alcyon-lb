@@ -14,5 +14,6 @@ mod concurrent_sharding;
 mod evict_tracked;
 mod proptest_sliding_rate;
 mod proptest_stick_table;
+mod server_key;
 mod sync;
 

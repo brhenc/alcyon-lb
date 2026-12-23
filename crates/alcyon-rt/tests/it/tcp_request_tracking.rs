@@ -75,6 +75,7 @@ fn start_dummy_backend(
 fn table_config() -> StickTableConfigAst {
     StickTableConfigAst {
         peers: None,
+        srvkey: alcyon_config::SrvKey::Name,
         key_type: "ip".into(),
         key_len: None,
         size: 1000,

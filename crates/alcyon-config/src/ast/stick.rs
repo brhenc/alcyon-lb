@@ -16,6 +16,16 @@ pub struct StickTableConfigAst {
     pub store_fields: Vec<String>,
     /// `peers <section>`: who the table is shared with.
     pub peers: Option<String>,
+    /// `srvkey`: what the `server_key` of an entry is.
+    pub srvkey: SrvKey,
+}
+
+/// What a table keeps of a server besides its id, to find it again where the ids differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SrvKey {
+    #[default]
+    Name,
+    Addr,
 }
 
 /// Stick rule type and sample expression.

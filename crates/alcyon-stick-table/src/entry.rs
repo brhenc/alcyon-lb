@@ -4,6 +4,7 @@
 //! Stick table entry definitions and tracked metrics.
 
 use crate::rate::SlidingRate;
+use crate::server_key::KeyId;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
@@ -205,6 +206,8 @@ impl StickKey {
 #[derive(Debug, Clone)]
 pub struct StickEntryData {
     pub server_id: Option<u32>,
+    /// What finds the server where the ids are others, before the id does.
+    pub server_key: Option<KeyId>,
     pub conn_cnt: u64,
     pub conn_cur: u32,
     pub conn_rate: Option<SlidingRate>,
@@ -241,6 +244,7 @@ impl Default for StickEntryData {
     fn default() -> Self {
         Self {
             server_id: None,
+            server_key: None,
             conn_cnt: 0,
             conn_cur: 0,
             conn_rate: None,

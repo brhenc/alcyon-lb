@@ -36,7 +36,8 @@ use super::{
 };
 use crate::entry::KeyBytes;
 use crate::rate::SlidingRate;
-use alcyon_peers::data::{DataType, Rate, Value, TYPES};
+use crate::server_key::KeyId;
+use alcyon_peers::data::{DataType, DictRef, Rate, Value, TYPES};
 use alcyon_peers::table::{Key, KeyType as WireKeyType, Stored};
 use alcyon_peers::wire::Malformed;
 use ebtree::Eb32Tree;
@@ -422,8 +423,7 @@ impl StickTable {
             DataType::GlitchCnt => f.glitch_cnt,
             DataType::Gpt => x.gpt_n > 0,
             DataType::Gpc => x.gpc_n > 0,
-            // The server's name, which only its proxy knows.
-            DataType::ServerKey => false,
+            DataType::ServerKey => x.server_key.is_some(),
             _ => self.period(data).is_some(),
         }
     }
@@ -473,6 +473,7 @@ impl StickTable {
 
     /// Stores what a peer sent: every value replaces the entry's own, but those that only mean
     /// something where they were counted. The entry does not become one that changed here.
+    /// The number of a `server_key` is the one it has in this process ([`KeyId`]).
     /// `expire_ms` is the time it has left, the table's own when absent and at most that.
     /// An entry that is there for longer stays for longer: `HAProxy` leaves it where it is among
     /// its expiries, and finds it until then.
@@ -556,7 +557,8 @@ pub enum LearnError {
 
 impl SharedEntry<'_> {
     /// Hands the entry over as it is now: its key, the time it has left and its values in wire
-    /// order. `None` when it is gone or has expired. Whatever changes from here on is a new
+    /// order. `None` when it is gone or has expired. The number of a `server_key` is the one it
+    /// has in this process ([`KeyId`]), and it comes without its string. Whatever changes from here on is a new
     /// change.
     pub fn read<R>(&self, send: impl FnOnce(Key<'_>, u32, &mut dyn Iterator<Item = Value<'static>>) -> R) -> Option<R> {
         let slot = self.pin.slot();
@@ -616,7 +618,7 @@ fn load(slot: &StickSlot, fine: Option<&EntryFine>, now: Instant, data: DataType
         DataType::BytesOutRate => rate(|f| f.bytes_out_rate.as_ref()),
         DataType::Gpc1 => count(&slot.gpc1),
         DataType::Gpc1Rate => rate(|f| f.gpc1_rate.as_ref()),
-        DataType::ServerKey => Value::Dict(None),
+        DataType::ServerKey => Value::Dict(slot.server_key.load().map(|key| DictRef { id: key.get(), text: None })),
         DataType::HttpFailCnt => count(&slot.http_fail_cnt),
         DataType::HttpFailRate => rate(|f| f.http_fail_rate.as_ref()),
         DataType::Gpt => Value::Unsigned(fine.and_then(|f| f.gpt.get(i)).copied().unwrap_or(0)),
@@ -644,6 +646,15 @@ fn store(slot: &StickSlot, fine: Option<&mut EntryFine>, now: Instant, data: Dat
             if let Value::Signed(id) = value {
                 let id = u64::try_from(id).ok().filter(|&id| id != 0).unwrap_or(NO_SERVER_ID);
                 slot.server_id.store(id, Ordering::Relaxed);
+            }
+            return;
+        }
+        DataType::ServerKey => {
+            // Without one, the entry keeps the one it has.
+            if let Value::Dict(Some(DictRef { id, .. })) = value
+                && let Some(key) = KeyId::from_number(id)
+            {
+                slot.server_key.set(key);
             }
             return;
         }

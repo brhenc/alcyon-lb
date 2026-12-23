@@ -6,6 +6,7 @@
 
 use crate::entry::{EncodeKey, KeyBytes, StickEntryData, StickKey};
 use crate::rate::SlidingRate;
+use crate::server_key::{KeyCell, ServerKeyType};
 use ebtree::{Eb32Tree, EbMbTree};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -93,6 +94,8 @@ pub struct StickExtra {
     pub gpc_rate_ms: u64,
     /// `gpt(<n>)`: the number of general purpose tags.
     pub gpt_n: usize,
+    /// What the `server_key` of an entry is; `None` where the table does not store one.
+    pub server_key: Option<ServerKeyType>,
 }
 
 /// A general purpose counter: the legacy `gpc0` and `gpc1`, or an element of the array of
@@ -348,6 +351,7 @@ struct StickSlot {
     key_node: AtomicU32,
     last_touch_ns: AtomicU64,
     server_id: AtomicU64,
+    server_key: KeyCell,
     conn_cnt: AtomicU64,
     conn_cur: AtomicU32,
     sess_cnt: AtomicU64,
@@ -379,6 +383,7 @@ impl StickSlot {
             key_node: AtomicU32::new(NO_NODE),
             last_touch_ns: AtomicU64::new(0),
             server_id: AtomicU64::new(NO_SERVER_ID),
+            server_key: KeyCell::default(),
             conn_cnt: AtomicU64::new(0),
             conn_cur: AtomicU32::new(0),
             sess_cnt: AtomicU64::new(0),
@@ -467,6 +472,7 @@ impl StickSlot {
         let last_updated = epoch + Duration::from_nanos(self.last_touch_ns.load(Ordering::Acquire));
         let mut data = StickEntryData {
             server_id,
+            server_key: self.server_key.load(),
             conn_cnt: self.conn_cnt.load(Ordering::Relaxed),
             conn_cur: self.conn_cur.load(Ordering::Relaxed),
             conn_rate: None,
@@ -797,6 +803,7 @@ impl SlotSlab {
             .compare_exchange(expected, retired, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            slot.server_key.clear();
             self.push_free(idx, usize::from(slot.shard_idx.load(Ordering::Relaxed)));
             true
         } else {
@@ -1614,6 +1621,7 @@ impl StickTable {
 
         let mut data = StickEntryData {
             server_id: prev_server_id,
+            server_key: slot.server_key.load(),
             conn_cnt: prev_conn_cnt,
             conn_cur: prev_conn_cur,
             conn_rate: fine.as_mut().and_then(|x| x.conn_rate.take()),
@@ -1662,6 +1670,9 @@ impl StickTable {
                 data.server_id.map_or(NO_SERVER_ID, u64::from),
                 Ordering::Relaxed,
             );
+        }
+        if let Some(key) = data.server_key {
+            slot.server_key.set(key);
         }
         Self::apply_counter_deltas(
             slot,
@@ -2113,8 +2124,8 @@ impl StickTable {
             ("bytes_out_rate", false, x.bytes_out_rate_ms, rate(&d.bytes_out_rate)),
             ("gpc1", f.gpc1 && scalar, None, d.gpc1),
             ("gpc1_rate", false, x.gpc1_rate_ms, rate(&d.gpc1_rate)),
-            // The value is the server's name, which only the proxy knows: `show table` fills it in.
-            ("server_key", d.server_id.is_some(), None, 0),
+            // A string: as a number it is 0, and `show table` writes the string itself.
+            ("server_key", x.server_key.is_some(), None, 0),
             ("http_fail_cnt", f.http_fail_cnt, None, d.http_fail_cnt),
             ("http_fail_rate", false, x.http_fail_rate_ms, rate(&d.http_fail_rate)),
         ];

@@ -435,6 +435,7 @@ fn sc_inc_gpc0_increments_counter_and_reports_via_show_table() {
         default_backend: Some("be_track".into()),
         stick_table: Some(StickTableConfigAst {
             peers: None,
+            srvkey: alcyon_config::SrvKey::Name,
             key_type: "ip".into(),
             key_len: None,
             size: 100,
@@ -477,6 +478,7 @@ fn without_sc_inc_gpc0_gpc0_remains_zero() {
         default_backend: Some("be_track".into()),
         stick_table: Some(StickTableConfigAst {
             peers: None,
+            srvkey: alcyon_config::SrvKey::Name,
             key_type: "ip".into(),
             key_len: None,
             size: 100,
@@ -516,6 +518,7 @@ fn session_scope_tracking_populates_stick_table() {
         default_backend: Some("be_track".into()),
         stick_table: Some(StickTableConfigAst {
             peers: None,
+            srvkey: alcyon_config::SrvKey::Name,
             key_type: "ip".into(),
             key_len: None,
             size: 100,

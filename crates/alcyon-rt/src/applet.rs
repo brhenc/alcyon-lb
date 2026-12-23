@@ -757,6 +757,8 @@ const STAT_CHUNK: usize = 16384;
 #[derive(Clone, Copy, Debug)]
 enum SetDataType {
     ServerId,
+    /// Accepted with a number, which changes nothing: `HAProxy` stores no string from here.
+    ServerKey,
     Gpt0,
     Gpc0,
     Gpc1,
@@ -3045,7 +3047,7 @@ impl CliApplet {
                 let mut i = 1;
                 while i < w.len() {
                     let n = filters.len() + 1;
-                    let Some(ty) = w[i].strip_prefix("data.").filter(|t| TYPES.contains(t)) else {
+                    let Some(ty) = w[i].strip_prefix("data.").map(Self::data_type_name).filter(|t| TYPES.contains(t)) else {
                         return format!("Filter entry #{n}: Unknown data type");
                     };
                     if !stored.iter().any(|s| s == ty) {
@@ -3167,6 +3169,7 @@ impl CliApplet {
         let (f, x) = (&c.flags, &c.extra);
         match dt {
             SetDataType::ServerId => f.server_id,
+            SetDataType::ServerKey => x.server_key.is_some(),
             SetDataType::Gpt0 => f.gpt0 && x.gpt_n == 0,
             SetDataType::Gpc0 => f.gpc0 && x.gpc_n == 0,
             SetDataType::Gpc1 => f.gpc1 && x.gpc_n == 0,
@@ -3214,6 +3217,7 @@ impl CliApplet {
         let u32 = value as u32;
         match dt {
             SetDataType::ServerId => e.server_id = Some(u32),
+            SetDataType::ServerKey => {}
             SetDataType::Gpt0 => e.gpt0 = u32,
             SetDataType::Gpc0 => e.gpc0 = u32 as u64,
             SetDataType::Gpc1 => e.gpc1 = u32 as u64,
@@ -3242,6 +3246,11 @@ impl CliApplet {
         }
     }
 
+    /// The one name of a data type that has two.
+    fn data_type_name(name: &str) -> &str {
+        if name == "server_name" { "server_key" } else { name }
+    }
+
     /// Parses the name after `data.` into a data type, and its index for the array types
     /// (`gpt`, `gpc`, `gpc_rate`); `None` where the name is not a known data type.
     fn parse_set_data_type(name: &str) -> Option<SetDataType> {
@@ -3254,8 +3263,9 @@ impl CliApplet {
                 _ => None,
             };
         }
-        match name {
+        match Self::data_type_name(name) {
             "server_id" => Some(SetDataType::ServerId),
+            "server_key" => Some(SetDataType::ServerKey),
             "gpt0" => Some(SetDataType::Gpt0),
             "gpc0" => Some(SetDataType::Gpc0),
             "gpc1" => Some(SetDataType::Gpc1),
@@ -3482,7 +3492,7 @@ impl CliApplet {
         // Parse up to four filters; the loop stops at the first missing filter position.
         while i < FILTER_LEN && 3 + 3 * i < parts.len() {
             let fi = 3 + 3 * i;
-            let name = parts[fi].strip_prefix("data.").ok_or_else(|| {
+            let name = parts[fi].strip_prefix("data.").map(Self::data_type_name).ok_or_else(|| {
                 format!("Filter entry #{}: Unknown data type", i + 1)
             })?;
             // Unknown data type (`stktable_get_data_type_idx` returns -1).
@@ -3672,9 +3682,8 @@ impl CliApplet {
                             let _ = write!(out, " {name}({p})={val}");
                         }
                         None if name == "server_key" => {
-                            // The name of the server `server_id` stands for.
-                            let sname = v.server_id.and_then(|id| proxy.srv_set().by_puid(id)).map(|s| s.name());
-                            let _ = write!(out, " server_key={}", sname.map_or("", |s| s));
+                            let key = v.server_key.and_then(alcyon_stick_table::KeyId::text);
+                            let _ = write!(out, " server_key={}", key.as_deref().unwrap_or("-"));
                         }
                         None => {
                             let _ = write!(out, " {name}={val}");

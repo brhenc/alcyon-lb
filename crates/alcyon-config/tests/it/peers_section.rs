@@ -165,7 +165,7 @@ fn a_table_of_the_section_is_named_after_it() {
     assert_eq!((u.name.as_str(), u.wire_name()), ("p/a/b", "/a/b"));
     // A `stick` rule finds it too, and has it store the server.
     let c = config("peers p\n peer A 127.0.0.1:21001\n table t type ip size 1k\nbackend b\n stick on src table p/t\n");
-    assert_eq!(c.section_tables[0].table.store_fields, ["server_id"]);
+    assert_eq!(c.section_tables[0].table.store_fields, ["server_id", "server_key"]);
 }
 
 /// The table stays, and is shared with nobody.
