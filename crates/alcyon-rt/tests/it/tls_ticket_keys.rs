@@ -575,10 +575,12 @@ fn review_a_ticket_older_than_tune_ssl_lifetime_is_not_resumed() {
         let sess = env._dir.path().join(format!("sess{flag}.pem"));
         let issued = Instant::now();
         let _ = s_client_quick(env.addr, flag, Some(&sess), None);
+        // The ticket was made somewhere between the two: at the latest now.
+        let received = Instant::now();
         let out = s_client_quick(env.addr, flag, None, Some(&sess));
         assert!(issued.elapsed() < Duration::from_secs(3), "{flag}: too slow to test the fresh ticket");
         assert!(was_resumed(&out), "{flag}: a fresh ticket must resume:\n{out}");
-        thread::sleep(Duration::from_secs(4).saturating_sub(issued.elapsed()));
+        thread::sleep(Duration::from_secs(4).saturating_sub(received.elapsed()));
         let out = s_client_quick(env.addr, flag, None, Some(&sess));
         assert!(new_session(&out), "{flag}: a ticket older than tune.ssl.lifetime must not resume:\n{out}");
     }
