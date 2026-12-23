@@ -380,7 +380,7 @@ fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()>
         match bind {
             LogForwardBind::Tcp(b) => {
                 let tls = if b.ssl {
-                    if b.crt.is_empty() {
+                    if b.crt.is_empty() && b.crt_lists.is_none() {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
                             format!("'{}': bind {} has 'ssl' but no 'crt'", section.name, b.addr),

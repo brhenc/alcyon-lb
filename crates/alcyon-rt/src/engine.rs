@@ -4450,6 +4450,11 @@ fn last_rule_at(line: u32) -> Option<(&'static str, u32)> {
 
 #[inline]
 fn last_rule_lookup(line: u32) -> Option<(&'static str, u32)> {
+    config_file_line(line)
+}
+
+/// The file a line of the configuration text is in, and its line there.
+pub(crate) fn config_file_line(line: u32) -> Option<(&'static str, u32)> {
     let files = CONFIG_FILES.get()?;
     let (first, path) = files.iter().rev().find(|(first, _)| *first <= line)?;
     Some((path.as_str(), line - first + 1))
@@ -6661,7 +6666,7 @@ pub(crate) fn bind_tls_for(
     if !bind.ssl {
         return Ok(None);
     }
-    if bind.crt.is_empty() {
+    if bind.crt.is_empty() && bind.crt_lists.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -6957,6 +6962,7 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 ssl: false,
                 crt: vec![],
                 strict_sni: false,
+                crt_lists: None,
                 default_crt: None,
                 default_crt_pos: 0,
                 issuers_chain_path: None,
@@ -8535,6 +8541,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     ssl: false,
                     crt: vec![],
                     strict_sni: false,
+                    crt_lists: None,
                     default_crt: None,
                     default_crt_pos: 0,
                     issuers_chain_path: None,

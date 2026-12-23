@@ -1253,8 +1253,12 @@ fn apply_ssl_bases(
         .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
         .chain(lf_binds);
     for bind in binds {
-        for crt in &mut bind.crt {
+        for crt in bind.crt.iter_mut().chain(&mut bind.default_crt) {
             under_base(crt_base, crt);
+        }
+        // A `crt` may be a directory, a list too.
+        if let Some(base) = crt_base.filter(|_| bind.crt_lists.is_some() || !bind.crt.is_empty()) {
+            bind.crt_lists.get_or_insert_default().base = format!("{base}/");
         }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
@@ -1363,8 +1367,16 @@ fn resolve_ssl_paths(
         .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
         .chain(lf_binds);
     for bind in binds {
-        for crt in &mut bind.crt {
+        for crt in bind.crt.iter_mut().chain(&mut bind.default_crt) {
             *crt = crate::default_path::resolve_path_last_file(crt);
+        }
+        if let Some(lists) = bind.crt_lists.as_deref_mut() {
+            for (_, file) in &mut lists.files {
+                *file = crate::default_path::resolve_path_last_file(file);
+            }
+            // The base is what comes before the name.
+            let of = crate::default_path::resolve_path_last_file(&format!("{}x", lists.base));
+            lists.base = of.strip_suffix('x').unwrap_or_default().to_string();
         }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {

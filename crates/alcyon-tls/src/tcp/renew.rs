@@ -13,10 +13,12 @@
 //! A commit builds every copy before it publishes the first one, so it applies to every bind
 //! or to none.
 
+use super::crtlist::Line;
 use super::{BindTls, CertResolver};
 use crate::provider;
+use crate::resolver::Sig;
 use crate::TlsCryptoProvider;
-use rustls24::crypto::{Credentials, Identity};
+use rustls24::crypto::{Credentials, Identity, SignatureScheme};
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls24::server::ServerCredentialResolver;
 use rustls24::ServerConfig;
@@ -31,9 +33,43 @@ const PROVIDERS: usize = TlsCryptoProvider::ALL.len();
 #[derive(Clone, Debug)]
 pub(super) struct BindCert {
     pub(super) path: Arc<str>,
-    /// The names it is served for.
-    pub(super) names: Arc<[String]>,
+    /// What it is served for: the filters of its line of a `crt-list`, else its names.
+    names: Arc<[String]>,
     pub(super) creds: Arc<Credentials>,
+    sig: Sig,
+    /// The first of the bind, or its `default-crt`.
+    pub(super) default: bool,
+    /// The list it comes from.
+    pub(super) line: Option<Line>,
+}
+
+impl BindCert {
+    pub(super) fn new(path: Arc<str>, creds: Arc<Credentials>, default: bool, line: Option<Line>) -> Self {
+        let names = match (&line, &*creds.identity) {
+            (Some(l), _) if !l.filters.is_empty() => Arc::clone(&l.filters),
+            (_, Identity::X509(id)) => crate::config::cert_names(std::slice::from_ref(&id.end_entity)).into(),
+            _ => Arc::new([]),
+        };
+        let sig = sig_of(&creds);
+        Self { path, names, creds, sig, default, line }
+    }
+
+    /// This one with other credentials.
+    fn renewed(&self, creds: Arc<Credentials>) -> Self {
+        Self::new(Arc::clone(&self.path), creds, self.default, self.line.clone())
+    }
+}
+
+/// What the key signs with.
+fn sig_of(creds: &Credentials) -> Sig {
+    use SignatureScheme as S;
+    if creds.signer(&[S::ECDSA_NISTP256_SHA256, S::ECDSA_NISTP384_SHA384, S::ECDSA_NISTP521_SHA512]).is_some() {
+        Sig::Ecdsa
+    } else if creds.signer(&[S::RSA_PSS_SHA256, S::RSA_PKCS1_SHA256]).is_some() {
+        Sig::Rsa
+    } else {
+        Sig::Other
+    }
 }
 
 /// What the handshakes of a bind use instead of the bind itself, by crypto provider: the build
@@ -133,31 +169,12 @@ pub(crate) fn credentials(certs: &[CertificateDer<'static>], key: &PrivateKeyDer
     })
 }
 
-fn priority(c: &BindCert) -> u8 {
-    match &*c.creds.identity {
-        Identity::X509(id) => crate::config::cert_sig_priority(id.end_entity.as_ref()),
-        _ => 0,
-    }
-}
-
-/// The table of `certs`. The default certificate is the `default-crt` one when the bind names
-/// one, else the first `crt` (`HAProxy`'s implicit default). `HAProxy` ranks the two candidates
-/// by signature priority (ECDSA > RSA > DSA), ties broken by insertion order, so the stronger of
-/// the two wins rather than the later one. It is registered in the SNI tree like any other
-/// certificate.
-pub(super) fn resolver(certs: &[BindCert], default_crt: Option<usize>, strict_sni: bool) -> CertResolver {
-    let default = match default_crt {
-        Some(d) if d != 0 && priority(&certs[d]) > priority(&certs[0]) => d,
-        _ => 0,
-    };
+/// The table of `certs`. A client that asks for none of their names gets the best of the
+/// default ones: the first of the bind, its `default-crt` and those with a `*` filter.
+pub(super) fn resolver(certs: &[BindCert], strict_sni: bool) -> CertResolver {
     let mut resolver = CertResolver::empty();
-    for (idx, c) in certs.iter().enumerate() {
-        if idx == default {
-            resolver.set_default_cert_with_path(Arc::clone(&c.creds), Some(Arc::clone(&c.path)));
-        }
-        for name in c.names.iter() {
-            resolver.add_cert_with_path(name, Arc::clone(&c.creds), Some(Arc::clone(&c.path)));
-        }
+    for c in certs {
+        resolver.add(&c.names, Arc::clone(&c.creds), Some(Arc::clone(&c.path)), c.sig, c.default);
     }
     resolver.set_strict_sni(strict_sni);
     resolver
@@ -165,13 +182,18 @@ pub(super) fn resolver(certs: &[BindCert], default_crt: Option<usize>, strict_sn
 
 impl BindTls {
     /// What its handshakes use now.
-    fn now(self: &Arc<Self>) -> Arc<Self> {
+    pub(super) fn now(self: &Arc<Self>) -> Arc<Self> {
         Arc::clone(self).into_current()
+    }
+
+    /// It as it serves on `p`, if it was built for that.
+    fn on(self: &Arc<Self>, p: TlsCryptoProvider) -> Option<Arc<Self>> {
+        self.later.get(p).or_else(|| (p == self.provider).then(|| Arc::clone(self)))
     }
 
     /// This bind with `certs`.
     fn with_certs(&self, certs: Vec<BindCert>) -> Arc<Self> {
-        let resolver = Arc::new(resolver(&certs, self.default_crt, self.resolver.strict_sni()));
+        let resolver = Arc::new(resolver(&certs, self.resolver.strict_sni()));
         let with = |c: &ServerConfig| {
             let mut c = c.clone();
             c.cert_resolver = Arc::clone(&resolver) as Arc<dyn ServerCredentialResolver>;
@@ -185,29 +207,86 @@ impl BindTls {
         b.session_lifetime = self.session_lifetime;
         b.store_map = Arc::clone(&self.store_map);
         b.certs = certs;
-        b.default_crt = self.default_crt;
+        b.lists.clone_from(&self.lists);
         Arc::new(b)
     }
 
-    /// This bind with what was committed for its certificates since the start; itself when
-    /// nothing was.
-    pub(super) fn with_committed(self: Arc<Self>) -> Arc<Self> {
-        let committed = COMMITTED.lock().unwrap_or_else(PoisonError::into_inner);
-        let new_of = |c: &BindCert| committed.get(Path::new(&*c.path))?[usize::from(provider::index(self.provider))].clone();
-        if self.certs.iter().all(|c| new_of(c).is_none()) {
-            return self;
+    /// This bind, just built from its files on its provider, with the certificates that `now`
+    /// has: those added, removed or replaced since the start.
+    pub(super) fn caught_up(self: Arc<Self>, now: &Self, source: &alcyon_config::ast::BindConfig) -> Result<Arc<Self>, String> {
+        let same = |(a, b): (&BindCert, &BindCert)| a.path == b.path && a.line == b.line;
+        if self.certs.len() == now.certs.len() && self.certs.iter().zip(&now.certs).all(same) && !now.certs.iter().any(|c| was_committed(&c.path)) {
+            return Ok(self);
         }
-        let certs = self.certs.iter().map(|c| new_of(c).map_or_else(|| c.clone(), |creds| renewed(c, creds))).collect();
-        self.with_certs(certs)
+        let certs = now.certs.iter().map(|c| {
+            let of = Path::new(&*c.path);
+            let creds = committed(of, self.provider)
+                .or_else(|| self.certs.iter().find(|b| b.path == c.path).map(|b| Arc::clone(&b.creds)))
+                .or_else(|| credentials_of(of, self.provider));
+            let creds = match creds {
+                Some(creds) => creds,
+                // Added from what another bind loaded: from its file, as that bind has it.
+                None => {
+                    let (certs, key) = crate::config::load_cert_file(of, &source.ssl_load_extra_files.unwrap_or_default(), source.ssl_load_extra_del_ext.unwrap_or(false))?;
+                    credentials(&certs, &key, self.provider).map_err(|e| format!("{}: {e:?}", c.path))?
+                }
+            };
+            Ok(c.renewed(creds))
+        });
+        Ok(self.with_certs(certs.collect::<Result<_, String>>()?))
     }
 }
 
-fn renewed(old: &BindCert, creds: Arc<Credentials>) -> BindCert {
-    let names = match &*creds.identity {
-        Identity::X509(id) => crate::config::cert_names(std::slice::from_ref(&id.end_entity)),
-        _ => Vec::new(),
-    };
-    BindCert { path: Arc::clone(&old.path), names: names.into(), creds }
+fn was_committed(path: &str) -> bool {
+    COMMITTED.lock().unwrap_or_else(PoisonError::into_inner).contains_key(Path::new(path))
+}
+
+/// What was committed for `path`, on `p`.
+fn committed(path: &Path, p: TlsCryptoProvider) -> Option<Arc<Credentials>> {
+    COMMITTED.lock().unwrap_or_else(PoisonError::into_inner).get(path)?[usize::from(provider::index(p))].clone()
+}
+
+/// The certificate file `path` ready to sign on `p`: as committed, or as a live bind has it.
+/// `None` when the process has no key of it.
+pub(super) fn credentials_of(path: &Path, p: TlsCryptoProvider) -> Option<Arc<Credentials>> {
+    committed(path, p).or_else(|| {
+        live().iter().find_map(|bind| bind.on(p)?.certs.iter().find(|c| Path::new(&*c.path) == path).map(|c| Arc::clone(&c.creds)))
+    })
+}
+
+/// Forgets the certificate `path`, which no bind uses.
+pub(crate) fn forget(path: &Path) {
+    COMMITTED.lock().unwrap_or_else(PoisonError::into_inner).remove(path);
+}
+
+/// The lines of the configuration whose live binds `test` holds for.
+pub(super) fn lines_with(test: impl Fn(&BindTls) -> bool) -> Vec<usize> {
+    let of = |b: &Arc<BindTls>| b.of_lines.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect::<Vec<_>>();
+    let mut lines: Vec<usize> = live().iter().filter(|b| test(&b.now())).flat_map(of).collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// Gives every live bind, on each provider it was built for, the certificates `change` makes of
+/// it (`None`: it stays). The caller holds [`change`].
+///
+/// # Errors
+/// The first one that cannot be made; then no bind changed.
+pub(super) fn republish(change: impl Fn(&BindTls, TlsCryptoProvider) -> Result<Option<Vec<BindCert>>, String>) -> Result<(), String> {
+    let mut publish = Vec::new();
+    for bind in live() {
+        // Without a build on `p`, a swap to it will make one.
+        for p in TlsCryptoProvider::ALL {
+            let Some(now) = bind.on(p) else { continue };
+            if let Some(certs) = change(&now, p)? {
+                publish.push((Arc::clone(&bind), now.with_certs(certs)));
+            }
+        }
+    }
+    for (bind, b) in publish {
+        Later::put(&bind, b);
+    }
+    Ok(())
 }
 
 /// Makes `certs` and `key` what every live bind serves for the certificate `path`. The caller
@@ -217,22 +296,14 @@ fn renewed(old: &BindCert, creds: Arc<Credentials>) -> BindCert {
 /// The first bind it cannot be done for; then no bind changed.
 pub(crate) fn commit(path: &Path, certs: &[CertificateDer<'static>], key: &PrivateKeyDer<'static>) -> Result<(), String> {
     let on = TlsCryptoProvider::ALL.map(|p| credentials(certs, key, p));
-    let mut publish = Vec::new();
-    for bind in live() {
-        for (p, creds) in TlsCryptoProvider::ALL.into_iter().zip(&on) {
-            // The bind as it serves on `p`; without one, a swap to `p` will build it.
-            let Some(now) = bind.later.get(p).or_else(|| (p == bind.provider).then(|| Arc::clone(&bind))) else { continue };
-            if !now.certs.iter().any(|c| Path::new(&*c.path) == path) {
-                continue;
-            }
-            let creds = creds.as_ref().map_err(|e| format!("{e:?}"))?;
-            let certs = now.certs.iter().map(|c| if Path::new(&*c.path) == path { renewed(c, Arc::clone(creds)) } else { c.clone() }).collect();
-            publish.push((Arc::clone(&bind), now.with_certs(certs)));
+    let is_it = |c: &BindCert| Path::new(&*c.path) == path;
+    republish(|bind, p| {
+        if !bind.certs.iter().any(is_it) {
+            return Ok(None);
         }
-    }
-    for (bind, b) in publish {
-        Later::put(&bind, b);
-    }
+        let creds = on[usize::from(provider::index(p))].as_ref().map_err(|e| format!("{e:?}"))?;
+        Ok(Some(bind.certs.iter().map(|c| if is_it(c) { c.renewed(Arc::clone(creds)) } else { c.clone() }).collect()))
+    })?;
     COMMITTED.lock().unwrap_or_else(PoisonError::into_inner).insert(path.to_path_buf(), on.map(Result::ok));
     Ok(())
 }

@@ -1493,6 +1493,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         ssl: false,
         crt: Vec::new(),
         strict_sni: false,
+        crt_lists: None,
         default_crt: None,
         default_crt_pos: 0,
         issuers_chain_path: None,
@@ -1543,6 +1544,11 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             "ssl" => bind.ssl = true,
             "crt" => {
                 bind.crt.push(arg(i, "missing certificate location")?.text.clone());
+                i += 1;
+            }
+            "crt-list" => {
+                let file = arg(i, "missing certificate location")?.text.clone();
+                bind.crt_lists.get_or_insert_default().files.push((bind.crt.len(), file));
                 i += 1;
             }
             // `default-crt` loads the certificate as the fallback for SNI that does not

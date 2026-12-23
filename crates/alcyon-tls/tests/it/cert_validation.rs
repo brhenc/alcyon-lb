@@ -11,6 +11,7 @@ use tempfile::TempDir;
 
 fn bind(crt: Vec<String>) -> BindConfig {
     BindConfig {
+        crt_lists: None,
         line: 0,
         sock: None,
         client_auth: None,

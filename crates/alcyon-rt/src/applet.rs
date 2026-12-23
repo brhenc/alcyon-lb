@@ -695,6 +695,8 @@ enum PayloadKind {
     Patref,
     /// A `set ssl cert` payload, run by `handle_set_ssl_cert`.
     SetCert,
+    /// The line of an `add ssl crt-list`, run by `handle_ssl_crtlist_add`.
+    AddCrtList,
 }
 
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
@@ -955,6 +957,7 @@ impl CliApplet {
                     match pl.kind {
                         PayloadKind::Patref => self.run_patref(&pl.cmd, Some(&pl.body)),
                         PayloadKind::SetCert => self.handle_set_ssl_cert(&pl.cmd, &pl.body),
+                        PayloadKind::AddCrtList => self.handle_ssl_crtlist_add(&pl.cmd, Some(&pl.body)),
                     }
                 } else {
                     pl.body.push_str(line);
@@ -1419,6 +1422,8 @@ impl CliApplet {
             // shows one of them. The details come from the in-memory certificates loaded at
             // load time, not a re-read of the disk.
             self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
+        } else if cmd == "show ssl crt-list" || cmd.starts_with("show ssl crt-list ") {
+            self.handle_ssl_crtlist_show(cmd);
         } else if cmd == "show http-hardening" || cmd.starts_with("show http-hardening ") {
             self.handle_show_http_hardening(cmd["show http-hardening".len()..].trim());
         } else if cmd == "show ssl ca-file" || cmd.starts_with("show ssl ca-file ") {
@@ -1576,6 +1581,14 @@ impl CliApplet {
             self.handle_kill(cmd.strip_prefix("kill").unwrap_or("").trim());
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
+        } else if cmd == "add ssl crt-list" || cmd.starts_with("add ssl crt-list ") {
+            if let Some((cmd, end)) = payload_marker(cmd) {
+                self.payload = Some(Payload { cmd, head: 0, body: String::new(), end, kind: PayloadKind::AddCrtList });
+            } else {
+                self.handle_ssl_crtlist_add(cmd, None);
+            }
+        } else if cmd == "del ssl crt-list" || cmd.starts_with("del ssl crt-list ") {
+            self.handle_ssl_crtlist_del(cmd);
         } else if cmd == "new ssl cert" || cmd.starts_with("new ssl cert ") {
             self.handle_ssl_cert_new(cmd["new ssl cert".len()..].trim());
         } else if cmd == "del ssl cert" || cmd.starts_with("del ssl cert ") {
@@ -3993,6 +4006,85 @@ impl CliApplet {
             out.push_str(&format!("Issuer: {}\n", alcyon_tls::x509::dn_oneline(c.issuer).map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()));
         }
         out
+    }
+
+    /// `show ssl crt-list [-n] [<list>]` (`cli_parse_dump_crtlist`): the lists and `crt`
+    /// directories, or the lines of one, with their numbers for `-n`.
+    fn handle_ssl_crtlist_show(&mut self, cmd: &str) {
+        use std::fmt::Write as _;
+        let words = cli_words(cmd);
+        let numbers = words.get(3).is_some_and(|w| w == "-n");
+        let Some(list) = words.get(if numbers { 4 } else { 3 }) else {
+            if numbers {
+                self.finish_err("'show ssl crt-list -n' expects a filename or a directory");
+            } else {
+                self.finish_raw(&alcyon_tls::tcp::crtlist::names().join("\n"));
+            }
+            return;
+        };
+        let Some((name, entries)) = alcyon_tls::tcp::crtlist::entries(list) else {
+            self.finish_err("didn't find the specified filename");
+            return;
+        };
+        let mut out = format!("# {name}\n");
+        for e in &entries {
+            out.push_str(&e.crt);
+            if numbers {
+                let _ = write!(out, ":{}", e.num);
+            }
+            for f in e.filters.iter() {
+                let _ = write!(out, " {f}");
+            }
+            out.push('\n');
+        }
+        self.finish_raw(&out);
+    }
+
+    /// `add ssl crt-list <list> <cert>`, or `<list> <<` with the line as the payload
+    /// (`cli_parse_add_crtlist`).
+    fn handle_ssl_crtlist_add(&mut self, cmd: &str, payload: Option<&str>) {
+        use alcyon_tls::tcp::crtlist::Added;
+        let words = cli_words(cmd);
+        let (Some(list), crt) = (words.get(3), words.get(4)) else {
+            self.finish_err("'add ssl crtlist' expects a filename and a certificate name");
+            return;
+        };
+        if payload.is_none() && crt.is_none() {
+            self.finish_err("'add ssl crtlist' expects a filename and a certificate name");
+            return;
+        }
+        match alcyon_tls::tcp::crtlist::add(list, crt.map(|c| c.as_ref()), payload) {
+            // `cli_io_handler_add_crtlist` writes its progress without a severity.
+            Added::Done { crt, list, dots } => {
+                self.finish_raw(&format!("Inserting certificate '{crt}' in crt-list '{list}'{}\nSuccess!", ".".repeat(dots)));
+            }
+            Added::Failed { crt, list, why } => {
+                self.finish_raw(&format!("Inserting certificate '{crt}' in crt-list '{list}'\n{why}\nFailed!"));
+            }
+            Added::Refused(why) => self.finish_err(&format!("Can't edit the crt-list: {why}")),
+        }
+    }
+
+    /// `del ssl crt-list <list> <cert>[:<line>]` (`cli_parse_del_crtlist`).
+    fn handle_ssl_crtlist_del(&mut self, cmd: &str) {
+        use alcyon_tls::tcp::crtlist::Kept;
+        let words = cli_words(cmd);
+        let (Some(list), Some(crt)) = (words.get(3), words.get(4)) else {
+            self.finish_err("'del ssl crtlist' expects a filename and a certificate name");
+            return;
+        };
+        match alcyon_tls::tcp::crtlist::del(list, crt) {
+            Ok((crt, list)) => self.finish_notice(&format!("Entry '{crt}' deleted in crtlist '{list}'!")),
+            Err(Kept::Refused(why)) => self.finish_err(&format!("Can't delete the entry: {why}")),
+            Err(Kept::Default { crt, binds }) => {
+                let mut why = format!("Can't delete the entry: certificate '{crt}' cannot be deleted, it is used as default certificate by the following frontends:");
+                for line in binds {
+                    let (file, line) = u32::try_from(line).ok().and_then(crate::engine::config_file_line).unwrap_or(("<cfg>", 0));
+                    why.push_str(&format!("\n\t- {file}:{line}"));
+                }
+                self.finish_err(&why);
+            }
+        }
     }
 
     /// `new ssl cert <file>` (`cli_parse_new_cert`): create an empty certificate entry

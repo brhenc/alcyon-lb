@@ -23,6 +23,7 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         quic: false,
         ssl: true,
         crt: vec![crt],
+        crt_lists: None,
         issuers_chain_path: None,
         skip_self_issued_ca: false,
         alpn: vec![],

@@ -154,6 +154,7 @@ mod server_state_log;
 mod stats_file;
 mod guid_prefix;
 mod cert_commit_live;
+mod crt_list;
 mod cli_ssl_cert_newdel;
 mod cli_dump_stats_file;
 mod cli_show_errors;

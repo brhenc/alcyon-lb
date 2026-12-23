@@ -16,21 +16,22 @@
 //!   provider's factory, and [`Hint`] advertises the lifetime 0.23 advertised (twice the
 //!   rotation period: the time a key decrypts for).
 
+pub mod crtlist;
 mod renew;
 
 pub use renew::uses;
-pub(crate) use renew::{change, commit, credentials, Unfit};
+pub(crate) use renew::{change, commit, credentials, forget, Unfit};
 use renew::{BindCert, Later};
 
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
-    cert_covers_name, cert_names, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
-    spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap,
+    cert_covers_name, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
+    spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, PlanCert,
     SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
 use crate::cipher_names::openssl_cipher_id_by_name;
 use crate::provider;
-use crate::resolver::AlcyonCertResolver;
+use crate::resolver::{AlcyonCertResolver, Verifies};
 use crate::TlsCryptoProvider;
 use alcyon_config::ast::{BindConfig, BindVerify};
 use rustls24::crypto::{CryptoProvider, Credentials, Identity, SelectedCredential, TicketProducer};
@@ -258,30 +259,33 @@ impl StoresServerSessions for ExpiringSessions {
 pub type CertResolver = AlcyonCertResolver<Credentials>;
 
 impl CertResolver {
-    /// The certificate a `ClientHello` gets: by its SNI, else the default.
+    /// The certificate a `ClientHello` gets, by its SNI and what it verifies: its index.
     #[must_use]
-    pub fn credentials_for(&self, hello: &ClientHello<'_>) -> Option<Arc<Credentials>> {
-        match hello.server_name() {
-            Some(name) => self.resolve_domain(name.as_ref()),
-            // `strict-sni` refuses a handshake with no SNI; otherwise the default is served.
-            None => (!self.strict_sni()).then(|| self.default_cert()).flatten(),
-        }
+    pub fn find_for(&self, hello: &ClientHello<'_>) -> Option<u32> {
+        let name = hello.server_name();
+        self.find(name.as_ref().map(AsRef::as_ref), verifies(hello))
     }
+}
 
-    /// The configured path/name of the certificate a `ClientHello` gets: by its SNI, else the
-    /// default's. What `ssl_fc_crtname` reads.
-    #[must_use]
-    pub fn name_for(&self, hello: &ClientHello<'_>) -> Option<Arc<str>> {
-        match hello.server_name() {
-            Some(name) => self.path_for_domain(name.as_ref()),
-            None => (!self.strict_sni()).then(|| self.default_path()).flatten(),
-        }
-    }
+/// The signatures a client verifies (`ssl_sock_switchctx_cbk`, `src/ssl_clienthello.c`): RSA when
+/// it does not say, and ECDSA only with a cipher suite for it.
+fn verifies(hello: &ClientHello<'_>) -> Verifies {
+    use rustls24::crypto::SignatureScheme as S;
+    let schemes = hello.signature_schemes();
+    let ecdsa = schemes.iter().any(|s| matches!(*s, S::ECDSA_NISTP256_SHA256 | S::ECDSA_NISTP384_SHA384 | S::ECDSA_NISTP521_SHA512 | S::ECDSA_SHA1_Legacy));
+    let rsa = schemes.is_empty()
+        || schemes.iter().any(|s| {
+            matches!(*s, S::RSA_PKCS1_SHA1 | S::RSA_PKCS1_SHA256 | S::RSA_PKCS1_SHA384 | S::RSA_PKCS1_SHA512 | S::RSA_PSS_SHA256 | S::RSA_PSS_SHA384 | S::RSA_PSS_SHA512)
+        });
+    // TLS 1.3's suites go with any key; the others are the ECDHE-ECDSA ones of RFC 8422, 5289
+    // and 7905.
+    let suite = |s: &rustls24::crypto::CipherSuite| matches!(s.0, 0x1301..=0x1305 | 0xc009 | 0xc00a | 0xc023 | 0xc024 | 0xc02b | 0xc02c | 0xcca9);
+    Verifies { ecdsa: ecdsa && hello.cipher_suites().iter().any(suite), rsa }
 }
 
 impl ServerCredentialResolver for CertResolver {
     fn resolve(&self, hello: &ClientHello<'_>) -> Result<SelectedCredential, rustls24::Error> {
-        let creds = self.credentials_for(hello).ok_or(rustls24::Error::NoSuitableCertificate)?;
+        let creds = self.find_for(hello).and_then(|i| self.cert(i)).ok_or(rustls24::Error::NoSuitableCertificate)?;
         creds
             .signer(hello.signature_schemes())
             .ok_or(rustls24::Error::PeerIncompatible(rustls24::error::PeerIncompatible::NoSignatureSchemesInCommon))
@@ -314,10 +318,10 @@ pub struct BindTls {
     source: Option<BindConfig>,
     /// What its handshakes use instead of it, after a provider swap or a certificate commit.
     later: Later,
-    /// Its certificates, in the order of the line, and which one is the `default-crt`: what a
-    /// commit makes a new table from.
+    /// Its certificates, in the order of the line: what a commit makes a new table from.
     certs: Vec<BindCert>,
-    default_crt: Option<usize>,
+    /// The `crt-list` files and `crt` directories of the line.
+    lists: Vec<Arc<str>>,
     /// The `bind` lines served by it (identical ones share it).
     of_lines: std::sync::Mutex<std::collections::BTreeSet<usize>>,
     /// The `crt-store` this bind resolved its `crt @<store>/<name>` references against, so a
@@ -330,7 +334,7 @@ impl BindTls {
     /// A bind of these parts, which a swap does not build again.
     #[must_use]
     pub fn from_parts(config: Arc<ServerConfig>, no_alpn: Arc<ServerConfig>, resolver: Arc<CertResolver>, provider: TlsCryptoProvider) -> Self {
-        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, keylog: false, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, later: Later::default(), certs: Vec::new(), default_crt: None, of_lines: std::sync::Mutex::default(), store_map: Arc::new(CrtStoreMap::new()) }
+        Self { config, no_alpn, resolver, client_verifier: None, provider, maxrecord: 0, keylog: false, session_cache_size: SESSION_CACHE_SIZE, session_lifetime: SESSION_LIFETIME, source: None, later: Later::default(), certs: Vec::new(), lists: Vec::new(), of_lines: std::sync::Mutex::default(), store_map: Arc::new(CrtStoreMap::new()) }
     }
 
     /// What a handshake starting now uses: this bind, or what replaced it, which is its build on
@@ -353,7 +357,7 @@ impl BindTls {
         config.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
         let mut b = Self::from_parts(Arc::new(config), Arc::clone(&self.no_alpn), Arc::clone(&self.resolver), self.provider);
         b.certs.clone_from(&self.certs);
-        b.default_crt = self.default_crt;
+        b.lists.clone_from(&self.lists);
         let b = Arc::new(b);
         renew::register(&b);
         b
@@ -373,7 +377,8 @@ impl provider::Rebuild for BindTls {
         let Some(source) = self.source.as_ref().filter(|_| p != self.provider && self.later.get(p).is_none()) else {
             return Ok(None);
         };
-        let built = Arc::new(build_bind(source, p, &self.store_map, self.session_cache_size, self.session_lifetime).map_err(|e| format!("bind {} ssl: {e}", source.addr))?).with_committed();
+        let built = Arc::new(build_bind(source, p, &self.store_map, self.session_cache_size, self.session_lifetime).map_err(|e| format!("bind {} ssl: {e}", source.addr))?);
+        let built = built.caught_up(&self.now(), source).map_err(|e| format!("bind {} ssl: {e}", source.addr))?;
         Ok(Some(Box::new(move || Later::put(&self, built))))
     }
 }
@@ -556,16 +561,16 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     let certs = plan
         .pairs
         .iter()
-        .map(|(certs, key, file)| {
+        .map(|PlanCert { certs, key, path: file, default, line }| {
             let creds = renew::credentials(certs, key, kind).map_err(|e| match e {
                 Unfit::Mismatch => key_mismatch(file),
                 Unfit::Certificate => wrong_tag(file),
                 Unfit::Key(e) => format!("Invalid private key: {e}"),
             })?;
-            Ok(BindCert { path: Arc::from(file.to_string_lossy()), names: cert_names(certs).into(), creds })
+            Ok(BindCert::new(Arc::from(file.to_string_lossy()), creds, *default, line.clone()))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let resolver = Arc::new(renew::resolver(&certs, plan.default_crt_idx, plan.strict_sni));
+    let resolver = Arc::new(renew::resolver(&certs, plan.strict_sni));
     let prov = provider_with_ciphers(kind, tls12, tls13, plan)?;
     let (builder_with_auth, client_verifier) = match plan.verify {
         BindVerify::None => (ServerConfig::builder(prov).with_no_client_auth(), None),
@@ -662,7 +667,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     no_alpn.alpn_protocols.clear();
     let mut bind_tls = BindTls::from_parts(Arc::new(config), Arc::new(no_alpn), resolver, kind);
     bind_tls.certs = certs;
-    bind_tls.default_crt = plan.default_crt_idx;
+    bind_tls.lists.clone_from(&plan.lists);
     bind_tls.client_verifier = client_verifier;
     bind_tls.session_cache_size = plan.session_cache_size;
     bind_tls.session_lifetime = plan.session_lifetime;

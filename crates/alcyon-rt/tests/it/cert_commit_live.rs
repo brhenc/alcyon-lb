@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-struct Proxy {
+pub(crate) struct Proxy {
     child: Child,
     dir: PathBuf,
 }
@@ -34,18 +34,18 @@ impl Drop for Proxy {
 }
 
 /// A key pair and the PEM and DER of a self-signed certificate over it.
-struct Cert {
-    pem: String,
-    key: String,
-    der: CertificateDer<'static>,
+pub(crate) struct Cert {
+    pub(crate) pem: String,
+    pub(crate) key: String,
+    pub(crate) der: CertificateDer<'static>,
 }
 
 impl Cert {
-    fn new(cn: &str, sans: &[&str]) -> Self {
+    pub(crate) fn new(cn: &str, sans: &[&str]) -> Self {
         Self::over(cn, sans, &rcgen::KeyPair::generate().expect("key"))
     }
 
-    fn over(cn: &str, sans: &[&str], key: &rcgen::KeyPair) -> Self {
+    pub(crate) fn over(cn: &str, sans: &[&str], key: &rcgen::KeyPair) -> Self {
         let mut p = rcgen::CertificateParams::new(sans.iter().map(ToString::to_string).collect::<Vec<_>>()).expect("params");
         p.distinguished_name = rcgen::DistinguishedName::new();
         p.distinguished_name.push(rcgen::DnType::CommonName, cn);
@@ -53,13 +53,13 @@ impl Cert {
         Self { pem: c.pem(), key: key.serialize_pem(), der: c.der().clone() }
     }
 
-    fn full(&self) -> String {
+    pub(crate) fn full(&self) -> String {
         format!("{}{}", self.pem, self.key)
     }
 }
 
 impl Proxy {
-    fn dir() -> PathBuf {
+    pub(crate) fn dir() -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("alcyon-t685-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let _ = std::fs::remove_dir_all(&dir);
@@ -68,7 +68,7 @@ impl Proxy {
     }
 
     /// `body` with `{d}` for the directory, once `wait` listens.
-    fn start(dir: PathBuf, global: &str, body: &str, wait: SocketAddr) -> Self {
+    pub(crate) fn start(dir: PathBuf, global: &str, body: &str, wait: SocketAddr) -> Self {
         let cfg = format!(
             "global\n  nbthread 2\n  stats socket {{d}}/cli level admin\n{global}\
              defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n{body}"
@@ -88,7 +88,7 @@ impl Proxy {
     }
 
     /// One command; `{d}` in it and in the answer is the directory.
-    fn cli(&self, cmd: &str) -> String {
+    pub(crate) fn cli(&self, cmd: &str) -> String {
         let d = self.dir.display().to_string();
         let mut s = UnixStream::connect(self.dir.join("cli")).expect("cli");
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -98,12 +98,12 @@ impl Proxy {
         out.replace(&d, "{d}")
     }
 
-    fn set(&self, file: &str, pem: &str) -> String {
+    pub(crate) fn set(&self, file: &str, pem: &str) -> String {
         self.cli(&format!("set ssl cert {file} <<\n{}\n", pem.trim_end()))
     }
 
     /// Replaces `file`, which must work.
-    fn renew(&self, file: &str, pem: &str) {
+    pub(crate) fn renew(&self, file: &str, pem: &str) {
         assert_eq!(self.set(file, pem), format!("Transaction created for certificate {file}!\n\n"));
         let out = self.cli(&format!("commit ssl cert {file}"));
         assert!(out.starts_with(&format!("Committing {file}.")) && out.ends_with(".\nSuccess!\n\n"), "{out:?}");
@@ -111,7 +111,7 @@ impl Proxy {
 }
 
 /// The binary under test is `HAProxy` (it may also be an older Alcyon).
-fn on_haproxy() -> bool {
+pub(crate) fn on_haproxy() -> bool {
     std::env::var("T281_ORACLE").is_ok_and(|b| b.ends_with("haproxy"))
 }
 
@@ -126,7 +126,7 @@ impl Drop for Stop<'_> {
 
 /// Takes any certificate: the tests compare it.
 #[derive(Debug)]
-struct Any;
+pub(crate) struct Any;
 
 impl rustls::client::danger::ServerCertVerifier for Any {
     fn verify_server_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
@@ -143,10 +143,10 @@ impl rustls::client::danger::ServerCertVerifier for Any {
     }
 }
 
-type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+pub(crate) type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 /// A connection with the handshake done, asking for `sni`; the refusal otherwise.
-fn connect(addr: SocketAddr, sni: &str) -> Result<Tls, String> {
+pub(crate) fn connect(addr: SocketAddr, sni: &str) -> Result<Tls, String> {
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -163,7 +163,7 @@ fn connect(addr: SocketAddr, sni: &str) -> Result<Tls, String> {
 }
 
 /// Which of `certs` a client asking for `sni` gets; `None`: the handshake is refused.
-fn served(addr: SocketAddr, sni: &str, certs: &[(&'static str, &Cert)]) -> Option<&'static str> {
+pub(crate) fn served(addr: SocketAddr, sni: &str, certs: &[(&'static str, &Cert)]) -> Option<&'static str> {
     let tls = connect(addr, sni).ok()?;
     let got = &tls.conn.peer_certificates().expect("certificate")[0];
     Some(certs.iter().find(|(_, c)| c.der == *got).expect("one of the certificates").0)
@@ -174,7 +174,7 @@ fn request(tls: &mut Tls) -> bool {
     tls.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").is_ok() && tls.read(&mut buf).is_ok_and(|n| buf[..n].starts_with(b"HTTP/1.1 200"))
 }
 
-const OK: &str = "  http-request return status 200\n";
+pub(crate) const OK: &str = "  http-request return status 200\n";
 
 /// The whole life of a renewal on three binds, one of them `strict-sni`, two sharing a file.
 #[test]
