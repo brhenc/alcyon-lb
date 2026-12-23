@@ -503,7 +503,7 @@ impl StickTable {
                 break;
             };
             if !data.is_local() && self.stores(data) {
-                store(slot, fine.as_mut(), now, data, element as usize, value);
+                store(slot, fine.as_deref_mut(), now, data, element as usize, value);
             }
         }
         // Never sooner than it would have: the peer's copy may be older than what is here.
@@ -572,7 +572,7 @@ impl SharedEntry<'_> {
         let key = self.key()?;
         let fine = slot.fine.lock().unwrap_or_else(PoisonError::into_inner);
         let stored = &self.table.sync.as_ref()?.values;
-        let mut values = stored.iter().map(|&(d, i)| load(slot, fine.as_ref(), now, d, i));
+        let mut values = stored.iter().map(|&(d, i)| load(slot, fine.as_deref(), now, d, i));
         self.table.key_to_wire(&key, |key| send(key, u32::try_from(left.as_millis()).unwrap_or(u32::MAX), &mut values))
     }
 

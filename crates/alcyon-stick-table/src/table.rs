@@ -362,16 +362,14 @@ struct StickSlot {
     gpt0: AtomicU32,
     trackers: AtomicU32,
     sync: sync::SlotSync,
-    fine: Mutex<Option<EntryFine>>,
+    /// Apart from the slot: in it, it would be three quarters of what an entry of a table without
+    /// rates or arrays takes, and pages nobody reads.
+    fine: Mutex<Option<Box<EntryFine>>>,
 }
 
 impl StickSlot {
     fn new_free(cfg: &StickTableConfig, needs_fine: bool, now: Instant) -> Self {
-        let fine = if needs_fine {
-            Some(EntryFine::new_for(cfg, now))
-        } else {
-            None
-        };
+        let fine = needs_fine.then(|| Box::new(EntryFine::new_for(cfg, now)));
         Self {
             state: AtomicU64::new((1u64 << GEN_SHIFT) | RETIRED_BIT),
             shard_idx: AtomicU8::new(0),
@@ -516,6 +514,9 @@ impl StickSlot {
         Ok(data)
     }
 }
+
+// Three cache lines: a table of millions of entries is mostly this.
+const _: () = assert!(std::mem::size_of::<StickSlot>() <= 192);
 
 #[repr(C, align(64))]
 #[derive(Debug)]
