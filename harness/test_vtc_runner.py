@@ -448,21 +448,20 @@ class CliExpectAssertionCounting(unittest.TestCase):
 
 
 class HaproxyArgIgnoresFlags(unittest.TestCase):
-    """T640: `haproxy ... -arg "..."` flags such as `-L A` (peer node name) and
-    `-dMno-merge,tag` must not be forwarded to the proxy binary; Alcyon refuses
-    them (`Unknown option: -L`, `-dM ... not supported`), regressing passing
-    balance-* and log_cbor tests while the one reg-test needing `-m` still fails
-    for missing thread-groups on multi-core hosts."""
+    """T640: `haproxy ... -arg "..."` flags such as `-dMno-merge,tag` must not be
+    forwarded to the proxy binary; Alcyon refuses them (`-dM ... not supported`),
+    regressing passing log_cbor tests while the one reg-test needing `-m` still
+    fails for missing thread-groups on multi-core hosts. `-L A` (which peer the
+    process is) is forwarded since Alcyon takes it (T681)."""
 
-    def test_arg_does_not_forward_unsupported_flags_to_start(self):
+    def test_arg_forwards_the_name_of_the_peer_to_start(self):
         fp = FakeProxy()
         self.addCleanup(fp.tmp.cleanup)
         ex = executor('varnishtest "x"\nhaproxy h1 -arg "-L A" -conf {\n  defaults\n} -start\n', fp.path)
         asyncio.run(ex.execute())
         with open(fp.log + ".args") as f:
             args = f.read().split()
-        self.assertNotIn("-L", args)
-        self.assertNotIn("A", args)
+        self.assertEqual(args[args.index("-L") + 1], "A")
 
     def test_arg_does_not_forward_to_conf_ok(self):
         fp = FakeProxy()
