@@ -2477,7 +2477,6 @@ fn header_field_value(val: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    /// CP2a-b: the writer's scan keeps a length only when it is one field in canonical digits.
     /// The table answers as the RFC 9110 list does, for every byte.
     #[test]
     fn the_tchar_table_is_the_rfc_list() {
@@ -2499,6 +2498,7 @@ mod tests {
         }
     }
 
+    /// CP2a-b: the writer's scan keeps a length only when it is one field in canonical digits.
     #[test]
     fn a_scan_keeps_only_a_canonical_length() {
         let mut s = super::HeadScan::new(crate::authority::Target { fragment: false, origin: true });
