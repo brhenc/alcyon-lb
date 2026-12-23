@@ -160,6 +160,31 @@ fn a_table_is_the_same_as_haproxys_that_started_first() {
     }
 }
 
+/// Without `len` a string key has 31 characters, the 32nd byte is its end. With one more on
+/// either side the two take the table for another one, and exchange nothing.
+#[test]
+fn keys_are_as_long_as_haproxys_when_nothing_says_how_long() {
+    let Some(haproxy) = common::reference("haproxy/haproxy") else { return };
+    let peers = [("a", common::reserve_addr()), ("b", common::reserve_addr())];
+    let [a, b] = [(alcyon(), "a"), (haproxy, "b")].map(|(binary, me)| {
+        let mut node = Node::new(&binary, me, &peers);
+        let cfg = node.dir.path().join("cfg");
+        let text = std::fs::read_to_string(&cfg).expect("cfg").replace(" len 32", "").replace(" expire 5m", "");
+        std::fs::write(&cfg, text).expect("cfg");
+        node.start(&[]);
+        node
+    });
+    let long = "0123456789".repeat(4);
+    a.count(&long);
+    for node in [&a, &b] {
+        node.has(&long[..31], 1);
+    }
+    b.count(&long);
+    b.count("short");
+    a.has(&long[..31], 2);
+    a.has("short", 1);
+}
+
 /// The test's end of a session.
 struct Played {
     sock: TcpStream,

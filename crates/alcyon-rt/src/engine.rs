@@ -4229,8 +4229,10 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
         extra,
     };
 
-    // `len` of a `string` or `binary` table, 32 where the configuration does not say.
-    let table = StickTable::new(config).with_key_len(ast.key_len.unwrap_or(32));
+    // `len` of a `string` or `binary` table. Where the configuration does not say a key has 32
+    // bytes, of which the last one ends a string (`stktable_parse_type`).
+    let default_len = if key_type == KeyType::String { 31 } else { 32 };
+    let table = StickTable::new(config).with_key_len(ast.key_len.unwrap_or(default_len));
     if ast.peers.is_some() {
         table.with_sync()
     } else {
