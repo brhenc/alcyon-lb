@@ -111,21 +111,24 @@ impl ServerKey {
     pub fn intern(text: &str) -> Self {
         // One statement, so that the lock is given back before the other is taken.
         let found = read().find(text);
-        found.unwrap_or_else(|| {
-            let mut dict = write();
-            if let Some(found) = dict.find(text) {
-                return found;
-            }
-            let mut id = dict.last.wrapping_add(1);
-            while id == 0 || dict.known.contains_key(&id) {
-                id = id.wrapping_add(1);
-            }
-            dict.last = id;
-            let text: Arc<str> = text.into();
-            dict.ids.insert(Arc::clone(&text), id);
-            dict.known.insert(id, Known { text, uses: AtomicU32::new(1) });
-            Self(KeyId(id))
-        })
+        found.unwrap_or_else(|| Self::add(text))
+    }
+
+    /// Adds `text`, unless another thread did since it was not found.
+    fn add(text: &str) -> Self {
+        let mut dict = write();
+        if let Some(found) = dict.find(text) {
+            return found;
+        }
+        let mut id = dict.last.wrapping_add(1);
+        while id == 0 || dict.known.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        dict.last = id;
+        let text: Arc<str> = text.into();
+        dict.ids.insert(Arc::clone(&text), id);
+        dict.known.insert(id, Known { text, uses: AtomicU32::new(1) });
+        Self(KeyId(id))
     }
 
     #[must_use]
@@ -199,5 +202,22 @@ impl KeyCell {
 impl Drop for KeyCell {
     fn drop(&mut self) {
         self.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two threads that both did not find it.
+    #[test]
+    fn a_string_added_twice_has_one_number() {
+        let (a, b) = (ServerKey::add("added-twice"), ServerKey::add("added-twice"));
+        assert_eq!(a.id(), b.id());
+        let id = a.id();
+        drop(a);
+        assert_eq!(id.text().as_deref(), Some("added-twice"));
+        drop(b);
+        assert!(id.text().is_none());
     }
 }

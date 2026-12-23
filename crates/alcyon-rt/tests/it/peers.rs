@@ -79,7 +79,8 @@ impl Node {
             command.arg("-db");
         }
         command.arg("-f").arg(self.dir.path().join("cfg")).args(args);
-        self.process = Some(command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn"));
+        let errors = std::fs::File::create(self.dir.path().join("err")).expect("err");
+        self.process = Some(command.stdout(Stdio::null()).stderr(errors).spawn().map(common::Alcyon).expect("spawn"));
         assert!(common::wait_listening(self.http), "not started");
         // HAProxy listens here after its frontends; until then the file of the process before
         // refuses.
@@ -93,6 +94,11 @@ impl Node {
         let mut node = Self::new(binary, me, peers);
         node.start(&[]);
         node
+    }
+
+    /// What the process started last wrote to its standard error.
+    pub(super) fn errors(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("err")).expect("err")
     }
 
     /// Has it end at once. After a soft stop HAProxy waits for the peers it never reached.

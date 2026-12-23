@@ -175,6 +175,33 @@ fn a_place_goes_to_the_next_peer_when_the_one_before_is_gone() {
     }
 }
 
+/// The process is at its limit of threads when a peer comes: it says so and goes on.
+#[test]
+fn a_peer_there_is_no_thread_for_is_reported() {
+    use rustix::process::{getuid, prlimit, Pid, Resource, Rlimit};
+    if getuid().is_root() {
+        return; // The limit does not hold for root.
+    }
+    let dns = FakeDns::start();
+    let at = [common::reserve_addr(), common::reserve_addr(), common::reserve_addr()];
+    dns.set(NAME, records(&[("a", at[0]), ("b", at[1])]));
+    let mut a = pod_with("a", at[0], &dns, 4, "", "");
+    a.edit(&[("global\n", "global\n  nbthread 1\n")]);
+    a.start(&[]);
+    let b = pod("b", at[1], &dns, 4);
+    // All the threads it needs so far are there.
+    is_active(&a, &["b"]);
+    let pid = Pid::from_child(&a.process.as_ref().expect("started").0);
+    prlimit(Some(pid), Resource::Nproc, Rlimit { current: Some(1), maximum: None }).map(drop).or_else(|_| {
+        // A hard limit there is can only be kept or lowered.
+        prlimit(Some(pid), Resource::Nproc, Rlimit { current: Some(1), maximum: Some(1) }).map(drop)
+    }).expect("limit");
+    dns.set(NAME, records(&[("a", at[0]), ("b", at[1]), ("c", at[2])]));
+    assert!(until(|| a.errors().contains("Peers mesh: cannot start a thread for a new peer: ")), "{}", a.errors());
+    a.count("k");
+    b.has("k", 1);
+}
+
 /// Some nameservers leave the addresses out.
 #[test]
 fn the_address_of_a_record_without_one_is_looked_up() {

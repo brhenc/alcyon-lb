@@ -2280,19 +2280,10 @@ impl<'a> ServerSet<'a> {
 
     #[cold]
     fn make_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
-        let text = || match kind {
+        fill_key(cell, || match kind {
             ServerKeyType::Name => self.name_at(i).map(str::to_owned),
             ServerKeyType::Addr => self.addr_key(i),
-        };
-        let now = text()?;
-        cell.put(ServerKey::intern(&now));
-        fence(Ordering::SeqCst);
-        // One that changes meanwhile is written first and forgotten next: either it is seen here,
-        // or it is forgotten after this.
-        if text().as_ref() != Some(&now) {
-            cell.forget();
-        }
-        cell.load()
+        })
     }
 
     /// Slot `i`'s address as `HAProxy` writes it (`srv_addr_updated`, `sa2str`): with the offset
@@ -3240,9 +3231,32 @@ impl ProxyIdInfo {
     }
 }
 
+/// Has `cell` hold what `text` says, unless that changes meanwhile.
+fn fill_key(cell: &KeyCell, mut text: impl FnMut() -> Option<String>) -> Option<KeyId> {
+    let now = text()?;
+    cell.put(ServerKey::intern(&now));
+    fence(Ordering::SeqCst);
+    // One that changes meanwhile is written first and forgotten next: either it is seen here,
+    // or it is forgotten after this.
+    if text().as_ref() != Some(&now) {
+        cell.forget();
+    }
+    cell.load()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_changes_while_it_is_written_is_not_kept() {
+        let cell = KeyCell::default();
+        let mut moving = ["10.9.8.1:1", "10.9.8.2:1"].into_iter();
+        assert_eq!(fill_key(&cell, || moving.next().map(str::to_owned)), None);
+        assert_eq!(cell.load(), None);
+        let id = fill_key(&cell, || Some("10.9.8.2:1".to_owned())).expect("a key");
+        assert_eq!((cell.load(), id.text().as_deref()), (Some(id), Some("10.9.8.2:1")));
+    }
 
     fn proxies() -> crate::engine::Proxies {
         let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 id 7\n    server s2 127.0.0.1:2 backup\n    server s3 127.0.0.1:3\nfrontend f\n    bind 127.0.0.1:1\n";
