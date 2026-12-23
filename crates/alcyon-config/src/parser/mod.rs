@@ -3069,9 +3069,9 @@ mod tests {
     fn backend_from_defaults_and_guid_parsing() {
         let cfg = parse_str(
             "defaults dflt\n  mode http\n  timeout connect 2s\n  balance leastconn\n\
-             frontend fe\n  bind 127.0.0.1:0\n  guid g_fe\n\
+             frontend fe\n  bind 127.0.0.1:1\n  guid g_fe\n\
              backend be\n  guid g_be\n  server s1 127.0.0.1:8080 guid g_srv\n\
-             listen li\n  bind 127.0.0.1:0\n  guid g_li\n",
+             listen li\n  bind 127.0.0.1:1\n  guid g_li\n",
         )
         .expect("parse");
         assert_eq!(cfg.frontends[0].guid.as_deref(), Some("g_fe"));

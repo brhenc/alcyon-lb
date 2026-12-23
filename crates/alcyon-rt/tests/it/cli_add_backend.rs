@@ -527,6 +527,7 @@ fn add_backend_per_thread_counters_hash_lb_and_clear() {
     let (o2, _) = count_origin("O2\n");
     let fe = common::reserve_addr();
     let prom = common::reserve_addr();
+    let port = common::reserve_port();
     let dir = std::env::temp_dir().join(format!("addbe-pt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -534,7 +535,7 @@ fn add_backend_per_thread_counters_hash_lb_and_clear() {
     let cfg = format!(
         "global\n  stats socket {sock} mode 600 level admin\n  nbthread 2\n  tune.alcyon.counters per-thread\n\
          defaults d_pt\n  mode http\n  log 127.0.0.1:514 local0\n  balance uri\n  hash-type consistent\n  timeout connect 1s\n  timeout client 9s\n  timeout server 9s\n\
-         listen li_first\n  bind 127.0.0.1:0\n  mode http\n  server l1 127.0.0.1:{o1}\n\
+         listen li_first\n  bind 127.0.0.1:{port}\n  mode http\n  server l1 127.0.0.1:{o1}\n\
          frontend fe\n  bind {fe}\n  mode http\n  use_backend %[req.hdr(x-be)] if {{ req.hdr(x-be) -m found }}\n  default_backend be\n\
          frontend prom_fe\n  bind {prom}\n  mode http\n  http-request use-service prometheus-exporter\n\
          backend be\n  mode http\n  server s1 127.0.0.1:{o1}\n"

@@ -17,7 +17,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const CFG: &str = "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
-                   frontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n";
+                   frontend fe\n  bind 127.0.0.1:1\n  http-request return status 200\n";
 
 fn run(args: &[&str]) -> (Option<i32>, String) {
     let dir = std::path::PathBuf::from(format!("/tmp/t342b-cli-{}", std::process::id()));
@@ -82,7 +82,7 @@ fn signal_and_memory_limit_failures_warn_and_start() {
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("c.cfg");
     let addr = common::reserve_addr();
-    std::fs::write(&cfg, CFG.replace("127.0.0.1:0", &addr.to_string())).unwrap();
+    std::fs::write(&cfg, CFG.replace("127.0.0.1:1", &addr.to_string())).unwrap();
     let script = format!(
         "ulimit -S -H -v 3000000; exec {} -m 4096 -sf 1 -f {}",
         env!("CARGO_BIN_EXE_alcyon"),
@@ -104,7 +104,7 @@ fn write_cfg(tag: &str, addr: std::net::SocketAddr) -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(format!("/tmp/t342b-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("c.cfg");
-    std::fs::write(&cfg, CFG.replace("127.0.0.1:0", &addr.to_string())).unwrap();
+    std::fs::write(&cfg, CFG.replace("127.0.0.1:1", &addr.to_string())).unwrap();
     cfg
 }
 

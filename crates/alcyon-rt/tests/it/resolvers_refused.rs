@@ -17,11 +17,11 @@ const BASE: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout clien
 
 #[test]
 fn a_resolvers_section_is_parsed() {
-    let (ok, err) = check(&format!("{BASE}resolvers dns\n  nameserver ns1 127.0.0.1:53\nlisten s\n  bind 127.0.0.1:0\n"));
+    let (ok, err) = check(&format!("{BASE}resolvers dns\n  nameserver ns1 127.0.0.1:53\nlisten s\n  bind 127.0.0.1:1\n"));
     assert!(ok, "{err}");
     // A section line is a section wherever it is indented, as in `HAProxy`: this one has no
     // nameserver, which is a warning.
-    let (ok, err) = check(&format!("{BASE}  resolvers dns\nlisten s\n  bind 127.0.0.1:0\n"));
+    let (ok, err) = check(&format!("{BASE}  resolvers dns\nlisten s\n  bind 127.0.0.1:1\n"));
     assert!(ok && err.contains("resolvers 'dns' [") && err.contains("has no nameservers configured!"), "{err}");
 }
 
@@ -29,8 +29,8 @@ fn a_resolvers_section_is_parsed() {
 fn resolvers_on_a_server_or_default_server_is_accepted() {
     // T484: they resolve at run time now (`tests/it/resolvers.rs`).
     let ns = "resolvers dns\n  nameserver ns1 127.0.0.1:53\n";
-    let (ok, err) = check(&format!("{BASE}{ns}listen s\n  bind 127.0.0.1:0\n  server a 127.0.0.1:1 resolvers dns\n"));
+    let (ok, err) = check(&format!("{BASE}{ns}listen s\n  bind 127.0.0.1:1\n  server a 127.0.0.1:1 resolvers dns\n"));
     assert!(ok, "{err}");
-    let (ok, err) = check(&format!("{BASE}{ns}listen s\n  bind 127.0.0.1:0\n  default-server resolvers dns\n  server a 127.0.0.1:1\n"));
+    let (ok, err) = check(&format!("{BASE}{ns}listen s\n  bind 127.0.0.1:1\n  default-server resolvers dns\n  server a 127.0.0.1:1\n"));
     assert!(ok, "{err}");
 }

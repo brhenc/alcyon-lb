@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
+use crate::common;
+
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::process::{Command, Stdio};
@@ -10,7 +12,8 @@ use std::io::Write;
 
 fn run_alcyon_with_notify(sock_addr: &SocketAddr, env_val: &str) -> String {
     let mut config_file = NamedTempFile::new().unwrap();
-    write!(config_file, "listen test\n  bind 127.0.0.1:0\n").unwrap();
+    let port = common::reserve_port();
+    write!(config_file, "listen test\n  bind 127.0.0.1:{port}\n").unwrap();
 
     let sock = match sock_addr.as_pathname() {
         Some(p) => {

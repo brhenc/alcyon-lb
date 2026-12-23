@@ -9,10 +9,10 @@ use std::process::Command;
 fn check(section: &str, line: &str) -> (bool, String) {
     let cfg = tempfile::NamedTempFile::new().expect("tmp");
     let body = match section {
-        "backend" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:0\n  default_backend b\nbackend b\n  {line}\n"),
-        "defaults" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n  {line}\nlisten s\n  bind 127.0.0.1:0\n"),
-        "frontend" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:0\n  {line}\n"),
-        _ => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten s\n  bind 127.0.0.1:0\n  {line}\n"),
+        "backend" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:1\n  default_backend b\nbackend b\n  {line}\n"),
+        "defaults" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n  {line}\nlisten s\n  bind 127.0.0.1:1\n"),
+        "frontend" => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:1\n  {line}\n"),
+        _ => format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten s\n  bind 127.0.0.1:1\n  {line}\n"),
     };
     std::fs::write(cfg.path(), body).expect("write cfg");
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(cfg.path()).output().expect("run alcyon -c");

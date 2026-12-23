@@ -140,7 +140,7 @@ fn check_only_loads_the_certificate_of_a_listen_quic_bind() {
     let run = |crt: &str| {
         let cfg = format!(
             "defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\
-             listen ls\n  bind quic4@127.0.0.1:0 ssl crt {crt} alpn h3\n  server s1 127.0.0.1:9\n"
+             listen ls\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n  server s1 127.0.0.1:9\n"
         );
         let mut f = NamedTempFile::new().expect("tmp");
         f.write_all(cfg.as_bytes()).expect("write cfg");

@@ -39,7 +39,7 @@ fn check(files: &[(&str, &str)]) -> (i32, String) {
 
 #[test]
 fn check_names_file_and_line() {
-    let cfg = "global\n  nbthread 1\ndefaults\n  mode http\nfrontend f\n  bind 127.0.0.1:0\n  bogus-keyword 1\n";
+    let cfg = "global\n  nbthread 1\ndefaults\n  mode http\nfrontend f\n  bind 127.0.0.1:1\n  bogus-keyword 1\n";
     let (rc, err) = check(&[("bad.cfg", cfg)]);
     assert_eq!(rc, 1, "{err}");
     let alerts: Vec<&str> = err.lines().collect();
@@ -53,7 +53,7 @@ fn check_names_file_and_line() {
 
 #[test]
 fn check_line_is_relative_to_its_file() {
-    let (rc, err) = check(&[("a.cfg", "defaults\n  mode http\n"), ("b.cfg", "frontend f\n  bind 127.0.0.1:0\n  oops\n")]);
+    let (rc, err) = check(&[("a.cfg", "defaults\n  mode http\n"), ("b.cfg", "frontend f\n  bind 127.0.0.1:1\n  oops\n")]);
     assert_eq!(rc, 1, "{err}");
     assert!(err.contains("parsing [<dir>/b.cfg:3] : unknown keyword 'oops'"), "{err}");
 }

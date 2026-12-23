@@ -1469,7 +1469,15 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             "<bind> expects <addr:port> as argument.",
         ));
     }
-    let elements = parse_bind_addr(&tokens[1], prefix)?;
+    // The text quoted in a port-0 refusal: `frontend`/`listen` quote the keyword alone, but
+    // `log-forward` quotes the keyword and the whole address token (`'bind 127.0.0.1:0'`),
+    // matching the `HAProxy` oracle.
+    let label = if section == "log-forward" {
+        format!("bind {}", tokens[1].text)
+    } else {
+        "bind".to_string()
+    };
+    let elements = parse_bind_addr(&tokens[1], prefix, &label)?;
     // The listeners this line makes: `bind_parse_id` refuses `id` on more than one
     // (`conf->listeners.n != conf->listeners.p`).
     let listeners = elements.iter().map(bind_listener_count).sum::<usize>();

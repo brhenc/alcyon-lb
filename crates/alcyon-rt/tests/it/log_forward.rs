@@ -575,10 +575,14 @@ fn descriptor_targets_write_and_the_rest_are_refused_quietly() {
 /// collector do.
 #[test]
 fn two_proxies_logging_to_one_ring_share_it() {
+    let port_a = common::reserve_port();
+    let port_b = common::reserve_port();
     let cfg = alcyon_config::parse_str(
-        "ring shared_ring\n  size 2048\n\
-         frontend a\n  mode tcp\n  bind 127.0.0.1:0\n  log ring@shared_ring local0\n\
-         frontend b\n  mode tcp\n  bind 127.0.0.1:0\n  log ring@shared_ring local0\n",
+        &format!(
+            "ring shared_ring\n  size 2048\n\
+             frontend a\n  mode tcp\n  bind 127.0.0.1:{port_a}\n  log ring@shared_ring local0\n\
+             frontend b\n  mode tcp\n  bind 127.0.0.1:{port_b}\n  log ring@shared_ring local0\n"
+        ),
     )
     .expect("parses");
     alcyon_rt::Engine::new(&cfg, 64).expect("engine");

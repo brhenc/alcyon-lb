@@ -27862,6 +27862,18 @@ mod unpublished_tests {
     }
 }
 
+/// A free TCP port on loopback for a test that binds through the engine: grab one, read it back,
+/// and let the engine bind it right after (the parser only needs a valid port; the engine then
+/// binds it and the test connects to the address the engine reports).
+#[cfg(test)]
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind free port")
+        .local_addr()
+        .expect("local addr")
+        .port()
+}
+
 #[cfg(test)]
 mod arena_publish_tests {
     use super::*;
@@ -27871,9 +27883,10 @@ mod arena_publish_tests {
     /// came before it even when the loop has not published them yet.
     #[test]
     fn an_accept_publishes_the_sessions_the_loop_has_not() {
-        let cfg = alcyon_config::parse_str(
-            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
-        )
+        let port = free_port();
+        let cfg = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
+        ))
         .expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let addr = engine.listeners[0].addr();
@@ -27909,9 +27922,10 @@ mod nice_updates_tests {
         // A server that accepts and stays silent keeps the session live while it is checked.
         let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
         let be_addr = be_listener.local_addr().expect("be addr");
+        let port = free_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
-             frontend fe\n  bind 127.0.0.1:0\n  tcp-request content set-nice 5\n  default_backend be\n\
+             frontend fe\n  bind 127.0.0.1:{port}\n  tcp-request content set-nice 5\n  default_backend be\n\
              backend be\n  server s1 {be_addr}\n"
         ))
         .expect("parse");
@@ -27964,9 +27978,10 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"response");
             }
         });
+        let port = free_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
-             frontend fe\n  bind 127.0.0.1:0\n  default_backend be\n\
+             frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
              backend be\n  server s1 {be_addr}\n  tcp-response content set-nice -5\n"
         ))
         .expect("parse");
@@ -28019,9 +28034,10 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
+        let port = free_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
-             frontend fe\n  bind 127.0.0.1:0\n  default_backend be\n\
+             frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
              backend be\n  server s1 {be_addr}\n  tcp-response content set-nice 5\n"
         ))
         .expect("parse");
@@ -28067,12 +28083,13 @@ mod nice_updates_tests {
 
     #[test]
     fn nice_updates_drained_and_does_not_overwrite_reused_task_ref() {
-        let cfg = alcyon_config::parse_str(
+        let port = free_port();
+        let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
-             frontend fe\n  bind 127.0.0.1:0\n\
-             http-request set-nice 5 if { path /nice }\n\
+             frontend fe\n  bind 127.0.0.1:{port}\n\
+             http-request set-nice 5 if {{ path /nice }}\n\
              http-request return status 200\n",
-        )
+        ))
         .expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let addr = engine.listeners[0].addr();
@@ -28163,11 +28180,12 @@ mod bind_nice_tests {
     /// `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
     #[test]
     fn accepted_session_task_takes_the_bind_nice() {
-        let cfg = alcyon_config::parse_str(
+        let port = free_port();
+        let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
-             frontend fe\n  bind 127.0.0.1:0 nice 7\n\
+             frontend fe\n  bind 127.0.0.1:{port} nice 7\n\
              http-request return status 200\n",
-        )
+        ))
         .expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let addr = engine.listeners[0].addr();
@@ -28218,9 +28236,10 @@ mod step_timer_tests {
     /// runs in that same pass, not one pass late.
     #[test]
     fn timer_due_in_a_busy_pass_runs_in_that_pass() {
-        let cfg = alcyon_config::parse_str(
-            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:0\n  http-request return status 200\n",
-        )
+        let port = free_port();
+        let cfg = alcyon_config::parse_str(&format!(
+            "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
+        ))
         .expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let busy = engine.scheduler.create(WorkKind::new(Kind::Synthetic, 0)).expect("busy task");
@@ -28349,10 +28368,11 @@ mod soft_stop_idle_tests {
             }
         });
 
+        let port = free_port();
         let cfg = alcyon_config::parse_str(&format!(
             "global\n  hard-stop-after 5s\n\
              defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\
-             frontend fe\n  bind 127.0.0.1:0\n  default_backend be\n\
+             frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
              backend be\n  server s1 {be_addr}\n"
         ))
         .expect("parse");
@@ -28614,7 +28634,7 @@ mod config_mentions_tests {
     fn a_fetch_is_found_wherever_the_configuration_writes_it() {
         let cfg = |rules: &str| {
             alcyon_config::parse_str(&format!(
-                "defaults\n  mode http\nfrontend fe\n  bind 127.0.0.1:0\n{rules}  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"
+                "defaults\n  mode http\nfrontend fe\n  bind 127.0.0.1:1\n{rules}  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"
             ))
             .expect("parse")
         };

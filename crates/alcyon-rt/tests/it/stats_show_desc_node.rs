@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 
 fn page(extra: &str) -> String {
     let addr = common::reserve_addr();
+    let addr2 = common::reserve_addr();
     let cfg = parse_str(&format!(
         "defaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
          listen l\n  bind {addr}\n  stats enable\n  stats uri /\n{extra}\
-         listen other\n  bind 127.0.0.1:0\n  stats enable\n  stats show-node other-node\n"
+         listen other\n  bind {addr2}\n  stats enable\n  stats show-node other-node\n"
     ))
     .expect("parse");
     let mut engine = Engine::new(&cfg, 64).expect("engine");

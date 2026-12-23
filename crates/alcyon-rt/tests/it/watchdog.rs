@@ -232,7 +232,7 @@ fn warn_blocked_traffic_after_is_checked() {
         let cfg = dir.join("c.cfg");
         std::fs::write(
             &cfg,
-            format!("global\n  {kw} {arg}\ndefaults\n  mode http\n  timeout client 1s\n  timeout server 1s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:0\n  http-request return status 200\n"),
+            format!("global\n  {kw} {arg}\ndefaults\n  mode http\n  timeout client 1s\n  timeout server 1s\n  timeout connect 1s\nfrontend f\n  bind 127.0.0.1:1\n  http-request return status 200\n"),
         )
         .expect("cfg");
         let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&cfg).stdin(Stdio::null()).output().expect("run");
@@ -311,7 +311,7 @@ fn watchdog_warn_only_takes_no_argument() {
     std::fs::create_dir_all(&dir).expect("mkdir");
     let cfg = dir.join("c.cfg");
     for (arg, ok) in [("", true), (" on", false)] {
-        std::fs::write(&cfg, format!("global\n  alcyon.watchdog-warn-only{arg}\nfrontend f\n  bind 127.0.0.1:0\n  mode http\n  http-request return status 200\n")).expect("cfg");
+        std::fs::write(&cfg, format!("global\n  alcyon.watchdog-warn-only{arg}\nfrontend f\n  bind 127.0.0.1:1\n  mode http\n  http-request return status 200\n")).expect("cfg");
         let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&cfg).stdin(Stdio::null()).output().expect("run");
         let err = String::from_utf8_lossy(&out.stderr);
         if ok {

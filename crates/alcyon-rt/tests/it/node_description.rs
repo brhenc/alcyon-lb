@@ -190,7 +190,7 @@ fn check_mode_prints_the_show_desc_warning_as_haproxy_does() {
     let dir = std::env::temp_dir().join(format!("alcyon_t272c_{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let cfg = dir.join("cfg");
-    std::fs::write(&cfg, "defaults\n  mode http\n  timeout client 5s\n  timeout connect 1s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:0\n  stats enable\n  stats show-desc\n").expect("cfg");
+    std::fs::write(&cfg, "defaults\n  mode http\n  timeout client 5s\n  timeout connect 1s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:1\n  stats enable\n  stats show-desc\n").expect("cfg");
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&cfg).output().expect("run");
     let err = String::from_utf8_lossy(&out.stderr);
     let want = format!("config : parsing [{}:9]: 'show-desc' requires a parameter or 'desc' to be set in the global section.", cfg.display());

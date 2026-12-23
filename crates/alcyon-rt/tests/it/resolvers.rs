@@ -695,7 +695,7 @@ fn check(cfg: &str) -> (bool, String) {
 /// inherited; an SRV name is accepted with `resolvers`, and libc is no method for it (T487).
 #[test]
 fn the_server_keyword_is_checked() {
-    let base = "resolvers r\n  nameserver ns1 127.0.0.1:53\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:0\n";
+    let base = "resolvers r\n  nameserver ns1 127.0.0.1:53\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:1\n";
     let (ok, err) = check(&format!("{base}  server s1 a1.test:80 resolvers nosuch\n"));
     assert!(!ok && err.contains("proxy 'l', server 's1': unable to find required resolvers 'nosuch'"), "{err}");
     let (ok, err) = check(&format!("{base}  default-server resolvers r\n  server s1 a1.test:80\n"));
@@ -1878,7 +1878,7 @@ fn regex_lite_pid(s: &str) -> String {
 /// on a line of its own indented 8 (`indent_msg`); a missing file is fatal.
 #[test]
 fn parse_resolv_conf_warnings_and_failure_are_haproxys() {
-    let cfg = |rs: &str| format!("resolvers r\n{rs}defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:0\n");
+    let cfg = |rs: &str| format!("resolvers r\n{rs}defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:1\n");
     let one = cfg("  nameserver 10.0.0.9 127.0.0.1:5300\n  parse-resolv-conf\n");
     let Some((rc, err)) = check_with_resolv_conf(&one, Some("nameserver 10.0.0.9\n")) else { return };
     assert_eq!(rc, 0, "{err:?}");

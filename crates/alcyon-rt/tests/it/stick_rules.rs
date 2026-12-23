@@ -243,7 +243,7 @@ fn check(mode: &str, rules: &str) -> Result<(), String> {
     let mut f = NamedTempFile::new().expect("tmp");
     let cfg = format!(
         "defaults\n  mode {mode}\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
-         frontend f\n  bind 127.0.0.1:0\n  default_backend b\nbackend b\n{rules}  server s1 127.0.0.1:1\n"
+         frontend f\n  bind 127.0.0.1:1\n  default_backend b\nbackend b\n{rules}  server s1 127.0.0.1:1\n"
     );
     f.write_all(cfg.as_bytes()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(f.path()).output().expect("run alcyon");

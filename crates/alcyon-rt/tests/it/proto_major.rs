@@ -139,7 +139,7 @@ fn check(rule: &str) -> (bool, String) {
     let path = dir.join("c.cfg");
     std::fs::write(
         &path,
-        format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend fe\n  bind 127.0.0.1:0\n  {rule}\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n"),
+        format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend fe\n  bind 127.0.0.1:1\n  {rule}\n  default_backend b\nbackend b\n  server s 127.0.0.1:9\n"),
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
