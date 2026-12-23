@@ -50,7 +50,7 @@ macro_rules! stderr_line {
 }
 
 pub use ast::{
-    Peer, PeersSection,
+    Peer, PeerTemplate, PeersSection,
     AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
     Located, PersistRule,
     ErrorPageSource, Forwarded, ForwardedValue, FrontendSection, GlobalSection, GlobalSetVar, SeverityOutput, StatsAddr, StatsSocket,

@@ -36,7 +36,7 @@ use alcyon_dns::{Answer, DnsError, Families, Family, NsTransport, Protocol, Quer
 
 use crate::check::{ServerCheckState, ServerStatus, DRAIN_DOWN};
 use crate::engine::Proxy;
-use crate::peers::Follower;
+use crate::peers::{Follower, Look, Record, Template};
 
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
@@ -380,6 +380,9 @@ struct SrvState {
     rqs: Vec<SrvRq>,
     /// In key order, as `HAProxy`'s answer tree: the order the records fill the slots in.
     items: Vec<SrvItem>,
+    /// The `peers` sections whose peers are the records, each with its number and the options of
+    /// its line (T684).
+    peers: Vec<(u32, Template, ResolveOpts)>,
 }
 
 /// The servers of one proxy that name the SRV record.
@@ -412,8 +415,8 @@ struct SrvItem {
 /// What an SRV answer asks of the section's other resolutions.
 #[derive(Debug)]
 enum SrvAct {
-    /// Slot (proxy, server) resolves its target on its own (`resolv_link_resolution`).
-    Link(u32, u32, Box<str>, ResolveOpts),
+    /// Slot (proxy, server), or a peer, resolves its target on its own (`resolv_link_resolution`).
+    Link(u32, u32, Option<Follower>, Box<str>, ResolveOpts),
     /// Slot (proxy, server) leaves its target's resolution (`_resolv_unlink_resolution`).
     Unlink(u32, u32),
 }
@@ -680,16 +683,7 @@ pub fn build(
                 // The slots join the record's resolution (`find_srvrq_by_name`, one per proxy).
                 let sec = &mut out[sec_idx];
                 let p = usize_to_u32(p_idx);
-                let r = if let Some(&(_, r)) = by_key.get(&key) {
-                    r
-                } else {
-                    let mut res = new_resolution(&n.fqdn, TYPE_SRV, t0);
-                    res.srv = Some(Box::default());
-                    by_key.insert(key, (sec_idx, sec.resolutions.len()));
-                    sec.resolutions.push(res);
-                    sec.resolutions.len() - 1
-                };
-                let st = sec.resolutions[r].srv.get_or_insert_with(Box::default);
+                let st = srv_state(sec, &mut by_key, key, &n.fqdn, t0);
                 if let Some(rq) = st.rqs.iter_mut().find(|q| q.proxy == p) {
                     rq.free.push(n.index);
                 } else {
@@ -712,7 +706,26 @@ pub fn build(
             }
         }
     }
+    // And that of a `peer-template`.
+    for (group, template) in crate::peers::templates() {
+        let line = config.peers.iter().find(|s| s.name == template.section()).and_then(|s| s.template.as_ref());
+        let Some(name) = line.map(|t| &t.name) else { continue };
+        let Some(cfg) = config.resolvers.iter().find(|r| Some(r.name.as_str()) == name.resolvers.as_deref()) else { continue };
+        let sec_idx = section_at(&mut out, config, cfg, scheduler, fdtab, poller, now)?;
+        let key = (sec_idx, name.fqdn.to_ascii_lowercase().into_boxed_str(), TYPE_SRV);
+        srv_state(&mut out[sec_idx], &mut by_key, key, &name.fqdn, t0).peers.push((peer_group(group), template, name.resolve.clone()));
+    }
     Ok(out)
+}
+
+/// Those who ask for the SRV records of `key`, whose resolution is made when it is the first time.
+fn srv_state<'a>(sec: &'a mut Section, by_key: &mut ByKey, key: (usize, Box<str>, u16), name: &str, now: Instant) -> &'a mut SrvState {
+    let at = (key.0, sec.resolutions.len());
+    let (_, r) = *by_key.entry(key).or_insert(at);
+    if r == sec.resolutions.len() {
+        sec.resolutions.push(new_resolution(name, TYPE_SRV, now));
+    }
+    sec.resolutions[r].srv.get_or_insert_with(Box::default)
 }
 
 /// Where the resolution of a name is, by its section, the name in lower case and the type asked
@@ -1147,7 +1160,7 @@ impl Section {
                 }
                 for a in acts {
                     match a {
-                        SrvAct::Link(p, s, target, opts) => self.link(p, s, &target, opts, now),
+                        SrvAct::Link(p, s, peer, target, opts) => self.link(p, s, peer, &target, opts, now),
                         SrvAct::Unlink(p, s) => {
                             self.unlink(p, s);
                         }
@@ -1173,12 +1186,12 @@ impl Section {
     /// Slot `s` of proxy `p` resolves `target` (`resolv_link_resolution`): it joins the
     /// resolution of that name, else a new one, first asked one `timeout resolve` from now
     /// (A.t11b: the A queries go out with the next SRV query).
-    fn link(&mut self, p: u32, s: u32, target: &str, opts: ResolveOpts, now: Instant) {
+    fn link(&mut self, p: u32, s: u32, peer: Option<Follower>, target: &str, opts: ResolveOpts, now: Instant) {
         if self.resolutions.iter().any(|r| r.reqs.iter().any(|q| q.proxy == p && q.server == s)) {
             return;
         }
         let prefer = first_type(active_families(now), opts.prefer_ipv4);
-        let req = Req { proxy: p, server: s, peer: None, opts, attached: None };
+        let req = Req { proxy: p, server: s, peer, opts, attached: None };
         if let Some(r) = self.resolutions.iter_mut().find(|r| r.srv.is_none() && r.prefer == prefer && r.name.eq_ignore_ascii_case(target)) {
             r.reqs.push(req);
             return;
@@ -1220,7 +1233,7 @@ impl Section {
         };
         for (p, s, name) in mine {
             let opts = self.unlink(p, s).unwrap_or_default();
-            self.link(p, s, &name, opts, now);
+            self.link(p, s, None, &name, opts, now);
             // `link` left the server on a resolution of the name: asked at once unless a query
             // is in flight (`resolv_trigger_resolution`).
             let joined = self.resolutions.iter_mut().find(|r| r.srv.is_none() && r.reqs.iter().any(|q| q.proxy == p && q.server == s));
@@ -1305,6 +1318,18 @@ fn srv_answer(r: &mut Resolution, answers: &[Answer], holds: &Holds, now: Instan
         let name = proxies.get(p as usize).and_then(|px| px.server_srv_fqdn(s as usize));
         leave_rmaint(&req, name.as_deref().unwrap_or("(null)"), proxies, checks, log);
     }
+    srv_peers(st, now, acts);
+}
+
+/// The records are the peers of the `peers` sections that ask for them, from now on.
+fn srv_peers(st: &SrvState, now: Instant, acts: &mut Vec<SrvAct>) {
+    for (group, template, opts) in &st.peers {
+        let records = st.items.iter().map(|i| Record { target: &i.target, port: i.port, ip: i.ar.map(|(ip, _)| ip) });
+        acts.extend(template.answered(records, now).into_iter().map(|look| match look {
+            Look::Up(peer, target) => SrvAct::Link(*group, usize_to_u32(peer.index()), Some(peer), target.into(), opts.clone()),
+            Look::Off(peer) => SrvAct::Unlink(*group, usize_to_u32(peer)),
+        }));
+    }
 }
 
 /// `srv_found` in `resolv_check_response`: slot `s` of proxy `p` takes record `it`'s port,
@@ -1353,7 +1378,7 @@ fn srv_fill(it: &SrvItem, p: u32, s: u32, opts: &ResolveOpts, proxies: &crate::t
         }
     }
     if it.ar.is_none() && px.server_srv_fqdn(si).is_some() {
-        acts.push(SrvAct::Link(p, s, it.target.clone(), opts.clone()));
+        acts.push(SrvAct::Link(p, s, None, it.target.clone(), opts.clone()));
     }
     if !opts.ignore_weight {
         // A DNS weight is 0-65535, a server's 0-256 (`resolv_check_response`).
@@ -1398,6 +1423,10 @@ fn srv_error(r: &mut Resolution, e: &DnsError, holds: &Holds, now: Instant, prox
         for (p, s) in it.slots {
             srv_cleanup(&mut st.rqs, p, s, proxies, checks, log, acts);
         }
+    }
+    // The nameserver says that there are none; when it says nothing, nothing better is known.
+    if cause == Cause::Nx {
+        srv_peers(st, now, acts);
     }
 }
 

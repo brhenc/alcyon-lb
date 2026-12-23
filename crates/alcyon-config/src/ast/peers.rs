@@ -34,6 +34,16 @@ pub struct PeerConnect {
     pub tls: Option<Box<Server>>,
 }
 
+/// `peer-template <max> <name>`: peers that come and go, each an SRV record of the name (Alcyon only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerTemplate {
+    /// How many there may be at a time, beside those with a line.
+    pub max: usize,
+    pub name: Box<ServerName>,
+    pub line: usize,
+    pub connect: PeerConnect,
+}
+
 /// A `peers` section, with a listener for the local peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeersSection {
@@ -53,6 +63,7 @@ pub struct PeersSection {
     pub sock: SocketTuning,
     /// The other peers, in the order written.
     pub remotes: Vec<Peer>,
+    pub template: Option<PeerTemplate>,
     /// `shards <n>`: the keys of a table are shared out in as many parts, 0 for not at all.
     /// ("Part", as a shard is something else in the stick tables.)
     pub parts: i32,

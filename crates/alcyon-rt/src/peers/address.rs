@@ -12,32 +12,32 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Address {
-    /// `None` while the name has no address.
-    at: Mutex<Option<SocketAddr>>,
-    port: u16,
+    /// No IP address while the name has none.
+    at: Mutex<(Option<IpAddr>, u16)>,
     /// How often it changed.
     moves: AtomicUsize,
 }
 
 impl Address {
     pub(super) fn new(at: SocketAddr, known: bool) -> Self {
-        Self { at: Mutex::new(known.then_some(at)), port: at.port(), moves: AtomicUsize::new(0) }
+        Self { at: Mutex::new((known.then_some(at.ip()), at.port())), moves: AtomicUsize::new(0) }
     }
 
     pub(super) fn get(&self) -> Option<SocketAddr> {
-        *lock(&self.at)
+        let (ip, port) = *lock(&self.at);
+        ip.map(|ip| SocketAddr::new(ip, port))
     }
 
     pub(super) fn port(&self) -> u16 {
-        self.port
+        lock(&self.at).1
     }
 
     pub(super) fn moves(&self) -> usize {
         self.moves.load(Ordering::Acquire)
     }
 
-    fn set(&self, ip: Option<IpAddr>) {
-        *lock(&self.at) = ip.map(|ip| SocketAddr::new(ip, self.port));
+    pub(super) fn set(&self, ip: Option<IpAddr>, port: u16) {
+        *lock(&self.at) = (ip, port);
         self.moves.fetch_add(1, Ordering::Release);
     }
 }
@@ -45,13 +45,13 @@ impl Address {
 /// A remote peer that follows its name, for the resolvers section that looks it up.
 #[derive(Clone)]
 pub(crate) struct Follower {
-    section: Arc<Section>,
-    index: usize,
+    pub(super) section: Arc<Section>,
+    pub(super) index: usize,
 }
 
 impl std::fmt::Debug for Follower {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.section.name, self.peer().name)
+        write!(f, "{}/{}", self.section.name, self.peer().who().name)
     }
 }
 
@@ -73,7 +73,7 @@ impl Follower {
     pub(crate) fn set(&self, ip: Option<IpAddr>, why: &str) {
         let name = |ip: Option<IpAddr>| ip.map_or_else(|| "(none)".to_owned(), |ip| ip.to_string());
         let (from, to) = (name(self.ip()), name(ip));
-        self.peer().addr.set(ip);
+        self.peer().addr.set(ip, self.peer().addr.port());
         // The first lane has the others follow.
         self.peer().lanes[0].wake();
         crate::stderr_line!("[WARNING]  ({}) : Peer {self:?}: IP changed from '{from}' to '{to}' by {why}.", std::process::id());

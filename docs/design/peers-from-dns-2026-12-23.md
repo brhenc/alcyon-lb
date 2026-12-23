@@ -1,6 +1,8 @@
 # Peers that come and go (T684, slice 3)
 
-Status: design, 2026-12-23. The points under "To decide" are the user's. Alcyon only: HAProxy refuses
+Status: implemented on 2026-12-23 (`crates/alcyon-rt/src/peers/{template,members}.rs`, tests in
+`crates/alcyon-rt/tests/it/peers_template.rs`); not tried on a cluster yet (slice 4). What came out differently
+from the design is under "Changed while building". The points under "To decide" are the user's. Alcyon only: HAProxy refuses
 `server-template` in a `peers` section ("unknown keyword", measured on 3.6-dev1) and has nothing in its place.
 What goes over the wire does not change.
 
@@ -40,8 +42,8 @@ stays valid, nothing is freed under a thread that reads it, and a section withou
 | `Peer.name`, `Peer.addr` | plain fields | `who: Mutex<Option<Arc<Who>>>`; a fixed peer has its `Who` from the start |
 | threads | all at start | those of a place start when it is first taken, and stay |
 | `Section::changed` | goes over all remotes | over those below a mark, the highest place ever taken: this is the request path |
-| `accept::hello` | finds the caller among the names | same, over the occupants; a name nobody has asks DNS again at once (at most once a second), and is refused as today; the caller tries again |
-| `Incoming` | socket, lanes, rest | and the `Arc<Who>` it was for; dropped if the place has another occupant by then |
+| `accept::hello` | finds the caller among the names | same, over the occupants; a name nobody has is refused as today, and the caller tries again |
+| `Incoming` | socket, lanes, rest | and the name it was for; dropped if the place has another occupant by then |
 | `Resync` | number of remotes | and which are there: see below |
 | `show peers` | all remotes | the occupied ones |
 
@@ -97,9 +99,21 @@ larger number is measured.
 - A pod that stops sends nothing after the soft stop began: its peers' sessions close, as in HAProxy, and
   what is counted while its last connections drain is lost to the others. On one host the next process has it;
   in Kubernetes there is none. To be measured in slice 4 before deciding on anything.
-- A new pod is known to the others at their next look at DNS. It connects by itself, and its first hello makes
-  them look, so the delay should be one retry (5 s) at most. [to be measured]
+- A new pod is known to the others at their next look at DNS. They look every `timeout resolve` (1 s by default) and
+  connect as soon as a record is there.
 - Pods of a Deployment have no stable names: each new one takes a new place, and is a peer nobody has seen.
+
+## Changed while building
+
+- An unknown caller does not make the process ask DNS: the resolvers ask every `timeout resolve` anyway, and
+  a name that anybody can send should cause no work.
+- The threads of a place are started by the thread that accepts connections, not by the worker that has the
+  answer: a new thread inherits the CPUs its maker is bound to.
+- A record without an additional address has its target looked up by itself.
+- Targets come in lower case and names are compared exactly, so a process' own name must be in lower case (host
+  names in Kubernetes are).
+- Only "no such name" for longer than `hold nx` counts as an answer without members. With no answer, or an
+  error, the members and their addresses stay as they are.
 
 ## Order of work
 

@@ -10,7 +10,7 @@ use super::server::{is_server_keyword, parse_default_server, parse_init_addr, pa
 use super::{logging, proxy, warn};
 use crate::ast::global::WarnStyle;
 use crate::ast::{
-    BackendSection, BindConfig, GlobalSection, DefaultServerConfig, FrontendSection, ListenSection, InitAddrMethod, Mode, NoCa, Peer, PeerConnect, PeersSection, ResolveOpts, SectionTable, ServerExtras, ServerName, SocketTuning, StickTableConfigAst,
+    BackendSection, BindConfig, GlobalSection, DefaultServerConfig, FrontendSection, ListenSection, InitAddrMethod, Mode, NoCa, Peer, PeerConnect, PeerTemplate, PeersSection, ResolveOpts, SectionTable, ServerExtras, ServerName, SocketTuning, SslVerify, StickTableConfigAst,
 };
 use crate::error::ConfigError;
 use crate::lexer::Token;
@@ -36,6 +36,11 @@ const SERVER_REFUSED: &[&str] = &["socks4"];
 /// How an address is picked from an answer: for a peer with `resolvers`.
 const RESOLVE: &[&str] = &["resolve-prefer", "resolve-net", "resolve-opts"];
 
+/// The word for peers that DNS names, and how many of them a section may have: each is connected to
+/// all others, and has a thread for each.
+const TEMPLATE: &str = "peer-template";
+const TEMPLATE_MAX: i32 = 64;
+
 /// The name of a host, and the family its address is to be of (`4` or `6`).
 type Name = (String, Option<u8>);
 
@@ -51,6 +56,7 @@ pub(crate) struct Reading {
     /// The line that names the local peer.
     named: Option<usize>,
     remotes: Vec<Peer>,
+    template: Option<PeerTemplate>,
     tables: Vec<SectionTable>,
     /// `shards`, and the `shard` of the local peer.
     parts: i32,
@@ -116,6 +122,7 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         listen: None,
         named: None,
         remotes: Vec::new(),
+        template: None,
         tables: Vec::new(),
         parts: 0,
         local_part: 0,
@@ -140,6 +147,7 @@ pub(crate) fn parse_directive(p: &mut Reading, tokens: &[Token], kw: &Token) -> 
     match kw.text.as_str() {
         "bind" => p.bind(tokens, kw)?,
         "peer" | "server" => p.peer(tokens, kw)?,
+        TEMPLATE => p.template(tokens, kw)?,
         "table" => p.table(tokens, kw)?,
         "shards" => {
             p.parts = parts(tokens, kw)?;
@@ -284,6 +292,7 @@ impl Reading {
         if let Some((name, family)) = name {
             match extras.resolvers_refs.pop() {
                 Some((_, line, resolvers)) => peer.follow = Some(Box::new(self.follow(&who, name, family, line, resolvers, &words, kw)?)),
+                None if kw.text == TEMPLATE => return Err(err(kw, format!("'{who}' : needs 'resolvers <id>'."))),
                 None => peer.addr.set_ip(look_up(&name, family, &tokens[2], &format!("server {}/{}", self.local, peer.name))?),
             }
         }
@@ -328,7 +337,8 @@ impl Reading {
     /// The name of a peer whose line, or a `default-server` before it, has `resolvers`.
     #[allow(clippy::too_many_arguments)]
     fn follow(&self, who: &str, fqdn: String, family: Option<u8>, line: u32, resolvers: Box<str>, words: &[Token], kw: &Token) -> Result<ServerName, ConfigError> {
-        if fqdn.starts_with('_') {
+        let template = kw.text == TEMPLATE;
+        if fqdn.starts_with('_') && !template {
             return Err(err(kw, format!("'{who}' : 'resolvers' : the SRV name '{fqdn}' is not supported by Alcyon as the address of a peer (see docs/differences.md)")));
         }
         let default = self.default_server.as_ref();
@@ -342,7 +352,12 @@ impl Reading {
             }
         }
         let useless = |what: &str| warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : '{what}' has no effect on a peer."));
-        if init_addr.iter().any(|m| m == InitAddrMethod::Last) {
+        if template {
+            // The records have the addresses.
+            if words.iter().any(|t| t.text == "init-addr") {
+                useless("init-addr");
+            }
+        } else if init_addr.iter().any(|m| m == InitAddrMethod::Last) {
             useless("init-addr last");
         }
         if resolve.ignore_weight {
@@ -361,6 +376,42 @@ impl Reading {
             template: None,
             family,
         })
+    }
+
+    /// `peer-template <max> <SRV name> resolvers <id> [options of a server line]` (Alcyon only).
+    fn template(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+        let (max, name) = (arg(tokens, 1), arg(tokens, 2));
+        if let Some(first) = &self.template {
+            return Err(naming_file(kw, &format!("'{TEMPLATE}' : there is one already in peers section '{}' at {{file}}:{}.", self.name, first.line)));
+        }
+        if name.is_empty() {
+            return Err(err(kw, format!("'{TEMPLATE}' : expects <max> <name> and 'resolvers <id>'.")));
+        }
+        let max = match number(max) {
+            (n @ 1..=TEMPLATE_MAX, "") => usize::try_from(n).unwrap_or(1),
+            _ => return Err(err(&tokens[1], format!("'{TEMPLATE}' : expects a number of peers from 1 to {TEMPLATE_MAX}, found '{max}'."))),
+        };
+        // An address alone does not say who is there.
+        if !name.starts_with('_') || name.contains(':') {
+            return Err(err(&tokens[2], format!("'{TEMPLATE}' : '{name}' is not the name of SRV records, which begins with '_' and has no port.")));
+        }
+        // Who has which part cannot depend on who came first.
+        if let Some(shard) = tokens.iter().find(|t| t.text == "shard") {
+            return Err(err(shard, format!("'{TEMPLATE}' : 'shard' is not possible for peers that come and go.")));
+        }
+        let mut each = Peer { name: name.to_string(), addr: SocketAddr::from(([0; 4], 0)), follow: None, line: kw.line, part: 0, connect: PeerConnect::default() };
+        self.server_options(tokens, 3, kw, &mut each, Some((name.to_string(), None)))?;
+        let secure = each.connect.tls.as_ref().and_then(|s| s.ssl.as_ref()).is_some_and(|ssl| ssl.verify != Some(SslVerify::None));
+        if !secure {
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{TEMPLATE} {name}' : without 'ssl' and 'verify required' whoever can change the answers of the nameserver is sent the tables."));
+        }
+        self.template = each.follow.map(|name| PeerTemplate { max, name, line: kw.line, connect: each.connect });
+        Ok(())
+    }
+
+    /// The local peer has a line, or is one of those that DNS names.
+    fn has_local(&self) -> bool {
+        self.named.is_some() || self.template.is_some()
     }
 
     fn peer(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
@@ -483,10 +534,14 @@ pub(crate) fn take_tables(sections: &mut [Reading]) -> Vec<SectionTable> {
 /// Has the global TLS settings apply to the sections, and checks the TLS of each, as for the
 /// proxies: each is one for the time of it, with the name `HAProxy` gives it.
 pub(crate) fn finish_tls(sections: &mut [Reading], global: Option<&GlobalSection>) -> Result<(), ConfigError> {
-    for s in sections.iter_mut().filter(|s| !s.disabled && s.named.is_some()) {
+    for s in sections.iter_mut().filter(|s| !s.disabled && s.has_local()) {
+        if let Some(t) = s.template.as_ref().filter(|_| s.named.is_none()) {
+            // The next process is one of them.
+            s.local_connect = t.connect.clone();
+        }
         let mut all = [ListenSection { name: s.local.clone(), ..ListenSection::default() }];
         all[0].binds.extend(s.tls.as_deref().cloned());
-        let mut connects: Vec<&mut PeerConnect> = s.remotes.iter_mut().map(|p| &mut p.connect).chain([&mut s.local_connect]).filter(|c| c.tls.is_some()).collect();
+        let mut connects: Vec<&mut PeerConnect> = s.remotes.iter_mut().map(|p| &mut p.connect).chain(s.template.as_mut().map(|t| &mut t.connect)).chain([&mut s.local_connect]).filter(|c| c.tls.is_some()).collect();
         all[0].servers.extend(connects.iter().filter_map(|c| c.tls.as_deref().cloned()));
         all[0].server_extras.no_ca.append(&mut s.no_ca);
         super::finish_tls(global, &mut all).map_err(|mut e| {
@@ -541,13 +596,13 @@ pub(crate) fn finish(
             Some(s) if !s.begun => {
                 alerts.push((0, format!("Proxy '{proxy}': unable to find local peer '{}' in peers section '{name}'.", s.local)));
             }
-            Some(s) if s.named.is_none() => table.peers = None,
+            Some(s) if !s.has_local() => table.peers = None,
             Some(_) => {}
         }
     }
     for t in section_tables {
         // Whatever is wrong with the section was said of it, or is said below.
-        let works = |s: &Reading| !s.disabled && s.named.is_some() && Some(&s.name) == t.table.peers.as_ref();
+        let works = |s: &Reading| !s.disabled && s.has_local() && Some(&s.name) == t.table.peers.as_ref();
         if !sections.iter().any(works) {
             t.table.peers = None;
         }
@@ -555,7 +610,9 @@ pub(crate) fn finish(
     let mut out = Vec::new();
     // `HAProxy` goes through them from the last one to the first.
     for s in sections.into_iter().rev().filter(|s| !s.disabled) {
-        if s.named.is_none() {
+        if let Some(t) = s.template.as_ref().filter(|_| !s.bind_line) {
+            alerts.push((t.line, format!("{{at}} : '{TEMPLATE}' in peers section '{}' needs a 'bind' line, which all of them have in common.", s.name)));
+        } else if !s.has_local() {
             // After those of the lines.
             warn::push(usize::MAX, WarnStyle::Bare, &format!("Removing incomplete section 'peers {}' (no peer named '{}').", s.name, s.local));
         } else if let Some((listen, _)) = s.listen {
@@ -566,7 +623,7 @@ pub(crate) fn finish(
             if s.local_part != 0 {
                 warn(&s.local, "");
             }
-            if remotes.iter().all(|p| p.follow.is_none()) {
+            if remotes.iter().all(|p| p.follow.is_none()) && s.template.is_none() {
                 for (line, word) in s.default_resolve {
                     warn::push(line, WarnStyle::Spaced, &format!("'default-server' : '{word}' has no effect on a peer."));
                 }
@@ -575,7 +632,7 @@ pub(crate) fn finish(
                 warn(&p.name, &format!(" because {} shard value is greater than the section number of shards ({})", p.part, s.parts));
                 p.part = 0;
             }
-            out.push(PeersSection { name: s.name, line: s.line, local: s.local, local_connect: s.local_connect, listen, accept_proxy: s.accept_proxy, tls: s.tls, sock: s.sock, remotes, parts: s.parts });
+            out.push(PeersSection { name: s.name, line: s.line, local: s.local, local_connect: s.local_connect, listen, accept_proxy: s.accept_proxy, tls: s.tls, sock: s.sock, remotes, template: s.template, parts: s.parts });
         } else {
             alerts.push((0, format!("Incomplete section 'peers {}' (missing listen/bind information for local peer named '{}').", s.name, s.local)));
         }

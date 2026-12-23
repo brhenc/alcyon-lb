@@ -4,13 +4,14 @@
 
 //! The connections to a section, until they said who they are.
 
-use super::{lock, stopping, Incoming, Section, Stream};
+use super::{lock, start_threads, stopping, Incoming, Section, Stream};
 use alcyon_peers::handshake::{caller_lanes, caller_line, line, version_line, write_status, Lanes, Status};
 use alcyon_peers::wire::Writer;
 use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How many may be on their way in. More than that is not peers: the oldest makes room.
@@ -41,34 +42,34 @@ fn skip_header(p: &mut Pending, section: &Section) -> Option<()> {
     Some(())
 }
 
-/// A whole hello: the version, the caller, the lane and where what follows begins.
-type Hello = (u32, usize, Option<Lanes>, usize);
+/// A whole hello: the version, the caller and its place, the lane and where what follows begins.
+type Hello = (u32, String, usize, Option<Lanes>, usize);
 
 /// `None` until all of it is there.
 fn hello(got: &[u8], section: &Section) -> Result<Option<Hello>, Status> {
     let Some((first, a)) = line(got) else { return Ok(None) };
     let minor = version_line(first)?;
     let Some((called, b)) = line(&got[a..]) else { return Ok(None) };
-    if called != section.local.name.as_bytes() {
+    if called != section.local.who().name.as_bytes() {
         return Err(Status::Host);
     }
     let Some((caller, c)) = line(&got[a + b..]) else { return Ok(None) };
     let lanes = caller_lanes(caller);
     let caller = caller_line(caller)?;
-    let at = if caller == section.local.name.as_bytes() {
+    let at = if caller == section.local.who().name.as_bytes() {
         // The process this one takes over from. One at a time.
         if lanes.is_none_or(|l| l.lane == 0) && section.local.is_connected() {
             return Err(Status::TryAgain);
         }
         section.remotes.len()
     } else {
-        section.remotes.iter().position(|r| r.name.as_bytes() == caller).ok_or(Status::Peer)?
+        section.used().iter().position(|r| r.who().name.as_bytes() == caller).ok_or(Status::Peer)?
     };
     // One of a group that is over, or that has all its lanes.
     if lanes.is_some_and(|l| l.lane > 0 && !lock(&section.peer(at).group).awaits(l.lane, l.epoch)) {
         return Err(Status::TryAgain);
     }
-    Ok(Some((minor, at, lanes, a + b + c)))
+    Ok(Some((minor, String::from_utf8_lossy(caller).into_owned(), at, lanes, a + b + c)))
 }
 
 /// Reads what is there; `false` when the connection is done with.
@@ -100,11 +101,11 @@ fn said(p: &mut Pending, section: &Section) -> bool {
         return false;
     }
     match hello(&p.got, section) {
-        Ok(Some((minor, at, lanes, used))) => {
+        Ok(Some((minor, caller, at, lanes, used))) => {
             if let Ok(sock) = p.sock.detach() {
                 let lane = &section.peer(at).lanes[lanes.map_or(0, |l| l.lane)];
                 // One that was not taken yet is closed: the last one counts.
-                *lock(&lane.inbox) = Some(Incoming { sock, minor, lanes, rest: p.got.split_off(used) });
+                *lock(&lane.inbox) = Some(Incoming { sock, caller, minor, lanes, rest: p.got.split_off(used) });
                 lane.wake();
             }
             false
@@ -122,7 +123,7 @@ fn said(p: &mut Pending, section: &Section) -> bool {
     }
 }
 
-pub(super) fn run(section: &Section, listener: TcpListener) {
+pub(super) fn run(section: &Arc<Section>, listener: TcpListener) {
     serve(section, &listener);
     // What comes from here on is for the next process.
     drop(listener);
@@ -130,12 +131,13 @@ pub(super) fn run(section: &Section, listener: TcpListener) {
     section.local.wake();
 }
 
-fn serve(section: &Section, listener: &TcpListener) {
+fn serve(section: &Arc<Section>, listener: &TcpListener) {
     let _ = listener.set_nonblocking(true);
     let mut pending: Vec<Pending> = Vec::new();
     while !stopping() {
         let mut fds: Vec<PollFd<'_>> = pending.iter().map(|p| p.sock.poll(false)).collect();
         fds.push(PollFd::new(&section.stop, PollFlags::IN));
+        fds.push(PollFd::new(&section.grown, PollFlags::IN));
         fds.push(PollFd::new(listener, PollFlags::IN));
         // Only those on their way in have a time to end at. Interrupted, none is ready.
         let _ = poll(&mut fds, if pending.is_empty() { -1 } else { 200 });
@@ -146,6 +148,12 @@ fn serve(section: &Section, listener: &TcpListener) {
             at += 1;
             (!ready[at - 1] || step(p, section)) && now < p.since + PATIENCE
         });
+        // Not from the thread that has the answers of DNS: a worker, whose CPU they would share.
+        if ready[ready.len() - 2] && rustix::io::read(&section.grown, &mut [0u8; 8]).is_ok() {
+            if let Err(e) = start_threads(section) {
+                crate::stderr_line!("[ALERT]    ({}) : Peers {}: cannot start a thread for a new peer: {e}.", std::process::id(), section.name);
+            }
+        }
         if ready.last() == Some(&true) {
             match listener.accept() {
                 Ok((sock, _)) => {

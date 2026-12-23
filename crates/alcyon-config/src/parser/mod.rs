@@ -1006,6 +1006,11 @@ fn check_server_resolvers(
             alerts.push((peer.line, format!("{{at}} : peers '{}', peer '{}': unable to find required resolvers '{sec}'", section.name, peer.name)));
         }
     }
+    for (section, t) in peers.iter().filter_map(|s| Some((s, s.template.as_ref()?))) {
+        if let Some(sec) = t.name.resolvers.as_deref().filter(|sec| !sections.iter().any(|r| r.name == *sec)) {
+            alerts.push((t.line, format!("{{at}} : peers '{}', 'peer-template': unable to find required resolvers '{sec}'", section.name)));
+        }
+    }
     if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
 }
 

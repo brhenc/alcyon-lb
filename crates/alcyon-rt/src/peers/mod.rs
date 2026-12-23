@@ -19,10 +19,12 @@ mod resync;
 mod session;
 mod show;
 mod stream;
+mod template;
 
 use crate::engine::Proxy;
 use address::Address;
 pub(crate) use address::{followers, Follower};
+pub(crate) use template::{templates, Look, Record, Template};
 use alcyon_config::ast::{PeerConnect, ServerName, SocketTuning};
 use alcyon_config::{Config, PeersSection};
 use alcyon_stick_table::StickTable;
@@ -31,6 +33,7 @@ use alcyon_tls::tcp::BindTls;
 use crate::srv_tls::ServerTls;
 use stream::Stream;
 use lanes::Group;
+use members::{Members, Who};
 use link::{Numbers, Parts, Reached, Shared};
 use alcyon_peers::handshake::Lanes;
 pub(crate) use show::show;
@@ -57,6 +60,8 @@ const UPDATES_AT_ONCE: usize = 200;
 /// A connection that said who it is, on its way to the thread of that peer.
 struct Incoming {
     sock: Stream,
+    /// What it calls itself.
+    caller: String,
     minor: u32,
     /// The lane it asks to be.
     lanes: Option<Lanes>,
@@ -114,7 +119,10 @@ struct Shown {
 
 /// A peer, as the other threads see it.
 pub(crate) struct Peer {
-    pub(crate) name: String,
+    /// Of a place that DNS fills, whoever has it now; nobody until it is first taken.
+    who: Mutex<Arc<Who>>,
+    /// Its threads are there: of a place, from the first time it is taken.
+    started: AtomicBool,
     addr: Address,
     /// `resolvers` of its line.
     follow: Option<Box<ServerName>>,
@@ -122,7 +130,7 @@ pub(crate) struct Peer {
     part: i32,
     connect: PeerConnect,
     /// `ssl` of its line.
-    tls: Option<ServerTls>,
+    tls: Option<Arc<ServerTls>>,
     lanes: Vec<Lane>,
     group: Mutex<Group>,
     /// What it has of each table: a session goes on where the one before ended.
@@ -133,7 +141,8 @@ impl Peer {
     /// With `lanes` connections at most, for `tables` tables.
     fn new(name: &str, addr: SocketAddr, lanes: usize, tables: usize) -> io::Result<Self> {
         Ok(Self {
-            name: name.to_owned(),
+            who: Mutex::new(Arc::new(Who { name: name.to_owned(), ..Who::default() })),
+            started: AtomicBool::new(false),
             addr: Address::new(addr, true),
             follow: None,
             part: 0,
@@ -149,6 +158,10 @@ impl Peer {
         self.lanes.iter().for_each(Lane::wake);
     }
 
+    fn who(&self) -> Arc<Who> {
+        Arc::clone(&lock(&self.who))
+    }
+
     fn is_connected(&self) -> bool {
         lock(&self.lanes[0].shown).info.connected
     }
@@ -162,7 +175,14 @@ pub(crate) struct Section {
     /// `ssl` of the `bind` line.
     tls: Option<Arc<BindTls>>,
     pub(crate) tables: Vec<Shared>,
-    pub(crate) remotes: Vec<Peer>,
+    /// Those with a line, then the places for those that DNS names. Neither the number nor the
+    /// order changes.
+    remotes: Vec<Peer>,
+    /// How many of them, from the first, there is or was a peer for.
+    used: AtomicUsize,
+    template: Option<Mutex<Members>>,
+    /// Readable when places are taken whose threads are not there yet.
+    grown: OwnedFd,
     resync: Mutex<Resync>,
     updates_at_once: usize,
     /// The size of the buffers, and of the longest message.
@@ -175,12 +195,12 @@ pub(crate) struct Section {
 
 impl Section {
     fn wake_all(&self) {
-        self.remotes.iter().chain([&self.local]).for_each(Peer::wake);
+        self.used().iter().chain([&self.local]).for_each(Peer::wake);
     }
 
     /// An entry of `shard` changed.
     fn changed(&self, shard: usize) {
-        for (at, lane) in self.remotes.iter().flat_map(|r| r.lanes.iter().enumerate()) {
+        for (at, lane) in self.used().iter().flat_map(|r| r.lanes.iter().enumerate()) {
             // A thread that is at work, or cannot send, is left alone; so is one that does not
             // send this entry.
             let lanes = lane.sleeps.load(Ordering::Acquire);
@@ -188,6 +208,10 @@ impl Section {
                 lane.wake();
             }
         }
+    }
+
+    fn used(&self) -> &[Peer] {
+        &self.remotes[..self.used.load(Ordering::Acquire)]
     }
 
     /// The peer at `index`: the remote ones, then the local one.
@@ -280,8 +304,9 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
     Ok(())
 }
 
-/// The TLS of the listener of a section, and of its peers: the remote ones, then the local one.
-type SectionTls = (Option<Arc<BindTls>>, Vec<Option<ServerTls>>);
+/// The TLS of the listener of a section, and of its peers: the remote ones, those of the template,
+/// then the local one.
+type SectionTls = (Option<Arc<BindTls>>, Vec<Option<Arc<ServerTls>>>);
 
 /// Loads the certificates of a section.
 ///
@@ -289,10 +314,11 @@ type SectionTls = (Option<Arc<BindTls>>, Vec<Option<ServerTls>>);
 /// Those of the `bind` and `server` lines of a proxy.
 pub(crate) fn tls(section: &PeersSection, stores: &Arc<CrtStoreMap>, config: &Config) -> io::Result<SectionTls> {
     let listener = section.tls.as_ref().map_or(Ok(None), |b| crate::engine::bind_tls_for(&section.local, b, stores, config))?;
-    let peers = section.remotes.iter().map(|p| (&p.name, &p.connect)).chain([(&section.local, &section.local_connect)]);
+    let peers = section.remotes.iter().map(|p| (p.name.as_str(), &p.connect));
+    let peers = peers.chain(section.template.iter().map(|t| (&*t.name.fqdn, &t.connect))).chain([(section.local.as_str(), &section.local_connect)]);
     let peers = peers.map(|(name, connect)| {
         let server = |s| ServerTls::from_server(s, false, &format!("'server {}/{name}'", section.local));
-        connect.tls.as_deref().map_or(Ok(None), server)
+        connect.tls.as_deref().map_or(Ok(None), server).map(|tls| tls.map(Arc::new))
     });
     Ok((listener, peers.collect::<io::Result<_>>()?))
 }
@@ -302,11 +328,15 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     let peer = |name: &str, addr, part, connect: &PeerConnect, tls| {
         Ok::<_, io::Error>(Peer { part, tls, connect: PeerConnect { tls: None, ..connect.clone() }, ..Peer::new(name, addr, lanes, tables.len())? })
     };
+    let template_tls = section.template.as_ref().and_then(|_| peers_tls.pop().flatten());
+    let places = section.template.iter().flat_map(|t| std::iter::repeat_n(t, t.max)).map(|t| peer("", section.listen, 0, &t.connect, template_tls.clone()));
+    let places = places.map(|p| Ok(Peer { addr: Address::new(section.listen, false), ..p? }));
+    let fixed = section.remotes.len();
     let remotes = section.remotes.iter().zip(peers_tls).map(|(p, tls)| {
         let known = p.follow.as_ref().is_none_or(|f| !f.unresolved);
         Ok(Peer { addr: Address::new(p.addr, known), follow: p.follow.clone(), ..peer(&p.name, p.addr, p.part, &p.connect, tls)? })
     });
-    let remotes = remotes.collect::<io::Result<Vec<_>>>()?;
+    let remotes = remotes.chain(places).collect::<io::Result<Vec<_>>>()?;
     // An IPv6 address takes IPv4 too, unless the line or the system says otherwise.
     let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
     let bind = || {
@@ -318,6 +348,11 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
     let listeners = crate::logfwd::sockets_or(crate::handover::Kind::Tcp, section.listen, bind)
         .map_err(|e| io::Error::new(e.kind(), format!("peers '{}': cannot bind {}: {e}", section.name, section.listen)))?;
     let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
+    let resync = if section.template.is_some() { resync.by_name() } else { resync };
+    let template = section.template.as_ref().map(|t| {
+        let others = section.remotes.iter().map(|p| &p.name).chain([&section.local]).cloned();
+        Mutex::new(Members::new(t.max, others.collect()))
+    });
     let local = peer(&section.local, section.listen, 0, &section.local_connect, local_tls)?;
     let s = Arc::new(Section {
         name: section.name.clone(),
@@ -326,6 +361,9 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
         tls: listener_tls,
         tables,
         remotes,
+        used: AtomicUsize::new(fixed),
+        template,
+        grown: event()?,
         resync: Mutex::new(resync),
         updates_at_once,
         bufsize: crate::buf::get_bufsize(),
@@ -346,11 +384,21 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
         spawn("peers-accept", move || accept::run(&section, fd.into()))?;
     }
     TO_HAND_OVER.fetch_add(1, Ordering::Relaxed);
-    for at in 0..=s.remotes.len() {
-        for lane in 0..lanes {
-            let section = Arc::clone(&s);
+    start_threads(&s)?;
+    Ok(s)
+}
+
+/// Starts those of the peers that have none yet.
+fn start_threads(s: &Arc<Section>) -> io::Result<()> {
+    for at in (0..s.used().len()).chain([s.remotes.len()]) {
+        let peer = s.peer(at);
+        if peer.started.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        for lane in 0..peer.lanes.len() {
+            let section = Arc::clone(s);
             spawn("peer", move || session::run(&section, at, lane))?;
         }
     }
-    Ok(s)
+    Ok(())
 }

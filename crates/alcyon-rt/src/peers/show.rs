@@ -61,13 +61,13 @@ fn section(out: &mut String, s: &Section, now: Instant) {
         resync::Stage::Finished => "FINISHED",
     };
     let _ = writeln!(out, "id={} disabled=0 resync={stage} resync_timeout={}", s.name, until(deadline, now));
-    let remotes = s.remotes.iter().map(|p| (p, "remote"));
-    for (Peer { name, addr, lanes, group, .. }, kind) in std::iter::once((&s.local, "local")).chain(remotes) {
+    let remotes = s.used().iter().map(|p| (p, "remote"));
+    for (Peer { who, addr, lanes, group, .. }, kind) in std::iter::once((&s.local, "local")).chain(remotes) {
         let i = &lanes.iter().map(|l| super::lock(&l.shown).info).reduce(together).unwrap_or_default();
         let (active, app) = if i.connected { ("active", "RUNNING") } else { ("inactive", "STOPPED") };
         // A name that has no address (yet).
         let ip = addr.get().map_or_else(|| "-".to_owned(), |a| a.ip().to_string());
-        let _ = write!(out, "  id={name}({kind},{active}) addr={ip}:{} app_state={app}", addr.port());
+        let _ = write!(out, "  id={}({kind},{active}) addr={ip}:{} app_state={app}", super::lock(who).name, addr.port());
         let learn = if i.learning { "PROCESSING" } else { "NOTASSIGNED" };
         let teach = if i.teaching { "PROCESSING" } else { "NONE" };
         let since = i.handshake.map_or("<NEVER>".to_owned(), |t| seconds(now.saturating_duration_since(t)));

@@ -6,7 +6,8 @@
 //! made, and keeps the tables of both the same over it. The one of the local peer is for the time of a reload.
 
 use super::lanes::Group;
-use super::link::{Event, Link, Sent};
+use super::link::{Event, Link, Sent, SHARDS};
+use super::members::Who;
 use super::{lock, resync, stopping, Incoming, Info, Section, Stream, TO_HAND_OVER};
 use alcyon_peers::frame::{write_error, ErrorMessage};
 use alcyon_peers::handshake::{line, status_lanes, status_line, write_hello, write_lanes, write_status, Lanes, Status, DOWNGRADED_MINOR, MINOR};
@@ -15,7 +16,7 @@ use rustix::event::{poll, PollFd, PollFlags};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::Ordering;
-use std::sync::MutexGuard;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Before another try after one that failed; and how long a peer may say nothing before it is
@@ -58,6 +59,8 @@ struct Peer<'a> {
     peer: &'a super::Peer,
     /// Its place in the section.
     index: usize,
+    /// Who has that place, as far as this thread knows.
+    whom: Arc<Who>,
     /// Which lane this is, and the group it is at work for, 0 for none.
     lane: usize,
     epoch: u64,
@@ -111,6 +114,7 @@ impl<'a> Peer<'a> {
             section,
             peer: section.peer(index),
             index,
+            whom: section.peer(index).who(),
             lane,
             epoch: 0,
             state: State::Idle,
@@ -219,9 +223,29 @@ impl<'a> Peer<'a> {
             }
         }
         let new = lock(&self.own().inbox).take();
-        if let Some(new) = new {
+        self.meet();
+        // Its place may be another one's by now: it will call again.
+        if let Some(new) = new.filter(|new| new.caller == self.whom.name) {
             self.take(new, now);
         }
+    }
+
+    /// The place may have gone to another peer, for which nothing of the one before counts. Not
+    /// before all lanes are done with that one.
+    fn meet(&mut self) {
+        let who = self.peer.who();
+        if who.name != self.whom.name {
+            if self.lane == 0 {
+                if !self.group().is_quiet() {
+                    return;
+                }
+                lock(&self.peer.reached).iter_mut().for_each(|r| *r = [0; SHARDS]);
+            }
+            self.link = Link::new(self.section.tables.len(), self.peer.part);
+            self.minor = MINOR;
+            self.info = Info::default();
+        }
+        self.whom = who;
     }
 
     /// The peer may be somewhere else since the last look: what is connected to the address before
@@ -233,6 +257,9 @@ impl<'a> Peer<'a> {
             return;
         }
         self.moves = moves;
+        if self.peer.who().name != self.whom.name && !matches!(self.state, State::Idle) {
+            self.close(now);
+        }
         let Some(new) = self.peer.addr.get() else { return };
         let elsewhere = self.group().moved(new);
         if matches!(self.state, State::Idle) {
@@ -342,6 +369,7 @@ impl<'a> Peer<'a> {
         }
         match &self.state {
             State::Idle => {
+                self.meet();
                 if let Some((lanes, to)) = self.begin(now) {
                     (self.epoch, self.asks) = (lanes.epoch, lanes.count);
                     self.info.connections += 1;
@@ -370,10 +398,10 @@ impl<'a> Peer<'a> {
                         let _ = (&sock).write(b"PROXY UNKNOWN\r\n");
                     }
                     let sock = match &self.peer.tls {
-                        Some(tls) => Stream::connected(sock, tls.session(to.ip())),
+                        Some(tls) => Stream::connected(sock, tls.session(Some(self.whom.target.as_str()).filter(|t| !t.is_empty()), to.ip())),
                         None => Stream::new(sock),
                     };
-                    let (minor, peer, local) = (self.minor, self.peer, &self.section.local);
+                    let (minor, peer, local) = (self.minor, Arc::clone(&self.whom), self.section.local.who());
                     let lanes = Lanes { count: self.asks, lane: self.lane, epoch: self.epoch };
                     let lanes = (lanes.count > 1).then_some(lanes);
                     self.fill(|w| write_hello(w, minor, &peer.name, &local.name, std::process::id(), lanes));

@@ -1473,7 +1473,26 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   - The resolvers use no search domains (nor do HAProxy's), libc does: write the full name
     (`haproxy-0.haproxy.default.svc.cluster.local`), or it is found at the start and lost after `hold nx`. Two
     processes at work under one name take the session from each other, as in HAProxy.
-  - An SRV name is refused, and so is an unknown resolvers section. Each change is said on stderr.
+  - An SRV name is refused (it is for `peer-template`), and so is an unknown resolvers section. Each change is
+    said on stderr.
+- **`peer-template <max> <SRV name> resolvers <id> [options of a server line]`** (Alcyon only; T684). The SRV
+  records of a name are the remote peers, so all processes have one configuration, and peers come and go with
+  the records. HAProxy knows neither this nor `server-template` in a `peers` section ("unknown keyword").
+  Once in a section, and only with a `bind` line; `<max>` is 1 to 64. Design:
+  `docs/design/peers-from-dns-2026-12-23.md`.
+  - *Names*: a peer has the first label of its record's target as its name (the pod's name in a StatefulSet), in
+    lower case, and the record's port. The local name takes no part, and a `peer` or `server` line wins over a record of
+    the same name: a stock HAProxy takes part by such a line.
+  - *Out of the records is not gone*: a session goes on until it ends by itself, and is then not opened again.
+    With no answer or an error everything stays as it is; "no such name" for `hold nx` empties the list.
+  - *More peers than `<max>`*: the rest waits, with a message on stderr, until a peer that is out of the records has
+    no session any more.
+  - *TLS*: with `verify required` the certificate is checked against the target of the record, unless the line
+    has `sni` or `verifyhost`. Without `ssl` and `verify required` there is a warning: whoever controls the DNS
+    answers then gets the tables.
+  - *At the start* a process waits up to 5 seconds from the first answer, or 30 without one, for a peer to
+    learn from.
+  - `shard` is refused. In Kubernetes the service needs `publishNotReadyAddresses: true`.
 - **A peer that refuses is tried again.** After most refusals (`300`, `501` to `504`) HAProxy does not
   connect again by itself. Alcyon does, every 5 seconds: a peer whose configuration is fixed joins
   without a restart of the others.

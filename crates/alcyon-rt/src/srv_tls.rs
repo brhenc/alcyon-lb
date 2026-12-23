@@ -216,9 +216,11 @@ impl ServerTls {
     }
 
     /// A session with a server that no request is for (a peer): `sni` finds nothing but
-    /// constants to say. And the provider it is on.
-    pub fn session(&self, server_ip: IpAddr) -> (alcyon_tls::conn::TlsCtx, alcyon_tls::TlsCryptoProvider) {
+    /// constants to say. Without `sni` and `verifyhost` the server is `name`, if there is one.
+    /// And the provider it is on.
+    pub fn session(&self, name: Option<&str>, server_ip: IpAddr) -> (alcyon_tls::conn::TlsCtx, alcyon_tls::TlsCryptoProvider) {
         self.with_sni(crate::engine::sample_registry(), &SampleContext::default(), |sni| {
+            let sni = sni.or(name.filter(|_| self.configs.verifyhost.is_none()));
             let (b, config, name) = self.configs.named(sni, server_ip);
             let mut ctx = alcyon_tls::conn::TlsCtx::connect(config, name, None);
             ctx.set_maxrecord(b.maxrecord);

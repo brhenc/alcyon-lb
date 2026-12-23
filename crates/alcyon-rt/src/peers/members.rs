@@ -6,18 +6,20 @@
 //! The places are as many as the line says, and stay: a thread that looks at one never finds it
 //! gone, only taken by another peer.
 
-use std::net::SocketAddr;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A peer, as a record of the answer has it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A peer, as its line or a record of the answer has it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Who {
-    /// What it calls itself: the first label of the target.
+    /// What it calls itself: of a record, the first label of the target.
     pub(super) name: String,
-    /// The target, which its certificate is for.
+    /// The target, which its certificate is for; empty for one that has a line.
     pub(super) target: String,
-    pub(super) addr: SocketAddr,
+    pub(super) port: u16,
+    /// When it came with the record.
+    pub(super) ip: Option<IpAddr>,
 }
 
 #[derive(Debug)]
@@ -32,6 +34,8 @@ pub(super) struct Members {
     places: Vec<Option<Occupant>>,
     /// Names that take no place: the local peer, and those with a line of their own.
     others: Vec<String>,
+    /// The last answer had more peers than there are places.
+    lacking: bool,
 }
 
 /// What an answer changed.
@@ -41,13 +45,24 @@ pub(super) struct Settled {
     pub(super) taken: Vec<usize>,
     /// Places whose occupant has another address, or is back.
     pub(super) moved: Vec<usize>,
+    /// Places whose occupant is in the answers no more.
+    pub(super) gone: Vec<usize>,
     /// How many peers found no place.
     pub(super) without: usize,
 }
 
 impl Members {
     pub(super) fn new(places: usize, others: Vec<String>) -> Self {
-        Self { places: (0..places).map(|_| None).collect(), others }
+        Self { places: (0..places).map(|_| None).collect(), others, lacking: false }
+    }
+
+    pub(super) fn places(&self) -> usize {
+        self.places.len()
+    }
+
+    /// Whether places are missing now, `without` peers having none, and were not before.
+    pub(super) fn lacks(&mut self, without: usize) -> bool {
+        !std::mem::replace(&mut self.lacking, without > 0) && without > 0
     }
 
     /// Who has `place`.
@@ -79,9 +94,10 @@ impl Members {
         // The first record of a name counts.
         let known = |at: usize, who: &Who| answer[..at].iter().any(|w| w.name == who.name) || self.others.contains(&who.name);
         let answer: Vec<&Who> = answer.iter().enumerate().filter(|(at, who)| !known(*at, who)).map(|(_, who)| who).collect();
-        for o in self.places.iter_mut().flatten() {
-            if answer.iter().all(|w| w.name != o.who.name) {
-                o.gone.get_or_insert(now);
+        for (at, o) in self.places.iter_mut().enumerate().filter_map(|(at, p)| Some((at, p.as_mut()?))) {
+            if o.gone.is_none() && answer.iter().all(|w| w.name != o.who.name) {
+                o.gone = Some(now);
+                settled.gone.push(at);
             }
         }
         // Those that have a place first: a new one must not take it.
@@ -118,7 +134,7 @@ mod tests {
     use std::time::Duration;
 
     fn who(name: &str, last: u8) -> Who {
-        Who { name: name.into(), target: format!("{name}.mesh.test"), addr: SocketAddr::from(([10, 0, 0, last], 1024)) }
+        Who { name: name.into(), target: format!("{name}.mesh.test"), port: 1024, ip: Some([10, 0, 0, last].into()) }
     }
 
     fn names(m: &Members) -> Vec<&str> {
@@ -126,7 +142,7 @@ mod tests {
     }
 
     fn settled(taken: &[usize], moved: &[usize], without: usize) -> Settled {
-        Settled { taken: taken.into(), moved: moved.into(), without }
+        Settled { taken: taken.into(), moved: moved.into(), gone: vec![], without }
     }
 
     #[test]
@@ -136,7 +152,7 @@ mod tests {
         let answer = [who("p2", 2), who("p1", 1), who("fixed", 9), who("p0", 3), who("p2", 8)];
         assert_eq!(m.settle(&answer, |_| false, now), settled(&[0, 1], &[], 0));
         assert_eq!(names(&m), ["p2", "p0", "-"]);
-        assert_eq!(m.who(0).unwrap().addr.ip().to_string(), "10.0.0.2", "the first record of a name");
+        assert_eq!(m.who(0).unwrap().ip, who("p2", 2).ip, "the first record of a name");
         assert_eq!(m.settle(&answer, |_| false, now), Settled::default(), "the same answer changes nothing");
         assert!(m.is_wanted(1) && !m.is_wanted(2));
     }
@@ -147,10 +163,11 @@ mod tests {
         let mut m = Members::new(3, vec![]);
         m.settle(&[who("a", 1), who("b", 2)], |_| false, now);
         let before = Arc::clone(m.who(0).unwrap());
-        assert_eq!(m.settle(&[who("b", 2)], |_| false, now), Settled::default());
+        assert_eq!(m.settle(&[who("b", 2)], |_| false, now), Settled { gone: vec![0], ..Settled::default() });
+        assert_eq!(m.settle(&[who("b", 2)], |_| false, now), Settled::default(), "said once");
         assert!(!m.is_wanted(0) && Arc::ptr_eq(m.who(0).unwrap(), &before), "gone, and still known");
         assert_eq!(m.settle(&[who("c", 3), who("b", 2), who("a", 7)], |_| false, now), settled(&[2], &[0], 0));
-        assert_eq!((names(&m), m.who(0).unwrap().addr), (vec!["a", "b", "c"], who("a", 7).addr));
+        assert_eq!((names(&m), m.who(0).unwrap().ip), (vec!["a", "b", "c"], who("a", 7).ip));
         // Back with the address it had.
         m.settle(&[who("b", 2)], |_| false, now);
         assert_eq!(m.settle(&[who("a", 7), who("b", 2)], |_| false, now), settled(&[], &[0], 0));

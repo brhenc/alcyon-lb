@@ -56,6 +56,12 @@ impl Node {
         std::fs::write(&cfg, text).expect("cfg");
     }
 
+    /// The lines of its configuration that begin with `with`.
+    pub(super) fn lines_with(&self, with: &str) -> String {
+        let text = std::fs::read_to_string(self.dir.path().join("cfg")).expect("cfg");
+        text.split_inclusive('\n').filter(|l| l.starts_with(with)).collect()
+    }
+
     /// Its table is a line of the section.
     fn with_table_line(&mut self) {
         self.table = "mesh/t";

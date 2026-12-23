@@ -456,3 +456,41 @@ fn what_is_refused_of_a_name_to_follow() {
         refused(&format!("{DNS}peers p\n peer A 127.0.0.1:21001\n peer B {b}\n"), why);
     }
 }
+
+/// Alcyon only (T684): the section of all pods of a service, each of which leaves itself out.
+#[test]
+fn a_template_has_dns_name_the_peers() {
+    let load = |lines: &str| config(&format!("{DNS}peers p\n{lines}\n{TABLE}"));
+    let open = "'peer-template _p._tcp.test' : without 'ssl' and 'verify required' whoever can change the answers of the nameserver is sent the tables.";
+    let c = load(" bind 127.0.0.1:21001\n peer-template 8 _p._tcp.test resolvers dns resolve-prefer ipv4 tcp-ut 3s\n server X 127.0.0.1:21002");
+    let p = &c.peers[0];
+    let t = p.template.as_ref().expect("a template");
+    assert_eq!((t.max, &*t.name.fqdn, t.name.resolvers.as_deref(), t.connect.tcp_ut), (8, "_p._tcp.test", Some("dns"), Some(3000)));
+    assert!(t.name.resolve.prefer_ipv4 && p.remotes.len() == 1);
+    assert!(c.backends[0].stick_table.as_ref().is_some_and(|t| t.peers.is_some()));
+    assert_eq!(warnings(&c), [open]);
+    // `resolvers` may come from a `default-server`; what does nothing is said.
+    let c = load(" bind 127.0.0.1:21001\n default-server resolvers dns\n peer-template 1 _p._tcp.test init-addr none");
+    assert_eq!(warnings(&c), ["'peer-template _p._tcp.test' : 'init-addr' has no effect on a peer.", open]);
+}
+
+#[test]
+fn what_a_template_cannot_be() {
+    let refused = |lines: &str, why: &str| {
+        let e = alcyon_config::parse_str(&format!("{DNS}peers p\n{lines}\n{TABLE}")).expect_err(lines).to_string();
+        assert!(e.contains(why), "{lines}: {e}");
+    };
+    let bound = |line: &str, why: &str| refused(&format!(" bind 127.0.0.1:21001\n {line}"), why);
+    bound("peer-template 8 _p._tcp.test", "needs 'resolvers <id>'");
+    bound("peer-template 8", "expects <max> <name>");
+    for max in ["0", "65", "x", "-1", "8x"] {
+        bound(&format!("peer-template {max} _p._tcp.test resolvers dns"), "from 1 to 64");
+    }
+    bound("peer-template 8 p.test:1024 resolvers dns", "is not the name of SRV records");
+    bound("peer-template 8 _p._tcp.test:1024 resolvers dns", "is not the name of SRV records");
+    bound("peer-template 8 _p._tcp.test resolvers dns shard 1", "'shard' is not possible");
+    bound("peer-template 8 _p._tcp.test resolvers other", "unable to find required resolvers 'other'");
+    bound("peer-template 8 _p._tcp.test resolvers dns\n peer-template 8 _q._tcp.test resolvers dns", "there is one already");
+    refused(" peer A 127.0.0.1:21001\n peer-template 8 _p._tcp.test resolvers dns", "needs a 'bind' line");
+    refused(" peer-template 8 _p._tcp.test resolvers dns", "needs a 'bind' line");
+}

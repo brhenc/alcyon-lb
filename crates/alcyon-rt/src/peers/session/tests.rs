@@ -41,6 +41,9 @@ fn section_with(entries: u64, lanes: usize) -> Section {
         tls: None,
         tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
         remotes: vec![crate::peers::Peer::new("b", addr, lanes, 1).unwrap()],
+        used: AtomicUsize::new(1),
+        template: None,
+        grown: crate::peers::event().unwrap(),
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,
         bufsize: BUFSIZE,
@@ -63,7 +66,7 @@ fn lane(section: &Section, lane: usize, lanes: Option<Lanes>, rest: Vec<u8>) -> 
     rustix::net::sockopt::set_socket_send_buffer_size(&sock, 4096).unwrap();
     let now = Instant::now();
     let mut peer = Peer::new(section, 0, lane, now);
-    peer.take(Incoming { sock: Stream::new(sock), minor: MINOR, lanes, rest }, now);
+    peer.take(Incoming { sock: Stream::new(sock), caller: "b".into(), minor: MINOR, lanes, rest }, now);
     (peer, b)
 }
 
