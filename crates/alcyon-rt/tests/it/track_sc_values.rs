@@ -63,8 +63,8 @@ fn server() -> SocketAddr {
     addr
 }
 
-/// What `HAProxy` counts more than the wire carries, per message: it counts the blocks of its
-/// internal form (HTX), Alcyon the bytes of the message (`docs/differences.md`).
+/// What `HAProxy` counts more than the wire carries, per message, as measured; Alcyon counts the
+/// bytes of the message (`docs/differences.md`).
 fn extra() -> usize {
     if std::env::var_os("T281_ORACLE").is_some() { 11 } else { 0 }
 }
