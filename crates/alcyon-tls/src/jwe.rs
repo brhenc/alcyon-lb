@@ -175,14 +175,11 @@ impl JwtCert {
     /// The certificate whose private key is `key`.
     #[must_use]
     pub fn from_key(key: &PrivateKeyDer<'_>) -> Self {
-        let ec = match key {
-            PrivateKeyDer::Pkcs1(_) => return Self::Rsa,
-            PrivateKeyDer::Pkcs8(k) if is_rsa(k.secret_pkcs8_der()) => return Self::Rsa,
-            PrivateKeyDer::Pkcs8(k) => pkcs8_ec(k.secret_pkcs8_der()),
-            PrivateKeyDer::Sec1(k) => sec1(k.secret_sec1_der(), None),
-            _ => None,
-        };
-        ec.map_or(Self::OtherKey, Self::Ec)
+        let der = key.secret_der();
+        if matches!(key, PrivateKeyDer::Pkcs1(_)) || is_rsa(der) {
+            return Self::Rsa;
+        }
+        pkcs8_ec(der).or_else(|| sec1(der, None)).map_or(Self::OtherKey, Self::Ec)
     }
 }
 

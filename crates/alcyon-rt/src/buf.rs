@@ -1655,4 +1655,18 @@ mod tests {
         assert_eq!(&b.readable()[..1000], &chunk1[..]);
         assert_eq!(&b.readable()[1000..1100], &chunk2[..]);
     }
+
+    /// `move_to` takes the bytes over when they fit the new buffer, and changes nothing when not.
+    #[test]
+    fn move_to_keeps_the_buffer_when_the_bytes_do_not_fit() {
+        let mut b = Buf::small();
+        assert!(b.put(&[b'A'; 1100]));
+        b.move_to(Buf::small());
+        assert_eq!((b.class(), b.readable()), (super::BufClass::Standard, &[b'A'; 1100][..]));
+
+        let mut b = Buf::small();
+        assert!(b.put(b"abc"));
+        b.move_to(Buf::large());
+        assert_eq!((b.class(), b.readable()), (super::BufClass::Large, &b"abc"[..]));
+    }
 }

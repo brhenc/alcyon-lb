@@ -361,12 +361,12 @@ fn decrypt(token: &[u8], key: KeyRef<'_>) -> Option<Vec<u8>> {
         return None;
     }
     let header = Members::parse(&base64url(jose)?)?;
-    let (alg, enc) = (header.str("alg")?, header.str("enc")?);
+    let enc_name = header.str("enc")?;
+    let enc = Enc::from_name(enc_name)?;
     let allowed = jwe_allowed();
-    if !allowed.alg(alg) || !allowed.enc(enc) {
+    if !allowed.alg(header.str("alg")?) || !allowed.enc(enc_name) {
         return None;
     }
-    let enc = Enc::from_name(enc)?;
     let cek = content_key(&header, enc, &base64url(wrapped)?, key)?;
     open(enc, &cek, jose, &base64url(iv)?, &base64url(cipher)?, &base64url(tag)?)
 }
