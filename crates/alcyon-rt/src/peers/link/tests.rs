@@ -32,9 +32,9 @@ impl Node {
                 track_http_err_rate_ms: None,
                 ..Default::default()
             };
-            Shared { table: Arc::new(StickTable::new(config).with_sync()), name: (*name).into() }
+            Shared { table: Arc::new(StickTable::new(config).with_sync()), name: (*name).into(), parts: Parts::default() }
         };
-        Self { shared: names.iter().map(table).collect(), link: Link::new(names.len()), push: true, complete: true }
+        Self { shared: names.iter().map(table).collect(), link: Link::new(names.len(), 0), push: true, complete: true }
     }
 
     fn count(&self, table: usize, keys: std::ops::Range<u64>) {

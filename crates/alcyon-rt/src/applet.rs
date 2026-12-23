@@ -3573,6 +3573,7 @@ impl CliApplet {
                 dump.header = true;
             }
             let (entries, next) = table.dump_from(dump.slot, 64);
+            let parts = crate::peers::parts(table);
             // The entries come with the end of the table: they are written, then the next
             // table is started.
             match next {
@@ -3623,6 +3624,7 @@ impl CliApplet {
                 if !keep {
                     continue;
                 }
+                let part = table.with_wire_key(&k, |k| parts.of(k)).unwrap_or(0);
                 let key_str = match k {
                     alcyon_stick_table::entry::StickKey::Ip(ip) => ip.to_string(),
                     alcyon_stick_table::entry::StickKey::Integer(i) => i.to_string(),
@@ -3643,7 +3645,7 @@ impl CliApplet {
                     key_str.hash(&mut h);
                     h.finish() & 0xffff_ffff_f0
                 };
-                let _ = write!(out, "{addr:#x}: key={key_str} use={} exp={left} shard=0", v.trackers);
+                let _ = write!(out, "{addr:#x}: key={key_str} use={} exp={left} shard={part}", v.trackers);
                 for (name, period, val) in &fields {
                     match period {
                         Some(p) => {

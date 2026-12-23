@@ -175,7 +175,7 @@ without it. HAProxy accepts them (when built with the feature).
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
 | SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the bwlim shared mode (`key` / `table` / `limit` / `period`) is refused. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
 | Compression | `compression algo/type/offload/...` |
-| Peers | in a `peers` section: `shards`, `default-bind`, `default-server`, `log`, TLS and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `srvkey`, `brates-factor` |
+| Peers | in a `peers` section: `default-bind`, `default-server`, `log`, TLS and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `srvkey`, `brates-factor` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |
 | FastCGI | `fcgi-app` sections, `use-fcgi-app`; `server ... proto fcgi` is refused too |
 | OpenSSL-only | `ssl-engine`, `ssl-mode-async`, `ssl-propquery`, `ssl-provider`, `ssl-provider-path`, `tune.ssl.async` |
@@ -1202,12 +1202,11 @@ accept path with HAProxy's accept-ring model. The keyword is therefore refused a
 `'shards' is not supported: shards are not implemented.` (all three forms, and any argument).
 `shards` on a server line is refused as an unknown keyword, as on HAProxy.
 
-## `server ... shard <n>`: refused at load
+## `server ... shard <n>`: refused outside a `peers` section
 
 HAProxy accepts the keyword on any `server` line and reads it in a `peers` section only, where it
-splits the keys of the tables over the peers. Alcyon does not split them yet, so a line with it
-would load and not do what it says: `server` and `default-server` refuse it, in a `peers` section
-too. Remove the keyword; outside `peers` it changes nothing in HAProxy.
+splits the keys of the tables over the peers, as in Alcyon. Elsewhere it changes nothing in HAProxy;
+Alcyon's `server` and `default-server` refuse it. Remove it there.
 
 ## `mailers` sections and `email-alert`: accepted, and ignored (no Lua mailer)
 
@@ -1394,7 +1393,7 @@ A CBC token whose IV is longer than 16 bytes is refused; HAProxy uses the first 
 Tables are exchanged with HAProxy (checked against 3.6-dev1) and with Alcyon, both ways: at the
 start, live, and after either side restarts. The protocol is HAProxy's, 2.1 and 2.0.
 
-Refused at load, by name: `shards` and `shard`, `default-bind`, `default-server`, `log`, TLS (`ssl` and what goes with it), and unix or other
+Refused at load, by name: `default-bind`, `default-server`, `log`, TLS (`ssl` and what goes with it), and unix or other
 addresses than `<ip>:<port>`. `weight`, `maxconn`, `backup`, `disabled`, `enabled`, `inter` and the like do
 nothing on a peer in HAProxy either: they load with a warning.
 
@@ -1406,6 +1405,9 @@ nothing on a peer in HAProxy either: they load with a warning.
   without a restart of the others.
 - **A silent peer is dropped** after 5 to 10 seconds without a message, also while there are
   updates to send to it.
+- **`shards` below 1** is refused. HAProxy refuses 0, but loads a negative number and then ignores
+  every `shard`, with a warning. A `shard` that is 0 or not a number shares nothing out, in both; Alcyon says so
+  with a warning.
 - **`show peers`** has HAProxy's words without its addresses, flags and task counts, and adds `resync=`
   and `teach_state=`. `show peers dict` is accepted and shows no dictionary: there is none.
 - **`server_key` is not exchanged**: Alcyon's tables store the server's id only. HAProxy finds a server by

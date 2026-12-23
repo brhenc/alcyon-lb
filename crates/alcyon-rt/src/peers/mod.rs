@@ -15,7 +15,8 @@ mod show;
 
 use crate::engine::Proxy;
 use alcyon_config::{Config, PeersSection};
-use link::{Numbers, Shared};
+use alcyon_stick_table::StickTable;
+use link::{Numbers, Parts, Shared};
 pub(crate) use show::show;
 use resync::Resync;
 use rustix::event::{eventfd, EventfdFlags};
@@ -78,6 +79,8 @@ struct Shown {
 pub(crate) struct Remote {
     pub(crate) name: String,
     pub(crate) addr: SocketAddr,
+    /// The part of the tables it is sent, 0 for all.
+    part: i32,
     inbox: Mutex<Option<Incoming>>,
     wake: OwnedFd,
     /// Its thread found nothing to send: the next change has to wake it.
@@ -123,6 +126,13 @@ fn sections() -> Vec<Arc<Section>> {
     lock(&SECTIONS).clone()
 }
 
+/// How `table` is shared out among the peers, for the CLI.
+pub(crate) fn parts(table: &Arc<StickTable>) -> Parts {
+    let sections = lock(&SECTIONS);
+    let shared = sections.iter().flat_map(|s| &s.tables).find(|s| Arc::ptr_eq(&s.table, table));
+    shared.map_or_else(Parts::default, |s| s.parts)
+}
+
 /// This process takes over from another one, which may know the tables.
 pub fn replaces_another() {
     REPLACES.store(true, Ordering::Relaxed);
@@ -157,7 +167,7 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
         let own = |name: &str| config.section_tables.iter().find(|t| t.name == name && t.table.peers.as_ref() == Some(&section.name));
         let tables = proxies.iter().filter_map(|p| {
             let name = own(&p.name).map(|t| t.wire_name()).or_else(|| shared(&p.name).then_some(p.name.as_str()))?;
-            Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: name.to_owned() })
+            Some(Shared { table: Arc::clone(p.stick_table.as_ref()?), name: name.to_owned(), parts: Parts::new(&p.name, section.parts) })
         });
         let started = start_section(section, tables.collect(), updates_at_once)?;
         lock(&SECTIONS).push(started);
@@ -168,10 +178,10 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
 fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
     let remotes = section.remotes.iter().map(|p| {
         let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-        Ok(Remote { name: p.name.clone(), addr: p.addr, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+        Ok(Remote { name: p.name.clone(), addr: p.addr, part: p.part, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
     });
     let remotes = remotes.collect::<io::Result<Vec<_>>>()?;
-    let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len());
+    let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
     let s = Arc::new(Section {
         name: section.name.clone(),
         local: section.local.clone(),

@@ -85,6 +85,12 @@ impl Node {
         node
     }
 
+    /// Has it end at once. After a soft stop HAProxy waits for the peers it never reached.
+    fn terminate(&self) {
+        let pid = rustix::process::Pid::from_child(&self.process.as_ref().expect("started").0);
+        rustix::process::kill_process(pid, rustix::process::Signal::Term).expect("kill");
+    }
+
     fn count(&self, key: &str) {
         let mut s = TcpStream::connect(self.http).expect("connect");
         write!(s, "GET / HTTP/1.1\r\nhost: h\r\nx-key: {key}\r\nconnection: close\r\n\r\n").expect("request");
@@ -250,9 +256,7 @@ fn a_table_of_the_section_is_used_as_any_other() {
             assert!(!a.cli(command).contains("mesh"), "{command}");
         }
         assert!(a.cli("show table").contains("# table: mesh/t, type: string, size:10240, used:0"));
-        // HAProxy waits for the process that would take over, to teach it.
-        let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
-        rustix::process::kill_process(pid, rustix::process::Signal::Term).expect("kill");
+        a.terminate();
         seen
     };
     let ours = run(&alcyon());
@@ -260,6 +264,104 @@ fn a_table_of_the_section_is_used_as_any_other() {
     if let Some(haproxy) = common::reference("haproxy/haproxy") {
         assert_eq!(ours, run(&haproxy));
     }
+}
+
+/// What `show table` says of the keys: which there are, and the shard of each.
+fn shards(node: &Node, table: &str) -> std::collections::BTreeMap<String, u32> {
+    let shown = node.cli(&format!("show table {table}"));
+    let word = |l: &str, name: &str| l.split_whitespace().find_map(|w| w.strip_prefix(name).map(str::to_owned));
+    // HAProxy prints a binary key in capitals and with its padding, Alcyon without.
+    let key = |k: String| if table.ends_with("binary") { k.to_uppercase().trim_end_matches("00").to_owned() } else { k };
+    shown.lines().filter_map(|l| Some((key(word(l, "key=")?), word(l, "shard=")?.parse().ok()?))).collect()
+}
+
+/// The peer that owns a key is the one HAProxy sends it to.
+#[test]
+fn a_key_is_in_the_shard_haproxy_puts_it_in() {
+    let run = |binary: &Path| {
+        let mut a = Node::new(binary, "a", &[("a", common::reserve_addr()), ("b", common::reserve_addr())]);
+        let types = ["integer", "ip", "ipv6", "string len 20", "binary len 40"];
+        let kind = |i: usize| types[i].split(' ').next().expect("type");
+        let tables: String = types.iter().enumerate().map(|(i, t)| format!("  table {} type {t} size 1k store gpc0\n", kind(i))).collect();
+        let rules: String =
+            (0..types.len()).map(|i| format!("  http-request track-sc0 hdr(x-key) table mesh/{0} if {{ hdr(x-type) {0} }}\n", kind(i))).collect();
+        a.edit(&[("peers mesh\n", &format!("peers mesh\n  shards 7\n{tables}")), ("  http-request track-sc0 hdr(x-key) table t\n", &rules)]);
+        a.start(&[]);
+        let mut s = TcpStream::connect(a.http).expect("connect");
+        for n in 0..60u32 {
+            for i in 0..types.len() {
+                let key = match i {
+                    0 => n.wrapping_mul(98_765_431).to_string(),
+                    1 => std::net::Ipv4Addr::from(n.wrapping_mul(98_765_431)).to_string(),
+                    2 => format!("2001:db8::{n:x}"),
+                    // Some are cut, some are padded.
+                    _ => format!("{n}-{}", "k".repeat(n as usize % 30)),
+                };
+                write!(s, "GET / HTTP/1.1\r\nhost: h\r\nx-type: {}\r\nx-key: {key}\r\n\r\n", kind(i)).expect("request");
+                let mut answer = Vec::new();
+                while !answer.ends_with(b"\r\n\r\n") {
+                    let mut buf = [0; 512];
+                    let n = s.read(&mut buf).expect("answer");
+                    assert!(n > 0, "closed");
+                    answer.extend(&buf[..n]);
+                }
+            }
+        }
+        drop(s);
+        let all = (0..types.len()).map(|i| shards(&a, &format!("mesh/{}", kind(i)))).collect::<Vec<_>>();
+        a.terminate();
+        all
+    };
+    let ours = run(&alcyon());
+    for keys in &ours {
+        assert!(keys.len() > 50 && (1..=7).all(|s| keys.values().any(|v| *v == s)), "{keys:?}");
+    }
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        assert_eq!(ours, run(&haproxy));
+    }
+}
+
+/// `a` shares its table out to `b` and `c`; and learns it from both, as neither has all of it.
+fn shared_out(a: &Path, others: &Path) {
+    let [at_a, at_b, at_c] = [(); 3].map(|()| common::reserve_addr());
+    let mut a = Node::new(a, "a", &[("a", at_a), ("b", at_b), ("c", at_c)]);
+    a.edit(&[
+        ("peers mesh\n", "peers mesh\n  shards 2\n"),
+        (&format!("peer b {at_b}"), &format!("peer b {at_b} shard 1")),
+        (&format!("peer c {at_c}"), &format!("peer c {at_c} shard 2")),
+    ]);
+    a.start(&[]);
+    let mut b = Node::started(others, "b", &[("a", at_a), ("b", at_b)]);
+    let c = Node::started(others, "c", &[("a", at_a), ("c", at_c)]);
+    (0..20).for_each(|n| a.count(&format!("k{n}")));
+    let all = shards(&a, "t");
+    let of = |shard: u32| all.iter().filter(|(_, s)| **s == shard).map(|(k, _)| k.clone()).collect::<Vec<_>>();
+    assert!(all.len() == 20 && of(1).len() > 3 && of(2).len() > 3, "{all:?}");
+    let keys = |n: &Node| shards(n, "t").into_keys().collect::<Vec<_>>();
+    let check = |b: &Node| {
+        assert!(until(|| keys(b) == of(1) && keys(&c) == of(2)), "{:?} {:?} of {all:?}", keys(b), keys(&c));
+    };
+    check(&b);
+    // A lesson is only the peer's part too.
+    b.process = None;
+    b.start(&[]);
+    check(&b);
+    a.process = None;
+    a.start(&[]);
+    assert!(until(|| shards(&a, "t") == all), "{:?} of {all:?}\n{}", shards(&a, "t"), a.cli("show peers"));
+    check(&b);
+}
+
+#[test]
+fn a_peer_gets_the_keys_of_its_shard() {
+    shared_out(&alcyon(), &alcyon());
+}
+
+#[test]
+fn a_peer_gets_the_keys_of_its_shard_to_and_from_haproxy() {
+    let Some(haproxy) = common::reference("haproxy/haproxy") else { return };
+    shared_out(&alcyon(), &haproxy);
+    shared_out(&haproxy, &alcyon());
 }
 
 /// Without `len` a string key has 31 characters, the 32nd byte is its end. With one more on

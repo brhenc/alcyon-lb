@@ -98,7 +98,7 @@ impl<'a> Peer<'a> {
             index,
             state: State::Idle,
             at: now,
-            link: Link::new(section.tables.len()),
+            link: Link::new(section.tables.len(), section.remotes[index].part),
             minor: MINOR,
             partial: false,
             heartbeat: now,

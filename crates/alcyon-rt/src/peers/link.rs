@@ -13,6 +13,7 @@ use alcyon_peers::frame::{self, Control, ErrorMessage, FrameError, Message, Upda
 use alcyon_peers::progress::Progress;
 use alcyon_peers::table::{define_head, write_define, write_update, Define, DefineError, Key, RemoteTable};
 use alcyon_peers::wire::Writer;
+use alcyon_sample::hash::hash_xxh64;
 use alcyon_stick_table::{LearnError, SharedEntry, StickTable};
 use std::sync::Arc;
 
@@ -25,6 +26,35 @@ const TURN: usize = 64;
 pub(crate) struct Shared {
     pub(crate) table: Arc<StickTable>,
     pub(crate) name: String,
+    pub(crate) parts: Parts,
+}
+
+/// `shards <n>`: which part of a table a key is in (`stktable_get_key_shard`). `HAProxy` calls it
+/// a shard; the shards of [`StickTable`] are something else.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Parts {
+    seed: u64,
+    /// How many; none with 0.
+    count: u64,
+}
+
+impl Parts {
+    /// `name` is the one the rules use for the table, not the one on the network.
+    pub(crate) fn new(name: &str, count: i32) -> Self {
+        Self { seed: hash_xxh64(name.as_bytes(), 0), count: u64::try_from(count).unwrap_or(0) }
+    }
+
+    /// From 1 on; 0 when the table is not shared out.
+    pub(crate) fn of(&self, key: Key<'_>) -> i32 {
+        let hash = |bytes: &[u8]| hash_xxh64(bytes, self.seed);
+        let hash = match key {
+            _ if self.count == 0 => return 0,
+            // As it is in the memory of `HAProxy`.
+            Key::Integer(v) => hash(&v.to_ne_bytes()),
+            Key::Bytes(bytes) => hash(bytes),
+        };
+        i32::try_from(hash % self.count + 1).unwrap_or(0)
+    }
 }
 
 /// One table as one peer follows it.
@@ -96,7 +126,7 @@ pub(crate) enum Sent {
 /// How an entry went.
 enum Entry {
     Written,
-    /// It expired, or no buffer can hold it.
+    /// It expired, no buffer can hold it, or it is in a part of the table the peer has no part in.
     Dropped,
     Full,
 }
@@ -116,10 +146,12 @@ pub(crate) struct Link {
     sending: Option<usize>,
     /// The table whose turn it is.
     next: usize,
+    /// The part of the tables the peer is sent, 0 for all.
+    part: i32,
 }
 
 impl Link {
-    pub(crate) fn new(tables: usize) -> Self {
+    pub(crate) fn new(tables: usize, part: i32) -> Self {
         Self {
             tables: (0..tables).map(|_| Follow::default()).collect(),
             learning: Learning::No,
@@ -130,6 +162,7 @@ impl Link {
             receiving: None,
             sending: None,
             next: 0,
+            part,
         }
     }
 
@@ -139,7 +172,7 @@ impl Link {
             t.progress.restart();
             *t = Follow { progress: std::mem::take(&mut t.progress), explicit: true, shard: t.shard, ..Follow::default() };
         }
-        *self = Self { tables: std::mem::take(&mut self.tables), downgraded, ..Self::new(0) };
+        *self = Self { tables: std::mem::take(&mut self.tables), downgraded, ..Self::new(0, self.part) };
     }
 
     /// Asks the peer for all it knows.
@@ -377,9 +410,10 @@ impl Link {
         let id = (t.explicit || next == 1).then_some(next);
         let empty = out.is_empty();
         let write = |key: Key<'_>, left: u32, values: &mut dyn Iterator<Item = Value<'static>>| {
-            write_update(out, id, (timed && !self.downgraded).then_some(left), key_type, key, values)
+            (self.part == 0 || shared.parts.of(key) == self.part)
+                .then(|| write_update(out, id, (timed && !self.downgraded).then_some(left), key_type, key, values))
         };
-        match entry.read(write) {
+        match entry.read(write).flatten() {
             Some(true) => {
                 t.explicit = false;
                 Entry::Written

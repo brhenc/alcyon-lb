@@ -3,6 +3,7 @@
 
 //! The passes of a session over a real connection, one at a time (T681).
 
+use super::super::link::Parts;
 use super::*;
 use crate::peers::link::Shared;
 use alcyon_stick_table::table::TrackFlags;
@@ -31,12 +32,12 @@ fn section(entries: u64) -> Section {
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], 1));
     let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
-    let remote = Remote { name: "b".into(), addr, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() };
+    let remote = Remote { name: "b".into(), addr, part: 0, inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() };
     Section {
         name: "p".into(),
         local: "a".into(),
         listen: addr,
-        tables: vec![Shared { table, name: "t".into() }],
+        tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
         remotes: vec![remote],
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,

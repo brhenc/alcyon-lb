@@ -27,11 +27,26 @@ pub(super) struct Resync {
     /// This process replaces another one.
     replaces: bool,
     remotes: usize,
+    /// The part of the tables each remote peer has, 0 for all; and whether that was learned.
+    parts: Vec<i32>,
+    known: Vec<bool>,
 }
 
 impl Resync {
     pub(super) fn new(now: Instant, replaces: bool, remotes: usize) -> Self {
-        Self { stage: Stage::FromLocal, deadline: now + PATIENCE, teacher: None, replaces, remotes }
+        Self { stage: Stage::FromLocal, deadline: now + PATIENCE, teacher: None, replaces, remotes, parts: vec![0; remotes], known: vec![false; remotes] }
+    }
+
+    /// The peers have parts of the tables only: one of each part is to teach.
+    pub(super) fn in_parts(self, parts: Vec<i32>) -> Self {
+        Self { parts, ..self }
+    }
+
+    /// `peer` has taught its part. Whether nothing is left to learn from another one.
+    fn knows(&mut self, peer: usize) -> bool {
+        let part = self.parts[peer];
+        self.known.iter_mut().zip(&self.parts).filter(|(_, p)| **p == part).for_each(|(k, _)| *k = true);
+        part == 0 || self.known.iter().zip(&self.parts).all(|(known, p)| *known || *p == 0)
     }
 
     /// Where it has come to.
@@ -62,7 +77,7 @@ impl Resync {
 
     /// Has remote peer `peer` teach, if one is wanted.
     pub(super) fn ask(&mut self, peer: usize, now: Instant) -> bool {
-        let wanted = self.stage(now) == Stage::FromRemote && self.teacher.is_none();
+        let wanted = self.stage(now) == Stage::FromRemote && self.teacher.is_none() && !self.known[peer];
         if wanted {
             self.teacher = Some(peer);
         }
@@ -76,7 +91,7 @@ impl Resync {
         }
         self.teacher = None;
         self.deadline = now + PATIENCE;
-        if complete {
+        if complete && self.knows(peer) {
             self.stage = Stage::Finished;
         }
     }
@@ -126,6 +141,28 @@ mod tests {
         assert!(r.ask(0, later) && !r.may_push(later));
         r.learned(0, true, later);
         assert!(r.may_push(later));
+    }
+
+    #[test]
+    fn one_peer_of_each_part_teaches() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, false, 4).in_parts(vec![1, 1, 2, 0]);
+        assert!(r.ask(0, t));
+        r.learned(0, true, t);
+        assert!(r.stage(t) == Stage::FromRemote && !r.ask(1, t) && !r.ask(0, t));
+        assert!(r.ask(2, t));
+        r.learned(2, true, t);
+        assert_eq!(r.stage(t), Stage::Finished);
+        // One that has all of it is enough.
+        let mut r = Resync::new(t, false, 4).in_parts(vec![1, 1, 2, 0]);
+        assert!(r.ask(3, t));
+        r.learned(3, true, t);
+        assert_eq!(r.stage(t), Stage::Finished);
+        // A part nobody teaches is given up.
+        let mut r = Resync::new(t, false, 2).in_parts(vec![1, 2]);
+        assert!(r.ask(0, t));
+        r.learned(0, true, t);
+        assert_eq!(r.stage(t + PATIENCE), Stage::Finished);
     }
 
     #[test]

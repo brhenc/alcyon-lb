@@ -441,6 +441,26 @@ impl StickTable {
         result
     }
 
+    /// Hands over `key` as the protocol has it.
+    pub fn with_wire_key<R>(&self, key: &StickKey, f: impl FnOnce(Key<'_>) -> R) -> Option<R> {
+        self.key_to_wire(&self.encode_key(key), f)
+    }
+
+    fn key_to_wire<R>(&self, key: &KeyBytes, f: impl FnOnce(Key<'_>) -> R) -> Option<R> {
+        // After the byte that tells the key types apart.
+        let bytes = key.as_slice().get(1..)?;
+        Some(match self.config.key_type {
+            // Kept on 32 bits by the protocol.
+            KeyType::Integer => f(Key::Integer(u32::from_be_bytes(*bytes.last_chunk()?))),
+            KeyType::Binary if bytes.len() < self.key_len && self.key_len < usize::MAX => {
+                let mut padded = bytes.to_vec();
+                padded.resize(self.key_len, 0);
+                f(Key::Bytes(&padded))
+            }
+            _ => f(Key::Bytes(bytes)),
+        })
+    }
+
     fn key_from_wire(&self, key: Key<'_>) -> Option<StickKey> {
         Some(match (self.config.key_type, key) {
             (KeyType::Integer, Key::Integer(v)) => StickKey::Integer(v.into()),
@@ -480,23 +500,10 @@ impl SharedEntry<'_> {
         }
         let left = self.table.config.expire.saturating_sub(Duration::from_nanos(now_ns.saturating_sub(touched_ns)));
         let key = self.key()?;
-        // After the byte that tells the key types apart.
-        let bytes = key.as_slice().get(1..)?;
-        let mut padded;
-        let key = match self.table.config.key_type {
-            // Kept on 32 bits by the protocol.
-            KeyType::Integer => Key::Integer(u32::from_be_bytes(*bytes.last_chunk()?)),
-            KeyType::Binary if bytes.len() < self.table.key_len && self.table.key_len < usize::MAX => {
-                padded = bytes.to_vec();
-                padded.resize(self.table.key_len, 0);
-                Key::Bytes(&padded)
-            }
-            _ => Key::Bytes(bytes),
-        };
         let fine = slot.fine.lock().unwrap_or_else(PoisonError::into_inner);
         let stored = &self.table.sync.as_ref()?.values;
         let mut values = stored.iter().map(|&(d, i)| load(slot, fine.as_ref(), now, d, i));
-        Some(send(key, u32::try_from(left.as_millis()).unwrap_or(u32::MAX), &mut values))
+        self.table.key_to_wire(&key, |key| send(key, u32::try_from(left.as_millis()).unwrap_or(u32::MAX), &mut values))
     }
 
     fn key(&self) -> Option<KeyBytes> {

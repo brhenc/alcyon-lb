@@ -25,6 +25,11 @@ pub(crate) struct Reading {
     named: Option<usize>,
     remotes: Vec<Peer>,
     tables: Vec<SectionTable>,
+    /// `shards`, and the `shard` of the local peer.
+    parts: i32,
+    local_part: i32,
+    /// The last `shards` of the file, which a `shard` is compared with as it is read.
+    last_parts: i32,
     /// `bind` and `peer` lines exclude each other.
     bind_line: bool,
     peer_line: bool,
@@ -72,6 +77,9 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         named: None,
         remotes: Vec::new(),
         tables: Vec::new(),
+        parts: 0,
+        local_part: 0,
+        last_parts: done.last().map_or(0, |p| p.last_parts),
         bind_line: false,
         peer_line: false,
         disabled: false,
@@ -84,17 +92,42 @@ pub(crate) fn parse_directive(p: &mut Reading, tokens: &[Token], kw: &Token) -> 
         "bind" => p.bind(tokens, kw)?,
         "peer" | "server" => p.peer(tokens, kw)?,
         "table" => p.table(tokens, kw)?,
+        "shards" => {
+            p.parts = parts(tokens, kw)?;
+            p.last_parts = p.parts;
+            return Ok(());
+        }
         "disabled" | "enabled" => {
             p.disabled = kw.text == "disabled";
             return Ok(());
         }
-        "default-bind" | "default-server" | "log" | "shards" => {
+        "default-bind" | "default-server" | "log" => {
             return Err(err(kw, format!("'{}' in a 'peers' section is not supported by Alcyon (see docs/differences.md)", kw.text)));
         }
         other => return Err(err(kw, format!("unknown keyword '{other}' in 'peers' section"))),
     }
     p.begun = true;
     Ok(())
+}
+
+/// As `strtol`: the number a word begins with, 0 without one, and what is after it.
+fn number(word: &str) -> (i32, &str) {
+    let text = word.trim_start();
+    let sign = usize::from(text.starts_with(['-', '+']));
+    let end = text[sign..].find(|c: char| !c.is_ascii_digit()).map_or(text.len(), |n| n + sign);
+    text[..end].parse().map_or((0, word), |n| (n, &text[end..]))
+}
+
+fn parts(tokens: &[Token], kw: &Token) -> Result<i32, ConfigError> {
+    let word = arg(tokens, 1);
+    if word.is_empty() {
+        return Err(err(kw, "'shards' : missing value"));
+    }
+    match number(word) {
+        (n, "") if n > 0 => Ok(n),
+        (_, "") => Err(err(kw, "'shards' : expects a strictly positive integer argument")),
+        _ => Err(err(kw, format!("'shards' : expects an integer argument, found '{word}'"))),
+    }
 }
 
 impl Reading {
@@ -162,16 +195,24 @@ impl Reading {
                 if let Some(first) = self.remotes.iter().find(|p| p.name == name) {
                     return Err(err(kw, format!("'{who}' : another server named '{name}' was already defined at line {}, please use a distinct name.", first.line)));
                 }
-                self.remotes.push(Peer { name: name.to_string(), addr: remote_addr(addr, &who)?, line: kw.line });
+                self.remotes.push(Peer { name: name.to_string(), addr: remote_addr(addr, &who)?, line: kw.line, part: 0 });
             }
         }
         if local {
             self.named = Some(kw.line);
         }
         let mut ignored = false;
+        let mut part = 0;
         while let Some(t) = tokens.get(params) {
+            let mut no_effect = true;
             params += match t.text.as_str() {
+                "shard" => {
+                    part = number(arg(tokens, params + 1)).0;
+                    no_effect = part == 0;
+                    2
+                }
                 "check" | "agent-check" => {
+                    no_effect = false;
                     ignored = true;
                     1
                 }
@@ -180,9 +221,18 @@ impl Reading {
                 "inter" | "fastinter" | "downinter" | "rise" | "fall" | "weight" | "maxconn" if tokens.len() > params + 1 => 2,
                 other => return Err(err(t, format!("'{who}' : '{other}' is not supported by Alcyon for a peer (see docs/differences.md)"))),
             };
-            if !matches!(t.text.as_str(), "check" | "agent-check") {
+            if no_effect {
                 warn::push(kw.line, WarnStyle::Spaced, &format!("'{word} {name}' : '{}' has no effect on a peer.", t.text));
             }
+        }
+        if self.last_parts > 0 && part > self.last_parts {
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{word} {name}' : {part} peer shard greater value than {} shards value is ignored.", self.last_parts));
+            part = 0;
+        }
+        if local {
+            self.local_part = part;
+        } else if let Some(p) = self.remotes.last_mut() {
+            p.part = part;
         }
         if ignored {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{word} {name}' : init_addr, resolvers, check and agent are ignored for peers."));
@@ -271,7 +321,18 @@ pub(crate) fn finish(
             // After those of the lines.
             warn::push(usize::MAX, WarnStyle::Bare, &format!("Removing incomplete section 'peers {}' (no peer named '{}').", s.name, s.local));
         } else if let Some((listen, _)) = s.listen {
-            out.push(PeersSection { name: s.name, line: s.line, local: s.local, listen, remotes: s.remotes });
+            let mut remotes = s.remotes;
+            let warn = |name: &str, why: &str| {
+                warn::push(usize::MAX, WarnStyle::Bare, &format!("Peers section '{}': shard ignored for '{name}' local peer{why}", s.name));
+            };
+            if s.local_part != 0 {
+                warn(&s.local, "");
+            }
+            for p in remotes.iter_mut().filter(|p| p.part > s.parts) {
+                warn(&p.name, &format!(" because {} shard value is greater than the section number of shards ({})", p.part, s.parts));
+                p.part = 0;
+            }
+            out.push(PeersSection { name: s.name, line: s.line, local: s.local, listen, remotes, parts: s.parts });
         } else {
             alerts.push((0, format!("Incomplete section 'peers {}' (missing listen/bind information for local peer named '{}').", s.name, s.local)));
         }

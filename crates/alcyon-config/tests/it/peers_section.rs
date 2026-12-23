@@ -114,6 +114,43 @@ fn what_haproxy_refuses() {
     assert!(e.to_string().contains("stick-table: missing argument after 'peers'."), "{e}");
 }
 
+#[test]
+fn shards_and_the_shard_of_a_peer() {
+    let parts = |text: &str| {
+        let c = config(&format!("{text}{TABLE}"));
+        let p = c.peers.last().expect("a section");
+        (p.parts, p.remotes.iter().map(|r| r.part).collect::<Vec<_>>(), warnings(&c).iter().map(ToString::to_string).collect::<Vec<_>>())
+    };
+    let a = "peers p\n peer A 127.0.0.1:21001\n";
+    let bc = |b: &str, c: &str| format!(" peer B 127.0.0.1:21002{b}\n peer C 127.0.0.1:21003{c}\n");
+    assert_eq!(parts(&format!("{a} shards 3\n{}", bc(" shard 3", ""))), (3, vec![3, 0], vec![]));
+    // The last one counts; a negative number is no key's.
+    assert_eq!(parts(&format!("{a} shards 3\n shards 2 9\n{}", bc(" shard 1", " shard -1"))), (2, vec![1, -1], vec![]));
+    let over = |name, n, of| format!("Peers section 'p': shard ignored for '{name}' local peer because {n} shard value is greater than the section number of shards ({of})");
+    assert_eq!(parts(&format!("{a}{}", bc(" shard 1", " shard 2"))), (0, vec![0, 0], vec![over("B", 1, 0), over("C", 2, 0)]));
+    assert_eq!(parts(&format!("{a}{} shards 2\n", bc(" shard 3", " shard 2"))), (2, vec![0, 2], vec![over("B", 3, 2)]));
+    // Known by then, or by the section before.
+    let greater = "'peer C' : 3 peer shard greater value than 2 shards value is ignored.".to_string();
+    assert_eq!(parts(&format!("{a} shards 2\n{}", bc("", " shard 3"))), (2, vec![0, 0], vec![greater.clone()]));
+    let two = format!("peers o\n shards 2\n disabled\n{a} peer C 127.0.0.1:21003 shard 3\n");
+    assert_eq!(parts(&two), (0, vec![0], vec![greater]));
+    let local = "peers p\n shards 2\n peer A 127.0.0.1:21001 shard 1\n";
+    assert_eq!(parts(local), (2, vec![], vec!["Peers section 'p': shard ignored for 'A' local peer".to_string()]));
+    // HAProxy reads no number in these and says nothing.
+    for none in [" shard", " shard x", " shard 0"] {
+        assert_eq!(parts(&format!("{a} shards 2\n{}", bc("", none))), (2, vec![0, 0], vec!["'peer C' : 'shard' has no effect on a peer.".to_string()]), "{none}");
+    }
+    for (line, why) in [
+        ("shards", "'shards' : missing value"),
+        ("shards 0", "'shards' : expects a strictly positive integer argument"),
+        ("shards 3x", "'shards' : expects an integer argument, found '3x'"),
+        // Loads in HAProxy, which then gives the keys numbers no peer can have.
+        ("shards -3", "'shards' : expects a strictly positive integer argument"),
+    ] {
+        refused(&format!("{a} {line}\n"), why);
+    }
+}
+
 const RULE: &str = "frontend f\n bind 127.0.0.1:21009\n timeout client 1s\n http-request track-sc0 src table p/t\n";
 
 #[test]
@@ -170,12 +207,11 @@ fn what_haproxy_refuses_of_a_table() {
 #[test]
 fn what_alcyon_does_not_do() {
     let a = "peers p\n peer A 127.0.0.1:21001\n";
-    for line in ["shards 2", "default-server ssl", "default-bind ssl", "log global"] {
+    for line in ["default-server ssl", "default-bind ssl", "log global"] {
         let word = line.split(' ').next().unwrap_or("");
         refused(&format!("{a} {line}\n"), &format!("'{word}' in a 'peers' section is not supported by Alcyon"));
     }
     refused(&format!("{a} peer B 127.0.0.1:21002 ssl\n"), "'ssl' is not supported by Alcyon for a peer");
-    refused(&format!("{a} peer B 127.0.0.1:21002 shard 1\n"), "'shard' is not supported by Alcyon for a peer");
     refused(&format!("{a} peer B 127.0.0.1:99999\n"), "'server A/B' : invalid port '99999'");
     refused(&format!("{a} peer B unix@/tmp/b\n"), "only a TCP address is supported by Alcyon for a peer");
     refused("peers p\n peer A unix@/tmp/a\n", "only a TCP address is supported by Alcyon in a 'peers' section");

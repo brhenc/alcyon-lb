@@ -12,6 +12,8 @@ pub struct Peer {
     pub name: String,
     pub addr: SocketAddr,
     pub line: usize,
+    /// `shard <n>`: it is sent the keys of this part of [`PeersSection::parts`] only; all with 0.
+    pub part: i32,
 }
 
 /// A `peers` section, with a listener for the local peer.
@@ -25,6 +27,9 @@ pub struct PeersSection {
     pub listen: SocketAddr,
     /// The other peers, in the order written.
     pub remotes: Vec<Peer>,
+    /// `shards <n>`: the keys of a table are shared out in as many parts, 0 for not at all.
+    /// ("Part", as a shard is something else in the stick tables.)
+    pub parts: i32,
 }
 
 /// A `table` line of a `peers` section: a table that belongs to no proxy.
