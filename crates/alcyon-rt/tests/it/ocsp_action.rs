@@ -174,3 +174,26 @@ fn do_ocsp_request_without_a_client_certificate_is_inapplicable() {
     }
     panic!("no log line with st= within 5s for:\n{cfg}");
 }
+
+/// Alcyon does not ask the responder, so a rule on `revoked` never matches: it says so at load.
+#[test]
+fn a_status_that_is_never_asked_for_is_warned_about() {
+    let rule = "do-ocsp-request status-var txn.st";
+    for (rule, warned) in [
+        (format!("http-request {rule}"), true),
+        (format!("tcp-request inspect-delay 1s\n  tcp-request content {rule}"), true),
+        ("http-request set-var(txn.st) str(unknown)".to_string(), false),
+    ] {
+        for section in ["frontend", "listen", "backend"] {
+            let bind = if section == "backend" { "" } else { "  bind 127.0.0.1:1\n" };
+            let listener = "frontend other\n  bind 127.0.0.1:2\n"; // HAProxy's -c exits 2 without one
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            write!(f, "defaults\n  mode http\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n{listener}{section} p\n{bind}  {rule}\n").unwrap();
+            let out = Command::new(bin()).arg("-c").arg("-f").arg(f.path()).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{section}, {rule}: {text}");
+            let warned = warned && std::env::var_os("T281_ORACLE").is_none();
+            assert_eq!(text.matches("'do-ocsp-request' does not contact the OCSP responder").count(), usize::from(warned), "{section}, {rule}: {text}");
+        }
+    }
+}

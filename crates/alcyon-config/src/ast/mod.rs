@@ -290,6 +290,19 @@ impl Config {
                     "missing timeouts for {word} '{name}'.\n   | While not properly invalid, you will certainly encounter various problems\n   | with such a configuration. To fix this, please ensure that all following\n   | timeouts are set to a non-zero value: 'client', 'connect', 'server'."
                 ));
             }
+            let (http, tcp) = match kind {
+                ProxyKind::Listen => (&self.listens[i].http_req_rules, &self.listens[i].tcp_req_content_rules),
+                ProxyKind::Frontend => (&self.frontends[i].http_req_rules, &self.frontends[i].tcp_req_content_rules),
+                ProxyKind::Backend => (&self.backends[i].http_req_rules, &self.backends[i].tcp_req_content_rules),
+            };
+            // Not HAProxy's: it asks the responder. A `deny if revoked` would let everyone in.
+            if http.iter().any(|r| matches!(r.action, HttpReqAction::DoOcspRequest(_)))
+                || tcp.iter().any(|r| matches!(r.action, TcpReqContentAction::DoOcspRequest(_)))
+            {
+                out.push(format!(
+                    "{word} '{name}': 'do-ocsp-request' does not contact the OCSP responder in Alcyon: a client certificate that names one gets the status 'unknown', even when it is revoked."
+                ));
+            }
             if unused_rules {
                 out.push(format!("{word} '{name}' uses tcp-check rules without 'option tcp-check', so the rules are ignored."));
             }

@@ -1241,6 +1241,15 @@ present, it loads the certificate without it and warns:
 there (`.sctl`) or a warning (`.ocsp`); Alcyon does not read it at all. To silence the warning,
 remove the file or list only what is used (`ssl-load-extra-files key`).
 
+## `do-ocsp-request`: the responder is not asked (C0385)
+
+HAProxy asks the OCSP responder named in the client's certificate and sets the `status-var` to
+`good`, `revoked` or `unknown`. **Alcyon does not contact it: such a certificate always gets
+`unknown` with reason 8, even when it is revoked**, so a rule that denies on `revoked` denies
+nobody. Alcyon warns about this at load. To refuse what was not checked, deny unless the status
+is `good`. No client certificate, or one that names no responder, gives `inapplicable`, as in
+HAProxy.
+
 ## Passphrase-protected private keys and `ssl-passphrase-cmd` (C0370, C0360)
 
 The keyword works as in HAProxy: the command gets the file as its first argument, what it prints is
