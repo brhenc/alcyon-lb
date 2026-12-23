@@ -15874,6 +15874,10 @@ impl EngineDispatcher<'_> {
             // HTTP multiplexers apply `client-fin`/`server-fin`, which Alcyon refuses at load
             // in `mode http` (`validate_config`), so both are unset here: no proxy chase.
             advance_entry(entry, proxies, now);
+            if entry.sess.local.passes_ran_out {
+                // It moved its share of this turn; the rest waits for the next one.
+                break;
+            }
             if before == snapshot(entry) {
                 ran_out = false;
                 break;
@@ -17367,8 +17371,12 @@ impl EngineDispatcher<'_> {
                 release_server(entry, self.proxies, self.fdtab, self.poller, self.idle_backend_pool, true);
             }
 
-            // Step 4: Update interests
-            update_interests(entry, self.fdtab, self.poller);
+            // Step 4: Update interests. Not when the turn ended with more to move: the session
+            // runs again after this pass whatever the poller says, and what it wants by then
+            // is mostly what is registered already (an `epoll_ctl` each way per response).
+            if !entry.sess.local.passes_ran_out || entry.sess.is_done() {
+                update_interests(entry, self.fdtab, self.poller);
+            }
             // A direction with nothing in transit holds no buffer between two runs
             // (`h1_release_buf` after each send/recv): a forwarded request's buffer goes
             // back while its answer is stuck behind a slow client (T184).

@@ -6570,6 +6570,14 @@ impl TcpSession {
             self.core.bwlim_stamp(now);
         }
         self.local.passes_ran_out = false;
+        // The turn ends once two buffers have moved, and the session runs again after the
+        // others that are ready: they wait for the whole turn, and 16 passes of a large
+        // response held every small request next to it (p99 2.2 ms, 0.8 ms with this limit;
+        // 2026-12-23). `HAProxy` moves one buffer a turn; one here cost 10-14% of the bulk
+        // throughput, two 5-7% of it for 1 MB responses and ~2% for 16 KB ones. An HTTP/2
+        // connection's bytes are those of all its streams, and keep the 16 passes.
+        let moved_at_start = self.bytes_in + self.bytes_out;
+        let turn_bytes = if self.is_h2() { u64::MAX } else { 2 * self.facts.bufsize.saturating_sub(self.facts.maxrewrite).max(1) as u64 };
         for pass in 0..16 {
             let a = self.process_cli();
             let b = self.process_srv().unwrap_or_else(|e| {
@@ -6583,7 +6591,7 @@ impl TcpSession {
             if !a && !b {
                 break;
             }
-            self.local.passes_ran_out = pass == 15;
+            self.local.passes_ran_out = pass == 15 || self.bytes_in + self.bytes_out - moved_at_start >= turn_bytes;
             // A stream of an HTTP/2 connection waits on its client alone: what its owner
             // moves for it re-arms its timer (`h2_bridge_moves`), its server's bytes do not
             // (`HAProxy` times out a stream whose response the client's window holds while
@@ -6601,6 +6609,9 @@ impl TcpSession {
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
             ) {
                 self.arm_server(now);
+            }
+            if self.local.passes_ran_out {
+                break;
             }
         }
         self.arm_request(now);
@@ -7373,6 +7384,39 @@ mod tests {
         let mut out = Vec::new();
         pump_all(&mut msg.clone(), &mut st, &mut req, &mut out);
         assert_eq!(out, b"abcdefghij");
+    }
+
+    /// A turn ends once it has moved two buffers, with a run asked for to go on: the other
+    /// sessions of the thread wait for the whole turn, and 16 buffers of a large response
+    /// held every small request next to it. A small response is still done in one turn.
+    #[test]
+    fn a_turn_moves_two_buffers_and_asks_for_the_next() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let now = alcyon_sched::Tick(1000);
+        for (size, turns) in [(100_000usize, 2..), (4_000, 1..)] {
+            let (cli, mut client) = UnixStream::pair().expect("pair");
+            let (srv, mut server) = UnixStream::pair().expect("pair");
+            for s in [&cli, &srv, &client] {
+                s.set_nonblocking(true).expect("nonblocking");
+            }
+            let mut s = super::TcpSession::new_with_mode(super::ClientSide::Fd(cli.into()), super::Mode::Tcp, Vec::new(), Vec::new(), super::Timeouts::default(), 0, now);
+            s.attach_server(srv.into(), now);
+            s.server_connected(now);
+            // All of it fits the sockets' buffers: nothing but the turn's end holds it back.
+            server.write_all(&vec![b'r'; size]).expect("the response");
+            let (mut got, mut runs, mut buf) = (0, 0, vec![0u8; 1 << 18]);
+            while got < size {
+                s.process(now).expect("process");
+                runs += 1;
+                let n = client.read(&mut buf).expect("a turn moves something");
+                assert!(n <= 2 * s.facts.bufsize, "turn {runs} moved {n} bytes");
+                got += n;
+                assert!(got == size || s.wants_rerun(), "{got} of {size} bytes moved, and nothing runs the session again");
+            }
+            assert!(turns.contains(&runs), "{size} bytes took {runs} turns");
+            assert!(size > 10_000 || (runs == 1 && !s.wants_rerun()), "a small response is one turn: {runs}");
+        }
     }
 
     /// T221: `process` stops after 16 passes, so a pass cannot be driven forever by a peer.
