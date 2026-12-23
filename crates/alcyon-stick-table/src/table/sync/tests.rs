@@ -100,7 +100,7 @@ fn a_deleted_entry_is_not_offered_and_its_slot_serves_another_shard() {
     for collected in [false, true] {
         let t = table(1);
         let shard = |k: u32| shard_for(t.encode_key(&StickKey::Integer(k.into())).as_slice());
-        let other = (2..).find(|&k| shard(k) != shard(1)).unwrap();
+        let other = (2..1000).find(|&k| shard(k) != shard(1)).unwrap();
         let mut peer = Peer::new();
         bump(&t, 1);
         if collected {
