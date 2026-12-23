@@ -21,7 +21,8 @@
 //! ordered: either the sender sees the thread's counters, or the thread finds `PENDING` clear
 //! and pushes the entry again. Hence the one rule for the users of this module: **a peer's
 //! position moves past an entry only by reading it** ([`SharedEntry::read`]), or `PENDING` could
-//! stay set on an entry nobody is going to send.
+//! stay set on an entry nobody is going to send. And as one peer's sender may clear it before the
+//! entry has its new position, [`UNFILED`] is what has [`StickTable::collect`] give it one.
 //!
 //! **Lives of a slot.** A slot goes on the stack of the shard its key is in, and may be freed and
 //! hold a key of another shard before that stack is collected: [`STACKED`] therefore belongs to
@@ -48,6 +49,9 @@ use std::time::{Duration, Instant};
 const PENDING: u32 = 1;
 /// The slot is on a stack.
 const STACKED: u32 = 2;
+/// The entry changed and has no position for that yet. Not the same as [`PENDING`], which any
+/// peer that reads the entry clears: the others have yet to be sent it.
+const UNFILED: u32 = 4;
 
 /// What a slot holds for [`SyncState`].
 #[derive(Debug)]
@@ -66,7 +70,7 @@ impl SlotSync {
 
     /// The slot is about to hold a new entry, which has not changed yet. It may still be stacked.
     pub(super) fn reset(&self) {
-        self.flags.fetch_and(!PENDING, Ordering::AcqRel);
+        self.flags.fetch_and(!(PENDING | UNFILED), Ordering::AcqRel);
     }
 }
 
@@ -136,7 +140,7 @@ impl SyncState {
     /// The entry of `slot`, which the caller has pinned, was changed by this process.
     #[inline]
     pub(super) fn mark(&self, idx: u32, slot: &StickSlot) {
-        if slot.sync.flags.fetch_or(PENDING, Ordering::AcqRel) & PENDING == 0 {
+        if slot.sync.flags.fetch_or(PENDING | UNFILED, Ordering::AcqRel) & PENDING == 0 {
             self.push(idx, slot);
         }
     }
@@ -206,7 +210,7 @@ impl SyncState {
             let flags = slot.sync.flags.fetch_and(!STACKED, Ordering::AcqRel);
             // The slot may be pushed again from here on.
             let state = slot.state.load(Ordering::Acquire);
-            if flags & PENDING == 0 || state & LIVE_BIT == 0 {
+            if flags & UNFILED == 0 || state & LIVE_BIT == 0 {
                 continue;
             }
             let here = usize::from(slot.shard_idx.load(Ordering::Acquire)) == shard;
@@ -215,7 +219,9 @@ impl SyncState {
                 self.push(this, slot);
                 continue;
             }
-            // Live in this shard, and so until the lock is released.
+            // Live in this shard, and so until the lock is released. A change from before this is
+            // in what is read at the new position.
+            slot.sync.flags.fetch_and(!UNFILED, Ordering::AcqRel);
             log.append(this, slot);
         }
         while let Some((node, old)) = log.outdated() {

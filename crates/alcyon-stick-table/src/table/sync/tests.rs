@@ -83,6 +83,26 @@ fn a_change_is_offered_once_to_each_peer() {
     assert_eq!(b.pull(&t), []);
 }
 
+/// One peer is sent an entry whose change has no position yet, in a lesson or for a change before:
+/// that is not the end of it for the other one.
+#[test]
+fn a_change_one_peer_read_before_it_was_filed_is_offered_to_the_other() {
+    let t = table(100);
+    let mut a = Peer::new();
+    bump(&t, 1);
+    assert_eq!(a.pull(&t), [(1, 1)]);
+    bump(&t, 1);
+    let (_, entry) = t.next_entry(0).expect("a lesson for another peer");
+    assert_eq!(read(&entry), Some((1, 2)));
+    assert_eq!(a.pull(&t), [(1, 2)]);
+    let shard = shard_for(t.encode_key(&StickKey::Integer(1)).as_slice());
+    let mut late = Vec::new();
+    t.changes(shard, 0, 1, &mut late);
+    bump(&t, 1);
+    assert_eq!(read(&t.changed(&late[0]).expect("entry")), Some((1, 3)));
+    assert_eq!(a.pull(&t), [(1, 3)]);
+}
+
 #[test]
 fn an_entry_not_sent_yet_keeps_its_place_and_one_sent_goes_last() {
     let t = table(100);
