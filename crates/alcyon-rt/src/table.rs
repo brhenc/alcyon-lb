@@ -789,7 +789,7 @@ mod tests {
         for i in 0..1_100 {
             let _ = writeln!(cfg, "backend x{i}\n  server s 127.0.0.1:1");
         }
-        cfg.push_str("backend d\n  disabled\n  server s 127.0.0.1:1\nfrontend f\n  bind 127.0.0.1:0\n  use_backend d if TRUE\n  use_backend x7 if TRUE\n  default_backend b\n");
+        cfg.push_str("backend d\n  disabled\n  server s 127.0.0.1:1\nfrontend f\n  bind 127.0.0.1:1\n  use_backend d if TRUE\n  use_backend x7 if TRUE\n  default_backend b\n");
         cfg
     }
 

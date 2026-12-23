@@ -200,6 +200,14 @@ fn load_rows(sock: &str) -> Vec<Row> {
             alcyon: Outcome::Refused("invalid port '80a' (must be 0..=65535)".into()),
             oracle: Outcome::Refused("'bind' : invalid character 'a' in port number '80a' in '127.0.0.1:80a'".into()),
         } },
+        // A single port of `0` is refused by `HAProxy` (`str2sa` refuses port 0), as is a
+        // port-less address with port `0`; the range form already is (row 15).
+        Row { n: 36, bind: "bind 127.0.0.1:0".into(), expected: refused("'bind' : invalid port '0'".into()) },
+        Row { n: 37, bind: "bind :0".into(), expected: refused("'bind' : invalid port '0'".into()) },
+        Row { n: 38, bind: "bind [::1]:0".into(), expected: refused("'bind' : invalid port '0'".into()) },
+        Row { n: 39, bind: "bind 127.0.0.1:0-10".into(), expected: refused("'bind' : invalid port '0'".into()) },
+        // Control: a real port is still accepted.
+        Row { n: 40, bind: format!("bind 127.0.0.1:{p}"), expected: valid() },
     ]
 }
 
@@ -425,5 +433,48 @@ fn log_forward_lists_and_ranges() {
         } else {
             assert_eq!(rc, Some(0), "Alcyon accepts it: {bind:?}: stderr={err:?}");
         }
+    }
+}
+
+/// `log-forward`'s `bind` and `dgram-bind` refuse port 0, quoting the keyword *and* the
+/// address (`'bind 127.0.0.1:0' : invalid port '0'`) — unlike a `frontend`/`listen` `bind`,
+/// which quotes the keyword alone (`'bind' : invalid port '0'`, rows 36-39). Both binaries
+/// carry the same text here (measured on the `HAProxy` 3.6-dev1 oracle, 2026-12-23). The list
+/// and range forms quote the whole address token, as `HAProxy` does.
+#[test]
+fn log_forward_bind_port_zero() {
+    let rows = [
+        ("bind 127.0.0.1:0", "'bind 127.0.0.1:0' : invalid port '0'"),
+        ("dgram-bind 127.0.0.1:0", "'dgram-bind 127.0.0.1:0' : invalid port '0'"),
+        ("bind 127.0.0.1:0-5", "'bind 127.0.0.1:0-5' : invalid port '0'"),
+        ("bind :0", "'bind :0' : invalid port '0'"),
+        ("bind 127.0.0.1:1,127.0.0.1:0", "'bind 127.0.0.1:1,127.0.0.1:0' : invalid port '0'"),
+    ];
+    for (bind, want) in rows {
+        let path = std::env::temp_dir().join(format!(
+            "alcyon_bindlist_lf0_{}_{}.cfg",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            format!("log-forward lf\n  {bind}\n  log 127.0.0.1:9 local0\n"),
+        )
+        .expect("write config");
+        let out = Command::new(bin())
+            .arg("-c")
+            .arg("-f")
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run -c");
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            !out.status.success() && err.contains(want),
+            "log-forward {bind:?}: rc={:?} stderr={err:?} (want {want:?})",
+            out.status.code(),
+        );
     }
 }

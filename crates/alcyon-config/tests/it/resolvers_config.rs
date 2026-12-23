@@ -498,7 +498,7 @@ fn server_template_inherits_default_server_and_from_none_drops_it() {
 
 #[test]
 fn server_template_works_in_a_listen_section_and_without_resolvers() {
-    let cfg = parse_str(&format!("{HEAD}  server-template s 2 localhost:80\n").replace("backend l", "listen l\n  bind 127.0.0.1:0"))
+    let cfg = parse_str(&format!("{HEAD}  server-template s 2 localhost:80\n").replace("backend l", "listen l\n  bind 127.0.0.1:1"))
         .unwrap_or_else(|e| panic!("{}", e.message));
     let l = &cfg.listens[0];
     assert_eq!(l.servers.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s2"]);

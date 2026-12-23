@@ -449,7 +449,7 @@ fn config_validation_rejects_invalid_observe_options() {
     let p1 = dir.path().join("bad_listen_l7.cfg");
     std::fs::write(
         &p1,
-        "defaults\n\tmode tcp\nlisten l\n\tbind 127.0.0.1:0\n\tserver s1 127.0.0.1:80 check observe layer7\n",
+        "defaults\n\tmode tcp\nlisten l\n\tbind 127.0.0.1:1\n\tserver s1 127.0.0.1:80 check observe layer7\n",
     )
     .expect("write");
     let out1 = Command::new(bin()).args(["-c", "-f"]).arg(&p1).output().expect("run -c");

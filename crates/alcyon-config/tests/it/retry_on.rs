@@ -40,13 +40,13 @@ fn defaults_and_listen_take_it_and_a_frontend_does_not() {
         "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n  retry-on 503\n\
          backend b\n  server s 127.0.0.1:2\n\
          backend c\n  retry-on none\n  server s 127.0.0.1:2\n\
-         listen l\n  bind 127.0.0.1:0\n  server s 127.0.0.1:2\n",
+         listen l\n  bind 127.0.0.1:1\n  server s 127.0.0.1:2\n",
     )
     .expect("parses");
     assert_eq!((cfg.backends[0].retry_on, cfg.backends[1].retry_on, cfg.listens[0].retry_on), (0x2000, 0, 0x2000));
     let err = parse_str(
         "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
-         frontend f\n  bind 127.0.0.1:0\n  retry-on 503\n  default_backend b\nbackend b\n  server s 127.0.0.1:2\n",
+         frontend f\n  bind 127.0.0.1:1\n  retry-on 503\n  default_backend b\nbackend b\n  server s 127.0.0.1:2\n",
     )
     .expect_err("refused");
     assert_eq!(err.message, "'retry-on' only available in backend or listen section");
@@ -67,7 +67,7 @@ fn switch_off_options_refuse_an_argument() {
 fn disable_l7_retry_takes_a_condition() {
     let cfg = parse_str(
         "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n\
-         frontend f\n  bind 127.0.0.1:0\n  http-request disable-l7-retry if { path /x }\n  http-request disable-l7-retry\n  default_backend b\n\
+         frontend f\n  bind 127.0.0.1:1\n  http-request disable-l7-retry if { path /x }\n  http-request disable-l7-retry\n  default_backend b\n\
          backend b\n  server s 127.0.0.1:2\n",
     )
     .expect("accepted");

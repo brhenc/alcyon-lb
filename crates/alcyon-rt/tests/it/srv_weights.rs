@@ -90,7 +90,7 @@ fn srv_weights_server_argument_is_resolved_at_load() {
         let dir = std::env::temp_dir().join(format!("srv-weights-c{i}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("c.cfg");
-        let cfg = CFG.replace("  stats socket {sock} level admin\n", "").replace("{A}", "127.0.0.1:0").replace("{X}", &format!("%[{expr}]"));
+        let cfg = CFG.replace("  stats socket {sock} level admin\n", "").replace("{A}", "127.0.0.1:1").replace("{X}", &format!("%[{expr}]"));
         std::fs::write(&path, cfg).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

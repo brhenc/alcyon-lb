@@ -3150,7 +3150,7 @@ mod tests {
     use super::*;
 
     fn proxies() -> crate::engine::Proxies {
-        let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 id 7\n    server s2 127.0.0.1:2 backup\n    server s3 127.0.0.1:3\nfrontend f\n    bind 127.0.0.1:0\n";
+        let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 id 7\n    server s2 127.0.0.1:2 backup\n    server s3 127.0.0.1:3\nfrontend f\n    bind 127.0.0.1:1\n";
         let config = alcyon_config::parse_str(c).expect("config");
         crate::engine::Engine::build_shared_state(&config).expect("proxies")
     }
@@ -3161,7 +3161,7 @@ mod tests {
 
     #[test]
     fn a_check_port_reaches_the_check_of_a_checked_server_only() {
-        let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 check\n    server s2 127.0.0.1:2\nfrontend f\n    bind 127.0.0.1:0\n";
+        let c = "defaults\n    mode http\nbackend b\n    server s1 127.0.0.1:1 check\n    server s2 127.0.0.1:2\nfrontend f\n    bind 127.0.0.1:1\n";
         let config = alcyon_config::parse_str(c).expect("config");
         let mut all = crate::engine::Engine::build_shared_state(&config).expect("proxies").into_vec();
         let p = all.iter_mut().find(|p| p.name == "b").expect("b");

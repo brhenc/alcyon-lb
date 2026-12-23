@@ -210,9 +210,9 @@ fn the_argument_is_checked_at_load() {
         ("(1.5)", "invalid arg 1 in converter 'capture-req' : failed to parse '1.5' as type 'integer' at position 1."),
         ("(1,2)", "invalid arg 2 in converter 'capture-req' : expected ')' before ',2)'."),
     ] {
-        let (ok, out) = check(&format!("frontend fe\n  bind 127.0.0.1:0\n  declare capture request len 4\n  http-request set-var(txn.c) str(a),capture-req{arg}\n"));
+        let (ok, out) = check(&format!("frontend fe\n  bind 127.0.0.1:1\n  declare capture request len 4\n  http-request set-var(txn.c) str(a),capture-req{arg}\n"));
         assert!(!ok && out.contains(msg), "capture-req{arg}: {out}");
     }
-    let (ok, out) = check("frontend fe\n  bind 127.0.0.1:0\n  declare capture response len 4\n  http-request set-var(txn.c) str(a),capture-res(0)\n");
+    let (ok, out) = check("frontend fe\n  bind 127.0.0.1:1\n  declare capture response len 4\n  http-request set-var(txn.c) str(a),capture-res(0)\n");
     assert!(ok, "{out}");
 }

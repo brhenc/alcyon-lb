@@ -2054,7 +2054,7 @@ mod fused_backend_tests {
     fn quic_backend_fused_forwarding_surface() {
         let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
         let cfg = alcyon_config::parse_config(&format!(
-            "frontend f\n  mode http\n  bind quic4@127.0.0.1:0 ssl crt {crt} alpn h3\n"
+            "frontend f\n  mode http\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n"
         ))
         .expect("parse bind");
         let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");

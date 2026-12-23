@@ -146,7 +146,7 @@ fn request_date_and_accept_date_refuse_a_bad_unit_at_load() {
             ("(ms)", None),
             ("(us)", None),
         ] {
-            let cfg = format!("frontend fe\n  bind 127.0.0.1:0\n  http-request return status 200 content-type text/plain lf-string \"%[{f}{arg}]\"\n");
+            let cfg = format!("frontend fe\n  bind 127.0.0.1:1\n  http-request return status 200 content-type text/plain lf-string \"%[{f}{arg}]\"\n");
             let (dir, path) = write_cfg("load", &cfg);
             let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
             let _ = std::fs::remove_dir_all(&dir);

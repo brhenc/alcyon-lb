@@ -35,7 +35,7 @@ fn the_legacy_redisp_keyword_is_refused() {
     for cfg in [
         "defaults\n  redisp\nbackend a\n  server s 127.0.0.1:1\n",
         "backend b\n  redisp\n  server s 127.0.0.1:1\n",
-        "listen l\n  bind 127.0.0.1:0\n  redisp\n  server s 127.0.0.1:1\n",
+        "listen l\n  bind 127.0.0.1:1\n  redisp\n  server s 127.0.0.1:1\n",
     ] {
         let err = parse_str(cfg).expect_err("redisp must be refused");
         assert!(err.to_string().contains("not supported anymore since HAProxy 2.1"), "{err}");
@@ -46,7 +46,7 @@ fn the_legacy_redisp_keyword_is_refused() {
 fn defaults_hand_the_interval_down_and_a_section_overrides_it() {
     let cfg = parse_str(
         "defaults\n  option redispatch 4\nbackend a\n  server s 127.0.0.1:1\nbackend b\n  option redispatch 2\n  server s 127.0.0.1:1\n\
-         backend c\n  no option redispatch\n  server s 127.0.0.1:1\nlisten l\n  bind 127.0.0.1:0\n  server s 127.0.0.1:1\n",
+         backend c\n  no option redispatch\n  server s 127.0.0.1:1\nlisten l\n  bind 127.0.0.1:1\n  server s 127.0.0.1:1\n",
     )
     .expect("parse");
     let got: Vec<_> = cfg.backends.iter().map(|b| (b.redisp, b.redisp_after)).collect();

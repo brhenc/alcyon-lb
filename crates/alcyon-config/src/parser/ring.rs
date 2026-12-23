@@ -319,6 +319,15 @@ pub(crate) fn parse_log_forward_directive(
                 return Err(err(extra, format!("'dgram-bind' parameter '{}' is not implemented", extra.text)));
             }
             let (sa, quic) = parse_socket_addr(addr, None)?;
+            // A datagram listener cannot be created on port 0; the oracle quotes the keyword
+            // and the address, unlike the `frontend`/`listen` `bind` which quotes the keyword
+            // alone: `'dgram-bind 127.0.0.1:0' : invalid port '0'`.
+            if sa.port() == 0 {
+                return Err(err(addr, format!(
+                    "'dgram-bind {}' : invalid port '{}'",
+                    addr.text, sa.port()
+                )));
+            }
             if quic {
                 return Err(err(addr, "QUIC is not supported in a log-forward section"));
             }

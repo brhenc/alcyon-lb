@@ -120,7 +120,8 @@ fn an_unknown_command_lists_the_nearest_ones_as_haproxy() {
     let dir = tempfile::TempDir::new().expect("tmp");
     let sock = dir.path().join("stats.sock");
     let cfg = dir.path().join("alcyon.cfg");
-    std::fs::write(&cfg, format!("global\n  stats socket {} level admin\ndefaults\n  mode http\n  timeout client 5s\nfrontend f\n  bind 127.0.0.1:0\n", sock.display())).expect("cfg");
+    let port = common::reserve_port();
+    std::fs::write(&cfg, format!("global\n  stats socket {} level admin\ndefaults\n  mode http\n  timeout client 5s\nfrontend f\n  bind 127.0.0.1:{port}\n", sock.display())).expect("cfg");
     let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn");
     let mut child = child;
     let start = Instant::now();

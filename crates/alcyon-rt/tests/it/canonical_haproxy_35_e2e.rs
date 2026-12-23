@@ -697,6 +697,10 @@ fn cli_answer(engine: &mut Engine, cli: &mut std::os::unix::net::UnixStream) -> 
 fn test_stick_counter_actions_execution_across_scopes() {
     let mock_be = MockServer::start("be_mock");
     let be_addr = mock_be.addr;
+    let p1 = common::reserve_port();
+    let p2 = common::reserve_port();
+    let p3 = common::reserve_port();
+    let p4 = common::reserve_port();
 
     let cfg_str = format!(
         r"
@@ -710,7 +714,7 @@ defaults
     timeout connect 5s
 
 frontend fe_tcp_content
-    bind 127.0.0.1:0
+    bind 127.0.0.1:{p1}
     stick-table type ip size 100 store gpc0,gpc1,gpt0
     tcp-request content track-sc0 src
     tcp-request content sc-inc-gpc0
@@ -719,7 +723,7 @@ frontend fe_tcp_content
     default_backend be_test
 
 frontend fe_tcp_session
-    bind 127.0.0.1:0
+    bind 127.0.0.1:{p2}
     stick-table type ip size 100 store gpc0,gpc1,gpt0
     tcp-request session track-sc0 src
     tcp-request session sc-inc-gpc0
@@ -728,7 +732,7 @@ frontend fe_tcp_session
     default_backend be_test
 
 frontend fe_http_req
-    bind 127.0.0.1:0
+    bind 127.0.0.1:{p3}
     stick-table type ip size 100 store gpc0,gpc1,gpt0
     http-request track-sc0 src
     http-request sc-inc-gpc0
@@ -737,7 +741,7 @@ frontend fe_http_req
     default_backend be_test
 
 frontend fe_control
-    bind 127.0.0.1:0
+    bind 127.0.0.1:{p4}
     stick-table type ip size 100 store gpc0,gpc1,gpt0
     tcp-request content track-sc0 src
     default_backend be_test

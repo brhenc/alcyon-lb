@@ -185,13 +185,15 @@ fn test_kill_sessions_cli_socket_and_direct_engine() {
         "/tmp/alcyon_test_kill_sessions_{}.sock",
         std::process::id()
     ));
+    let port = common::reserve_port();
     let cfg_str = r"
 listen test_proxy
     bind 127.0.0.1:0
     mode tcp
     server srv1 127.0.0.1:0
-";
-    let config = parse_str(cfg_str).expect("parse config");
+"
+    .replace("bind 127.0.0.1:0", &format!("bind 127.0.0.1:{port}"));
+    let config = parse_str(&cfg_str).expect("parse config");
     let mut engine = Engine::new(&config, 64).expect("engine");
     engine.bind_cli_socket(&socket_path).expect("bind cli");
 

@@ -28,7 +28,7 @@ fn unresolved_use_server_fails_engine_load_as_haproxy() {
 
     let mut lcfg = alcyon_config::parse_str(
         "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
-         listen l\n  bind 127.0.0.1:0\n  server s1 127.0.0.1:8080\n",
+         listen l\n  bind 127.0.0.1:1\n  server s1 127.0.0.1:8080\n",
     )
     .expect("parse");
     lcfg.listens[0].use_servers.push(alcyon_config::UseServerRule { server: "missing".into(), cond });

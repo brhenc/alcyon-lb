@@ -85,7 +85,7 @@ fn resp_ver_is_res_ver() {
     let _ = std::fs::remove_file(&path);
 
     // Like res.ver, it needs the response.
-    let (ok, said) = check("req", &format!("{DEFAULTS}frontend fe\n  bind 127.0.0.1:0\n  http-request set-header x \"%[resp_ver]\"\n"));
+    let (ok, said) = check("req", &format!("{DEFAULTS}frontend fe\n  bind 127.0.0.1:1\n  http-request set-header x \"%[resp_ver]\"\n"));
     assert!(!ok && said.contains("sample fetch <resp_ver> may not be reliably used here because it needs 'HTTP response' which is not available here."), "{said}");
 }
 

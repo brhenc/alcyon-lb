@@ -103,7 +103,7 @@ fn set_status_refuses_stray_words() {
         "http-after-response set-status 201 reason",
         "http-after-response set-status 201 reason A B",
     ] {
-        let cfg = format!("defaults\n  mode http\n  timeout client 1s\n  timeout connect 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:0\n  {rule}\n  server s 127.0.0.1:1\n");
+        let cfg = format!("defaults\n  mode http\n  timeout client 1s\n  timeout connect 1s\n  timeout server 1s\nlisten l\n  bind 127.0.0.1:1\n  {rule}\n  server s 127.0.0.1:1\n");
         let mut f = NamedTempFile::new().expect("tmp");
         f.write_all(cfg.as_bytes()).expect("cfg");
         let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(f.path()).output().expect("run");

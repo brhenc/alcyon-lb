@@ -92,7 +92,7 @@ fn debug_to_an_unknown_sink_is_refused() {
     std::fs::write(
         &path,
         "defaults\n  mode http\n  timeout client 1s\n  timeout server 1s\n  timeout connect 1s\n\
-         frontend fe\n  bind 127.0.0.1:0\n  http-request set-var(txn.d) str(a),debug(x,nosuch)\n  default_backend be\n\
+         frontend fe\n  bind 127.0.0.1:1\n  http-request set-var(txn.d) str(a),debug(x,nosuch)\n  default_backend be\n\
          backend be\n  server s1 127.0.0.1:9\n",
     )
     .expect("write config");

@@ -199,7 +199,7 @@ fn backend_fetches_come_from_the_server_side_session() {
 
 fn refusal(rule: &str) -> String {
     let mut f = NamedTempFile::new().unwrap();
-    write!(f, "defaults\n  mode http\n  timeout client 5s\nfrontend f\n  bind 127.0.0.1:0\n  {rule}\n").unwrap();
+    write!(f, "defaults\n  mode http\n  timeout client 5s\nfrontend f\n  bind 127.0.0.1:1\n  {rule}\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(f.path()).output().unwrap();
     assert!(!out.status.success(), "{rule} loaded");
     String::from_utf8_lossy(&out.stderr).to_string()

@@ -29,7 +29,7 @@ defaults
   timeout client 5s
   timeout server 5s
 frontend fe
-  bind 127.0.0.1:0
+  bind 127.0.0.1:1
   {X}
 ";
 
@@ -67,7 +67,7 @@ fn fc_glitches_is_accepted_in_http_request_rules() {
     let path = dir.join("c.cfg");
     std::fs::write(
         &path,
-        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\nlisten li\n  bind 127.0.0.1:0\n  http-request deny if { fc_glitches gt 0 }\n",
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\nlisten li\n  bind 127.0.0.1:1\n  http-request deny if { fc_glitches gt 0 }\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
@@ -80,7 +80,7 @@ fn fc_glitches_is_accepted_in_http_request_rules() {
     let path = dir.join("c.cfg");
     std::fs::write(
         &path,
-        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:0 proto h2\n  default_backend be\nbackend be\n  http-request return status 200 content-type text/plain lf-string \"%[fc_glitches]\"\n",
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:1 proto h2\n  default_backend be\nbackend be\n  http-request return status 200 content-type text/plain lf-string \"%[fc_glitches]\"\n",
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
@@ -221,7 +221,7 @@ fn check_h2(tag: &str, line: &str) -> (Option<i32>, String) {
     let path = dir.join("c.cfg");
     let cfg = format!(
         "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
-         frontend fe\n  bind 127.0.0.1:0 proto h2\n  {line}\n  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"
+         frontend fe\n  bind 127.0.0.1:1 proto h2\n  {line}\n  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"
     );
     std::fs::write(&path, cfg).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().unwrap();
