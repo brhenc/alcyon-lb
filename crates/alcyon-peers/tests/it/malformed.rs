@@ -7,7 +7,7 @@ use alcyon_peers::data::{DataType, Value};
 use alcyon_peers::frame::{self, FrameError, Message, Update};
 use alcyon_peers::handshake::{caller_line, line, status_line, version_line, Status};
 use alcyon_peers::table::{define_head, DefineError, Key, KeyType, RemoteTable};
-use alcyon_peers::wire::{Malformed, Reader};
+use alcyon_peers::wire::{Malformed, Reader, Writer};
 
 const MAX: usize = 16384;
 
@@ -169,4 +169,48 @@ fn dictionary_values() {
     assert_eq!(read(&[1, 129]), Err(Malformed), "past the cache");
     assert_eq!(read(&[2, 5]), Err(Malformed), "shorter than it says");
     assert_eq!(read(&[3, 5, 2, b'w']), Err(Malformed), "a string longer than its value");
+}
+
+/// What a session writes besides updates, byte for byte as HAProxy has it (`peers.c`).
+#[test]
+fn short_messages_and_status_codes() {
+    let mut buf = [0u8; 64];
+    let mut out = Writer::new(&mut buf);
+    assert!(out.is_empty());
+    assert!(frame::write_error(&mut out, frame::ErrorMessage::Protocol));
+    assert!(frame::write_switch(&mut out, 300));
+    assert!(!out.is_empty());
+    // 300 as a varint is 0xfc then (300 - 240) >> 4 = 3.
+    assert_eq!(out.written(), [1, 0, 10, 0x83, 2, 0xfc, 3]);
+
+    let (message, used) = frame::next(&out.written()[2..], MAX).unwrap().unwrap();
+    assert_eq!((message, used), (Message::Switch(&[0xfc, 3]), 5));
+    assert_eq!(frame::read_switch(&[0xfc, 3]), Ok(300));
+
+    let codes = [Status::Success, Status::TryAgain, Status::Protocol, Status::Version, Status::Host, Status::Peer];
+    assert_eq!(codes.map(Status::code), [200, 300, 501, 502, 503, 504]);
+}
+
+/// A message is written whole or not at all, wherever the room ends.
+#[test]
+fn a_message_that_does_not_fit_leaves_nothing() {
+    for room in 0..40 {
+        let mut buf = vec![0u8; room];
+        let mut out = Writer::new(&mut buf);
+        let mut whole = 0;
+        while frame::write_ack(&mut out, 1, 7) {
+            whole += 1;
+        }
+        // Two bytes of head, one of length, one of table and four of update.
+        assert_eq!(out.len(), whole * 8, "{room} bytes");
+        assert!(room < out.len() + 8 + 16, "{room} bytes hold more than {whole}");
+        assert!(!frame::write_error(&mut Writer::new(&mut buf[..room.min(1)]), frame::ErrorMessage::Protocol));
+    }
+}
+
+/// Only the count of current connections is meaningless elsewhere.
+#[test]
+fn only_conn_cur_is_local() {
+    let local: Vec<_> = DataType::ALL.into_iter().filter(|d| d.is_local()).collect();
+    assert_eq!(local, [DataType::ConnCur]);
 }
