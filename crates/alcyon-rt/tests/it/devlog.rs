@@ -73,7 +73,7 @@ fn start_with(global_line: &str) -> Daemon {
         common::reserve_port(),
     );
     let cfg = tmp.join("cfg");
-    std::fs::write(&cfg, conf).unwrap();
+    std::fs::write(&cfg, &conf).unwrap();
     let mut child = common::alcyon_command(bin())
         .args(["-f", &cfg.to_string_lossy()])
         .stdout(Stdio::piped())
@@ -108,6 +108,7 @@ fn start_with(global_line: &str) -> Daemon {
             panic!("proxy exited before the stats socket appeared; stderr: {}", stderr.lock().unwrap());
         }
     }
+    assert!(common::wait_config(&conf), "the proxy never listened on all of its sockets");
     Daemon { child, admin_sock, operator_sock, user_sock, stdout, stderr, dir: tmp }
 }
 

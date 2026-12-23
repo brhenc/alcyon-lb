@@ -40,3 +40,27 @@ fn a_free_port_is_bindable() {
     drop(held);
     assert!(common::bindable(addr), "{addr} is free, yet reported not bindable");
 }
+
+/// Bound is not listening, for a port and for a socket file; and a socket renamed after its
+/// bind, as `alcyon` and `HAProxy` do, is found by the name it has now.
+#[test]
+fn wait_bound_tells_a_listening_socket_from_a_bound_one() {
+    use rustix::net::{AddressFamily, SocketType};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cli");
+    let bound = dir.path().join("cli.1.tmp");
+    let unix = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    rustix::net::bind_unix(&unix, &rustix::net::SocketAddrUnix::new(&bound).unwrap()).unwrap();
+    std::fs::rename(&bound, &path).unwrap();
+    for (family, ip) in [(AddressFamily::INET, "127.0.0.1"), (AddressFamily::INET6, "::1")] {
+        let addr = SocketAddr::new(ip.parse().unwrap(), common::reserve_port());
+        let tcp = rustix::net::socket(family, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&tcp, &addr).unwrap();
+        assert!(!common::tcp_listens(addr), "{addr} is bound only");
+        rustix::net::listen(&tcp, 1).unwrap();
+        assert!(common::wait_bound(&[addr], &[]), "{addr} listens");
+    }
+    assert!(!common::unix_listens(&path), "bound only");
+    rustix::net::listen(&unix, 1).unwrap();
+    assert!(common::wait_bound(&[], &[&path]), "listens");
+}

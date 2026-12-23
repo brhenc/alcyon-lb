@@ -211,6 +211,7 @@ impl Harness {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(sock.exists(), "stats socket did not appear");
+        assert!(common::wait_config(&cfg), "the proxy never listened on all of its sockets");
         Harness {
             child,
             sock,

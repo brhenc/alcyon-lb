@@ -125,7 +125,7 @@ fn start_with_delay(delay_ms: u64) -> Ctx {
         .replace("{q}", &be.port().to_string())
         .replace("{l}", &l.port().to_string());
     let cfg_path = tmp.join("cfg");
-    std::fs::write(&cfg_path, cfg).unwrap();
+    std::fs::write(&cfg_path, &cfg).unwrap();
     let mut proc = Command::new(binary())
         .arg("-f")
         .arg(&cfg_path)
@@ -142,6 +142,7 @@ fn start_with_delay(delay_ms: u64) -> Ctx {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(common::wait_config(&cfg), "the proxy never listened on all of its sockets");
     let backend = Backend::start_with_delay(be, delay_ms);
     Ctx { _proc: Proc(proc, tmp), sock, fe, be, _backend: backend }
 }

@@ -134,6 +134,7 @@ fn start() -> Daemon {
         assert!(Instant::now() < end, "the admin socket never came up");
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert!(common::wait_config(&std::fs::read_to_string(&cfg).unwrap()), "the proxy never listened on all of its sockets");
     Daemon { child, dir, admin, operator, user, stderr }
 }
 

@@ -92,7 +92,7 @@ fn start() -> Daemon {
         u_sock.display(),
         port,
     );
-    std::fs::write(&cfg, conf).unwrap();
+    std::fs::write(&cfg, &conf).unwrap();
     let bin = std::env::var("T281_ORACLE")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
     let mut child = common::alcyon_command(&bin)
@@ -115,6 +115,7 @@ fn start() -> Daemon {
     });
     for _ in 0..200 {
         if UnixStream::connect(&s_sock).is_ok() {
+            assert!(common::wait_config(&conf), "the proxy never listened on all of its sockets");
             return Daemon { child, s_sock, o_sock, u_sock, stderr, dir: tmp };
         }
         std::thread::sleep(Duration::from_millis(10));
