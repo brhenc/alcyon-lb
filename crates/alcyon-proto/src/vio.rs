@@ -11,6 +11,15 @@
 //! the mask; both masks start at `u32::MAX` (`all`), so an `accept-unsafe` option
 //! alone relaxes every violation, exactly as `haproxy.c` initialises them.
 
+/// The violations let through: those of the directive's `mask`, none without the proxy's
+/// `accept-unsafe` option. The parsers test this one word, once per check.
+#[inline(always)]
+#[allow(clippy::inline_always)] // two instructions
+#[must_use]
+pub const fn accepted(option: bool, mask: u32) -> u32 {
+    if option { mask } else { 0 }
+}
+
 /// Fragment (`#`) in the request target.
 pub const VIO_URL_FRAG: u32 = 1 << 0;
 /// A non-ASCII (`>= 128`) byte in the request target.

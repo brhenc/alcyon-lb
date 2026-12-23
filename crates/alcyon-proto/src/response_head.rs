@@ -283,14 +283,14 @@ struct Parsed<'a> {
 /// The value of a header line starting at `*i` (just after the colon), up to and past its
 /// line end and any folded continuation, with whether the line was `: value\r\n` already
 /// (one space, nothing to trim, no fold, CRLF). `None`: refused. A NUL is kept only with
-/// the option and the `nul-in-header-value` bit of `acc_vio`.
-fn parse_value<'a>(h: &'a [u8], i: &mut usize, accept_unsafe: bool, acc_vio: u32) -> Option<(Cow<'a, [u8]>, bool)> {
+/// the option and the `nul-in-header-value` bit in `acc`.
+fn parse_value<'a>(h: &'a [u8], i: &mut usize, acc: u32) -> Option<(Cow<'a, [u8]>, bool)> {
     let start = *i;
     let mut owned: Option<Vec<u8>> = None;
     let mut seg = start;
     loop {
         while *i < h.len() && !is_crlf(h[*i]) {
-            if h[*i] == 0 && !(accept_unsafe && acc_vio & crate::vio::VIO_HDR_VALUE_NUL != 0) {
+            if h[*i] == 0 && acc & crate::vio::VIO_HDR_VALUE_NUL == 0 {
                 return None;
             }
             *i += 1;
@@ -329,9 +329,9 @@ fn parse_value<'a>(h: &'a [u8], i: &mut usize, accept_unsafe: bool, acc_vio: u32
 /// Header lines a response head may carry, as a request's
 /// ([`crate::h1::MAX_REQUEST_HEADERS`], 100): 101 are a 502 logged `PH--` (T285).
 /// Parses the head; each header goes to `header` in order, `None` for one the option and
-/// the `non-token-in-header-name` bit of `acc_vio` drop (a bad name). Nothing is
+/// the `non-token-in-header-name` bit of `acc` drop (a bad name). Nothing is
 /// collected here: the well-formed head is checked without allocating (`fast_check`).
-fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl FnMut(Option<Header<'a>>)) -> Option<Parsed<'a>> {
+fn parse<'a>(h: &'a [u8], acc: u32, mut header: impl FnMut(Option<Header<'a>>)) -> Option<Parsed<'a>> {
     // The effective header-line limit (`tune.http.maxhdr` minus one), read once per head.
     let max_headers = usize::from(crate::h1::max_headers());
     let mut i = 0;
@@ -363,7 +363,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl Fn
         && version[5].is_ascii_digit()
         && version[6] == b'.'
         && version[7].is_ascii_digit();
-    if !http_version && !(accept_unsafe && acc_vio & crate::vio::VIO_VERSION_STRING != 0) {
+    if !http_version && acc & crate::vio::VIO_VERSION_STRING == 0 {
         return None;
     }
     if h[i] != b' ' || h.get(i + 1).copied().is_some_and(is_spht) {
@@ -379,7 +379,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl Fn
     let c0 = i;
     let mut status: u32 = 0;
     while let Some(&c) = h.get(i).filter(|c| c.is_ascii_digit()) {
-        if i - c0 >= 3 && (!(accept_unsafe && acc_vio & crate::vio::VIO_STATUS_LONG != 0) || status >= (u32::from(u16::MAX) - 9) / 10) {
+        if i - c0 >= 3 && (acc & crate::vio::VIO_STATUS_LONG == 0 || status >= (u32::from(u16::MAX) - 9) / 10) {
             return None;
         }
         status = status * 10 + u32::from(c - b'0');
@@ -388,7 +388,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl Fn
     if i == c0 {
         return None;
     }
-    if i - c0 < 3 && !(accept_unsafe && acc_vio & crate::vio::VIO_STATUS_SHORT != 0) {
+    if i - c0 < 3 && acc & crate::vio::VIO_STATUS_SHORT == 0 {
         return None;
     }
     let code = &h[c0..i];
@@ -441,7 +441,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl Fn
                 i += 1;
             } else if c == b':' {
                 break;
-            } else if !(accept_unsafe && acc_vio & crate::vio::VIO_HDR_NAME_NON_TOK != 0) || c == b'\n' {
+            } else if acc & crate::vio::VIO_HDR_NAME_NON_TOK == 0 || c == b'\n' {
                 return None;
             } else {
                 bad_name = true;
@@ -457,7 +457,7 @@ fn parse<'a>(h: &'a [u8], accept_unsafe: bool, acc_vio: u32, mut header: impl Fn
         let name = &h[n0..i];
         let colon = i;
         i += 1;
-        let (value, canonical) = parse_value(h, &mut i, accept_unsafe, acc_vio)?;
+        let (value, canonical) = parse_value(h, &mut i, acc)?;
         lines += usize::from(!crate::h1::uncounted(name, &value));
         if lines > max_headers {
             return None;
@@ -561,7 +561,7 @@ pub fn is_http11(head: &[u8]) -> bool {
 /// `Some(Valid { rewrite: None, .. })` only when `check_response_head`'s full pass would say
 /// the same; `None` for anything else (refused, rewritten, or in doubt), which the full pass
 /// then decides. Everything that sets `dirty` there, or refuses, makes this give up.
-fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32, mut field: impl FnMut(usize, usize, usize)) -> Option<ResponseHead> {
+fn fast_check(head: &[u8], acc: u32, hardening: u32, mut field: impl FnMut(usize, usize, usize)) -> Option<ResponseHead> {
     let (mut xfer_enc, mut te_chunked, mut chnk, mut te_other) = (false, false, false, false);
     let mut cl: Option<u64> = None;
     let (mut conn_upg, mut upg_ws, mut ws_accept) = (false, false, false);
@@ -570,7 +570,7 @@ fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32, mu
     let mut ix = RspHead::new();
     // Indexed only when the offsets fit and every byte is ASCII.
     let mut indexed = u32::try_from(head.len()).is_ok() && head.is_ascii();
-    let p = parse(head, accept_unsafe, acc_vio, |h| {
+    let p = parse(head, acc, |h| {
         if give_up {
             return;
         }
@@ -594,7 +594,7 @@ fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32, mu
         }
         if h.name.eq_ignore_ascii_case(b"transfer-encoding") {
             if parse_te(&h.value, &mut xfer_enc, &mut te_chunked, &mut chnk, &mut te_other).is_err()
-                && !(accept_unsafe && acc_vio & crate::vio::VIO_TE_BAD != 0)
+                && acc & crate::vio::VIO_TE_BAD == 0
             {
                 give_up = true;
             }
@@ -623,15 +623,16 @@ fn fast_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32, mu
         }
     })?;
     if give_up || !p.canonical_start || te_other
-        || (p.status == 101 && conn_upg && upg_ws && !ws_accept && !(accept_unsafe && acc_vio & crate::vio::VIO_WEBSOCKET_KEY != 0))
+        || (p.status == 101 && conn_upg && upg_ws && !ws_accept && acc & crate::vio::VIO_WEBSOCKET_KEY == 0)
     {
         return None;
     }
     // Rows 15/16: the full pass decides the refusal, so give up here and let it refuse.
-    if (hardening & crate::http_hardening::HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&p.status))
+    if hardening != 0
+        && ((hardening & crate::http_hardening::HTTP_HRD_REJ_OOR_STATUS != 0 && !(100..=599).contains(&p.status))
         || (hardening & crate::http_hardening::HTTP_HRD_REJ_FORB_PAYLOAD != 0
             && ((100..200).contains(&p.status) || p.status == 204)
-            && (xfer_enc || cl.is_some_and(|n| n > 0)))
+            && (xfer_enc || cl.is_some_and(|n| n > 0))))
     {
         return None;
     }
@@ -682,14 +683,16 @@ pub fn check_response_head_with(
     count_head_scan();
     #[cfg(debug_assertions)]
     PARSES.with(|c| c.set(c.get() + 1));
-    fast_check(head, accept_unsafe, acc_vio, hardening, field).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio, hardening))
+    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    fast_check(head, acc, hardening, field).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 
 /// [`check_response_head`], not counted (what a debug build checks an index the h2 server
 /// codec made against, X3b-2).
 #[must_use]
 pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
-    fast_check(head, accept_unsafe, acc_vio, hardening, |_, _, _| {}).unwrap_or_else(|| full_check(head, accept_unsafe, acc_vio, hardening))
+    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    fast_check(head, acc, hardening, |_, _, _| {}).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 
 /// Whether the head carried a glitch the `accept_unsafe` let through (one glitch per head,
@@ -699,15 +702,15 @@ pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: 
 #[inline(never)]
 #[must_use]
 pub fn head_has_glitch(head: &[u8], accept_unsafe: bool, acc_vio: u32) -> bool {
-    parse(head, accept_unsafe, acc_vio, |_| {}).map_or(false, |p| p.glitch)
+    parse(head, crate::vio::accepted(accept_unsafe, acc_vio), |_| {}).map_or(false, |p| p.glitch)
 }
 
 /// `check_response_head` the long way, building the head written again when there is one.
 #[cold]
 #[inline(never)]
-fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
+fn full_check(head: &[u8], acc: u32, hardening: u32) -> ResponseHead {
     let mut headers = Vec::new();
-    let Some(p) = parse(head, accept_unsafe, acc_vio, |h| headers.push(h)) else {
+    let Some(p) = parse(head, acc, |h| headers.push(h)) else {
         return ResponseHead::Invalid;
     };
     let (mut xfer_enc, mut te_chunked, mut chnk, mut te_other) = (false, false, false, false);
@@ -727,7 +730,7 @@ fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) ->
         }
         if h.name.eq_ignore_ascii_case(b"transfer-encoding") {
             if parse_te(&h.value, &mut xfer_enc, &mut te_chunked, &mut chnk, &mut te_other).is_err()
-                && !(accept_unsafe && acc_vio & crate::vio::VIO_TE_BAD != 0)
+                && acc & crate::vio::VIO_TE_BAD == 0
             {
                 return ResponseHead::Invalid;
             }
@@ -769,7 +772,7 @@ fn full_check(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) ->
     if te_other {
         return ResponseHead::Invalid;
     }
-    if p.status == 101 && conn_upg && upg_ws && !ws_accept && !(accept_unsafe && acc_vio & crate::vio::VIO_WEBSOCKET_KEY != 0) {
+    if p.status == 101 && conn_upg && upg_ws && !ws_accept && acc & crate::vio::VIO_WEBSOCKET_KEY == 0 {
         return ResponseHead::Invalid;
     }
     // Rows 15/16: a status outside 100..=599, and a payload on a 1xx or 204, when the
@@ -946,7 +949,7 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n",
             ] {
                 assert_eq!(valid(head, accept), None, "{} accept={accept}", head.escape_ascii());
-                assert!(fast_check(head, accept, 0, 0, |_, _, _| {}).is_none_or(|r| r == ResponseHead::Invalid));
+                assert!(fast_check(head, crate::vio::accepted(accept, u32::MAX), 0, |_, _, _| {}).is_none_or(|r| r == ResponseHead::Invalid));
             }
         }
     }
@@ -1056,14 +1059,14 @@ mod tests {
         ];
         for &head in heads {
             for accept in [false, true] {
-                if let Some(mut fast) = fast_check(head, accept, 0, 0, |_, _, _| {}) {
+                if let Some(mut fast) = fast_check(head, crate::vio::accepted(accept, u32::MAX), 0, |_, _, _| {}) {
                     if let ResponseHead::Valid { index, .. } = &mut fast {
                         *index = None;
                     }
-                    assert_eq!(fast, full_check(head, accept, 0, 0), "{} accept={accept}", head.escape_ascii());
+                    assert_eq!(fast, full_check(head, crate::vio::accepted(accept, u32::MAX), 0), "{} accept={accept}", head.escape_ascii());
                     assert!(matches!(fast, ResponseHead::Valid { rewrite: None, .. }));
                 } else {
-                    let left_as_it_came = matches!(full_check(head, accept, 0, 0), ResponseHead::Valid { rewrite: None, .. });
+                    let left_as_it_came = matches!(full_check(head, crate::vio::accepted(accept, u32::MAX), 0), ResponseHead::Valid { rewrite: None, .. });
                     assert!(!left_as_it_came, "the fast path gave up on a head left as it came: {} accept={accept}", head.escape_ascii());
                 }
             }
