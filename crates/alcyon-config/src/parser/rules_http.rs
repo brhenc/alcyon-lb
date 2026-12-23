@@ -657,11 +657,12 @@ fn parse_wait_for_body(
     tokens: &[Token],
     side: &str,
     act_token: &Token,
-) -> Result<(u32, u32, bool, Option<AclCondition>), ConfigError> {
+) -> Result<(u32, u32, bool, bool, Option<AclCondition>), ConfigError> {
     let fail = |t: &Token, msg: String| ConfigError::new(t.line, t.col, msg);
     let mut time = None;
     let mut at_least = 0;
     let mut no_fail = false;
+    let mut large_buffer = false;
     let mut i = 2;
     while let Some(t) = tokens.get(i) {
         match t.text.as_str() {
@@ -678,6 +679,10 @@ fn parse_wait_for_body(
             }
             "no-fail" => {
                 no_fail = true;
+                i += 1;
+            }
+            "use-large-buffer" => {
+                large_buffer = true;
                 i += 1;
             }
             _ => break,
@@ -699,7 +704,7 @@ fn parse_wait_for_body(
             ));
         }
     };
-    Ok((time, at_least, no_fail, cond))
+    Ok((time, at_least, no_fail, large_buffer, cond))
 }
 
 /// `parse_http_pause` (src/http_act.c): a time (ms by default), else a sample expression.
@@ -1429,8 +1434,8 @@ fn parse_http_req_rule_at(
         let action = ttl.map_or(HttpReqAction::SilentDrop, |t| HttpReqAction::SilentDropTtl(t.0));
         return Ok(HttpReqRule { action, cond });
     } else if act_str == "wait-for-body" {
-        let (time, at_least, no_fail, cond) = parse_wait_for_body(tokens, "http-request", act_token)?;
-        return Ok(HttpReqRule { action: HttpReqAction::WaitForBody { time_ms: Some(time), at_least, no_fail }, cond });
+        let (time, at_least, no_fail, large_buffer, cond) = parse_wait_for_body(tokens, "http-request", act_token)?;
+        return Ok(HttpReqRule { action: HttpReqAction::WaitForBody { time_ms: Some(time), at_least, no_fail, large_buffer }, cond });
     } else if act_str == "pause" {
         let (time_ms, expr, cond) = parse_pause(tokens, "http-request", act_token)?;
         return Ok(HttpReqRule { action: HttpReqAction::Pause { time_ms, expr }, cond });
@@ -1764,8 +1769,8 @@ fn parse_http_res_rule_at(
         let (status, content_type, lf_string, error_page, cond) = parse_return_action("http-response", tokens, act_token)?;
         return Ok(HttpResRule { action: HttpResAction::Return { status, content_type, lf_string, error_page }, cond });
     } else if act_str == "wait-for-body" {
-        let (time_ms, at_least, no_fail, cond) = parse_wait_for_body(tokens, "http-response", act_token)?;
-        return Ok(HttpResRule { action: HttpResAction::WaitForBody { time_ms, at_least, no_fail }, cond });
+        let (time_ms, at_least, no_fail, large_buffer, cond) = parse_wait_for_body(tokens, "http-response", act_token)?;
+        return Ok(HttpResRule { action: HttpResAction::WaitForBody { time_ms, at_least, no_fail, large_buffer }, cond });
     } else if act_str == "pause" {
         let (time_ms, expr, cond) = parse_pause(tokens, "http-response", act_token)?;
         return Ok(HttpResRule { action: HttpResAction::Pause { time_ms, expr }, cond });

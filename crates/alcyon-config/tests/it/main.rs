@@ -127,6 +127,7 @@ mod quic_retry;
 mod quic_tune;
 mod userlist_hashes;
 mod wait_for_body;
+mod wait_body_large;
 mod memory_prealloc;
 mod rv_d_scanner;
 mod rv_tracksc_defaults;

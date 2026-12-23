@@ -2714,6 +2714,26 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `http-request/response wait-for-body ... use-large-buffer` (`src/http_act.c`): the
+    // large buffer is only usable when `tune.bufsize.large` is set.
+    // The load stops at the first proxy of the file that has such rules, and names each of them.
+    if global.and_then(|g| g.bufsize_large).is_none() {
+        let sections = frontends.iter().map(|f| (&f.name, &f.http_req_rules, &f.http_res_rules))
+            .chain(backends.iter().map(|b| (&b.name, &b.http_req_rules, &b.http_res_rules)))
+            .chain(listens.iter().map(|l| (&l.name, &l.http_req_rules, &l.http_res_rules)));
+        let first = sections
+            .filter_map(|(name, req, res)| {
+                let req = req.iter().filter(|r| matches!(r.rule.action, crate::ast::HttpReqAction::WaitForBody { large_buffer: true, .. })).map(|r| r.line.get());
+                let res = res.iter().filter(|r| matches!(r.rule.action, crate::ast::HttpResAction::WaitForBody { large_buffer: true, .. })).map(|r| r.line.get());
+                let lines: Vec<_> = req.chain(res).collect();
+                lines.iter().min().copied().map(|at| (at, name, lines))
+            })
+            .min_by_key(|(at, ..)| *at);
+        if let Some((_, name, lines)) = first {
+            let alert = |l: u32| (l as usize, format!("Proxy '{name}': unable to use large buffers at {{file}}:{l}, 'tune.bufsize.large' global parameter must be set."));
+            return Err(ConfigError::alerts(lines.into_iter().map(alert).collect()));
+        }
+    }
     // `quic` is a mux for HTTP: `src/cfgparse-listen.c` refuses it on a TCP-mode frontend.
     let mut quic_alerts = Vec::new();
     for f in frontends.iter().filter(|f| f.mode != Mode::Http) {

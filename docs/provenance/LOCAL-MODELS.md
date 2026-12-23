@@ -52,7 +52,7 @@ How the code came in:
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
 | Ternary-Bonsai-2.5-27B | 91 |
-| Inkling-2-Mini-Prime v1.1 | 94 |
+| Inkling-2-Mini-Prime v1.1 | 95 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
 | gemini-4-neon-medium | 34 |
@@ -484,6 +484,7 @@ How the code came in:
 | 2026-12-20 | C0341-SSLCURVES | Inkling-2-Mini-Prime v1.1 | `72735f033b` | not recorded | unmodified model output |
 | 2026-12-20 | C0342-DEVEXIT | Inkling-2-Mini-Prime v1.1 | `860f29fb10` | not recorded | unmodified model output |
 | 2026-12-20 | C0343-DEVDELAY | Inkling-2-Mini-Prime v1.1 | `114649f7ed` | not recorded | unmodified model output |
+| 2026-12-20 | C0347-WAITBODYLARGE | Inkling-2-Mini-Prime v1.1 | `f3b04cc1d8` | not recorded | unmodified model output |
 | 2026-12-20 | C0348-SSLSCHAIN | Inkling-2-Mini-Prime v1.1 | `2eacab7fa0` | not recorded | unmodified model output |
 | 2026-12-20 | C0349-SSLCCHAIN | Inkling-2-Mini-Prime v1.1 | `f7f6a9b158` | not recorded | unmodified model output |
 | 2026-12-20 | C0350-JWTVERIFYCERT | Inkling-2-Mini-Prime v1.1 | `f42fceb90e` | not recorded | unmodified model output |
