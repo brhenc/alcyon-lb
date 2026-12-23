@@ -56,6 +56,20 @@ impl SlidingRate {
         self.current_count = self.current_count.saturating_add(n);
     }
 
+    /// Records `n` events at `now`, a clock reading the caller already has. One taken before the
+    /// window began (another thread moved it on meanwhile) counts in that window.
+    #[inline]
+    pub fn tick_at(&mut self, n: u64, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        let elapsed_ms = elapsed.as_secs().saturating_mul(1000) + u64::from(elapsed.subsec_millis());
+        if elapsed_ms >= self.period_millis {
+            self.previous_count = if elapsed_ms >= self.period_millis.saturating_mul(2) { 0 } else { self.current_count };
+            self.current_count = 0;
+            self.window_start = now;
+        }
+        self.current_count = self.current_count.saturating_add(n);
+    }
+
     /// Records `n` events at an explicit elapsed time offset from window start (useful for deterministic tests).
     pub fn tick_at_elapsed(&mut self, n: u64, elapsed_ms: u64) {
         self.advance_by_millis(elapsed_ms);
@@ -150,5 +164,20 @@ mod tests {
         let mut rate = SlidingRate::new(1000);
         rate.tick(10);
         assert!(rate.rate() >= 10);
+    }
+
+    #[test]
+    fn a_tick_at_a_given_time_moves_the_window_as_the_clock_would() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + std::time::Duration::from_millis(ms);
+        let mut r = SlidingRate::new_at(1000, t0);
+        r.tick_at(5, at(999));
+        assert_eq!((r.current_count(), r.previous_count()), (5, 0));
+        r.tick_at(1, at(1000));
+        assert_eq!((r.current_count(), r.previous_count()), (1, 5), "the next period");
+        r.tick_at(1, at(500));
+        assert_eq!((r.current_count(), r.previous_count()), (2, 5), "a reading from before the window");
+        r.tick_at(3, at(3000));
+        assert_eq!((r.current_count(), r.previous_count()), (3, 0), "two periods without an event");
     }
 }

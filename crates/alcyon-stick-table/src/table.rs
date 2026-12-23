@@ -939,10 +939,10 @@ impl StickTable {
         pin
     }
 
-    fn pin_or_insert(&self, enc_key: &[u8]) -> Result<(EntryPin<'_>, u64), StickTableError> {
+    fn pin_or_insert(&self, enc_key: &[u8]) -> Result<(EntryPin<'_>, Instant, u64), StickTableError> {
         let (now, now_ns) = self.now_pair();
         let pin = self.pin_or_insert_at(enc_key, now, now_ns)?;
-        Ok((pin, now_ns))
+        Ok((pin, now, now_ns))
     }
 
     #[inline]
@@ -950,17 +950,17 @@ impl StickTable {
         &self,
         key: &StickKey,
         handle: &mut Option<EntryHandle>,
-    ) -> Result<(EntryPin<'_>, u64), StickTableError> {
+    ) -> Result<(EntryPin<'_>, Instant, u64), StickTableError> {
         let (now, now_ns) = self.now_pair();
         if let Some(h) = *handle {
             if let Some(pin) = self.slab.try_pin_handle(h) {
-                return Ok((pin, now_ns));
+                return Ok((pin, now, now_ns));
             }
         }
         let enc = self.encode_key(key);
         let pin = self.pin_or_insert_at(enc.as_slice(), now, now_ns)?;
         *handle = Some(pin.handle());
-        Ok((pin, now_ns))
+        Ok((pin, now, now_ns))
     }
 
     /// Removes the entry of slot `slot_idx`, of generation `gen`, from the trees of its shard and
@@ -1098,7 +1098,7 @@ impl StickTable {
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn touch_h(&self, key: &StickKey, handle: &mut Option<EntryHandle>) -> Result<(), StickTableError> {
-        let (pin, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let (pin, _, now_ns) = self.pin_handle_or_key(key, handle)?;
         pin.slot().touch_ns(now_ns);
         Ok(())
     }
@@ -1126,7 +1126,7 @@ impl StickTable {
         session: bool,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         slot.conn_cnt.fetch_add(1, Ordering::Relaxed);
@@ -1138,9 +1138,9 @@ impl StickTable {
         if self.config.has_track_rates() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.conn_rate.as_mut() { r.tick(1); }
+                if let Some(r) = f.conn_rate.as_mut() { r.tick_at(1, now); }
                 if session {
-                    if let Some(r) = f.sess_rate.as_mut() { r.tick(1); }
+                    if let Some(r) = f.sess_rate.as_mut() { r.tick_at(1, now); }
                 }
             }
         }
@@ -1168,7 +1168,7 @@ impl StickTable {
         key: &StickKey,
         mut handle: Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
+        let (pin, _, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         atomic_sat_dec_u32(&slot.conn_cur);
@@ -1197,7 +1197,7 @@ impl StickTable {
         bytes_out: u64,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         slot.http_req_cnt.fetch_add(1, Ordering::Relaxed);
@@ -1210,9 +1210,9 @@ impl StickTable {
         if self.config.has_req_or_byte_rates() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.http_req_rate.as_mut() { r.tick(1); }
-                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick(bytes_in); }
-                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick(bytes_out); }
+                if let Some(r) = f.http_req_rate.as_mut() { r.tick_at(1, now); }
+                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick_at(bytes_in, now); }
+                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick_at(bytes_out, now); }
             }
         }
         Ok(())
@@ -1234,8 +1234,22 @@ impl StickTable {
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn add_bytes(&self, key: &StickKey, bytes_in: u64, bytes_out: u64) -> Result<(), StickTableError> {
-        let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        self.add_bytes_h(key, bytes_in, bytes_out, &mut None)
+    }
+
+    /// [`Self::add_bytes`] through the cached `handle`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
+    pub fn add_bytes_h(
+        &self,
+        key: &StickKey,
+        bytes_in: u64,
+        bytes_out: u64,
+        handle: &mut Option<EntryHandle>,
+    ) -> Result<(), StickTableError> {
+        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         if bytes_in > 0 {
@@ -1247,8 +1261,8 @@ impl StickTable {
         if self.config.extra.bytes_in_rate_ms.is_some() || self.config.extra.bytes_out_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
             if let Some(f) = fine.as_mut() {
-                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick(bytes_in); }
-                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick(bytes_out); }
+                if let Some(r) = f.bytes_in_rate.as_mut() { r.tick_at(bytes_in, now); }
+                if let Some(r) = f.bytes_out_rate.as_mut() { r.tick_at(bytes_out, now); }
             }
         }
         Ok(())
@@ -1261,13 +1275,13 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_err(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         slot.http_err_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.track_http_err_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
-            if let Some(r) = fine.as_mut().and_then(|f| f.http_err_rate.as_mut()) { r.tick(1); }
+            if let Some(r) = fine.as_mut().and_then(|f| f.http_err_rate.as_mut()) { r.tick_at(1, now); }
         }
         Ok(())
     }
@@ -1279,13 +1293,13 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_fail(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         slot.http_fail_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.extra.http_fail_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
-            if let Some(r) = fine.as_mut().and_then(|f| f.http_fail_rate.as_mut()) { r.tick(1); }
+            if let Some(r) = fine.as_mut().and_then(|f| f.http_fail_rate.as_mut()) { r.tick_at(1, now); }
         }
         Ok(())
     }
@@ -1297,13 +1311,13 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_glitches(&self, key: &StickKey, n: u64) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         slot.glitch_cnt.fetch_add(n, Ordering::Relaxed);
         if self.config.extra.glitch_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
-            if let Some(r) = fine.as_mut().and_then(|f| f.glitch_rate.as_mut()) { r.tick(n); }
+            if let Some(r) = fine.as_mut().and_then(|f| f.glitch_rate.as_mut()) { r.tick_at(n, now); }
         }
         Ok(())
     }
@@ -1315,7 +1329,7 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn updt_conn_cnt(&self, key: &StickKey) -> Result<u64, StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let (pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot();
         slot.touch_ns(now_ns);
         Ok(slot.conn_cnt.fetch_add(1, Ordering::Relaxed).saturating_add(1))
@@ -1332,7 +1346,7 @@ impl StickTable {
         F: FnMut(&mut StickEntryData),
     {
         let enc = self.encode_key(key);
-        let (pin, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let (pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
         let slot = pin.slot();
 
         let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1698,7 +1712,7 @@ impl StickTable {
             return None;
         }
 
-        let (pin, now_ns) = if create {
+        let (pin, now, now_ns) = if create {
             self.pin_handle_or_key(key, handle).ok()?
         } else {
             let (now, now_ns) = self.now_pair();
@@ -1715,7 +1729,7 @@ impl StickTable {
             if self.is_expired_ns(now, pin.slot().last_touch_ns.load(Ordering::Acquire)) {
                 return Some(0);
             }
-            (pin, now_ns)
+            (pin, now, now_ns)
         };
 
         let slot = pin.slot();
@@ -1753,10 +1767,10 @@ impl StickTable {
         }
 
         // Per-entry fine lock path when SlidingRate or array gpc/gpt is involved.
-        Self::gpc_fine_op(slot, f, which, op)
+        Self::gpc_fine_op(slot, f, which, op, now)
     }
 
-    fn gpc_fine_op(slot: &StickSlot, f: TrackFlags, which: Gpc, op: GpcOp) -> Option<i64> {
+    fn gpc_fine_op(slot: &StickSlot, f: TrackFlags, which: Gpc, op: GpcOp, now: Instant) -> Option<i64> {
         let mut fine = slot.fine.lock().ok()?;
         let f_ref = fine.as_mut()?;
         if let GpcOp::SetTag(v) = op {
@@ -1776,7 +1790,7 @@ impl StickTable {
                     // stored counter the value is the rate's (`HAProxy`'s `action_inc_gpc0`).
                     let mut rate = 0;
                     if let Some(r) = f_ref.gpc0_rate.as_mut() {
-                        r.tick(n);
+                        r.tick_at(n, now);
                         rate = r.rate();
                     }
                     if f.gpc0 { slot.gpc0.fetch_add(n, Ordering::Relaxed).saturating_add(n) } else { rate }
@@ -1790,7 +1804,7 @@ impl StickTable {
                     // stored counter the value is the rate's (`HAProxy`'s `action_inc_gpc1`).
                     let mut rate = 0;
                     if let Some(r) = f_ref.gpc1_rate.as_mut() {
-                        r.tick(n);
+                        r.tick_at(n, now);
                         rate = r.rate();
                     }
                     if f.gpc1 { slot.gpc1.fetch_add(n, Ordering::Relaxed).saturating_add(n) } else { rate }
@@ -1802,7 +1816,7 @@ impl StickTable {
                 } else {
                     let cnt = &mut f_ref.gpc[i];
                     *cnt = cnt.saturating_add(n);
-                    if let Some(r) = f_ref.gpc_rate.get_mut(i) { r.tick(n); }
+                    if let Some(r) = f_ref.gpc_rate.get_mut(i) { r.tick_at(n, now); }
                     *cnt
                 }
             }
