@@ -37,6 +37,14 @@ fn read(e: &SharedEntry<'_>) -> Option<(u32, u32)> {
     })
 }
 
+/// The first change of `shard` after `after`, and its entry.
+fn next_change(t: &StickTable, shard: usize, after: u64) -> Option<(u64, SharedEntry<'_>)> {
+    let mut one = Vec::new();
+    t.changes(shard, after, 1, &mut one);
+    let change = one.pop()?;
+    Some((change.position, t.changed(&change)?))
+}
+
 /// Where a peer is in each shard.
 struct Peer([u64; SHARDS]);
 
@@ -50,7 +58,7 @@ impl Peer {
         let mut got = Vec::new();
         for (shard, at) in self.0.iter_mut().enumerate() {
             t.collect(shard);
-            while let Some((position, entry)) = t.next_change(shard, *at) {
+            while let Some((position, entry)) = next_change(t, shard, *at) {
                 assert!(position > *at);
                 *at = position;
                 got.extend(read(&entry));
@@ -107,7 +115,7 @@ fn a_deleted_entry_is_not_offered_and_its_slot_serves_another_shard() {
             t.collect(shard(1));
         }
         assert!(t.delete_entry(&StickKey::Integer(1)).unwrap());
-        assert!(t.next_change(shard(1), 0).is_none());
+        assert!(next_change(&t, shard(1), 0).is_none());
         bump(&t, other);
         // The slot may be found on the first key's stack, and be passed on to a shard the pass
         // is done with: the wake that comes with it asks for another pass.
@@ -332,7 +340,7 @@ fn an_entry_that_expired_is_not_sent() {
     let t = table_from(10, Duration::from_millis(40), 0, WINDOW);
     bump(&t, 1);
     let shard = (0..SHARDS).find(|&s| t.collect(s) > 0).expect("a change");
-    let (_, entry) = t.next_change(shard, 0).expect("offered");
+    let (_, entry) = next_change(&t, shard, 0).expect("offered");
     std::thread::sleep(Duration::from_millis(60));
     assert_eq!(read(&entry), None);
 }
@@ -344,4 +352,39 @@ fn a_server_is_sent_without_its_name() {
     let (_, entry) = t.next_entry(0).expect("the entry");
     assert_eq!(load(entry.pin.slot(), None, Instant::now(), DataType::ServerKey, 0), Value::Dict(None));
     assert!(format!("{t:?}").contains("told"), "a table is shown with what peers have not heard of");
+}
+
+#[test]
+fn changes_come_several_at_a_time() {
+    let t = table(100);
+    let keys = same_shard(&t, 5);
+    let shard = shard_for(t.encode_key(&StickKey::Integer(keys[0].into())).as_slice());
+    let mut changes = Vec::new();
+    assert_eq!(t.changes(shard, 0, 3, &mut changes), Some(0));
+    for &k in &keys {
+        bump(&t, k);
+    }
+    let positions = |changes: &[Change]| changes.iter().map(|c| c.position).collect::<Vec<_>>();
+    assert_eq!(t.changes(shard, 0, 3, &mut changes), None);
+    assert_eq!(positions(&changes), [1, 2, 3]);
+    let read = |c: &Change| read(&t.changed(c)?).map(|(k, _)| k);
+    assert_eq!(changes.iter().filter_map(read).collect::<Vec<_>>(), keys[..3]);
+    assert_eq!(t.changes(shard, 3, 2, &mut changes), Some(5), "exactly the rest");
+    // Gone before it is read, and the log with it: a peer goes to the end all the same.
+    assert!(t.delete_entry(&StickKey::Integer(keys[4].into())).unwrap());
+    assert_eq!(changes.iter().filter_map(read).collect::<Vec<_>>(), [keys[3]]);
+    assert_eq!(t.changes(shard, 4, 2, &mut changes), Some(5));
+    assert!(changes.is_empty());
+}
+
+#[test]
+fn a_shard_whose_changes_are_being_filed_is_not_taken_for_one_without() {
+    let t = table(100);
+    bump(&t, 1);
+    let shard = (0..SHARDS).find(|&s| t.collect(s) > 0).expect("a change");
+    // As another peer's thread leaves it between the stack and the log.
+    t.sync.as_ref().unwrap().shards[shard].last.store(FILING, Ordering::Relaxed);
+    let mut changes = Vec::new();
+    assert_eq!(t.changes(shard, 0, 9, &mut changes), Some(1));
+    assert_eq!(changes.len(), 1);
 }

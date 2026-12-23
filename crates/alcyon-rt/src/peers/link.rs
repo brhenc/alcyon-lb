@@ -13,7 +13,7 @@ use alcyon_peers::frame::{self, Control, ErrorMessage, FrameError, Message, Upda
 use alcyon_peers::progress::Progress;
 use alcyon_peers::table::{define_head, write_define, write_update, Define, DefineError, Key, RemoteTable};
 use alcyon_peers::wire::Writer;
-use alcyon_stick_table::{LearnError, SharedEntry, StickTable};
+use alcyon_stick_table::{Change, LearnError, SharedEntry, StickTable};
 use std::sync::Arc;
 
 const SHARDS: usize = StickTable::SYNC_SHARDS;
@@ -116,6 +116,8 @@ pub(crate) struct Link {
     sending: Option<usize>,
     /// The table whose turn it is.
     next: usize,
+    /// The changes being sent; empty between two passes.
+    changes: Vec<Change>,
 }
 
 impl Link {
@@ -130,6 +132,7 @@ impl Link {
             receiving: None,
             sending: None,
             next: 0,
+            changes: Vec::new(),
         }
     }
 
@@ -333,26 +336,35 @@ impl Link {
         if !push || self.teaching != Teaching::No || self.learning != Learning::No {
             return Sent::All;
         }
-        // Until every shard in a row has nothing.
-        let mut idle = 0;
-        while idle < SHARDS {
+        let mut changes = std::mem::take(&mut self.changes);
+        let sent = self.send_changes(at, shared, out, left, &mut changes);
+        self.changes = changes;
+        sent
+    }
+
+    fn send_changes(&mut self, at: usize, shared: &Shared, out: &mut Writer<'_>, mut left: usize, changes: &mut Vec<Change>) -> Sent {
+        // Until every shard in a row was read to its end.
+        let mut done = 0;
+        while done < SHARDS {
+            if left == 0 {
+                return Sent::Enough;
+            }
             let shard = self.tables[at].shard;
-            shared.table.collect(shard);
-            idle += 1;
-            for _ in 0..TURN {
-                let after = self.tables[at].progress.position(shard);
-                let Some((position, entry)) = shared.table.next_change(shard, after) else { break };
-                if left == 0 {
-                    return Sent::Enough;
-                }
-                left -= 1;
-                idle = 0;
-                match self.write_entry(at, shared, out, &entry, false) {
+            let after = self.tables[at].progress.position(shard);
+            let end = shared.table.changes(shard, after, TURN.min(left), changes);
+            left -= changes.len();
+            for change in &*changes {
+                let entry = shared.table.changed(change);
+                match entry.map_or(Entry::Dropped, |e| self.write_entry(at, shared, out, &e, false)) {
                     Entry::Full => return Sent::Full,
-                    Entry::Written => self.tables[at].progress.sent(shard, position),
-                    Entry::Dropped => self.tables[at].progress.skipped(shard, position),
+                    Entry::Written => self.tables[at].progress.sent(shard, change.position),
+                    Entry::Dropped => self.tables[at].progress.skipped(shard, change.position),
                 }
             }
+            if let Some(end) = end {
+                self.tables[at].progress.skipped(shard, end);
+            }
+            done = if end.is_some() { done + 1 } else { 0 };
             self.tables[at].shard = (shard + 1) % SHARDS;
         }
         Sent::All

@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 mod sync;
-pub use sync::{LearnError, SharedEntry};
+pub use sync::{Change, LearnError, SharedEntry};
 
 const SHARDS: usize = 32;
 /// Slots are allocated by chunks of 256, when the first entry of a chunk is created.
