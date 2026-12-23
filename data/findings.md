@@ -15,12 +15,12 @@ needs `fixed_on`; `fixed` (time) feeds the mean time to fix. Check with
 never an open finding. Then `python3 tools/findings.py --md` and commit the CSVs and this file.
 
 ```
-== (a) open findings: 16 of 90
-severity      crash       dos    parity     flaky  total
-critical          0         0         0         0      0
-high              0         0         0         0      0
-medium            1         2         2         0      5
-low               0         3         7         1     11
+== (a) open findings: 13 of 92
+severity        dos    parity     flaky  total
+critical          0         0         0      0
+high              0         0         0      0
+medium            3         1         0      4
+low               3         5         1      9
 
 == (b) new findings per method per day
 day               vv-battery           vv-soak          vv-probe           redteam    fuzz-libfuzzer fuzz-differential            review              gate
@@ -34,13 +34,13 @@ day               vv-battery           vv-soak          vv-probe           redte
 2026-10-31                 0                 0                 1                 0                 0                 0                 0                 0
 2026-11-01                 2                 1                 2                 0                 0                 0                 0                 0
 2026-11-03                 0                 0                 2                 0                 0                 0                 0                 0
-2026-12-23                 0                 0                 0                 0                 0                 1                 0                 0
+2026-12-23                 0                 0                 2                 0                 0                 1                 0                 0
 
 == (c) clean hours since the method's last new finding (runs on the main lineage)
 method               hours  last finding     runs
 vv-battery             1.4  2026-11-01 02:27 1
 vv-soak                7.9  2026-11-01 00:18 1
-vv-probe               0.0  2026-11-03 09:50 0
+vv-probe               0.0  2026-12-23 21:43 0
 vv-recheck             1.3  never            9
 redteam                5.6  2026-10-12 12:31 37
 fuzz-libfuzzer         3.0  2026-10-10 22:18 4
@@ -49,5 +49,5 @@ review                 0.0  2026-10-19 06:17 0
 gate                   0.0  2026-10-11 08:20 0
 
 == (d) mean time found -> fixed
-15.6 h over 46 findings with both timestamps (73 fixed in all)
+14.1 h over 51 findings with both timestamps (78 fixed in all)
 ```

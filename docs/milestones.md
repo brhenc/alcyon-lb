@@ -187,7 +187,7 @@ or `fuzz/`, kept outside the workspace if it needs `unsafe` or a non-Rust depend
    updates under load and idle-pool takeover (T159 B); `loom` where a structure is small
    enough.
 
-R1 exit criteria: all eight run, documented in `docs/robustness.md` with the last run's
+R1 exit criteria (state: `docs/robustness.md`, not met on 2026-12-23): all eight run, documented in `docs/robustness.md` with the last run's
 date, command and result; every finding fixed or filed as a task.
 
 ## Sequence after M1, M2 and R1 (user, 2026-10-05)
