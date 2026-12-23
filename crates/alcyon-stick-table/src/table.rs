@@ -366,16 +366,14 @@ struct StickSlot {
     gpt0: AtomicU32,
     trackers: AtomicU32,
     sync: sync::SlotSync,
-    fine: Mutex<Option<EntryFine>>,
+    /// Apart from the slot: in it, it would be three quarters of what an entry of a table without
+    /// rates or arrays takes, and pages nobody reads.
+    fine: Mutex<Option<Box<EntryFine>>>,
 }
 
 impl StickSlot {
     fn new_free(cfg: &StickTableConfig, needs_fine: bool, now: Instant) -> Self {
-        let fine = if needs_fine {
-            Some(EntryFine::new_for(cfg, now))
-        } else {
-            None
-        };
+        let fine = needs_fine.then(|| Box::new(EntryFine::new_for(cfg, now)));
         Self {
             state: AtomicU64::new((1u64 << GEN_SHIFT) | RETIRED_BIT),
             shard_idx: AtomicU8::new(0),
@@ -522,6 +520,9 @@ impl StickSlot {
         Ok(data)
     }
 }
+
+// Three cache lines: a table of millions of entries is mostly this.
+const _: () = assert!(std::mem::size_of::<StickSlot>() <= 192);
 
 #[repr(C, align(64))]
 #[derive(Debug)]
@@ -1063,7 +1064,8 @@ impl StickTable {
         now_ns: u64,
         pin: EntryPin<'a>,
     ) -> EntryPin<'a> {
-        if let Some(node_idx) = guard.keys.lookup_node(enc_key) {
+        let key_node = guard.keys.insert_new(enc_key, new_idx);
+        if let Err(node_idx) = key_node {
             let existing_idx = guard.keys.data_of(node_idx);
             if let Some(existing_pin) = self.slab.pin_under_lock(existing_idx, &self.config) {
                 drop(guard);
@@ -1071,7 +1073,8 @@ impl StickTable {
                 return existing_pin;
             }
         }
-        let key_node = guard.keys.insert(enc_key, new_idx);
+        // One that cannot be pinned any more makes way for the new one.
+        let key_node = key_node.unwrap_or_else(|_| guard.keys.insert(enc_key, new_idx));
         let exp_node = guard.exps.insert(ns_to_ms_u32(now_ns), new_idx);
         let slot = self.slab.slot(new_idx, &self.config);
         slot.key_node.store(key_node, Ordering::Relaxed);

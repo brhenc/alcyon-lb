@@ -58,12 +58,6 @@ struct Node {
     data: u32,
 }
 
-#[derive(Copy, Clone)]
-enum Up {
-    Leaf(u32),
-    Link(u32),
-}
-
 #[inline]
 fn get_bit(key: &[u8], bit: u32) -> u32 {
     let byte_idx = (bit >> 3) as usize;
@@ -206,117 +200,90 @@ impl EbMbTree {
         }
     }
 
-    #[inline]
-    fn write_up(&mut self, up: Up, p: Parent) {
-        match up {
-            Up::Leaf(n) => self.nodes[n as usize].leaf_p = p,
-            Up::Link(n) => self.nodes[n as usize].node_p = p,
+    /// Inserts `key`. Returns the arena index of the inserted node, or the existing node index if unique.
+    pub fn insert(&mut self, key: &[u8], data: u32) -> u32 {
+        match self.near(key) {
+            Some((there, None)) if self.unique => there.index(),
+            Some((there, None)) if there.half() == Half::Link => {
+                let new = self.alloc(key, data);
+                self.insert_dup(there.index(), new)
+            }
+            near => self.insert_at(near, key, data),
         }
     }
 
-    /// Inserts `key`. Returns the arena index of the inserted node, or the existing node index if unique.
-    pub fn insert(&mut self, key: &[u8], data: u32) -> u32 {
-        if self.root[0].is_none() {
-            let new = self.alloc(key, data);
-            self.nodes[new as usize].leaf_p = Parent::root(Side::Left);
-            self.nodes[new as usize].node_p = Parent::NONE;
-            self.root[0] = Branch::new(new, Half::Leaf);
-            self.len += 1;
-            return new;
+    /// Inserts `key` unless it is there, in one descent.
+    ///
+    /// # Errors
+    /// The node that has the key.
+    #[inline]
+    pub fn insert_new(&mut self, key: &[u8], data: u32) -> Result<u32, u32> {
+        match self.near(key) {
+            Some((there, None)) => Err(there.index()),
+            near => Ok(self.insert_at(near, key, data)),
         }
+    }
 
-        let mut slot = Parent::root(Side::Left);
-        let mut troot = self.root[0];
-        let old: u32;
-        let up: Up;
-
+    /// What `key` is inserted next to, and the first bit in which they differ, `None` when they are
+    /// equal. `None` in an empty tree.
+    ///
+    /// Only bits are compared on the way down, as in a lookup, and one key at the end of it: any key
+    /// below a node has the bits above that node's. The place is then a few nodes up.
+    #[inline]
+    fn near(&self, key: &[u8]) -> Option<(Branch, Option<u32>)> {
+        let mut at = self.root[0];
+        if at.is_none() {
+            return None;
+        }
+        while at.half() == Half::Link {
+            let node = &self.nodes[at.index() as usize];
+            if node.bit < 0 {
+                // Equal keys from here on.
+                break;
+            }
+            at = node.branches[usize::from(get_bit(key, node.bit.cast_unsigned()) != 0)];
+        }
+        let Some(bit) = diverge_bit(key, self.nodes[at.index() as usize].key.as_slice()) else {
+            return Some((at, None));
+        };
         loop {
-            if troot.half() == Half::Leaf {
-                old = troot.index();
-                up = Up::Leaf(old);
-                break;
+            let up = self.parent_of(at);
+            if up.is_root() || self.nodes[up.owner() as usize].bit <= bit.cast_signed() {
+                return Some((at, Some(bit)));
             }
-
-            let o = troot.index();
-            let old_bit = self.nodes[o as usize].bit;
-            let okey = self.nodes[o as usize].key.as_slice();
-
-            if old_bit < 0 {
-                old = o;
-                up = Up::Link(o);
-                break;
-            }
-
-            if let Some(div_bit) = diverge_bit(key, okey) {
-                let div_bit_i32 = i32::try_from(div_bit).unwrap_or(i32::MAX);
-                if div_bit_i32 < old_bit {
-                    old = o;
-                    up = Up::Link(o);
-                    break;
-                }
-            } else {
-                old = o;
-                up = Up::Link(o);
-                break;
-            }
-
-            let side = usize::from(get_bit(key, old_bit.cast_unsigned()) != 0);
-            slot = Parent::new(o, if side == 0 { Side::Left } else { Side::Right });
-            troot = self.nodes[o as usize].branches[side];
+            at = Branch::new(up.owner(), Half::Link);
         }
+    }
 
-        let okey = self.nodes[old as usize].key.as_slice();
+    #[inline]
+    fn parent_of(&self, at: Branch) -> Parent {
+        let node = &self.nodes[at.index() as usize];
+        if at.half() == Half::Leaf { node.leaf_p } else { node.node_p }
+    }
 
-        if okey == key {
-            if self.unique {
-                return old;
-            }
-            if troot.half() != Half::Leaf {
-                let new = self.alloc(key, data);
-                return self.insert_dup(old, new);
-            }
-        }
-
+    /// Inserts `key` where [`Self::near`] found it to belong.
+    #[inline]
+    fn insert_at(&mut self, near: Option<(Branch, Option<u32>)>, key: &[u8], data: u32) -> u32 {
         let new = self.alloc(key, data);
-        self.nodes[new as usize].node_p = match up {
-            Up::Leaf(n) => self.nodes[n as usize].leaf_p,
-            Up::Link(n) => self.nodes[n as usize].node_p,
-        };
-
-        let is_equal = self.nodes[old as usize].key.as_slice() == key;
-        let bit = if is_equal {
-            DUP
-        } else if let Some(div_bit) = diverge_bit(key, self.nodes[old as usize].key.as_slice()) {
-            i32::try_from(div_bit).unwrap_or(i32::MAX)
-        } else {
-            DUP
-        };
-        self.nodes[new as usize].bit = bit;
-
-        let new_leaf = Branch::new(new, Half::Leaf);
-        let new_is_right = if is_equal {
-            true
-        } else if bit >= 0 {
-            let bit_u32 = u32::try_from(bit).unwrap_or(0);
-            get_bit(key, bit_u32) == 1
-        } else {
-            true
-        };
-
-        if new_is_right {
-            self.nodes[new as usize].branches[Side::Left.idx()] = troot;
-            self.nodes[new as usize].branches[Side::Right.idx()] = new_leaf;
-            self.nodes[new as usize].leaf_p = Parent::new(new, Side::Right);
-            self.write_up(up, Parent::new(new, Side::Left));
-        } else {
-            self.nodes[new as usize].branches[Side::Left.idx()] = new_leaf;
-            self.nodes[new as usize].branches[Side::Right.idx()] = troot;
-            self.nodes[new as usize].leaf_p = Parent::new(new, Side::Left);
-            self.write_up(up, Parent::new(new, Side::Right));
-        }
-
-        self.set_slot(slot, Branch::new(new, Half::Link));
+        let leaf = Branch::new(new, Half::Leaf);
         self.len += 1;
+        let Some((old, bit)) = near else {
+            self.nodes[new as usize].leaf_p = Parent::root(Side::Left);
+            self.root[0] = leaf;
+            return new;
+        };
+        let up = self.parent_of(old);
+        // An equal key comes after the one that is there.
+        let (own, other) = if bit.is_none_or(|bit| get_bit(key, bit) == 1) { (Side::Right, Side::Left) } else { (Side::Left, Side::Right) };
+        let node = &mut self.nodes[new as usize];
+        node.bit = bit.map_or(DUP, u32::cast_signed);
+        node.node_p = up;
+        node.leaf_p = Parent::new(new, own);
+        node.branches[own.idx()] = leaf;
+        node.branches[other.idx()] = old;
+        let below = &mut self.nodes[old.index() as usize];
+        *(if old.half() == Half::Leaf { &mut below.leaf_p } else { &mut below.node_p }) = Parent::new(new, other);
+        self.set_slot(up, Branch::new(new, Half::Link));
         new
     }
 

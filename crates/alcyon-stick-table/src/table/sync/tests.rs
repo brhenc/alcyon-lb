@@ -445,3 +445,40 @@ fn a_shard_whose_changes_are_being_filed_is_not_taken_for_one_without() {
     assert_eq!(t.changes(shard, 0, 9, &mut changes), Some(1));
     assert_eq!(changes.len(), 1);
 }
+
+/// Entries that are new and entries that are there in turn: the guess about the next one is wrong
+/// each time, and nothing but the order of the work depends on it.
+#[test]
+fn an_entry_learned_again_after_a_new_one_is_the_same_entry() {
+    let t = table(64);
+    let keys = same_shard(&t, 6);
+    let count = |k: u32| t.get_entry(&StickKey::Integer(k.into())).unwrap().map(|e| e.conn_cnt);
+    bump(&t, keys[0]);
+    let mut tracked = None;
+    t.track_entry_h(&StickKey::Integer(keys[0].into()), true, &mut tracked).unwrap();
+    for (n, &new) in (10..).zip(&keys[1..]) {
+        learn(&t, new, None, n);
+        learn(&t, keys[0], None, n + 100);
+        assert_eq!((count(new), count(keys[0])), (Some(n.into()), Some(u64::from(n) + 100)));
+        assert!(t.slab.try_pin_handle(tracked.unwrap()).is_some(), "it is another entry now");
+    }
+    assert_eq!(t.len(), keys.len());
+    // What was taken for an entry that was there is free again: all the table has can be used.
+    (0..64).map(|k| 1_000_000 + k).for_each(|k| learn(&t, k, None, 1));
+    assert_eq!(t.len(), 64);
+}
+
+/// The oldest entry makes room for a new one only.
+#[test]
+fn an_entry_learned_again_in_a_full_table_evicts_nothing() {
+    let t = table(4);
+    let keys = same_shard(&t, 5);
+    keys[..4].iter().for_each(|&k| learn(&t, k, None, 1));
+    learn(&t, keys[3], None, 2);
+    learn(&t, keys[0], None, 2);
+    let there = |t: &StickTable| keys.iter().filter(|&&k| t.get_entry(&StickKey::Integer(k.into())).unwrap().is_some()).count();
+    assert_eq!((t.len(), there(&t)), (4, 4));
+    learn(&t, keys[4], None, 2);
+    assert!(t.get_entry(&StickKey::Integer(keys[4].into())).unwrap().is_some());
+    assert_eq!(there(&t), t.len());
+}
