@@ -3578,6 +3578,8 @@ impl CliApplet {
             };
             let cfg = table.config();
             if !dump.header {
+                // What expired since the timer last came round is not shown, and must not be counted.
+                let _ = table.purge_expired();
                 let key_type_str = match cfg.key_type {
                     alcyon_stick_table::table::KeyType::Ip => "ip",
                     alcyon_stick_table::table::KeyType::Ipv6 => "ipv6",

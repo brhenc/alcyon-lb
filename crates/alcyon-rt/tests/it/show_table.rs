@@ -354,3 +354,20 @@ fn prompt_mode_runs_what_follows_a_show_table_after_it() {
     assert!(nosuch < table && table < info, "{out:?}");
     assert!(out.ends_with("\n\n> "), "{out:?}");
 }
+
+/// An entry that expired is neither shown nor counted, also when the timer that removes it (every
+/// 100 ms) has not come round yet. `HAProxy`'s
+/// `reg-tests/stick-table/converteers_ref_cnt_never_dec.vtc` looks at that.
+#[test]
+fn an_expired_entry_is_not_counted() {
+    let (alcyon, fe) = start("type string len 16 size 1k expire 1ms store http_req_cnt", "", Duration::ZERO);
+    for n in 0..30 {
+        let mut c = TcpStream::connect(fe).expect("connect");
+        c.write_all(format!("GET / HTTP/1.1\r\nHost: x\r\nX-K: k{n}\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");
+        let mut answer = Vec::new();
+        c.read_to_end(&mut answer).expect("answer");
+        thread::sleep(Duration::from_millis(3));
+        let shown = cli(&alcyon, "show table f");
+        assert!(shown.contains("used:0") && !shown.contains("key="), "{shown}");
+    }
+}
