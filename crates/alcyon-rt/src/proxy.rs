@@ -33,7 +33,7 @@ use alcyon_proto::mux_h2::{H2MuxContext, MuxH2};
 use alcyon_proto::{rewrite_header_block, CompiledExp};
 use alcyon_sample::{Expr, Registry, SampleContext};
 use alcyon_sched::Tick;
-use alcyon_stick_table::StickKey;
+use alcyon_stick_table::KeyBytes;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -1278,10 +1278,11 @@ pub enum ClientProto {
     H3,
 }
 
-/// What a stick counter slot tracks: the table (its proxy's index), the key, and where the entry
+/// What a stick counter slot tracks: the table (its proxy's index), the key as the table keeps it
+/// (cut to its `len`, encoded once, held inline up to 63 bytes), and where the entry
 /// was when the slot took it. The handle only spares the lookup by key: one whose entry is gone
 /// no longer matches, and the key is looked up again.
-pub type Tracked = (usize, StickKey, Option<alcyon_stick_table::table::EntryHandle>);
+pub type Tracked = (usize, KeyBytes, Option<alcyon_stick_table::table::EntryHandle>);
 
 /// A stick counter slot.
 pub type ScSlot = Option<Tracked>;
@@ -1307,9 +1308,7 @@ enum HighSc {
     #[default]
     Empty,
     Slot2(Tracked),
-    /// As long as the highest slot used so far: every sample context copies it ([`StickView`]).
-    ///
-    /// [`StickView`]: crate::proxy_state::StickView
+    /// As long as the highest slot used so far.
     Boxed(Vec<ScSlot>),
 }
 
@@ -1434,6 +1433,11 @@ impl TrackedSc {
         } else {
             self.clear();
         }
+    }
+
+    /// Makes `self`, empty until now, hold what `other` does.
+    pub fn copy_from(&mut self, other: &Self) {
+        other.for_each(|slot, v| self.set(slot, Some(v.clone())));
     }
 
     /// Whether no slot holds anything (the usual case).
@@ -7303,8 +7307,8 @@ mod tests {
     use alcyon_stick_table::entry::StickKey;
     use std::net::Ipv4Addr;
 
-    fn stick_key() -> StickKey {
-        StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into())
+    fn stick_key() -> alcyon_stick_table::KeyBytes {
+        StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into()).encode_cut(32)
     }
 
     #[test]
@@ -7930,7 +7934,7 @@ mod tests {
     fn h2_child_done_does_not_merge_child_slots_to_owner() {
         use alcyon_stick_table::entry::StickKey;
         use std::net::Ipv4Addr;
-        let key = StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into());
+        let key = StickKey::Ip(Ipv4Addr::new(127, 0, 0, 1).into()).encode_cut(32);
         let mut owner = super::TcpSession::new_with_mode(
             super::ClientSide::H2Child,
             super::Mode::Http,
@@ -7966,17 +7970,17 @@ mod tests {
     fn tracked_sc_clear_keeps_the_overflow_box() {
         use alcyon_stick_table::entry::StickKey;
         let mut t = super::TrackedScInner::default();
-        t.set(3, Some((7, StickKey::Integer(1), None)));
+        t.set(3, Some((7, StickKey::Integer(1).encode_cut(32), None)));
         assert!(t.has_high());
         t.clear();
         assert!(t.get(3).is_none());
         assert!(t.has_high());
-        t.set(2, Some((8, StickKey::Integer(2), None)));
-        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2), None)));
+        t.set(2, Some((8, StickKey::Integer(2).encode_cut(32), None)));
+        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2).encode_cut(32), None)));
 
         let mut cold = super::TrackedSc::default();
         assert!(!cold.is_allocated());
-        cold.set(1, Some((7, StickKey::Integer(1), None)));
+        cold.set(1, Some((7, StickKey::Integer(1).encode_cut(32), None)));
         assert!(cold.is_allocated());
         cold.clear();
         assert!(!cold.is_allocated());
@@ -7988,15 +7992,15 @@ mod tests {
     fn tracked_sc_slot2_moves_into_the_box() {
         use alcyon_stick_table::entry::StickKey;
         let mut t = super::TrackedScInner::default();
-        t.set(2, Some((8, StickKey::Integer(2), None)));
+        t.set(2, Some((8, StickKey::Integer(2).encode_cut(32), None)));
         assert!(!t.has_high());
-        t.set(5, Some((9, StickKey::Integer(5), None)));
+        t.set(5, Some((9, StickKey::Integer(5).encode_cut(32), None)));
         assert!(t.has_high());
-        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2), None)));
-        assert_eq!(t.get(5), Some(&(9, StickKey::Integer(5), None)));
+        assert_eq!(t.get(2), Some(&(8, StickKey::Integer(2).encode_cut(32), None)));
+        assert_eq!(t.get(5), Some(&(9, StickKey::Integer(5).encode_cut(32), None)));
         let slots: Vec<usize> = t.iter().map(|(s, _)| s).collect();
         assert_eq!(slots, vec![2, 5]);
-        t.set(101, Some((1, StickKey::Integer(0), None)));
+        t.set(101, Some((1, StickKey::Integer(0).encode_cut(32), None)));
         assert!(t.get(101).is_none());
     }
 
@@ -8005,7 +8009,7 @@ mod tests {
     #[test]
     fn tracked_sc_is_cold_pointer_wide() {
         assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());
-        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>() + 24);
+        assert_eq!(std::mem::size_of::<super::TrackedScInner>(), 3 * std::mem::size_of::<super::ScSlot>() + 16);
     }
 
     /// `TrackedSc::get_mut`, `set(_, None)`, and `has_high` work across empty, inline, and
@@ -8021,21 +8025,21 @@ mod tests {
         assert!(!t.is_allocated());
 
         // Inline slot mutation and clearing.
-        t.set(0, Some((1, StickKey::Integer(10), None)));
-        t.set(1, Some((2, StickKey::Integer(20), None)));
+        t.set(0, Some((1, StickKey::Integer(10).encode_cut(32), None)));
+        t.set(1, Some((2, StickKey::Integer(20).encode_cut(32), None)));
         assert!(!t.has_high());
         let (tbl, key, _) = t.get_mut(0).expect("slot 0 must be present");
         *tbl = 11;
-        *key = StickKey::Integer(110);
-        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110), None)));
+        *key = StickKey::Integer(110).encode_cut(32);
+        assert_eq!(t.get(0), Some(&(11, StickKey::Integer(110).encode_cut(32), None)));
         t.set(0, None);
         assert!(t.get(0).is_none());
-        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20), None)));
+        assert_eq!(t.get(1), Some(&(2, StickKey::Integer(20).encode_cut(32), None)));
 
         // Slot above 2 (under `tune.stick-counters`) allocates the overflow box and flips `has_high`.
-        t.set(5, Some((6, StickKey::Integer(50), None)));
+        t.set(5, Some((6, StickKey::Integer(50).encode_cut(32), None)));
         assert!(t.has_high());
-        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50), None)));
+        assert_eq!(t.get(5), Some(&(6, StickKey::Integer(50).encode_cut(32), None)));
         t.set(5, None);
         assert!(t.get(5).is_none());
     }
@@ -8045,7 +8049,7 @@ mod tests {
     #[test]
     fn the_end_of_a_request_frees_its_own_slots_only() {
         use alcyon_stick_table::entry::StickKey;
-        let entry = |n: u64| (1, StickKey::Integer(n), None);
+        let entry = |n: u64| (1, StickKey::Integer(n).encode_cut(32), None);
         let ended = |t: &mut super::TrackedSc| {
             let mut seen = Vec::new();
             t.end_request(|v, over| seen.push((v.1.clone(), over)));
@@ -8056,7 +8060,7 @@ mod tests {
         t.set(1, Some(entry(1)));
         t.set_content(0, entry(0));
         t.set_content(7, entry(7));
-        let key = StickKey::Integer;
+        let key = |n: u64| StickKey::Integer(n).encode_cut(32);
         assert_eq!(ended(&mut t), [(key(0), true), (key(1), false), (key(7), true)]);
         assert_eq!((t.get(0), t.get(1), t.get(7)), (None, Some(&entry(1)), None));
         assert_eq!(ended(&mut t), [(key(1), false)]);

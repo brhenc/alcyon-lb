@@ -406,6 +406,8 @@ pub struct Rule {
     /// Boxed: only these four actions set it, and the 192 bytes of a [`PatOp`] inline would
     /// grow every compiled rule (624 to 816 bytes); boxed, it stays at 624.
     pub pat: Option<Box<PatOp>>,
+    /// Where [`Self::table_slot`] found the proxy a `track-sc` rule's `table` names.
+    table: std::sync::OnceLock<usize>,
 }
 
 impl Rule {
@@ -436,7 +438,23 @@ impl Rule {
             var: None,
             server: None,
             pat: None,
+            table: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The slot of the proxy whose table a `track-sc` rule names, `own` when it names none or
+    /// one that is not there. The proxies are searched once; later one comparison confirms that
+    /// the slot still has the name (a deleted backend leaves it).
+    #[inline]
+    #[must_use]
+    pub fn table_slot(&self, name: Option<&str>, own: usize, proxies: &crate::table::Table) -> usize {
+        let Some(name) = name else { return own };
+        if let Some(&i) = self.table.get().filter(|&&i| proxies.get(i).is_some_and(|p| p.name == name)) {
+            return i;
+        }
+        let Some(i) = proxies.iter().position(|p| p.name == name) else { return own };
+        let _ = self.table.set(i);
+        i
     }
 
     /// The rule with the reply its `lf-string` and `error_page` make.
