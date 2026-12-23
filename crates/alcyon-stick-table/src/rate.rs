@@ -3,7 +3,8 @@
 
 //! Sliding window frequency & rate calculation for stick tables.
 
-use std::time::Instant;
+use alcyon_peers::data::Rate;
+use std::time::{Duration, Instant};
 
 /// Sliding window frequency rate tracker
 #[derive(Debug, Clone)]
@@ -134,6 +135,23 @@ impl SlidingRate {
     fn advance_window(&mut self) {
         let elapsed_ms = u64::try_from(self.window_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.advance_by_millis(elapsed_ms);
+    }
+
+    /// The rate as a peer is told it: the age of the window and its two counts. The period is not
+    /// part of it.
+    #[must_use]
+    pub fn to_wire(&self, now: Instant) -> Rate {
+        let cut = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        let age = now.saturating_duration_since(self.window_start).as_millis();
+        Rate { age_ms: u32::try_from(age).unwrap_or(u32::MAX), current: cut(self.current_count), previous: cut(self.previous_count) }
+    }
+
+    /// Takes the window and the counts a peer sent.
+    pub fn set_from_wire(&mut self, now: Instant, rate: Rate) {
+        self.current_count = rate.current.into();
+        self.previous_count = rate.previous.into();
+        // Older than the clock can tell: two periods ago at least, so nothing counts any more.
+        self.window_start = now.checked_sub(Duration::from_millis(rate.age_ms.into())).unwrap_or(self.window_start);
     }
 
     /// Returns the period in milliseconds.

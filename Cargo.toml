@@ -51,6 +51,7 @@ repository = "https://github.com/brhenc/alcyon-lb"
 rust-version = "1.80.0"
 
 [workspace.dependencies]
+alcyon-peers = { path = "crates/alcyon-peers" }
 # What member crates take with `workspace = true`. Workspace crates that are named by path in
 # each member's own manifest are not listed here.
 alcyon-alloc = { path = "crates/alcyon-alloc" }

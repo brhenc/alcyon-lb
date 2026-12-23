@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
+mod sync;
+pub use sync::{LearnError, SharedEntry};
+
 const SHARDS: usize = 32;
 /// Slots are allocated by chunks of 256, when the first entry of a chunk is created.
 const CHUNK_SHIFT: usize = 8;
@@ -338,6 +341,7 @@ struct StickSlot {
     gpc1: AtomicU64,
     gpt0: AtomicU32,
     trackers: AtomicU32,
+    sync: sync::SlotSync,
     fine: Mutex<Option<EntryFine>>,
 }
 
@@ -368,6 +372,7 @@ impl StickSlot {
             gpc1: AtomicU64::new(0),
             gpt0: AtomicU32::new(0),
             trackers: AtomicU32::new(0),
+            sync: sync::SlotSync::new(),
             fine: Mutex::new(fine),
         }
     }
@@ -399,6 +404,7 @@ impl StickSlot {
         self.gpc1.store(0, Ordering::Relaxed);
         self.gpt0.store(0, Ordering::Relaxed);
         self.trackers.store(0, Ordering::Relaxed);
+        self.sync.reset();
         let mut fine = self.fine.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(f) = fine.as_mut() {
             f.reset_in_place(now);
@@ -597,6 +603,7 @@ impl SlotSlab {
         Some((
             idx,
             EntryPin {
+                changed: None,
                 slab: self,
                 slot,
                 idx,
@@ -605,10 +612,9 @@ impl SlotSlab {
         ))
     }
 
-    fn cancel_alloc(&self, pin: EntryPin<'_>) {
+    fn cancel_alloc(&self, pin: &EntryPin<'_>) {
         pin.slot.state.fetch_and(!LIVE_BIT, Ordering::AcqRel);
         self.live_count.fetch_sub(1, Ordering::Relaxed);
-        drop(pin);
     }
 
     #[inline]
@@ -634,6 +640,7 @@ impl SlotSlab {
             })
             .is_ok();
         ok.then_some(EntryPin {
+            changed: None,
             slab: self,
             slot,
             idx,
@@ -725,6 +732,8 @@ impl SlotSlab {
 }
 
 struct EntryPin<'a> {
+    /// Told that the entry changed when its user is done with it; peers are only then sent it.
+    changed: Option<&'a sync::SyncState>,
     slab: &'a SlotSlab,
     slot: &'a StickSlot,
     idx: u32,
@@ -749,6 +758,9 @@ impl<'a> EntryPin<'a> {
 impl Drop for EntryPin<'_> {
     #[inline]
     fn drop(&mut self) {
+        if let Some(sync) = self.changed {
+            sync.mark(self.idx, self.slot);
+        }
         self.slab.unpin_slot(self.idx, self.gen, self.slot);
     }
 }
@@ -803,6 +815,8 @@ pub struct StickTable {
     shards: Box<[Shard]>,
     slab: SlotSlab,
     evict_cursor: AtomicUsize,
+    /// Which entries changed, for a table shared with peers.
+    sync: Option<Box<sync::SyncState>>,
     /// When the last [`Self::purge_due`] ran, in ns since `epoch`.
     last_purge_ns: AtomicU64,
     poisoned: AtomicBool,
@@ -832,6 +846,7 @@ impl StickTable {
             shards: shards.into_boxed_slice(),
             slab,
             evict_cursor: AtomicUsize::new(0),
+            sync: None,
             last_purge_ns: AtomicU64::new(0),
             poisoned: AtomicBool::new(false),
         }
@@ -927,7 +942,7 @@ impl StickTable {
             let existing_idx = guard.keys.data_of(node_idx);
             if let Some(existing_pin) = self.slab.pin_under_lock(existing_idx, &self.config) {
                 drop(guard);
-                self.slab.cancel_alloc(pin);
+                self.cancel_alloc(pin);
                 return existing_pin;
             }
         }
@@ -963,6 +978,29 @@ impl StickTable {
         Ok((pin, now, now_ns))
     }
 
+    /// The caller is about to change the entry it pinned: it is touched, and a table shared with
+    /// peers sends it once the pin is dropped.
+    #[inline]
+    fn change<'a>(&'a self, pin: &mut EntryPin<'a>, now_ns: u64) -> &'a StickSlot {
+        pin.changed = self.sync.as_deref();
+        pin.slot.touch_ns(now_ns);
+        pin.slot
+    }
+
+    /// Gives back a slot whose entry was never in a tree.
+    fn cancel_alloc(&self, pin: EntryPin<'_>) {
+        if let Some(sync) = &self.sync {
+            let shard = usize::from(pin.slot.shard_idx.load(Ordering::Relaxed));
+            sync.unlinking(shard, pin.slot, || {
+                self.slab.cancel_alloc(&pin);
+                true
+            });
+        } else {
+            self.slab.cancel_alloc(&pin);
+        }
+        drop(pin);
+    }
+
     /// Removes the entry of slot `slot_idx`, of generation `gen`, from the trees of its shard and
     /// gives the slot back, now or when its last user lets go of it. With `unused_only`, an entry
     /// that is pinned or tracked is left alone (`false`).
@@ -978,10 +1016,17 @@ impl StickTable {
         // already hold another shard's entry. Nothing of the slot is read or written after.
         let exp_node = slot.exp_node.load(Ordering::Acquire);
         let key_node = slot.key_node.load(Ordering::Relaxed);
-        let unlinked = if unused_only {
-            self.slab.try_mark_unlinked_if_unused(slot_idx, gen, &self.config)
-        } else {
-            self.slab.mark_unlinked(slot_idx, gen, &self.config)
+        let unlink = || {
+            if unused_only {
+                self.slab.try_mark_unlinked_if_unused(slot_idx, gen, &self.config)
+            } else {
+                self.slab.mark_unlinked(slot_idx, gen, &self.config)
+            }
+        };
+        let unlinked = match &self.sync {
+            // The caller holds the shard's lock: the live entry it found there is in this shard.
+            Some(sync) => sync.unlinking(usize::from(slot.shard_idx.load(Ordering::Relaxed)), slot, unlink),
+            None => unlink(),
         };
         if !unlinked {
             return false;
@@ -1098,8 +1143,8 @@ impl StickTable {
     ///
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn touch_h(&self, key: &StickKey, handle: &mut Option<EntryHandle>) -> Result<(), StickTableError> {
-        let (pin, _, now_ns) = self.pin_handle_or_key(key, handle)?;
-        pin.slot().touch_ns(now_ns);
+        let (mut pin, _, now_ns) = self.pin_handle_or_key(key, handle)?;
+        self.change(&mut pin, now_ns);
         Ok(())
     }
 
@@ -1126,9 +1171,8 @@ impl StickTable {
         session: bool,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let slot = self.change(&mut pin, now_ns);
         slot.conn_cnt.fetch_add(1, Ordering::Relaxed);
         slot.conn_cur.fetch_add(1, Ordering::Relaxed);
         if session {
@@ -1168,9 +1212,8 @@ impl StickTable {
         key: &StickKey,
         mut handle: Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, _, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, _, now_ns) = self.pin_handle_or_key(key, &mut handle)?;
+        let slot = self.change(&mut pin, now_ns);
         atomic_sat_dec_u32(&slot.conn_cur);
         atomic_sat_dec_u32(&slot.trackers);
         Ok(())
@@ -1197,9 +1240,8 @@ impl StickTable {
         bytes_out: u64,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let slot = self.change(&mut pin, now_ns);
         slot.http_req_cnt.fetch_add(1, Ordering::Relaxed);
         if bytes_in > 0 {
             slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
@@ -1249,9 +1291,8 @@ impl StickTable {
         bytes_out: u64,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(), StickTableError> {
-        let (pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_handle_or_key(key, handle)?;
+        let slot = self.change(&mut pin, now_ns);
         if bytes_in > 0 {
             slot.bytes_in_cnt.fetch_add(bytes_in, Ordering::Relaxed);
         }
@@ -1275,9 +1316,8 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_err(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let slot = self.change(&mut pin, now_ns);
         slot.http_err_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.track_http_err_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1293,9 +1333,8 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_fail(&self, key: &StickKey) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let slot = self.change(&mut pin, now_ns);
         slot.http_fail_cnt.fetch_add(1, Ordering::Relaxed);
         if self.config.extra.http_fail_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1311,9 +1350,8 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn record_glitches(&self, key: &StickKey, n: u64) -> Result<(), StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, now, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let slot = self.change(&mut pin, now_ns);
         slot.glitch_cnt.fetch_add(n, Ordering::Relaxed);
         if self.config.extra.glitch_rate_ms.is_some() {
             let mut fine = slot.fine.lock().map_err(map_lock_err)?;
@@ -1329,9 +1367,8 @@ impl StickTable {
     /// Returns [`StickTableError`] if lock acquisition fails or capacity is exceeded.
     pub fn updt_conn_cnt(&self, key: &StickKey) -> Result<u64, StickTableError> {
         let enc = self.encode_key(key);
-        let (pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let slot = self.change(&mut pin, now_ns);
         Ok(slot.conn_cnt.fetch_add(1, Ordering::Relaxed).saturating_add(1))
     }
 
@@ -1346,11 +1383,10 @@ impl StickTable {
         F: FnMut(&mut StickEntryData),
     {
         let enc = self.encode_key(key);
-        let (pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
-        let slot = pin.slot();
+        let (mut pin, _, now_ns) = self.pin_or_insert(enc.as_slice())?;
+        let slot = self.change(&mut pin, now_ns);
 
         let mut fine = slot.fine.lock().map_err(map_lock_err)?;
-        slot.touch_ns(now_ns);
 
         let srv_raw = slot.server_id.load(Ordering::Relaxed);
         let prev_server_id = if srv_raw == NO_SERVER_ID {
@@ -1712,7 +1748,7 @@ impl StickTable {
             return None;
         }
 
-        let (pin, now, now_ns) = if create {
+        let (mut pin, now, now_ns) = if create {
             self.pin_handle_or_key(key, handle).ok()?
         } else {
             let (now, now_ns) = self.now_pair();
@@ -1732,8 +1768,7 @@ impl StickTable {
             (pin, now, now_ns)
         };
 
-        let slot = pin.slot();
-        slot.touch_ns(now_ns);
+        let slot = self.change(&mut pin, now_ns);
 
         // Lock-free atomic fast path for legacy scalars without a rate tracker.
         match (which, op) {
@@ -2162,6 +2197,21 @@ mod tests {
         static AFTER_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     }
 
+    std::thread_local! {
+        /// Run once by this thread between the sender's taking note of an entry and its reading it.
+        static AFTER_PENDING_CLEARED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn set_after_pending_cleared(f: impl FnOnce() + 'static) {
+        AFTER_PENDING_CLEARED.set(Some(Box::new(f)));
+    }
+
+    pub(super) fn after_pending_cleared() {
+        if let Some(f) = AFTER_PENDING_CLEARED.take() {
+            f();
+        }
+    }
+
     pub(super) fn after_unlink() {
         if let Some(f) = AFTER_UNLINK.take() {
             f();
@@ -2412,7 +2462,7 @@ mod tests {
             .slab
             .alloc_pinned(0, 0, Instant::now(), &expiring.config)
             .unwrap();
-        expiring.slab.cancel_alloc(spare_pin);
+        expiring.cancel_alloc(spare_pin);
         assert_eq!(expiring.len(), 0);
         expiring.touch(&kp).unwrap();
         let enc_kp = expiring.encode_key(&kp);
