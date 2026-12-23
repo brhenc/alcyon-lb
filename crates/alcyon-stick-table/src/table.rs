@@ -19,6 +19,9 @@ const SHARDS: usize = 32;
 /// Slots are allocated by chunks of 256, when the first entry of a chunk is created.
 const CHUNK_SHIFT: usize = 8;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+/// From this many slots on a shard takes them by the chunk: what the shards then hold unused is a
+/// small part of the table.
+const CLAIM_FROM: u32 = 1 << 16;
 const NO_NODE: u32 = u32::MAX;
 const REF_MASK: u64 = 0xFFFF_FFFF;
 const RETIRED_BIT: u64 = 1u64 << 32;
@@ -475,6 +478,12 @@ impl StickSlot {
 #[derive(Debug)]
 struct FreeBag {
     slots: Mutex<VecDeque<u32>>,
+    /// How many `slots` holds, changed under its lock.
+    free: AtomicUsize,
+    /// How many entries were made less how many ended, as counted here: only the sum over all
+    /// bags means something. One counter for the table was most of the work of threads that
+    /// insert at the same time.
+    live: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -482,9 +491,7 @@ struct SlotSlab {
     cap: usize,
     chunks: Box<[OnceLock<Box<[StickSlot]>>]>,
     free_bags: Box<[FreeBag]>,
-    free_total: AtomicUsize,
     next_uninit: AtomicU32,
-    live_count: AtomicUsize,
     needs_fine: bool,
 }
 
@@ -501,15 +508,15 @@ impl SlotSlab {
         for _ in 0..SHARDS {
             bags.push(FreeBag {
                 slots: Mutex::new(VecDeque::new()),
+                free: AtomicUsize::new(0),
+                live: AtomicUsize::new(0),
             });
         }
         Self {
             cap,
             chunks: chunks.into_boxed_slice(),
             free_bags: bags.into_boxed_slice(),
-            free_total: AtomicUsize::new(0),
             next_uninit: AtomicU32::new(0),
-            live_count: AtomicUsize::new(0),
             needs_fine,
         }
     }
@@ -549,32 +556,65 @@ impl SlotSlab {
 
     #[inline]
     fn live_count(&self) -> usize {
-        self.live_count.load(Ordering::Relaxed)
+        let sum = self.free_bags.iter().fold(0, |n: usize, b| n.wrapping_add(b.live.load(Ordering::Relaxed)));
+        // Read while others count, it may have seen an end and not the beginning.
+        usize::try_from(sum.cast_signed()).unwrap_or(0)
+    }
+
+    #[inline]
+    fn count_live(&self, slot: &StickSlot, by: isize) {
+        let shard = usize::from(slot.shard_idx.load(Ordering::Relaxed));
+        self.free_bags[shard & (SHARDS - 1)].live.fetch_add(by.cast_unsigned(), Ordering::Relaxed);
     }
 
     #[inline]
     fn push_free(&self, idx: u32, hint: usize) {
-        let mut guard = self.free_bags[hint & (SHARDS - 1)]
-            .slots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let bag = &self.free_bags[hint & (SHARDS - 1)];
+        let mut guard = bag.slots.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push_back(idx);
-        self.free_total.fetch_add(1, Ordering::Release);
+        bag.free.store(guard.len(), Ordering::Release);
+    }
+
+    #[inline]
+    fn pop_bag(&self, bag: usize) -> Option<u32> {
+        let bag = &self.free_bags[bag];
+        if bag.free.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut guard = bag.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let idx = guard.pop_front()?;
+        bag.free.store(guard.len(), Ordering::Release);
+        Some(idx)
+    }
+
+    /// Takes a chunk no slot was taken of for one shard, in a table that is large already. Threads
+    /// that fill different shards then build and write different memory; taking slot after slot
+    /// they all came to the next chunk at once, and waited for the one that built it.
+    fn claim_chunk(&self, bag: usize) -> Option<u32> {
+        const CHUNK: u32 = 1 << CHUNK_SHIFT;
+        // What is free elsewhere is used first when it is more than the shards keep by the way.
+        if self.free_bags.iter().map(|b| b.free.load(Ordering::Relaxed)).sum::<usize>() > SHARDS * CHUNK_SIZE {
+            return None;
+        }
+        let cap = u32::try_from(self.cap).unwrap_or(u32::MAX);
+        let end = |first: u32| first.checked_next_multiple_of(CHUNK)?.checked_add(CHUNK);
+        let claim = |first| end(first).filter(|&end| first >= CLAIM_FROM && end <= cap);
+        let first = self.next_uninit.try_update(Ordering::AcqRel, Ordering::Relaxed, claim).ok()?;
+        let end = end(first)?;
+        let start = end - CHUNK;
+        let bag = &self.free_bags[bag];
+        let mut guard = bag.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        // Those before the chunk come along: nothing else would find them.
+        guard.extend((first..end).filter(|&i| i != start));
+        bag.free.store(guard.len(), Ordering::Release);
+        Some(start)
     }
 
     fn pop_free(&self, hint: usize) -> Option<u32> {
-        if self.free_total.load(Ordering::Acquire) > 0 {
-            for off in 0..SHARDS {
-                let b = (hint + off) & (SHARDS - 1);
-                let mut guard = self.free_bags[b]
-                    .slots
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(idx) = guard.pop_front() {
-                    self.free_total.fetch_sub(1, Ordering::Relaxed);
-                    return Some(idx);
-                }
-            }
+        let own = hint & (SHARDS - 1);
+        let others = || (1..SHARDS).find_map(|off| self.pop_bag((own + off) & (SHARDS - 1)));
+        if let Some(idx) = self.pop_bag(own).or_else(|| self.claim_chunk(own)).or_else(others) {
+            return Some(idx);
         }
         let cap_u32 = u32::try_from(self.cap).unwrap_or(u32::MAX);
         self.next_uninit
@@ -599,7 +639,7 @@ impl SlotSlab {
         slot.reset_for_reuse(shard_idx as u8, now_ns, now);
         let new_state = (u64::from(new_gen) << GEN_SHIFT) | LIVE_BIT | 1;
         slot.state.store(new_state, Ordering::Release);
-        self.live_count.fetch_add(1, Ordering::Relaxed);
+        self.count_live(slot, 1);
         Some((
             idx,
             EntryPin {
@@ -614,7 +654,7 @@ impl SlotSlab {
 
     fn cancel_alloc(&self, pin: &EntryPin<'_>) {
         pin.slot.state.fetch_and(!LIVE_BIT, Ordering::AcqRel);
-        self.live_count.fetch_sub(1, Ordering::Relaxed);
+        self.count_live(pin.slot, -1);
     }
 
     #[inline]
@@ -677,7 +717,7 @@ impl SlotSlab {
             })
             .is_ok();
         if ok {
-            self.live_count.fetch_sub(1, Ordering::Relaxed);
+            self.count_live(slot, -1);
         }
         ok
     }
@@ -701,7 +741,7 @@ impl SlotSlab {
             slot.state.store(live, Ordering::Release);
             return false;
         }
-        self.live_count.fetch_sub(1, Ordering::Relaxed);
+        self.count_live(slot, -1);
         true
     }
 
@@ -2091,6 +2131,26 @@ fn leading_number(s: &str) -> i64 {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
+
+    /// Threads that fill different shards of a large table are given different chunks, and every
+    /// slot of the table can still be used, once.
+    #[test]
+    fn shards_of_a_large_table_take_slots_by_the_chunk() {
+        let max_size = CLAIM_FROM as usize + 5 * CHUNK_SIZE + 7;
+        let slab = SlotSlab::new(&StickTableConfig { max_size, ..Default::default() });
+        let mut taken: Vec<u32> = (0..CLAIM_FROM as usize).map(|i| slab.pop_free(i).expect("a slot")).collect();
+        assert!(taken.iter().copied().eq(0..CLAIM_FROM), "one after the other while it is small");
+        for _ in 0..3 {
+            for shard in 0..2 {
+                let slot = slab.pop_free(shard).expect("a slot");
+                assert_eq!(slot as usize / CHUNK_SIZE, CLAIM_FROM as usize / CHUNK_SIZE + shard, "a chunk for each shard");
+                taken.push(slot);
+            }
+        }
+        taken.extend(std::iter::from_fn(|| slab.pop_free(9)));
+        taken.sort_unstable();
+        assert!(taken.into_iter().eq(0..max_size as u32), "every slot, once");
+    }
 
     /// An entry past its expiry is not dumped, though not purged yet; the purge then
     /// takes it.
