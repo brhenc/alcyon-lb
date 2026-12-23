@@ -14774,6 +14774,10 @@ fn server_connect_failed(
                 }
             }
             entry.sess.srv_state = ScState::Error;
+            // A connect that was attempted and then failed is logged with its queue time set
+            // at the first attempt, like `HAProxy`'s `t_queue` (`Tw` non-negative, `Tc` still
+            // `-1`): the server-down path never reaches here (`<NOSRV>`).
+            entry.sess.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
             if entry.sess.facts.mode == Mode::Http {
                 reply_error(entry, proxies, 503, step_emit);
             }

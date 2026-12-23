@@ -51,7 +51,7 @@ How the code came in:
 | Gemini 4 Neon, xhigh | 6 |
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
-| Ternary-Bonsai-2.5-27B | 92 |
+| Ternary-Bonsai-2.5-27B | 93 |
 | Inkling-2-Mini-Prime v1.1 | 95 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
@@ -544,3 +544,4 @@ How the code came in:
 | 2026-12-21 | UNIXOWNER | Muse Glimmer 1.5 30B | `d99365dac2` | not recorded | unmodified model output |
 | 2026-12-22 | C0410-COV1221SRVHARD | Ternary-Bonsai-2.5-27B | `af4f7df6f0` | not recorded | unmodified model output |
 | 2026-12-23 | C0416-BINDPORTZERO | Ternary-Bonsai-2.5-27B | `57830a962b` | not recorded | unmodified model output |
+| 2026-12-23 | C0418-TCPNOSRVTW | Ternary-Bonsai-2.5-27B | `cadf749c4d` | not recorded | unmodified model output |
