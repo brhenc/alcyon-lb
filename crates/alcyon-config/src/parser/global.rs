@@ -1494,9 +1494,9 @@ pub(crate) fn parse_global_directive(
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), i32::MAX as u64)
+            let v = parse_h2_int(tokens.get(1).map_or("", |t| t.text.as_str()))
                 .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
-            // `parse_h2_uint` caps the value at `i32::MAX`, so the cast is lossless.
+            // `parse_h2_int` caps the value at `i32::MAX`, so the cast is lossless.
             let v = v as u32;
             if fe {
                 global.h2_fe_initial_window_size = Some(v);
@@ -1578,16 +1578,16 @@ pub(crate) fn parse_global_directive(
             format!("'{}' is not supported: Alcyon speaks only HTTP/1.1 to servers, so there is no HTTP/2 connection to a server for it to apply to.", kw.text),
         )),
         // `h2_parse_glitches_threshold` (mux_h2.c): one argument, `str2irc` (a run of
-        // digits, no sign, at most `i32::MAX`). Reaches the data path as the demux's
+        // digits, at most `i32::MAX`, or `-0`). Reaches the data path as the demux's
         // glitch-count threshold (`mux_h2.rs` `ctx.flood_config.glitches_threshold`).
         "tune.h2.fe.glitches-threshold" => {
             let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let v = parse_h2_uint(tokens.get(1).map_or("", |t| t.text.as_str()), i32::MAX as u64)
+            let v = parse_h2_int(tokens.get(1).map_or("", |t| t.text.as_str()))
                 .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("'{name}' expects a positive numeric value.")))?;
-            // `parse_h2_uint` caps the value at `i32::MAX`, so the cast is lossless.
+            // `parse_h2_int` caps the value at `i32::MAX`, so the cast is lossless.
             global.h2_glitches_threshold = Some(v as usize);
             Ok(())
         }
@@ -3274,6 +3274,15 @@ pub(crate) fn parse_description(tokens: &[Token], kw: &Token) -> Result<String, 
         return Err(ConfigError::new(kw.line, kw.col, "'description' expects a string argument."));
     }
     Ok(tokens[1..].iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// The same check for the keywords `HAProxy` reads into an `int` (`str2irc`, a range from 0 to
+/// `i32::MAX`): `strtol` takes a minus sign, so `-0` is 0 and in range. The result fits `i32`.
+fn parse_h2_int(word: &str) -> Option<u64> {
+    match word.strip_prefix('-') {
+        Some(rest) => parse_h2_uint(rest, 0),
+        None => parse_h2_uint(word, i32::MAX as u64),
+    }
 }
 
 /// HAProxy 3.5-dev14's `tune.h2.*` numeric check (`strtol` with an endptr check): a run of
