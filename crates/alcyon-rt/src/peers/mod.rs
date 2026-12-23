@@ -2,10 +2,13 @@
 // Derived from HAProxy src/peers.c.
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! `peers` sections at work. Each remote peer has a thread, which owns the session with it and
-//! all that was sent and received ([`session`], [`link`]); one more thread per section accepts
-//! connections and hands them over once they said who they are ([`accept`]). The workers do none
-//! of it: they mark what they change in a table, and wake the threads when these sleep.
+//! `peers` sections at work. Each peer has a thread, which owns the session with it and all that
+//! was sent and received ([`session`], [`link`]); one more thread per section accepts connections
+//! and hands them over once they said who they are ([`accept`]). The workers do none of it: they
+//! mark what they change in a table, and wake the threads when these sleep.
+//!
+//! The local peer is this process, and the one before or after it: a process that stops connects
+//! to the one that took its address over and teaches it all it knows, and exits only then.
 
 mod accept;
 mod link;
@@ -24,9 +27,9 @@ use rustix::event::{eventfd, EventfdFlags};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Set by [`soft_stop`].
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -34,8 +37,8 @@ static STOPPING: AtomicBool = AtomicBool::new(false);
 static SECTIONS: Mutex<Vec<Arc<Section>>> = Mutex::new(Vec::new());
 /// Set by [`replaces_another`].
 static REPLACES: AtomicBool = AtomicBool::new(false);
-/// How often a thread that has nothing to do looks at [`STOPPING`].
-const STOP_POLL: Duration = Duration::from_millis(200);
+/// The sections the next process may still learn from this one.
+static TO_HAND_OVER: AtomicUsize = AtomicUsize::new(0);
 /// `tune.peers.max-updates-at-once` by default.
 const UPDATES_AT_ONCE: usize = 200;
 
@@ -75,9 +78,9 @@ struct Shown {
     tables: Vec<Numbers>,
 }
 
-/// A remote peer, as the other threads see it.
+/// A peer, as the other threads see it.
 #[derive(Debug)]
-pub(crate) struct Remote {
+pub(crate) struct Peer {
     pub(crate) name: String,
     pub(crate) addr: SocketAddr,
     /// The part of the tables it is sent, 0 for all.
@@ -90,7 +93,12 @@ pub(crate) struct Remote {
     shown: Mutex<Shown>,
 }
 
-impl Remote {
+impl Peer {
+    fn new(name: &str, addr: SocketAddr) -> io::Result<Self> {
+        let wake = event()?;
+        Ok(Self { name: name.to_owned(), addr, part: 0, connect: PeerConnect::default(), inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
+    }
+
     fn wake(&self) {
         let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
     }
@@ -99,20 +107,29 @@ impl Remote {
 #[derive(Debug)]
 pub(crate) struct Section {
     pub(crate) name: String,
-    pub(crate) local: String,
-    pub(crate) listen: SocketAddr,
+    /// The local peer, where this process listens.
+    pub(crate) local: Peer,
     accept_proxy: bool,
     pub(crate) tables: Vec<Shared>,
-    pub(crate) remotes: Vec<Remote>,
+    pub(crate) remotes: Vec<Peer>,
     resync: Mutex<Resync>,
     updates_at_once: usize,
     /// The size of the buffers, and of the longest message.
     bufsize: usize,
+    /// Readable once the process stops.
+    stop: OwnedFd,
+    /// The threads that accept.
+    accepting: AtomicUsize,
 }
 
 impl Section {
     fn wake_all(&self) {
-        self.remotes.iter().for_each(Remote::wake);
+        self.remotes.iter().chain([&self.local]).for_each(Peer::wake);
+    }
+
+    /// The peer at `index`: the remote ones, then the local one.
+    fn peer(&self, index: usize) -> &Peer {
+        self.remotes.get(index).unwrap_or(&self.local)
     }
 
     fn resync(&self) -> MutexGuard<'_, Resync> {
@@ -141,9 +158,25 @@ pub fn replaces_another() {
     REPLACES.store(true, Ordering::Relaxed);
 }
 
-/// Soft stop: the next process has the peers' sessions; the threads end within [`STOP_POLL`].
+/// Soft stop: the next process has the peers' sessions, and learns the tables from this one
+/// ([`handed_over`]).
 pub fn soft_stop() {
-    STOPPING.store(true, Ordering::Relaxed);
+    // Once for the process, not once a worker.
+    if !STOPPING.swap(true, Ordering::Relaxed) {
+        for s in sections() {
+            let _ = rustix::io::write(&s.stop, &1u64.to_ne_bytes());
+            s.wake_all();
+        }
+    }
+}
+
+/// The next process knows the tables, or there is none: this one may exit.
+pub(crate) fn handed_over() -> bool {
+    TO_HAND_OVER.load(Ordering::Acquire) == 0
+}
+
+fn event() -> io::Result<OwnedFd> {
+    Ok(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?)
 }
 
 fn stopping() -> bool {
@@ -179,48 +212,49 @@ pub(crate) fn start(config: &Config, proxies: &[Proxy]) -> io::Result<()> {
 }
 
 fn start_section(section: &PeersSection, tables: Vec<Shared>, updates_at_once: usize) -> io::Result<Arc<Section>> {
-    let remotes = section.remotes.iter().map(|p| {
-        let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
-        Ok(Remote { name: p.name.clone(), addr: p.addr, part: p.part, connect: p.connect.clone(), inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() })
-    });
-    let remotes = remotes.collect::<io::Result<Vec<_>>>()?;
+    let peer = |name: &str, addr, part, connect: &PeerConnect| {
+        Ok::<_, io::Error>(Peer { part, connect: connect.clone(), ..Peer::new(name, addr)? })
+    };
+    let remotes = section.remotes.iter().map(|p| peer(&p.name, p.addr, p.part, &p.connect)).collect::<io::Result<Vec<_>>>()?;
+    // An IPv6 address takes IPv4 too, unless the line or the system says otherwise.
+    let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
+    let bind = || {
+        let backlog = tuning.backlog.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(128);
+        let mut l = crate::listener::Listener::bind_tuned_no_listen(section.listen, backlog, 0, &tuning)?;
+        l.listen()?;
+        Ok(l.into_fd())
+    };
+    let listeners = crate::logfwd::sockets_or(crate::handover::Kind::Tcp, section.listen, bind)
+        .map_err(|e| io::Error::new(e.kind(), format!("peers '{}': cannot bind {}: {e}", section.name, section.listen)))?;
     let resync = Resync::new(Instant::now(), REPLACES.load(Ordering::Relaxed), remotes.len()).in_parts(remotes.iter().map(|r| r.part).collect());
     let s = Arc::new(Section {
         name: section.name.clone(),
-        local: section.local.clone(),
-        listen: section.listen,
+        local: peer(&section.local, section.listen, 0, &section.local_connect)?,
         accept_proxy: section.accept_proxy,
         tables,
         remotes,
         resync: Mutex::new(resync),
         updates_at_once,
         bufsize: crate::buf::get_bufsize(),
+        stop: event()?,
+        accepting: AtomicUsize::new(listeners.len()),
     });
-    // As before `v6only` was one: an IPv6 address takes IPv4 too, if the system says so.
-    let tuning = SocketTuning { v6only: Some(section.sock.v6only.unwrap_or(false)), ..section.sock.clone() };
-    let bind = || {
-        let backlog = tuning.backlog.and_then(|n| i32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(128);
-        let mut l = crate::listener::Listener::bind_tuned_no_listen(s.listen, backlog, 0, &tuning)?;
-        l.listen()?;
-        Ok(l.into_fd())
-    };
-    let listeners = crate::logfwd::sockets_or(crate::handover::Kind::Tcp, s.listen, bind)
-        .map_err(|e| io::Error::new(e.kind(), format!("peers '{}': cannot bind {}: {e}", s.name, s.listen)))?;
     for shared in &s.tables {
         // Weak: the section holds the table.
         let section = Arc::downgrade(&s);
         shared.table.on_change(move || {
             if let Some(s) = section.upgrade() {
                 // A thread that is at work, or cannot send, is left alone.
-                s.remotes.iter().filter(|r| r.sleeps.swap(false, Ordering::AcqRel)).for_each(Remote::wake);
+                s.remotes.iter().filter(|r| r.sleeps.swap(false, Ordering::AcqRel)).for_each(Peer::wake);
             }
         });
     }
     for fd in listeners {
         let section = Arc::clone(&s);
-        spawn("peers-accept", move || accept::run(&section, &fd.into()))?;
+        spawn("peers-accept", move || accept::run(&section, fd.into()))?;
     }
-    for at in 0..s.remotes.len() {
+    TO_HAND_OVER.fetch_add(1, Ordering::Relaxed);
+    for at in 0..=s.remotes.len() {
         let section = Arc::clone(&s);
         spawn("peer", move || session::run(&section, at))?;
     }

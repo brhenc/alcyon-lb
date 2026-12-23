@@ -241,6 +241,8 @@ fn the_options_of_the_lines_reach_the_section() {
     let p = one(&format!("{PAIR}\n default-server source 127.0.0.4 cc reno\n server C 127.0.0.1:21003\n server D 127.0.0.1:21004 source 127.0.0.5"));
     let sources: Vec<_> = p.remotes.iter().map(|r| r.connect.source.map(|s| s.to_string())).collect();
     assert_eq!(sources, [None, Some("127.0.0.4:0".to_string()), Some("127.0.0.5:0".to_string())]);
+    // The local one is connected to by the process it takes over from.
+    assert_eq!(one(&PAIR.replace("server A", "server A source 127.0.0.6")).local_connect.source.map(|s| s.to_string()), Some("127.0.0.6:0".to_string()));
     assert_eq!((p.remotes[0].connect.cc.as_deref(), p.remotes[2].connect.cc.as_deref()), (None, Some("reno")));
 }
 

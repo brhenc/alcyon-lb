@@ -1404,9 +1404,10 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
 - **`log`** is checked and loads with a warning: nothing is logged there. HAProxy accepts it silently, and
   sent nothing to it for a refused hello, a session taken over, a peer that left and a stop.
 - **`accept-proxy`**: a PROXY header that arrives in several pieces is waited for. HAProxy resets it.
-- **Reload.** The process that takes over (`-sf`, `-st`) is not taught by the one it replaces yet. It
-  waits 5 seconds for it, as HAProxy does, then learns from another peer. With no other peer the
-  tables start empty.
+- **Reload.** The process that takes over (`-sf`, `-st`, or a reload through the master) is taught by the
+  one it replaces, as in HAProxy, and either of the two may be HAProxy. An old process that does not know
+  everything itself says so, and the new one then asks the other peers too; HAProxy's teaches nothing
+  in that case.
 - **A peer that refuses is tried again.** After most refusals (`300`, `501` to `504`) HAProxy does not
   connect again by itself. Alcyon does, every 5 seconds: a peer whose configuration is fixed joins
   without a restart of the others.

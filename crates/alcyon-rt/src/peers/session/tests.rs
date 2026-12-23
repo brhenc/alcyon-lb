@@ -5,13 +5,11 @@
 
 use super::super::link::Parts;
 use super::*;
-use std::net::SocketAddr;
 use crate::peers::link::Shared;
 use alcyon_stick_table::table::TrackFlags;
 use alcyon_stick_table::{KeyType, StickKey, StickTable, StickTableConfig};
-use rustix::event::{eventfd, EventfdFlags};
-use std::net::TcpListener;
-use std::sync::atomic::AtomicBool;
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 const BUFSIZE: usize = 1024;
@@ -32,18 +30,17 @@ fn section(entries: u64) -> Section {
         table.record_request(&StickKey::Integer(k), 0, 0).unwrap();
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], 1));
-    let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK).unwrap();
-    let remote = Remote { name: "b".into(), addr, part: 0, connect: alcyon_config::ast::PeerConnect::default(), inbox: Mutex::default(), wake, sleeps: AtomicBool::new(false), shown: Mutex::default() };
     Section {
         name: "p".into(),
-        local: "a".into(),
-        listen: addr,
+        local: crate::peers::Peer::new("a", addr).unwrap(),
         accept_proxy: false,
         tables: vec![Shared { table, name: "t".into(), parts: Parts::default() }],
-        remotes: vec![remote],
+        remotes: vec![crate::peers::Peer::new("b", addr).unwrap()],
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,
         bufsize: BUFSIZE,
+        stop: crate::peers::event().unwrap(),
+        accepting: AtomicUsize::new(0),
     }
 }
 
@@ -108,4 +105,17 @@ fn a_connection_that_is_full_or_breaks_does_not_hold_the_thread() {
     assert!(matches!(peer.pass(now), Next::Sleep));
     assert!(!runs(&peer) && !peer.info.connected);
     assert!(peer.at > now, "not tried again at once");
+}
+
+#[test]
+fn the_process_that_takes_over_is_called_once_this_one_listens_no_more() {
+    let s = section(0);
+    s.accepting.store(1, Ordering::Release);
+    let local = Peer::new(&s, s.remotes.len(), Instant::now());
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| accepts_no_more(&local));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!waits.is_finished());
+        s.accepting.store(0, Ordering::Release);
+    });
 }

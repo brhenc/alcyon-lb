@@ -180,6 +180,11 @@ impl Link {
         self.learning = Learning::ToAsk;
     }
 
+    /// The peer teaches all it knows without being asked.
+    pub(crate) fn listen(&mut self) {
+        self.learning = Learning::Yes;
+    }
+
     pub(crate) fn is_learning(&self) -> bool {
         self.learning != Learning::No
     }
@@ -247,7 +252,7 @@ impl Link {
     }
 
     /// Starts to send everything there is.
-    fn teach(&mut self, shared: &[Shared]) {
+    pub(crate) fn teach(&mut self, shared: &[Shared]) {
         for (t, s) in self.tables.iter_mut().zip(shared) {
             // What changes from here on is sent after the lesson.
             t.progress.lesson_begins(std::array::from_fn(|shard| s.table.collect(shard)));

@@ -26,6 +26,7 @@ pub(super) struct Resync {
     teacher: Option<usize>,
     /// This process replaces another one.
     replaces: bool,
+    /// How many remote peers there are; the local one comes after them.
     remotes: usize,
     /// The part of the tables each remote peer has, 0 for all; and whether that was learned.
     parts: Vec<i32>,
@@ -44,7 +45,8 @@ impl Resync {
 
     /// `peer` has taught its part. Whether nothing is left to learn from another one.
     fn knows(&mut self, peer: usize) -> bool {
-        let part = self.parts[peer];
+        // The process before has all of it.
+        let part = self.parts.get(peer).copied().unwrap_or(0);
         self.known.iter_mut().zip(&self.parts).filter(|(_, p)| **p == part).for_each(|(k, _)| *k = true);
         part == 0 || self.known.iter().zip(&self.parts).all(|(known, p)| *known || *p == 0)
     }
@@ -84,21 +86,36 @@ impl Resync {
         wanted
     }
 
+    /// The process before this one has connected and teaches, unasked; `false` when it is no
+    /// longer waited for.
+    pub(super) fn came(&mut self, now: Instant) -> bool {
+        let wanted = self.stage(now) == Stage::FromLocal && self.teacher.is_none();
+        if wanted {
+            self.teacher = Some(self.remotes);
+        }
+        wanted
+    }
+
     /// `peer` has taught all it knows, which is everything if `complete`.
     pub(super) fn learned(&mut self, peer: usize, complete: bool, now: Instant) {
         if self.teacher != Some(peer) {
             return;
         }
-        self.teacher = None;
-        self.deadline = now + PATIENCE;
+        self.left(peer, now);
         if complete && self.knows(peer) {
             self.stage = Stage::Finished;
+        } else if self.stage == Stage::FromLocal {
+            // The others may know the rest.
+            self.stage = Stage::FromRemote;
         }
     }
 
-    /// The session with `peer` is over.
+    /// The session with `peer` is over. One that was teaching may come back.
     pub(super) fn left(&mut self, peer: usize, now: Instant) {
-        self.learned(peer, false, now);
+        if self.teacher == Some(peer) {
+            self.teacher = None;
+            self.deadline = now + PATIENCE;
+        }
     }
 }
 
@@ -163,6 +180,24 @@ mod tests {
         assert!(r.ask(0, t));
         r.learned(0, true, t);
         assert_eq!(r.stage(t + PATIENCE), Stage::Finished);
+    }
+
+    #[test]
+    fn the_process_before_teaches_when_it_comes_in_time() {
+        let t = Instant::now();
+        let mut r = Resync::new(t, true, 1);
+        assert!(r.came(t) && !r.came(t));
+        assert_eq!(r.stage(t + PATIENCE * 9), Stage::FromLocal, "a teacher is not hurried");
+        r.left(1, t);
+        assert!(r.came(t), "it may come back");
+        r.learned(1, false, t);
+        assert!(r.ask(0, t) && !r.came(t), "the others know the rest");
+        let mut r = Resync::new(t, true, 1);
+        assert!(r.came(t));
+        r.learned(1, true, t);
+        assert!(r.may_push(t) && !r.ask(0, t));
+        assert!(!Resync::new(t, true, 1).came(t + PATIENCE), "too late");
+        assert!(!Resync::new(t, false, 1).came(t), "this process replaces none");
     }
 
     #[test]

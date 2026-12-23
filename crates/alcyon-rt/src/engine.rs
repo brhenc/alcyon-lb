@@ -11123,9 +11123,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     && self.applets.live() == 0
                     && !self.quic_listeners.iter().any(crate::quic_listener::QuicListener::is_busy)
                 {
-                    // Done; the workers leave together (`Mailboxes::all_done`).
+                    // Done; the workers leave together (`Mailboxes::all_done`), once the next
+                    // process has the tables shared with peers.
                     self.mailboxes.mark_done(self.mailbox_wid);
-                    if self.mailboxes.all_done() {
+                    if self.mailboxes.all_done() && crate::peers::handed_over() {
                         break;
                     }
                 }

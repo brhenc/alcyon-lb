@@ -5,10 +5,9 @@
 //! `show peers`: the words of `HAProxy` without its addresses, flags and task counts.
 
 use super::link::Numbers;
-use super::{resync, sections, Section};
+use super::{resync, sections, Peer, Section};
 use crate::mailbox::human_time;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 fn seconds(d: Duration) -> String {
@@ -37,11 +36,6 @@ fn status(code: u32) -> &'static str {
     }
 }
 
-fn head(out: &mut String, name: &str, kind: &str, active: bool, addr: SocketAddr) {
-    let active = if active { "active" } else { "inactive" };
-    let app = if active == "active" { "RUNNING" } else { "STOPPED" };
-    let _ = write!(out, "  id={name}({kind},{active}) addr={}:{} app_state={app}", addr.ip(), addr.port());
-}
 
 fn section(out: &mut String, s: &Section, now: Instant) {
     let (stage, deadline) = {
@@ -54,12 +48,12 @@ fn section(out: &mut String, s: &Section, now: Instant) {
         resync::Stage::Finished => "FINISHED",
     };
     let _ = writeln!(out, "id={} disabled=0 resync={stage} resync_timeout={}", s.name, until(deadline, now));
-    head(out, &s.local, "local", false, s.listen);
-    out.push('\n');
-    for r in &s.remotes {
-        let shown = super::lock(&r.shown);
+    let remotes = s.remotes.iter().map(|p| (p, "remote"));
+    for (Peer { name, addr, shown, .. }, kind) in std::iter::once((&s.local, "local")).chain(remotes) {
+        let shown = super::lock(shown);
         let i = &shown.info;
-        head(out, &r.name, "remote", i.connected, r.addr);
+        let (active, app) = if i.connected { ("active", "RUNNING") } else { ("inactive", "STOPPED") };
+        let _ = write!(out, "  id={name}({kind},{active}) addr={}:{} app_state={app}", addr.ip(), addr.port());
         let learn = if i.learning { "PROCESSING" } else { "NOTASSIGNED" };
         let teach = if i.teaching { "PROCESSING" } else { "NONE" };
         let since = i.handshake.map_or("<NEVER>".to_owned(), |t| seconds(now.saturating_duration_since(t)));

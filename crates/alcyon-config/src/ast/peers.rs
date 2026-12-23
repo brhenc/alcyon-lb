@@ -36,6 +36,8 @@ pub struct PeersSection {
     pub line: usize,
     /// What this process calls itself to the others.
     pub local: String,
+    /// How the process that stops connects to the next one, to teach it.
+    pub local_connect: PeerConnect,
     /// Where the others connect to.
     pub listen: SocketAddr,
     /// `bind ... accept-proxy`: a PROXY header comes before anything else.

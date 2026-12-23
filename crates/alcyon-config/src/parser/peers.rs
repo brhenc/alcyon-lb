@@ -46,6 +46,7 @@ pub(crate) struct Reading {
     /// `shards`, and the `shard` of the local peer.
     parts: i32,
     local_part: i32,
+    local_connect: PeerConnect,
     /// The last `shards` of the file, which a `shard` is compared with as it is read.
     last_parts: i32,
     /// The options of the `bind` and `default-bind` lines so far, and what they come to.
@@ -104,6 +105,7 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
         tables: Vec::new(),
         parts: 0,
         local_part: 0,
+        local_connect: PeerConnect::default(),
         last_parts: done.last().map_or(0, |p| p.last_parts),
         bind_words: Vec::new(),
         accept_proxy: false,
@@ -318,6 +320,7 @@ impl Reading {
         }
         if local {
             self.local_part = part;
+            self.local_connect = this.connect;
         } else {
             self.remotes.push(Peer { part, ..this });
         }
@@ -444,7 +447,7 @@ pub(crate) fn finish(
                 warn(&p.name, &format!(" because {} shard value is greater than the section number of shards ({})", p.part, s.parts));
                 p.part = 0;
             }
-            out.push(PeersSection { name: s.name, line: s.line, local: s.local, listen, accept_proxy: s.accept_proxy, sock: s.sock, remotes, parts: s.parts });
+            out.push(PeersSection { name: s.name, line: s.line, local: s.local, local_connect: s.local_connect, listen, accept_proxy: s.accept_proxy, sock: s.sock, remotes, parts: s.parts });
         } else {
             alerts.push((0, format!("Incomplete section 'peers {}' (missing listen/bind information for local peer named '{}').", s.name, s.local)));
         }
