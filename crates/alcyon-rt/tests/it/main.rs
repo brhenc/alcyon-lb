@@ -68,6 +68,7 @@ mod acl_multivalue_converter_failure;
 mod crypto_provider;
 mod return_header_spaces;
 mod prometheus_exporter;
+mod promex_log;
 mod pp_authority;
 mod pp_send_tlv;
 mod option_nolinger;

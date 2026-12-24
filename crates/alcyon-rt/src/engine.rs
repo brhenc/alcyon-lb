@@ -21102,12 +21102,41 @@ impl EngineDispatcher<'_> {
                     // keyword reaches `promex::scrape_reply`.
                     alcyon_config::HttpReqAction::UseServicePrometheus => {
                         entry.sess.strm.log.applet = crate::txnlog::AppletTarget::Promex;
+                        // HAProxy's promex applet establishes an `appctx` stream connector
+                        // (`t_queue`, `t_connect`, `t_data` stamped at the same instant, so
+                        // `Tw/Tc/Tr` log `0/0/0`) for both 200 scrapes and 400 bad-query replies.
+                        let now = crate::txnlog::loop_now();
+                        entry.sess.strm.log.queue.get_or_insert(now);
+                        entry.sess.strm.log.connect.get_or_insert(now);
+                        entry.sess.strm.log.data.get_or_insert(now);
                         if entry.sess.req_uri.as_deref().is_some_and(|u| !crate::promex::query_ok(u)) {
                             send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, crate::promex::BAD_QUERY, step_emit);
+                            let strm = &mut entry.sess.core.strm;
+                            if let Some(t) = strm.txn.as_mut() {
+                                if t.rsp_htx != crate::txn::HTX_NONE {
+                                    // HAProxy's `promex_parse_uri` copies the pre-built HTX
+                                    // `http_err_chunks[HTTP_ERR_400]` into the applet outbuf,
+                                    // which keeps `connection: close` (10 + 5 bytes) that
+                                    // `HeadFacts::scan` omits for wire-parsed heads.
+                                    t.rsp_htx += 15;
+                                    t.res_adj = 0;
+                                    strm.log.bytes_from_server = t.rsp_htx;
+                                }
+                            }
                         } else {
                             // The body is produced into the response buffer by
                             // `promex::pump` on every pass over the session.
+                            // Unlike the stats applet, HAProxy's `promex_send_headers` adds
+                            // `Transfer-Encoding: chunked` to HTX itself, so `rsp_htx` from
+                            // `REPLY_HEAD` already matches HAProxy's 116-byte HTX head.
                             entry.sess.start_scrape();
+                            let strm = &mut entry.sess.core.strm;
+                            if let Some(t) = strm.txn.as_mut() {
+                                if t.rsp_htx != crate::txn::HTX_NONE {
+                                    t.res_adj = 0;
+                                    strm.log.bytes_from_server = t.rsp_htx;
+                                }
+                            }
                             crate::promex::pump(&mut entry.sess, &*proxies, &*checks, pid);
                         }
                         return Ok(RuleFlow::Replied);
