@@ -86,6 +86,9 @@ pub struct H2StreamCtx {
     /// The request's `content-length`, as a number, kept for the stream's window (the
     /// head is taken by the data path).
     pub req_content_length: Option<usize>,
+    /// What [`Self::req_content_length`] still expects of the client's DATA (T702):
+    /// `HAProxy`'s `body_len`. `None` without a length, and for a tunnel.
+    pub req_body_left: Option<usize>,
     /// The request is an extended CONNECT (RFC 8441, [`crate::h2::HeadFacts::ext_connect`]): the
     /// server's `101` is a `200` to the client, and what follows a tunnel.
     pub ext_connect: bool,
@@ -107,6 +110,15 @@ pub struct H2StreamCtx {
     /// `scheme://authority` ([`HeadOut::TooLarge`]): the stream is answered 500 by the data path
     /// (S5). No memory to be had at all makes the demux wait instead (T615).
     pub no_memory: bool,
+}
+
+impl H2StreamCtx {
+    /// A DATA frame of `len` bytes that breaks the request's `content-length`: more than is
+    /// left of it, or the stream's end with some still to come.
+    fn body_length_broken(&self, len: usize, flags: u8) -> bool {
+        matches!(self.state, H2StreamState::Open | H2StreamState::HalfClosedLocal)
+            && self.req_body_left.is_some_and(|left| len > left || (len < left && (flags & frame_flags::END_STREAM) != 0))
+    }
 }
 
 alcyon_alloc::declare_pool!(
@@ -135,6 +147,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
         HeadOut::Blocks { rx, facts, abs_len } => {
             stream.bad_request = facts.bad_request;
             stream.req_content_length = facts.content_length;
+            stream.req_body_left = facts.content_length.filter(|_| !facts.tunnel);
             stream.ext_connect = facts.ext_connect;
             stream.tunnel = facts.tunnel;
             stream.head_facts = facts;
@@ -146,6 +159,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
         HeadOut::Text(t) => {
             stream.bad_request = t.facts.bad_request;
             stream.req_content_length = t.facts.content_length;
+            stream.req_body_left = t.facts.content_length.filter(|_| !t.facts.tunnel);
             stream.ext_connect = t.facts.ext_connect;
             stream.tunnel = t.facts.tunnel;
             stream.text_head = Some(t);
@@ -475,6 +489,7 @@ impl H2StreamCtx {
             bad_request: false,
             text_head: None,
             req_content_length: None,
+            req_body_left: None,
             ext_connect: false,
             tunnel: false,
             rx_head: None,
@@ -536,6 +551,7 @@ impl H2StreamCtx {
             bad_request,
             text_head,
             req_content_length,
+            req_body_left,
             ext_connect,
             tunnel,
             rx_head,
@@ -558,6 +574,7 @@ impl H2StreamCtx {
         *rx_limit = 0;
         *bad_request = false;
         *req_content_length = None;
+        *req_body_left = None;
         *ext_connect = false;
         *tunnel = false;
         *head_facts = crate::h2::HeadFacts::default();
@@ -1053,6 +1070,31 @@ impl H2MuxContext {
         if self.head_wait.is_none() {
             self.resume();
         }
+    }
+
+    /// One glitch (`h2c_report_glitch`): at 75% of `tune.h2.fe.glitches-threshold` a graceful
+    /// GOAWAY, at 100% `ENHANCE_YOUR_CALM`. True when the connection is killed.
+    pub(crate) fn report_glitch(&mut self) -> bool {
+        self.glitch_count = self.glitch_count.saturating_add(1);
+        let threshold = self.flood_config.glitches_threshold;
+        if threshold == 0 {
+            return false;
+        }
+        if self.glitch_count >= threshold {
+            self.send_goaway(self.last_client_stream_id, H2Error::EnhanceYourCalm, b"glitches-threshold exceeded");
+            return true;
+        }
+        if self.glitch_count >= (threshold * 75) / 100 && !self.graceful_goaway_sent {
+            self.graceful_goaway_sent = true;
+            self.goaway_sent = Some((0x7fff_ffff, H2Error::NoError));
+            let frame = Frame::GoAway {
+                last_stream_id: 0x7fff_ffff,
+                error_code: H2Error::NoError,
+                debug_data: b"graceful shutdown (glitches threshold 75%)".to_vec(),
+            };
+            self.enqueue_frame(&frame);
+        }
+        false
     }
 
     /// Sends a RST_STREAM frame to terminate an individual stream.
@@ -1848,6 +1890,8 @@ impl MuxH2 {
                 || too_big
                 || malformed
                 || decoded.iter().any(|(n, _)| n.starts_with(b":"))
+                // The body ends short of its `content-length`.
+                || ctx.streams.get(&stream_id).is_some_and(|s| s.req_body_left.is_some_and(|l| l > 0))
                 || (ctx.hardening != 0 && crate::harden::harden_trailers(decoded, ctx.hardening).is_err())
             {
                 ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
@@ -1918,6 +1962,15 @@ impl MuxH2 {
             return;
         }
         stream.bad_request |= hardened == Ok(true);
+
+        // The head ends the request and announces a body: a stream error before anything is
+        // dispatched (`h2c_dec_hdrs`, "ES on HEADERS before end of content-length").
+        if (flags & frame_flags::END_STREAM) != 0 && stream.req_body_left.is_some_and(|l| l > 0) {
+            if !ctx.report_glitch() {
+                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+            }
+            return;
+        }
 
         if (flags & frame_flags::END_STREAM) != 0 {
             stream.rx_htx.push(HtxBlock::Eom);
@@ -2140,12 +2193,22 @@ impl MuxH2 {
                     // (RFC 9113 section 5.1; HAProxy measured: RST_STREAM 5, the request is
                     // not answered), and the bytes are not kept.
                     ctx.send_rst_stream(stream_id, H2Error::StreamClosed);
+                } else if ctx.streams.get(&stream_id).is_some_and(|s| s.body_length_broken(data.len(), flags)) {
+                    // More DATA than the `content-length`, or the end before it
+                    // (`h2c_handle_data`, T702): that stream's error, and the bytes are
+                    // not forwarded.
+                    if !ctx.report_glitch() {
+                        ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+                    }
                 } else if let Some(stream) = ctx.streams.get_mut(&stream_id) {
                     stream.recv_window = stream.recv_window.saturating_sub(data_len);
                     // Kept while the stream receives, its response over or not: the server
                     // still hears the rest of an upload it answered early (T682). Once it is
                     // reset nothing takes the body any more: it is counted and dropped.
                     if !data.is_empty() && matches!(stream.state, H2StreamState::Open | H2StreamState::HalfClosedLocal) {
+                        if let Some(left) = stream.req_body_left.as_mut() {
+                            *left -= data.len();
+                        }
                         stream.rx_buffered += data.len();
                         stream.rx_fill += data.len();
                         stream.rx_htx.push(HtxBlock::Data(data));
@@ -2269,27 +2332,8 @@ impl MuxH2 {
                 error_code,
             } => {
                 ctx.reset_count = ctx.reset_count.saturating_add(1);
-                ctx.glitch_count = ctx.glitch_count.saturating_add(1);
-
-                if ctx.flood_config.glitches_threshold > 0 {
-                    let threshold_75 = (ctx.flood_config.glitches_threshold * 75) / 100;
-                    if ctx.glitch_count >= ctx.flood_config.glitches_threshold {
-                        ctx.send_goaway(
-                            ctx.last_client_stream_id,
-                            H2Error::EnhanceYourCalm,
-                            b"glitches-threshold exceeded",
-                        );
-                        return Ok(());
-                    } else if ctx.glitch_count >= threshold_75 && !ctx.graceful_goaway_sent {
-                        ctx.graceful_goaway_sent = true;
-                        ctx.goaway_sent = Some((0x7fff_ffff, H2Error::NoError));
-                        let frame = Frame::GoAway {
-                            last_stream_id: 0x7fff_ffff,
-                            error_code: H2Error::NoError,
-                            debug_data: b"graceful shutdown (glitches threshold 75%)".to_vec(),
-                        };
-                        ctx.enqueue_frame(&frame);
-                    }
+                if ctx.report_glitch() {
+                    return Ok(());
                 }
 
                 ctx.stream_reset(stream_id, error_code, false);

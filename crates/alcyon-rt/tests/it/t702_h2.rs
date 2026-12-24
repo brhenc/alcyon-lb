@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+//! T702: HTTP/2 differences the reg-tests found. Every expectation was run on `HAProxy`
+//! 3.6-dev1 (`ALCYON_IT_ORACLE=/path/to/haproxy` runs this file on it).
+
+use crate::common;
+
+use alcyon_proto::hpack::HpackDecoder;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn binary() -> String {
+    std::env::var("ALCYON_IT_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
+}
+
+fn frame(ftype: u8, flags: u8, stream_id: u32, payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len()).expect("short");
+    let mut v = len.to_be_bytes()[1..].to_vec();
+    v.push(ftype);
+    v.push(flags);
+    v.extend_from_slice(&stream_id.to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// A literal field without indexing, new name, no Huffman.
+fn lit(name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x00, u8::try_from(name.len()).expect("short")];
+    v.extend_from_slice(name);
+    v.push(u8::try_from(value.len()).expect("short"));
+    v.extend_from_slice(value);
+    v
+}
+
+/// A request's field block: `:method`, `:scheme http`, `:path`, `:authority x`, then `extra`.
+fn block(method: &str, path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    for (n, v) in [(":method", method), (":scheme", "http"), (":path", path), (":authority", "x")].iter().chain(extra) {
+        b.extend(lit(n.as_bytes(), v.as_bytes()));
+    }
+    b
+}
+
+/// A server that answers each connection's requests with 200 once their head has come, and
+/// keeps what each connection carried.
+struct Server {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>>,
+}
+
+fn server() -> Server {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = l.local_addr().expect("addr");
+    let seen: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>> = Arc::default();
+    let all = Arc::clone(&seen);
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let got: Arc<Mutex<Vec<u8>>> = Arc::default();
+            all.lock().unwrap().push(Arc::clone(&got));
+            thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n @ 1..) = s.read(&mut b) {
+                    let mut got = got.lock().unwrap();
+                    let before = got.len().saturating_sub(3);
+                    got.extend_from_slice(&b[..n]);
+                    if got[before..].windows(4).any(|w| w == b"\r\n\r\n") {
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                }
+            });
+        }
+    });
+    Server { addr, seen }
+}
+
+impl Server {
+    /// Everything the server was sent, on every connection.
+    fn all(&self) -> String {
+        self.seen.lock().unwrap().iter().map(|c| String::from_utf8_lossy(&c.lock().unwrap()).into_owned()).collect()
+    }
+}
+
+struct Proxy {
+    child: common::Alcyon,
+    cfg: std::path::PathBuf,
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        common::stop(&mut self.child.0);
+        let _ = std::fs::remove_file(&self.cfg);
+    }
+}
+
+/// The proxy with `listen f` on an h2c bind, `rules` in it and `srv` behind it.
+fn proxy(name: &str, global: &str, rules: &str, srv: SocketAddr) -> (Proxy, SocketAddr) {
+    let fe = common::reserve_addr();
+    let cfg = std::env::temp_dir().join(format!("t702-{name}-{}.cfg", std::process::id()));
+    std::fs::write(
+        &cfg,
+        format!("global\n{global}defaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\nlisten f\n  bind {fe} proto h2\n{rules}  server s1 {srv}\n"),
+    )
+    .expect("write config");
+    let child = common::Alcyon(Command::new(binary()).args(["-db", "-f"]).arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn"));
+    assert!(common::wait_listening(fe), "proxy not listening");
+    (Proxy { child, cfg }, fe)
+}
+
+/// Sends the preface and each of `writes` 100 ms apart, and returns what stream by stream came
+/// back within a second of the last: `RST<id>:<code>`, `<status><@id>`, `GOAWAY:<code>`.
+fn exchange(fe: SocketAddr, writes: &[Vec<u8>]) -> Vec<String> {
+    let mut conn = TcpStream::connect(fe).expect("connect");
+    conn.set_read_timeout(Some(Duration::from_millis(100))).expect("timeout");
+    let mut first = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    first.extend(frame(4, 0, 0, &[]));
+    conn.write_all(&first).expect("preface");
+    for w in writes {
+        conn.write_all(w).expect("write");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let (mut buf, mut out, mut chunk) = (Vec::new(), Vec::new(), [0u8; 16384]);
+    let mut dec = HpackDecoder::new();
+    let end = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < end {
+        match conn.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => {}
+        }
+        while buf.len() >= 9 {
+            let len = usize::from(buf[0]) << 16 | usize::from(buf[1]) << 8 | usize::from(buf[2]);
+            if buf.len() < 9 + len {
+                break;
+            }
+            let f: Vec<u8> = buf.drain(..9 + len).collect();
+            let (ftype, sid, p) = (f[3], u32::from_be_bytes([f[5], f[6], f[7], f[8]]), &f[9..]);
+            match ftype {
+                1 => {
+                    let fields = dec.decode(p).expect("hpack");
+                    let st = fields.iter().find(|h| h.name == ":status").map(|h| h.value.clone()).unwrap_or_default();
+                    out.push(format!("{st}@{sid}"));
+                }
+                3 => out.push(format!("RST{sid}:{}", u32::from_be_bytes([p[0], p[1], p[2], p[3]]))),
+                7 => out.push(format!("GOAWAY:{}", u32::from_be_bytes([p[4], p[5], p[6], p[7]]))),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// A request's DATA that breaks its `content-length` resets that stream and no other, and
+/// the server never gets a byte past the length (`http-messaging/h2_to_h1`).
+#[test]
+fn data_that_breaks_the_content_length_resets_only_its_stream() {
+    let srv = server();
+    let (_p, fe) = proxy("clen", "", "  option http-server-close\n", srv.addr);
+    let head = |flags, len: &str| frame(1, flags, 1, &block("POST", "/one", &[("content-length", len)]));
+    let next = frame(1, 5, 3, &block("GET", "/next", &[]));
+    let data = |flags, d: &[u8]| frame(0, flags, 1, d);
+    let cases: [(&str, Vec<Vec<u8>>); 6] = [
+        ("too long, one write", vec![[head(4, "2"), data(1, b"abSMUGGLED")].concat()]),
+        ("too long, later", vec![head(4, "2"), data(0, b"a"), data(1, b"bSMUGGLED")]),
+        ("too long after the end", vec![head(4, "2"), data(0, b"ab"), data(1, b"SMUGGLED")]),
+        ("short at the DATA's end", vec![head(4, "10"), data(1, b"abc")]),
+        ("short at the head's end", vec![head(5, "10")]),
+        ("short at the trailers", vec![head(4, "10"), data(0, b"abc"), frame(1, 5, 1, &lit(b"x-t", b"1"))]),
+    ];
+    for (what, mut writes) in cases {
+        writes.push(next.clone());
+        let got = exchange(fe, &writes);
+        assert!(got.contains(&"RST1:1".to_string()), "{what}: {got:?}");
+        assert!(got.contains(&"200@3".to_string()), "{what}: {got:?}");
+        assert!(!got.iter().any(|g| g.starts_with("GOAWAY")), "{what}: {got:?}");
+    }
+    assert!(!srv.all().contains("SMUGGLED"), "{}", srv.all());
+    // The exact length, with padding that is no part of it.
+    let got = exchange(fe, &[head(4, "2"), frame(0, 9, 1, b"\x03ab\0\0\0"), next.clone()]);
+    assert_eq!(got, ["200@1", "200@3"]);
+    // Such a stream is a glitch: at the threshold the connection goes.
+    let srv = server();
+    let (_p, fe) = proxy("clen-glitch", "  tune.h2.fe.glitches-threshold 2\n", "", srv.addr);
+    let bad = |sid| frame(1, 5, sid, &block("POST", "/", &[("content-length", "1")]));
+    let got = exchange(fe, &[bad(1), bad(3), bad(5)]);
+    assert!(got.contains(&"GOAWAY:11".to_string()), "{got:?}");
+}
