@@ -1554,24 +1554,6 @@ impl FileMatcher {
     pub fn is_empty(&self) -> bool {
         read(&self.pat.entries).is_empty()
     }
-
-    /// The shortest pattern (for payload waiting decisions).
-    #[must_use]
-    pub fn min_pattern_len(&self) -> usize {
-        if let Some(list) = self.static_list() {
-            return list.iter().map(Matcher::min_pattern_len).min().unwrap_or(1);
-        }
-        read(&self.pat.entries).compiled(self.reader).map(Matcher::min_pattern_len).min().unwrap_or(1)
-    }
-
-    /// Whether a miss may become a hit with more payload.
-    #[must_use]
-    pub fn may_match_later(&self, ends_with_newline: bool) -> bool {
-        if let Some(list) = self.static_list() {
-            return list.iter().any(|m| m.may_match_later(ends_with_newline));
-        }
-        read(&self.pat.entries).compiled(self.reader).any(|m| m.may_match_later(ends_with_newline))
-    }
 }
 
 #[cfg(test)]
@@ -1600,8 +1582,6 @@ mod tests {
         let m = Matcher::File(Arc::new(FileMatcher::new(Arc::clone(&r), "beg", false).expect("matcher")));
         let s = |t: &str| Sample::Str(t.to_string());
         assert!(m.matches(&s("/x1")) && !m.matches(&s("/z")));
-        assert_eq!(m.min_pattern_len(), 2);
-        assert!(!m.may_match_later(false));
         assert_eq!(command("add", RefKind::Acl, &[&path, "/z"], None), "");
         assert!(m.matches(&s("/z1")));
         r.add_user("acl at file 'c' line 1".to_string());
@@ -1650,7 +1630,6 @@ mod tests {
             t.insert(next_entry_id(), "/z", "");
         }
         assert!(!m.matches(&s("/z1")), "the static copy must not see the unannounced insert");
-        assert_eq!(m.min_pattern_len(), 2);
         r.add("/z", "").expect("add");
         assert!(r.written());
         assert!(m.matches(&s("/z1")), "the first change must reach the next match");

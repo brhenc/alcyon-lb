@@ -130,8 +130,10 @@ fn partial_head_rejected_only_after_the_delay_expires() {
     assert!(elapsed >= Duration::from_millis(800), "rejected at once ({elapsed:?}) instead of at the inspect-delay");
 }
 
+/// Bytes that can never become a request head leave nothing to wait for (`smp_prefetch_htx`
+/// clears `SMP_F_MAY_CHANGE`): 3.6-dev1 rejects at once.
 #[test]
-fn garbage_is_rejected_after_the_delay_not_at_once() {
+fn garbage_is_rejected_at_once() {
     let be = spawn_backend();
     let fe_addr = common::reserve_addr();
     let (_p, fe) = spawn_frontend_with_proc(&cfg(fe_addr.port(), be, "tcp-request content reject if !{ req.proto_http }"));
@@ -141,7 +143,7 @@ fn garbage_is_rejected_after_the_delay_not_at_once() {
     let (out, _) = read_to_end(&mut c);
     assert!(out.is_empty(), "expected EOF, got {out:?}");
     let elapsed = t0.elapsed();
-    assert!(elapsed >= Duration::from_millis(800), "rejected at once ({elapsed:?}) instead of at the inspect-delay");
+    assert!(elapsed < Duration::from_millis(800), "rejected at the inspect-delay ({elapsed:?}) instead of at once");
 }
 
 /// `acl_exec_cond` (`src/acl.c`) stops at the first PASS before it ORs in the

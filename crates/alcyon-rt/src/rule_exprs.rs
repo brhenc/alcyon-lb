@@ -1208,9 +1208,17 @@ enum CondWhere {
     ResCnt,
 }
 
+/// The fetch an ACL reads by `keyword`: the one behind an ACL keyword (`path_beg` is `path`,
+/// `hdr` is `req.hdr`), or the fetch `keyword` itself. `HAProxy` tests that fetch and prints the
+/// keyword.
+fn keyword_fetch(keyword: &str) -> &str {
+    alcyon_sample::argspec::acl_keyword_fetch(keyword).unwrap_or(keyword)
+}
+
 /// Whether this fetch conflicts with `where`, i.e. whether `!(fetch->val & where)` in
 /// `acl_cond_kw_conflicts`. Measured on the oracle, one fetch per rule set.
-fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
+fn cond_fetch_conflicts(keyword: &str, where_: CondWhere) -> bool {
+    let fetch = keyword_fetch(keyword);
     match where_ {
         // `SMP_VAL_FE_CON_ACC`/`SMP_VAL_FE_SES_ACC` carry neither the request's headers nor the
         // response's, so anything but the connection and the request line's facts conflicts.
@@ -1239,7 +1247,8 @@ fn cond_fetch_conflicts(fetch: &str, where_: CondWhere) -> bool {
 /// `SMP_VAL_FE_HRS_HDR`/`SMP_VAL_BE_HRS_HDR` for `http-response`/`http-after-response`.
 /// `has_backend` is the section's backend capability: a frontend has none, a backend and a
 /// listen do.
-fn http_cond_fetch_conflicts(fetch: &str, directive: &str, has_backend: bool) -> bool {
+fn http_cond_fetch_conflicts(keyword: &str, directive: &str, has_backend: bool) -> bool {
+    let fetch = keyword_fetch(keyword);
     match directive {
         // `SMP_VAL_FE_HRQ_HDR`/`SMP_VAL_BE_HRQ_HDR` carry the request's headers and buffer:
         // the response's samples and the server's own facts conflict, and a frontend's rule

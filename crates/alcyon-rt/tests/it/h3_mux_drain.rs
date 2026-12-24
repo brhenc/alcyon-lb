@@ -136,7 +136,7 @@ fn alcyon(be: SocketAddr, timeouts: &str) -> Alcyon {
          default_backend b\nbackend b\n    server s {be}\n"
     )
     .expect("write cfg");
-    let child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+    let child = common::alcyon_command(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string()))
         .arg("-f")
         .arg(cfg.path())
         .stdout(Stdio::null())
@@ -735,6 +735,8 @@ const TIMINGS_FORMAT: &str = "log-format \"TR=%TR Tw=%Tw Tc=%Tc Tr=%Tr Ta=%Ta Th
 /// stream. `HAProxy` 3.5-dev7 (QUIC), a stream reset 500 ms after it started, then a
 /// `GET /plain` 500 ms later: `TR=0 Tw=0 Tc=0 Tr=1 Ta=1 Th=0 Ti=501 Tt=502` (the idle time
 /// before the stream is `Ti`; 3.5-dev8 on h2 the same, `Ti=500`). Alcyon logged `TR=501 Ta=502 Ti=-1`.
+/// 3.5-dev11 counts `Ti` from the creation of the stream before: `Ti=1001 TR=0 Ta=0` (T649).
+/// Set `T281_ORACLE=<a haproxy built with QUIC>` to run it there.
 #[test]
 fn the_stream_after_a_reset_stream_is_timed_from_its_own_start() {
     common::on_h3_path("mux", || {
@@ -753,7 +755,7 @@ fn the_stream_after_a_reset_stream_is_timed_from_its_own_start() {
         assert_eq!((o.status, o.fin), (Some(200), true), "{o:?}");
         let t = timings(&collector, "/after");
         assert!(t["TR"] <= 50 && t["Ta"] <= 100 && t["Tr"] <= 50, "{t:?}");
-        assert!((400..=700).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+        assert!((900..=1300).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
     });
 }
 

@@ -24,7 +24,7 @@ use crate::proxy_state::{ProxiesView, StickView};
 use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
-use crate::txn::MsgState;
+use crate::txn::{ClientMethod, MsgState};
 use crate::proxy::{sess_flags, ClientProto, NOLINGER_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
@@ -12253,22 +12253,16 @@ fn eval_tcp_req_content_rules(
     let req_bytes = sess.core.req.readable();
     // An HTTP/2 or HTTP/3 head in its HTX alone is content (X4).
     let has_content = !req_bytes.is_empty() || sess.req_head_pending;
-    // A kept-alive connection closed by the client with no next request has no stream to
-    // inspect: HAProxy runs nothing for it.
-    if sess.facts.mode == Mode::Http
-        && !sess.local.is_first_req
-        && !sess.has_htx
-        && !has_content
-        && matches!(sess.cli_state, ScState::ShutR | ScState::Closed)
-    {
-        return ContentEvalResult::Done;
-    }
     let expired = sess.local.inspect_exp.is_expired(now);
     let client_closed = sess.cli_state == ScState::ShutR || sess.cli_state == ScState::Closed;
-    let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed;
+    // `tcp_inspect_request`: a full buffer has no room for the data a rule would wait for.
+    let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed && !sess.core.req.is_full();
 
-    if !has_content && (can_wait || (sess.facts.mode == Mode::Http && !client_closed)) {
-        return ContentEvalResult::Waiting;
+    // In HTTP mode `HAProxy` creates the stream, and so runs these rules, once the mux has a
+    // whole, valid head (`h1_process_demux`): a connection closed, timed out or refused (400)
+    // before that has none run, and `inspect-delay` ending lets none run early.
+    if sess.facts.mode == Mode::Http && !sess.has_htx && !sess.req_head_pending {
+        return if client_closed { ContentEvalResult::Done } else { ContentEvalResult::Waiting };
     }
 
     // `HAProxy` resumes at the action that waited (`s->current_rule`), so that those before it
@@ -12303,7 +12297,9 @@ fn eval_tcp_req_content_rules(
         ssl_bc: sess.core.srv_xprt.ssl_facts(),
         ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.core.srv_xprt.peer_chain(),
-        req_body: if has_content { Some(req_bytes) } else { None },
+        // A TCP stream's rules run on what is there, be it nothing: a server that speaks first
+        // is not kept from it by an `inspect-delay` no rule needs.
+        req_body: (has_content || sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         req_entity: (sess.facts.mode == Mode::Http).then_some(&entity as &dyn alcyon_sample::RequestEntity),
         raw_req: (sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
@@ -12611,36 +12607,13 @@ fn eval_tcp_req_content_rules(
 }
 
 /// Whether a sample of the response may still change while more of it can arrive
-/// (`SMP_F_MAY_CHANGE`): `smp_fetch_payload` sets it with no length or not enough bytes
-/// yet, `smp_fetch_len` always (src/payload.c). The FIX converters decide it themselves
-/// from the message (`sample_conv_fix_is_valid`, `sample_conv_fix_tag_value`): only a
-/// message that needs more data may change.
+/// (`SMP_F_MAY_CHANGE`): `smp_fetch_len` always sets it, the others say themselves
+/// (`src/payload.c`).
 fn res_sample_may_change(expr: &Expr, rep: &[u8]) -> bool {
-    if expr.fetch_name == "res.len" {
-        return true;
-    }
-    if let Some(wait) = alcyon_sample::raw_may_change(&expr.fetch_name, &expr.fetch_args, rep) {
-        return wait;
-    }
-    if expr.fetch_name != "res.payload" {
-        return false;
-    }
-    let arg = |i: usize| expr.fetch_args.get(i).and_then(|a| a.trim().parse::<usize>().ok()).unwrap_or(0);
-    let (off, len) = (arg(0), arg(1));
-    if off.saturating_add(len) > rep.len() {
-        // `too_short`: the fetch itself fails, and may succeed with more data.
-        return true;
-    }
-    let payload = if len == 0 { &rep[off..] } else { &rep[off..off + len] };
-    match expr.converters.first().map(|(name, args)| (name.as_str(), args)) {
-        Some(("fix_is_valid", _)) => {
-            alcyon_sample::fix::validate_message(payload) == alcyon_sample::fix::Validity::NeedMoreData
-        }
-        Some(("fix_tag_value", args)) => {
-            let id = args.first().and_then(|a| alcyon_sample::fix::tag_id(a.trim()));
-            id.is_some_and(|id| alcyon_sample::fix::tag_value(payload, id) == alcyon_sample::fix::TagValue::NeedMoreData)
-        }
-        _ => len == 0,
+    match expr.fetch_name.as_str() {
+        "res.len" => true,
+        "res.payload" => crate::proxy::payload_may_change(expr, rep),
+        fetch => alcyon_sample::raw_may_change(fetch, &expr.fetch_args, rep) == Some(true),
     }
 }
 
@@ -14613,13 +14586,6 @@ fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[c
         if let Some(c) = sess.h2_child_mut() {
             c.quic_ack = Some(crate::proxy::QuicAckSrc { listener: h3.listener, conn: h3.conn, facts });
         }
-    }
-    // An HTTP/2 owner stamps the first byte of each stream as it reads it; an HTTP/3
-    // one reads no bytes of its own. The stream's request head is in, which is where
-    // its idle time (`Ti`, since the connection's previous stream ended) stops and
-    // its own `TR` and `Ta` start (T529). Left unset, `TR` and `Ta` held the idle gap.
-    if owner.facts.client_proto == ClientProto::H3 {
-        sess.strm.log.first_byte_now();
     }
 }
 
@@ -17568,7 +17534,7 @@ impl EngineDispatcher<'_> {
                 // only once the handshake is done (`HAProxy` starts the request's analysers
                 // after it); until then this pass waits, as one that has no content to look
                 // at yet.
-                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() && entry.sess.cli_xprt.is_ready() {
+                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() && entry.sess.cli_xprt.is_ready() && !entry.sess.handshake_pending() {
                     let proxy_idx = entry.route.proxy_idx;
                     // The request's capture slots exist from the first rule that can fill one:
                     // `begin_http_stream` keeps what these rules wrote in the slots no header fills.
@@ -19762,7 +19728,13 @@ impl EngineDispatcher<'_> {
     /// `stats_check_uri`: only GET, HEAD and POST reach the stats applet; any other method
     /// is an ordinary request (a PUT to the stats URI goes to the backend).
     fn stats_method_ok(sess: &TcpSession) -> bool {
-        matches!(sess.req_method.as_deref(), Some("GET" | "HEAD" | "POST"))
+        Self::client_method(sess) != ClientMethod::Other
+    }
+
+    /// The method the client sent, whatever `set-method` made of it since.
+    fn client_method(sess: &TcpSession) -> ClientMethod {
+        let written = sess.strm.txn.as_ref().and_then(|t| t.client_method);
+        written.unwrap_or_else(|| ClientMethod::of(sess.req_method.as_deref()))
     }
 
     fn is_stats_request(req_uri: &str, configured_uri: Option<&str>) -> bool {
@@ -20133,7 +20105,7 @@ impl EngineDispatcher<'_> {
         // cross-site one; the form's own verbs are `stats_process_http_post`'s, answered by a
         // redirect to the page. The dashboard's script (JSON requests) and the verbs only Alcyon
         // has (weight, maxconn, counters, sessions) go on below.
-        let is_post = entry.sess.req_method.as_deref() == Some("POST");
+        let is_post = Self::client_method(&entry.sess) == ClientMethod::Post;
         let admin_ok = is_post && Self::stats_admin_allowed(&entry.sess, proxies, serving);
         if is_post {
             let hdrs = Self::stats_req_headers(&entry.sess);
@@ -21699,7 +21671,7 @@ impl EngineDispatcher<'_> {
             if Self::stats_method_ok(&entry.sess) && Self::is_stats_request(req_uri, configured_uri) {
                 // An admin POST is read whole before it acts (`AN_REQ_HTTP_BODY`): held here
                 // until its body is, then back past the rules that already ran.
-                if entry.sess.req_method.as_deref() == Some("POST") && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
+                if Self::client_method(&entry.sess) == ClientMethod::Post && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
                     let at = proxies[proxy_idx].http_req_rules.len();
                     match wait_for_request_body(entry, &proxies[proxy_idx], false, at, None, 0, false, now) {
                         BodyWait::Ready => {}
@@ -24706,6 +24678,10 @@ fn req_set_method(sess: &mut TcpSession, method: String) -> bool {
     sess.with_htx_mut(|htx| {
         let _ = htx.set_method(&method);
     });
+    let sent = ClientMethod::of(sess.req_method.as_deref());
+    if let Some(txn) = sess.strm.txn.as_mut() {
+        txn.client_method.get_or_insert(sent);
+    }
     sess.req_method.set(&method);
     sess.htx_modified = true;
     true
