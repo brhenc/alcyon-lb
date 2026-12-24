@@ -743,7 +743,18 @@ pub(crate) fn parse_http_req_rule(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
-    let rule = parse_http_req_rule_at(tokens, kw)?;
+    let action = tokens.get(1).map_or("", |t| t.text.as_str());
+    // The actions with `KWF_ACCESS_CTRL`. `no-warn` right before the condition is no argument of
+    // theirs: it says that the rule is known to be only an extra filter.
+    let access = matches!(action, "auth" | "deny" | "reject" | "silent-drop" | "tarpit");
+    let no_warn = access.then(|| args_end(tokens, 2)).flatten().map(|cond| cond - 1).filter(|&at| tokens[at].text == "no-warn");
+    let rule = match no_warn {
+        Some(at) => parse_http_req_rule_at(&[&tokens[..at], &tokens[at + 1..]].concat(), kw)?,
+        None => parse_http_req_rule_at(tokens, kw)?,
+    };
+    if let (true, None, Some(cond)) = (access, no_warn, &rule.cond) {
+        super::acl_scope::report_unreliable(kw.line, action, cond);
+    }
     rules.push(Located::at(kw.line, rule)?);
     Ok(())
 }
