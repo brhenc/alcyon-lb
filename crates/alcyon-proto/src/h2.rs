@@ -1599,7 +1599,8 @@ pub fn check_request_fields<'a>(fields: impl IntoIterator<Item = (&'a [u8], &'a 
             return Err(MalformedFields);
         }
         bad_request |= match name {
-            b":method" => value.is_empty() || !value.iter().copied().all(crate::h1::tchar),
+            // `PRI` is the preface's (`http_wait_for_request`).
+            b":method" => value.is_empty() || !value.iter().copied().all(crate::h1::tchar) || value.eq_ignore_ascii_case(b"PRI"),
             b":scheme" => !scheme_ok(value),
             b":path" => lws_or_ctl(value),
             _ => false,

@@ -8906,6 +8906,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.proto_h1 = b.proto.as_deref() == Some("h1");
                     listener.nice = b.nice;
                     listener.http_hardening_profile = b.http_hardening;
                     listener.tls.clone_from(&tls);
@@ -8964,6 +8965,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.proto_h1 = b.proto.as_deref() == Some("h1");
                         listener.nice = b.nice;
                         listener.http_hardening_profile = b.http_hardening;
                         listener.tls.clone_from(&tls);
@@ -13423,6 +13425,10 @@ fn register_new_session(
     } else {
         ClientProto::Auto
     };
+    // `proto h1` names the mux: the h2 preface is not upgraded (`MX_FL_NO_UPG`).
+    if listener_idx.and_then(|i| engine.listeners.get(i)).is_some_and(|l| l.proto_h1) {
+        sess.flags.set(sess_flags::H2_UPGRADE_DISABLED);
+    }
     if let Some(q) = quic_ack {
         sess.h2_role = Some(crate::proxy::relay_role(q));
     }

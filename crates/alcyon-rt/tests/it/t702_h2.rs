@@ -236,3 +236,16 @@ fn a_refused_head_is_a_glitch() {
     let got = exchange(fe, &[bad_trailer(1), bad_trailer(3), bad_trailer(5)]);
     assert!(got.contains(&"GOAWAY:11".to_string()), "{got:?}");
 }
+
+/// `PRI` is the preface's method: a request with it is a 400 and never reaches the server
+/// (`http-messaging/h1_to_h2_upgrade`).
+#[test]
+fn a_pri_request_is_a_400() {
+    let srv = server();
+    let (_p, fe) = proxy("pri", "", "", srv.addr);
+    for method in ["PRI", "pri"] {
+        let got = exchange(fe, &[frame(1, 5, 1, &block(method, "/", &[]))]);
+        assert_eq!(got, ["400@1"], "{method}");
+    }
+    assert_eq!(srv.all(), "");
+}

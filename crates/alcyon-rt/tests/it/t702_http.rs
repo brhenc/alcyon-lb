@@ -342,3 +342,28 @@ fn srv_use_ssl_tells_no_ssl_from_nothing_said() {
         .collect();
     assert_eq!(got, [("bare", "0"), ("no", "-1"), ("again", "1"), ("undone", "-1"), ("tls", "1"), ("inherited", "-1")], "{state}");
 }
+
+/// The same over HTTP/1.1, where the request line is not the preface's.
+#[test]
+fn a_pri_request_line_is_a_400() {
+    let (srv, seen) = scripted(vec![b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()]);
+    let fe = common::reserve_addr();
+    let _p = proxy("pri", &format!("listen f\n  bind {fe}\n  server s1 {srv}\n"), fe);
+    for line in ["PRI / HTTP/1.1", "pri * HTTP/1.1"] {
+        let got = exchange(fe, format!("{line}\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes());
+        assert!(got.starts_with("HTTP/1.1 400 "), "{line}: {got}");
+    }
+    assert!(seen.try_recv().is_err());
+}
+
+/// A bind with `proto h1` does not upgrade to h2: the preface is a 405
+/// (`http-messaging/h1_to_h2_upgrade`).
+#[test]
+fn proto_h1_answers_the_h2_preface_405() {
+    let fe = common::reserve_addr();
+    let _p = proxy("proto-h1", &format!("frontend f\n  bind {fe} proto h1\n  http-request return status 200\n"), fe);
+    let got = exchange(fe, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    assert!(got.starts_with("HTTP/1.1 405 "), "{got}");
+    let got = exchange(fe, b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
+}

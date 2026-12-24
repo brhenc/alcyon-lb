@@ -235,6 +235,8 @@ struct ParsedLine {
     connect: bool,
     /// `TRACE`: a body is the `trace-with-content` violation.
     trace: bool,
+    /// `PRI`: reserved for the HTTP/2 preface.
+    pri: bool,
 }
 
 /// What the head's framing rules ask of the method, read in one comparison for the usual ones.
@@ -244,6 +246,7 @@ struct MethodFacts {
     payloadless: bool,
     connect: bool,
     trace: bool,
+    pri: bool,
 }
 
 impl MethodFacts {
@@ -257,6 +260,7 @@ impl MethodFacts {
                 payloadless: matches!(method, b"OPTIONS" | b"TRACE"),
                 connect: method.eq_ignore_ascii_case(b"CONNECT"),
                 trace: method.eq_ignore_ascii_case(b"TRACE"),
+                pri: method.eq_ignore_ascii_case(b"PRI"),
             },
         }
     }
@@ -276,6 +280,7 @@ impl ParsedLine {
             payloadless: m.payloadless,
             connect: m.connect,
             trace: m.trace,
+            pri: m.pri,
         }
     }
 
@@ -283,7 +288,7 @@ impl ParsedLine {
     /// writer of the head already read.
     fn of_h11(method: &[u8], target: crate::authority::Target) -> Self {
         let m = MethodFacts::of(method);
-        ParsedLine { target, http11: true, http10: false, bodiless: m.bodiless, payloadless: m.payloadless, connect: m.connect, trace: m.trace }
+        ParsedLine { target, http11: true, http10: false, bodiless: m.bodiless, payloadless: m.payloadless, connect: m.connect, trace: m.trace, pri: m.pri }
     }
 }
 
@@ -1475,6 +1480,11 @@ impl H1Parser {
                 // written from decoded fields keeps the behaviour it had.
                 self.phase = H1Phase::Error;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "TRACE request with a body"));
+            }
+            // `http_wait_for_request`: a `PRI` request that is not the h2 preface.
+            if self.wire && req_line.is_some_and(|l| l.pri) {
+                self.phase = H1Phase::Error;
+                return Err(Refusal::error(400, "PRI is reserved for the HTTP/2 preface"));
             }
             if !self.h1_accept_payload_with_any_method && !is_http11 && body && bodiless_method {
                 self.phase = H1Phase::Error;
