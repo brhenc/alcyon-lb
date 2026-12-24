@@ -72,13 +72,24 @@ fn start(cfg: &str, fe: SocketAddr) -> Alcyon {
     Alcyon(child, f)
 }
 
-/// Sockets `pid` holds, from `/proc/<pid>/fd`.
-fn sockets(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd"))
+/// The sockets `pid` holds that are connected to `peer`: a client of another test that still knows a port this one
+/// was given is not counted.
+fn sockets_to(pid: u32, peer: SocketAddr) -> Vec<String> {
+    let inodes: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("fd dir")
         .filter_map(Result::ok)
-        .filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().starts_with("socket:")))
-        .count()
+        .filter_map(|e| std::fs::read_link(e.path()).ok()?.to_str()?.strip_prefix("socket:[")?.strip_suffix(']').map(str::to_string))
+        .collect();
+    let to = format!("0100007F:{:04X}", peer.port());
+    std::fs::read_to_string("/proc/net/tcp")
+        .expect("tcp table")
+        .lines()
+        .filter(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            f.get(2) == Some(&to.as_str()) && f.get(9).is_some_and(|i| inodes.iter().any(|n| n == i))
+        })
+        .map(str::to_string)
+        .collect()
 }
 
 fn ask(c: &mut TcpStream) -> String {
@@ -95,9 +106,9 @@ fn ask(c: &mut TcpStream) -> String {
 }
 
 /// `n` keep-alive clients each send a request, the server closes every server connection;
-/// returns the sockets the proxy holds beyond its listener and the clients one second
-/// later, and the answers to a second request on each client.
-fn closed_by_server(rst: bool, n: usize) -> (usize, Vec<String>) {
+/// returns the server connections the proxy still holds then (their lines of `/proc/net/tcp`),
+/// and the answers to a second request on each client.
+fn closed_by_server(rst: bool, n: usize) -> (Vec<String>, Vec<String>) {
     let (be, closed) = closing_backend(rst);
     let fe = common::reserve_addr();
     let alcyon = start(
@@ -125,13 +136,11 @@ fn closed_by_server(rst: bool, n: usize) -> (usize, Vec<String>) {
     }
     assert_eq!(closed.load(Ordering::SeqCst), n, "the backend did not close every connection");
     let deadline = Instant::now() + Duration::from_secs(6);
-    // the listener and the clients are the sockets that belong there
-    let want = n + 1;
     thread::sleep(Duration::from_millis(500));
-    while Instant::now() < deadline && sockets(pid) > want {
+    while Instant::now() < deadline && !sockets_to(pid, be).is_empty() {
         thread::sleep(Duration::from_millis(50));
     }
-    let extra = sockets(pid).saturating_sub(want);
+    let extra = sockets_to(pid, be);
     let answers = clients.iter_mut().map(ask).collect();
     (extra, answers)
 }
@@ -142,7 +151,7 @@ fn closed_by_server(rst: bool, n: usize) -> (usize, Vec<String>) {
 fn an_idle_server_connection_the_server_closed_is_closed() {
     for rst in [false, true] {
         let (extra, answers) = closed_by_server(rst, 10);
-        assert_eq!(extra, 0, "rst={rst}: {extra} server sockets open after the server closed them");
+        assert!(extra.is_empty(), "rst={rst}: server sockets open after the server closed them: {extra:#?}");
         assert!(answers.iter().all(|a| a.starts_with("HTTP/1.1 200")), "rst={rst}: {answers:?}");
     }
 }
