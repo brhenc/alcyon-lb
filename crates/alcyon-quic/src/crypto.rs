@@ -45,6 +45,7 @@ use std::sync::Arc;
 use bytes::BytesMut;
 use alcyon_config::TlsCryptoProvider;
 use alcyon_tls::provider;
+use alcyon_tls::quic_facts::QuicFacts;
 use alcyon_tls::tcp::BindTls;
 use quinn_proto::crypto::{
     self as qc, CryptoError, ExportKeyingMaterialError, KeyPair, Keys, UnsupportedVersion,
@@ -74,6 +75,8 @@ pub struct HandshakeData {
     pub server_name: Option<String>,
     /// The crypto provider the connection runs on.
     pub provider: Option<TlsCryptoProvider>,
+    /// A server's: the session as the `ssl_fc*` fetches read it.
+    pub facts: Option<alcyon_tls::RustlsTlsInfo>,
 }
 
 /// The suite QUIC's Initial packets and Retry tags use (RFC 9001 5.2, 5.8), on provider `p`.
@@ -94,6 +97,8 @@ fn unreachable_suite() -> Suite {
 /// arrives ([`BindTls::into_current`]), and keeps it: a swap reaches new connections only.
 pub struct QuicServerConfig {
     bind: Arc<BindTls>,
+    /// [`crate::QuicConfig::hello_capture`].
+    capture: (usize, bool),
 }
 
 impl QuicServerConfig {
@@ -103,11 +108,19 @@ impl QuicServerConfig {
     /// The bind's configuration offers no TLS 1.3 suite QUIC can use, or allows early data of
     /// a size other than 0 or `u32::MAX` (RFC 9001 4.6.1).
     pub fn new(bind: Arc<BindTls>) -> Result<Self, String> {
+        Self::capturing(bind, (0, false))
+    }
+
+    /// The same, whose connections keep their `ClientHello` as `capture` says.
+    ///
+    /// # Errors
+    /// Those of [`Self::new`].
+    pub fn capturing(bind: Arc<BindTls>, capture: (usize, bool)) -> Result<Self, String> {
         let c = &bind.config;
         if c.max_early_data_size != 0 && c.max_early_data_size != u32::MAX {
             return Err("QUIC requires max_early_data_size of 0 or u32::MAX".into());
         }
-        Ok(Self { bind })
+        Ok(Self { bind, capture })
     }
 
     fn current(&self) -> Arc<BindTls> {
@@ -151,6 +164,7 @@ impl QuicServerConfig {
             input: Input::default(),
             server_name: None,
             exporter: None,
+            facts: Some(QuicFacts::new(bind, self.capture)),
         }
     }
 }
@@ -218,6 +232,7 @@ pub struct TlsSession {
     input: Input,
     server_name: Option<String>,
     exporter: Option<KeyingMaterialExporter>,
+    facts: Option<Box<QuicFacts>>,
 }
 
 impl TlsSession {
@@ -236,22 +251,22 @@ impl TlsSession {
     /// completes it, and not after it (T480, `tune.alcyon.ssl-zero-buffers`). Not inlined: its frame
     /// must not hold the scrubbed region.
     #[inline(never)]
-    fn advance_scrubbed(&mut self, was_handshaking: bool) -> Result<(), rustls24::Error> {
-        let r = self.advance();
+    fn advance_scrubbed(&mut self, was_handshaking: bool, facts: Option<&mut QuicFacts>) -> Result<(), rustls24::Error> {
+        let r = self.advance(facts);
         if was_handshaking {
             alcyon_alloc::scrub_stack();
         }
         r
     }
 
-    fn advance(&mut self) -> Result<(), rustls24::Error> {
+    fn advance(&mut self, facts: Option<&mut QuicFacts>) -> Result<(), rustls24::Error> {
         let mut out = Vec::new();
-        let result = self.advance_into(&mut out);
+        let result = self.advance_into(&mut out, facts);
         self.events.extend(out);
         result
     }
 
-    fn advance_into(&mut self, out: &mut Vec<QuicEvent>) -> Result<(), rustls24::Error> {
+    fn advance_into(&mut self, out: &mut Vec<QuicEvent>, mut facts: Option<&mut QuicFacts>) -> Result<(), rustls24::Error> {
         match std::mem::replace(&mut self.state, State::Failed) {
             State::Hs(n) => {
                 let mut next = n.process(&mut self.input, out)?;
@@ -265,7 +280,11 @@ impl TlsSession {
                             return Ok(());
                         }
                         ServerHandshake::Accepted(a) => {
-                            self.server_name = a.client_hello().server_name().map(|d| d.as_ref().to_owned());
+                            let hello = a.client_hello();
+                            self.server_name = hello.server_name().map(|d| d.as_ref().to_owned());
+                            if let Some(f) = facts.as_deref_mut() {
+                                f.hello(&hello);
+                            }
                             let after = a.choose_config(Arc::clone(&self.config), self.params.clone(), out)?;
                             // The rest of the input may hold more of the client's flight.
                             next = if let ServerHandshake::NeedsInput(n) = after { n.process(&mut self.input, out)? } else { after };
@@ -307,6 +326,7 @@ impl qc::Session for TlsSession {
             protocol: self.outputs().and_then(|o| o.alpn_protocol()).map(|p| p.as_ref().to_vec()),
             server_name: self.server_name.clone(),
             provider: Some(self.provider),
+            facts: self.outputs().zip(self.facts.as_ref()).map(|(o, f)| f.info(o, self.server_name.clone())),
         }))
     }
 
@@ -335,7 +355,16 @@ impl qc::Session for TlsSession {
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         self.input.push(buf);
         let was_handshaking = self.is_handshaking();
-        self.advance_scrubbed(was_handshaking).map_err(|e| transport_error(&e))?;
+        // Taken out for the step, which needs `self` too.
+        match if was_handshaking { self.facts.take() } else { None } {
+            Some(mut f) => {
+                let r = f.step(buf, |f| self.advance_scrubbed(true, Some(f)));
+                self.facts = Some(f);
+                r
+            }
+            None => self.advance_scrubbed(was_handshaking, None),
+        }
+        .map_err(|e| transport_error(&e))?;
         if !self.got_handshake_data {
             // As quinn: the ClientHello is in once the server name or ALPN is known.
             let alpn = self.outputs().is_some_and(|o| o.alpn_protocol().is_some());

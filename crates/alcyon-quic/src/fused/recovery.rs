@@ -49,6 +49,8 @@ pub const CTRL_MAX_STREAMS_BIDI: u16 = 1 << 2;
 pub const CTRL_MAX_STREAMS_UNI: u16 = 1 << 3;
 pub const CTRL_ACK_FREQUENCY: u16 = 1 << 4;
 pub const CTRL_PING: u16 = 1 << 5;
+/// `NEW_TOKEN` (`early.rs`).
+pub const CTRL_NEW_TOKEN: u16 = 1 << 6;
 
 /// Inline record of one `STREAM` frame transmitted in a 1-RTT packet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

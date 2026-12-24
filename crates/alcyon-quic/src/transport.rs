@@ -80,6 +80,17 @@ pub enum TransportEvent {
         /// SNI server name if provided by the client.
         server_name: Option<String>,
     },
+    /// TLS accepted the early data (0-RTT) of a connection whose handshake goes on; its streams
+    /// may follow before `HandshakeComplete`.
+    EarlyData {
+        /// The connection.
+        conn: ConnHandle,
+        /// Negotiated ALPN protocol.
+        alpn: Option<Vec<u8>>,
+        /// Whether its streams are served now: its address is proved. Else they wait for the
+        /// end of the handshake.
+        serve: bool,
+    },
     /// A new stream was opened by the remote peer.
     StreamOpened {
         /// The connection.

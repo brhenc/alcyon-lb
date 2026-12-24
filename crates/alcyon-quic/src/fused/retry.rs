@@ -27,7 +27,7 @@ const MAX_PLAINTEXT_LEN: usize = 1 + 8 + 1 + MAX_CID_LEN + 1 + MAX_CID_LEN;
 pub const MAX_RETRY_TOKEN_LEN: usize = SALT_LEN + MAX_PLAINTEXT_LEN + RETRY_TAG_LEN;
 
 /// Builds AAD binding the Retry token to the peer IP address and QUIC version.
-fn token_aad(peer_ip: IpAddr, out: &mut [u8; 21]) -> &[u8] {
+pub(super) fn token_aad(peer_ip: IpAddr, out: &mut [u8; 21]) -> &[u8] {
     out[0..4].copy_from_slice(&QUIC_VERSION_1.to_be_bytes());
     match peer_ip {
         IpAddr::V4(v4) => {

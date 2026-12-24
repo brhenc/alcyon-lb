@@ -7014,6 +7014,7 @@ fn open_quic_bind(
         streams = streams.min(total);
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
+    qc.hello_capture = (g.map_or(0, |g| g.tune_ssl_capture_buffer_size), g.is_some_and(|g| g.alcyon_ja4_compat_spec));
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
     // Q-6: `fused` is the default QUIC transport in mux mode; `quinn` remains selectable via
     // `tune.alcyon.quic-transport quinn` or `ALCYON_QUIC_TRANSPORT=quinn`. Relay mode stays on
@@ -7039,6 +7040,14 @@ fn open_quic_bind(
     } else {
         requested_transport
     };
+    if b.allow_0rtt.is_some() && quic_transport == alcyon_config::QuicTransportMode::Quinn {
+        // The parser refuses the keywords; this is `ALCYON_QUIC_TRANSPORT` or `ALCYON_H3_PATH`.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bind '{}' : 'allow-0rtt' needs the 'fused' QUIC transport", b.addr),
+        )
+        .into());
+    }
     let mut ql = crate::quic_listener::QuicListener::bind_for_worker_with_mode(
         b.addr,
         tls,
@@ -9744,6 +9753,27 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
+    /// The handshake of a connection accepted with its early data ended: its streams see its
+    /// TLS session as it is now, and one held by `wait-for-handshake` goes on.
+    fn end_quic_early_data(&mut self) {
+        for ql in &mut self.quic_listeners {
+            while let Some(((idx, task), info)) = ql.take_early_done() {
+                let Some(o) = self.sessions.get_mut(idx).filter(|e| e.task == task).and_then(|e| e.sess.h2_owner_mut()) else { continue };
+                let info = Arc::new(info);
+                o.tls = Some(Arc::clone(&info));
+                for link in &o.children {
+                    let Some(child) = self.streams.get_mut(link.idx).filter(|e| e.task == link.task) else { continue };
+                    if let Some(c) = child.sess.h2_child_mut() {
+                        c.tls = Some(Arc::clone(&info));
+                    }
+                    if self.scheduler.is_live(link.task) {
+                        self.scheduler.tasklet_wakeup(link.task, Class::Urgent, state::WOKEN_IO);
+                    }
+                }
+            }
+        }
+    }
+
     /// The HTTP/3 connections admitted since the last pass get their owner sessions
     /// (`tune.alcyon.h3-path mux`, T509; design 2.2): an entry of the frontend with the
     /// connection's mux, whose request streams are its children as an h2 connection's are.
@@ -9828,6 +9858,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // connection).
                 sess.h2_role = Some(Box::new(crate::proxy::H2Role::Owner(crate::proxy::H2Owner {
                     h3: Some(Box::new(crate::proxy::H3Owner { mux, listener: usize_to_u32(q_idx), conn, body_scratch: Vec::new(), idle_start: self.now, closing: false, stop_grace: None, stop_read: false })),
+                    tls: self.quic_listeners[q_idx].tls_facts(conn).map(Arc::new),
                     ..Default::default()
                 })));
                 let entry = SessionEntry {
@@ -10466,6 +10497,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             if self.quic_listeners.iter().any(crate::quic_listener::QuicListener::has_engine_news) {
                 self.admit_quic_connections();
                 self.adopt_quic_owners();
+                self.end_quic_early_data();
                 self.adopt_quic_streams();
             }
             self.sync_quic_backend_fds();
@@ -14582,6 +14614,13 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
 fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[crate::quic_listener::QuicListener]) {
     if owner.facts.client_proto == ClientProto::H3 {
         sess.facts.client_proto = ClientProto::H3;
+        // The TLS session the connection has now: a child that is used again has the last
+        // connection's, or the one from before the end of the handshake (`allow-0rtt`).
+        if let Some(tls) = owner.h2_owner().and_then(|o| o.tls.as_ref()) {
+            if let Some(c) = sess.h2_child_mut().filter(|c| !c.tls.as_ref().is_some_and(|t| Arc::ptr_eq(t, tls))) {
+                c.tls = Some(Arc::clone(tls));
+            }
+        }
     }
     // T569: the connection's acknowledgement counts as this request found them, for a
     // configuration that reads them (H3-E0): the response head refreshes them (T587) only
@@ -21652,7 +21691,7 @@ impl EngineDispatcher<'_> {
 
         // RFC 8470: the server is told that the request may be a replay. After the frontend's
         // rules, one of which may have waited for the handshake; a header the client sent stays.
-        if entry.sess.cli_xprt.early_pending() && !resume_be && !mark_early_request(&mut entry.sess) {
+        if entry.sess.early_pending() && !resume_be && !mark_early_request(&mut entry.sess) {
             return Self::request_no_room(entry, proxies, step_emit);
         }
 
@@ -24166,7 +24205,7 @@ fn add_req_connection(sess: &mut crate::proxy::StreamCore, facts: &crate::proxy:
 #[cold]
 #[inline(never)]
 fn hold_for_handshake(sess: &mut TcpSession, backend: bool, rule: usize) -> bool {
-    let wait = sess.cli_xprt.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
+    let wait = sess.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
     if let Some(t) = sess.strm.txn.as_mut() {
         t.body_wait = wait;
     }

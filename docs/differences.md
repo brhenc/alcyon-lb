@@ -644,6 +644,12 @@ Measured on HAProxy 3.5-dev7 with QUIC (aioquic client) and, for h2, 3.5-dev8 (c
   `te` other than `trailers` with `H3_MESSAGE_ERROR` (0x10e), the connection staying usable, as
   HAProxy. The relay answers a CONNECT with a 400 and no reset.
 
+## The HTTP/3 relay has no TLS session for the `ssl_fc*` fetches (T686, until H5)
+
+On an HTTP/3 connection `ssl_fc`, the other `ssl_fc*` fetches and the `ssl_f_*` ones answer as in
+HAProxy 3.5-dev11. With `tune.alcyon.h3-path relay` they do not: `ssl_fc` is 0 and the others give no
+sample, so do not use `redirect ... unless { ssl_fc }` with it.
+
 ## The HTTP/3 relay has no connection timers (T521, until H5)
 
 HAProxy 3.5-dev7 ends an HTTP/3 connection with a GOAWAY and `CONNECTION_CLOSE H3_NO_ERROR` at
@@ -1029,9 +1035,9 @@ and socket-per-connection are not exposed).
 | `tune.quic.fe.tx.pacing`, `tune.quic.fe.tx.udp-gso` | pacing, GSO | not switchable |
 | `tune.quic.mem.tx-max`, `tune.quic.sec.stateless-reset-rate`, `tune.quic.zero-copy-fwd-send` | memory cap, reset rate limit, zero copy | not implemented |
 | `tune.quic.be.*` (`cc.*`, `max-idle-timeout`, `sec.glitches-threshold`, `stream.data-ratio`, `stream.max-concurrent`, `stream.rxbuf`, `tx.pacing`, `tx.udp-gso`) | QUIC to servers | no QUIC backend (T461) |
-| bind `quic-cc-algo`, `quic-socket`, `allow-0rtt` (on a QUIC bind) | congestion algorithm, socket mode, 0-RTT | refused as before |
+| bind `quic-cc-algo`, `quic-socket` | congestion algorithm, socket mode | refused as before |
 
-## TLS 1.3 early data: `allow-0rtt` (C0357)
+## TLS 1.3 early data: `allow-0rtt` (C0357, T686)
 
 `allow-0rtt` works on a TCP `bind ... ssl` as in HAProxy: the same limit (`tune.bufsize` less
 `tune.maxrewrite`), the request goes to the server before the handshake is over with
@@ -1052,6 +1058,18 @@ and socket-per-connection are not exposed).
   finishes gets the 408 of `timeout client`.
 * `tune.bufsize` above 34 kB does not raise the limit past 33792 bytes.
 * `allow-0rtt` on a `server` line stays refused.
+
+On a QUIC bind (HTTP/3) it works as in HAProxy 3.5-dev11 too. A client that shows an address token
+of an earlier connection, or that answers a Retry, has its request served before its `Finished`,
+marked `Early-Data: 1`; without one the request waits for the end of the handshake and is an
+ordinary one. What differs, besides the single use above:
+
+* **0-RTT packets that arrive before the `ClientHello` are kept** (at most 32 an endpoint, 2 s) and
+  served early. HAProxy drops them, and the client sends them again after the handshake.
+* It needs the default transport: with `tune.alcyon.quic-transport quinn` or
+  `tune.alcyon.h3-path relay` the keyword is refused at load.
+* A client that never finishes its handshake loses the connection after `timeout client`; its
+  request held by `wait-for-handshake` never runs.
 
 ## `del backend` answers one line (T637, decision D3)
 
@@ -1412,7 +1430,7 @@ plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records car
 nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
 smallest rustls makes.
 
-## `tune.ssl.keylog`: the front connection over TCP only
+## `tune.ssl.keylog`: the front connection only
 
 `tune.ssl.keylog on` gives the seven `ssl_fc_*_secret*` fetches the front connection's TLS 1.3
 secrets, as HAProxy does; off, the default, they load and give no sample. These secrets decrypt
@@ -1420,7 +1438,7 @@ the connection: whoever can read the log or header they are written to can read 
 
 - `ssl_fc_client_early_traffic_secret` and `ssl_fc_early_exporter_secret` never give a sample:
   the early secrets are not kept, also with `allow-0rtt`.
-- **A QUIC connection gives no sample.**
+- An HTTP/3 connection gives them too (T686), but not with `tune.alcyon.h3-path relay`.
 - The `ssl_bc_*` fetches of the same names (towards the server) are refused.
 - **`ssl_fc_session_key` and `ssl_fc_client_random` are refused at load without
   `tune.ssl.keylog on`**, where HAProxy answers them. The session key decrypts the connection,

@@ -1748,6 +1748,19 @@ pub(crate) const EARLY_DATA_DEFAULT: u32 = 16384 - 1024;
 /// chunk of the TLS output pool (two records) until it is read.
 const EARLY_DATA_CAP: usize = 2 * (16384 + 512);
 
+/// Why no QUIC bind can take early data with these global settings: the `quinn` transport, which
+/// the `relay` path runs on too, has none.
+fn quic_early_data_refusal(global: Option<&GlobalSection>) -> Option<&'static str> {
+    let g = global?;
+    if g.quic_transport == Some(crate::ast::QuicTransportMode::Quinn) {
+        Some("cannot be used on a QUIC bind with 'tune.alcyon.quic-transport quinn'")
+    } else if g.h3_mux == Some(false) {
+        Some("cannot be used on a QUIC bind with 'tune.alcyon.h3-path relay'")
+    } else {
+        None
+    }
+}
+
 /// The binds with `allow-0rtt`: their limit, and the settings that cannot go with it. Alcyon
 /// takes early data only with a session it holds and forgets at the first use, which is what
 /// makes a replayed first flight harmless, so what removes those sessions is refused. Runs
@@ -1765,14 +1778,16 @@ fn apply_early_data(
     let no_cache = global.and_then(|g| g.tune_ssl_cachesize) == Some(0);
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
     for bind in binds.filter(|b| b.ssl && (b.allow_0rtt.is_some() || b.crt_lists.is_some())) {
-        let why = if bind.quic {
-            "is not supported on a QUIC bind"
+        let why = if let Some(why) = quic_early_data_refusal(global).filter(|_| bind.quic) {
+            why
         } else if bind.tls_tickets == Some(true) || bind.tls_ticket_keys.is_some() {
             "needs single use sessions: it cannot be used with 'tls-tickets' or 'tls-ticket-keys'"
         } else if no_cache {
             "needs the session cache: it cannot be used with 'tune.ssl.cachesize 0'"
         } else {
-            let limit = u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT);
+            // TLS sets no limit on a QUIC connection's early data (RFC 9001 4.6.1): the windows
+            // of the connection do.
+            let limit = if bind.quic { u32::MAX } else { u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT) };
             if bind.allow_0rtt.is_some() {
                 bind.allow_0rtt = Some(limit);
             }
