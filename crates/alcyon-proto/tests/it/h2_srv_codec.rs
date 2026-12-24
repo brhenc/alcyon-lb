@@ -535,7 +535,6 @@ fn malformed_frames_are_connection_errors_with_their_codes() {
         ("HEADERS whose padding is longer than it", vec![fr(1, 4 | 8, 1, &[9, 0x88])], C(1)),
         ("DATA PADDED without a pad length", vec![h200(), fr(0, 8, 1, &[])], C(6)),
         ("DATA whose padding is longer than it", vec![h200(), fr(0, 8, 1, &[5, b'a'])], C(1)),
-        ("more DATA than the connection window", (0..5).map(|_| data(1, &[0; 16384], false)).collect(), C(3)),
     ];
     for (name, frames, want) in cases {
         let (mut c, r) = after(&frames);
@@ -568,7 +567,6 @@ fn malformed_responses_reset_the_stream_and_the_connection_goes_on() {
         ("a request pseudo-header", vec![hdrs(1, &[st("200"), lit(":path", "/")], true)], 1),
         ("an uppercase name", vec![hdrs(1, &[st("200"), lit("X-A", "1")], true)], 1),
         ("content-length and END_STREAM without the body", vec![hdrs(1, &[st("200"), lit("content-length", "3")], true)], 1),
-        ("more DATA than the stream window", vec![h200(), data(1, &[0; 16384], false), data(1, b"x", false)], 3),
     ];
     for (name, frames, rst) in cases {
         let (mut c, r) = after(&frames);
@@ -582,6 +580,23 @@ fn malformed_responses_reset_the_stream_and_the_connection_goes_on() {
         let w = request(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert_eq!(&w[5..9], &[0, 0, 0, 3], "{name}: next stream");
     }
+}
+
+/// The windows announced to the server are not enforced (`h2c_handle_data` checks none): what
+/// it sends past the stream's 16,384 bytes and the connection's 65,535 is delivered (T690).
+#[test]
+fn data_past_the_windows_is_delivered() {
+    let mut frames = vec![hdrs(1, &[st("200"), lit("content-length", "81920")], false)];
+    frames.extend((0..5).map(|i| data(1, &[b'a'; 16384], i == 4)));
+    let (mut c, r) = after(&frames);
+    assert_eq!(r, Ok(()));
+    let mut got = Vec::new();
+    while !c.response().is_empty() {
+        got.extend_from_slice(c.response());
+        c.advance_response(c.response().len());
+    }
+    assert_eq!(got.iter().filter(|&&b| b == b'a').count(), 81_920);
+    assert!(c.reusable());
 }
 
 #[test]

@@ -277,6 +277,9 @@ pub(crate) enum Script {
     ResetOnHeaders,
     /// A head of 34 fields: more than the codec's index holds (T618).
     ManyFields,
+    /// 40,010 bytes of the 100,000 announced, in one write and so past the 16,384-byte
+    /// window: the end of the stream on the last frame, or only the connection's (T690).
+    Short { end_stream: bool },
 }
 
 pub(crate) struct Scripted {
@@ -403,6 +406,16 @@ fn serve_h2c(mut s: TcpStream, script: Script, st: &Mutex<Vec<u32>>, idx: usize)
                     }
                     frame(&mut out, 1, 4, id, &b);
                     frame(&mut out, 0, 1, id, b"ok");
+                }
+                Script::Short { end_stream } => {
+                    frame(&mut out, 1, 4, id, b"\x88\x0f\x0d\x06100000");
+                    for n in [16384, 16384, 7232] {
+                        frame(&mut out, 0, 0, id, &vec![b'a'; n]);
+                    }
+                    frame(&mut out, 0, u8::from(end_stream), id, b"0123456789");
+                    let _ = s.write_all(&out);
+                    out.clear();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                 }
                 Script::Reset => frame(&mut out, 3, 0, id, &2u32.to_be_bytes()),
                 Script::Refuse => frame(&mut out, 3, 0, id, &7u32.to_be_bytes()),
@@ -753,6 +766,24 @@ fn a_reset_after_the_head_truncates_the_response_sd() {
     assert_eq!(body, b"abc");
     let log = p.log_with("/x HTTP/1.1");
     assert!(log.contains(" SD-- "), "{log}");
+}
+
+/// The windows announced to a server are not enforced, as in `HAProxy` (`h2c_handle_data`
+/// checks none): what a server sends past them is delivered. 3.6-dev1 with this server:
+/// 40,010 bytes, `200 40062 - - SD--`, in both cases; and
+/// `reg-tests/http-messaging/truncated_response.vtc` (T690).
+#[test]
+fn a_short_response_past_the_window_is_delivered_whole() {
+    for end_stream in [false, true] {
+        let srv = scripted(Script::Short { end_stream });
+        let p = proxy(&format!("  server s {} proto h2", srv.addr));
+        let (got, body, head) = get(p.fe, "/x");
+        assert_eq!(got, 200, "{head}");
+        assert_eq!(body.len(), 40_010, "end_stream {end_stream}");
+        assert!(body.ends_with(b"a0123456789"), "end_stream {end_stream}");
+        let log = p.log_with("/x HTTP/1.1");
+        assert!(log.contains(" 200 40062 - - SD-- "), "end_stream {end_stream}: {log}");
+    }
 }
 
 #[test]

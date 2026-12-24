@@ -134,10 +134,7 @@ pub struct H2SrvCodec {
     /// DATA bytes read and not yet granted back: on the stream, on the connection.
     rx_strm: u32,
     rx_conn: u32,
-    /// What the server may still send: on the stream (our SETTINGS, 16384, and our grants),
-    /// on the connection (65535 and our grants).
-    strm_rx_win: i64,
-    conn_rx_win: i64,
+    /// The connection's window was opened (with its first grant).
     conn_window_opened: bool,
     goaway: Option<u32>,
     /// A connection error was sent; nothing more is read or written but the GOAWAY.
@@ -284,8 +281,6 @@ impl H2SrvCodec {
             peer_max_frame: DEFAULT_MAX_FRAME_SIZE as usize,
             rx_strm: 0,
             rx_conn: 0,
-            strm_rx_win: i64::from(OUR_INITIAL_WINDOW),
-            conn_rx_win: 65_535,
             conn_window_opened: false,
             goaway: None,
             conn_error: None,
@@ -337,8 +332,6 @@ impl H2SrvCodec {
         self.peer_max_frame = DEFAULT_MAX_FRAME_SIZE as usize;
         self.rx_strm = 0;
         self.rx_conn = 0;
-        self.strm_rx_win = i64::from(OUR_INITIAL_WINDOW);
-        self.conn_rx_win = 65_535;
         self.conn_window_opened = false;
         self.goaway = None;
         self.conn_error = None;
@@ -404,7 +397,6 @@ impl H2SrvCodec {
         if self.rx_strm > 0 && self.cur != 0 && !matches!(self.rsp_state, Rsp::Done) {
             push_frame_header(&mut self.out, 4, FrameType::WindowUpdate, 0, self.cur);
             self.out.extend_from_slice(&self.rx_strm.to_be_bytes());
-            self.strm_rx_win += i64::from(self.rx_strm);
         }
         self.rx_strm = 0;
         if self.rx_conn > 0 {
@@ -415,7 +407,6 @@ impl H2SrvCodec {
             }
             push_frame_header(&mut self.out, 4, FrameType::WindowUpdate, 0, 0);
             self.out.extend_from_slice(&inc.to_be_bytes());
-            self.conn_rx_win += i64::from(inc);
             self.rx_conn = 0;
         }
     }
@@ -675,7 +666,6 @@ impl H2SrvCodec {
         self.opened += 1;
         self.strm_win = self.peer_init_win;
         self.rx_strm = 0;
-        self.strm_rx_win = i64::from(OUR_INITIAL_WINDOW);
         self.head_req = method == b"HEAD";
         self.failed = false;
         self.held = None;
@@ -902,19 +892,13 @@ impl H2SrvCodec {
                 if h.stream_id == 0 {
                     return Err(self.conn_fail(0x1));
                 }
+                // The windows announced are not enforced, as `h2c_handle_data` does not (T690):
+                // what is held is bounded by `RSP_ROOM`, past which the socket is not read.
                 self.rx_conn = self.rx_conn.saturating_add(h.length);
-                self.conn_rx_win -= i64::from(h.length);
-                if self.conn_rx_win < 0 {
-                    return Err(self.conn_fail(0x3));
-                }
                 if h.stream_id != self.cur {
                     return self.closed_stream(h.stream_id);
                 }
                 self.rx_strm = self.rx_strm.saturating_add(h.length);
-                self.strm_rx_win -= i64::from(h.length);
-                if self.strm_rx_win < 0 {
-                    return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x3)));
-                }
                 let mut d = p;
                 if h.flags & frame_flags::PADDED != 0 {
                     let Some((&pad, rest)) = d.split_first() else { return Err(self.conn_fail(0x6)) };
