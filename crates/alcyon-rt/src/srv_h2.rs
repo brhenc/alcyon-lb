@@ -249,6 +249,13 @@ impl H2Layer {
                 let _ = self.flush(fd)?;
                 return Ok(Io::Done(n));
             }
+            if self.codec.has_held_error() {
+                // An error met while draining frames held behind `RSP_ROOM` in
+                // `advance_response`: surface it now rather than blocking on the socket.
+                if let Err(e) = self.codec.receive(&[]) {
+                    self.fail(e);
+                }
+            }
             if self.err.is_some() {
                 let _ = self.flush(fd)?;
                 return Ok(Io::Closed);
