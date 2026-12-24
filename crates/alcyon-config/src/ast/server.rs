@@ -148,6 +148,8 @@ pub struct DefaultServerConfig {
     pub check_proto: Option<&'static str>,
     /// `proto h2` (T540).
     pub proto_h2: bool,
+    /// `ws`.
+    pub ws: WsProto,
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...).
     pub ssl: ServerSsl,
     /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
@@ -296,6 +298,16 @@ impl InitAddr {
 pub enum SslVerify {
     None,
     Required,
+}
+
+/// `ws { auto | h1 | h2 }`: the protocol a WebSocket is relayed to the server over (T705).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsProto {
+    /// The server's own; over TLS, `http/1.1` when its `alpn` has it and a connection is opened.
+    #[default]
+    Auto,
+    H1,
+    H2,
 }
 
 /// A TLS protocol version rustls speaks (`ssl-min-ver`, `ssl-max-ver`).
@@ -968,6 +980,7 @@ impl Server {
             on_error: self.on_error(),
             check_proto: self.check_proto,
             proto_h2: self.proto_h2,
+            ws: pool.map_or(WsProto::Auto, |p| p.ws),
             ssl: self.ssl.as_ref().map(|b| b.as_ref().clone()).unwrap_or_default(),
             proxy_v2_options: self.proxy_v2_options,
             ppv2_tlvs: extras.ppv2_tlvs.iter().find(|(i, _)| at(*i)).map(|(_, t)| t.clone()).unwrap_or_default(),
@@ -1029,6 +1042,8 @@ pub struct ServerPool {
     pub error_limit: u32,
     /// `on-error <mode>`: action when `error-limit` is reached (default `fail-check`).
     pub on_error: OnErrorMode,
+    /// `ws`: the protocol of a WebSocket's connection (T705).
+    pub ws: WsProto,
 }
 
 impl Default for ServerPool {
@@ -1044,6 +1059,7 @@ impl Default for ServerPool {
             observe: ObserveMode::None,
             error_limit: 10,
             on_error: OnErrorMode::FailCheck,
+            ws: WsProto::Auto,
         }
     }
 }
@@ -1083,6 +1099,12 @@ impl Server {
     #[must_use]
     pub fn on_error(&self) -> OnErrorMode {
         self.pool.as_ref().map_or(OnErrorMode::FailCheck, |p| p.on_error)
+    }
+
+    /// `ws`: the protocol of a WebSocket's connection.
+    #[must_use]
+    pub fn ws(&self) -> WsProto {
+        self.pool.as_ref().map_or(WsProto::Auto, |p| p.ws)
     }
 
     #[must_use]

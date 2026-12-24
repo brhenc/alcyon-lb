@@ -316,6 +316,7 @@ fn start_adopted(core: &mut StreamCore, mut h2_child: Option<&mut H2Child>, rx: 
 /// head holds, which the server's `Sec-WebSocket-Accept` is not checked against (it is ours).
 fn head_ws<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>, key_written: bool) -> Option<crate::websocket::ReqWs> {
     let (mut ws, _) = crate::websocket::ReqWs::of(headers, false);
+    ws.websocket = true;
     if key_written {
         ws.sent_key = Some(ws.key);
         ws.key = [0; 24];

@@ -2,7 +2,7 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 use super::*;
-use crate::ast::AgentCheckConfig;
+use crate::ast::{AgentCheckConfig, WsProto};
 use crate::{ObserveMode, OnErrorMode};
 
 /// The settings a `server` line starts from, and where its keyword loop begins.
@@ -283,6 +283,7 @@ pub(crate) fn parse_server(
     let mut on_error = base.map(|d| d.on_error).unwrap_or_default();
     let mut check_proto = base.and_then(|d| d.check_proto);
     let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
+    let mut ws = base.map_or(WsProto::Auto, |d| d.ws);
     let mut weight = base.and_then(|d| d.weight);
     let mut slowstart = base.and_then(|d| d.slowstart);
     let mut backup = base.is_some_and(|d| d.backup);
@@ -516,6 +517,10 @@ pub(crate) fn parse_server(
             }
             "proto" => {
                 proto_h2 = parse_server_proto(tokens, i, who)? == "h2";
+                i += 1;
+            }
+            "ws" => {
+                ws = parse_server_ws(tokens, i, who)?;
                 i += 1;
             }
             "cookie" => {
@@ -870,6 +875,7 @@ pub(crate) fn parse_server(
                 observe,
                 error_limit,
                 on_error,
+                ws,
             };
             (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool))
         },
@@ -1488,6 +1494,19 @@ fn parse_server_proto(tokens: &[Token], i: usize, server: Option<&str>) -> Resul
     }
 }
 
+/// `ws { auto | h1 | h2 }` (`srv_parse_ws`): a missing value is a wrong one.
+fn parse_server_ws(tokens: &[Token], i: usize, server: Option<&str>) -> Result<WsProto, ConfigError> {
+    match tokens.get(i + 1).map(|t| t.text.as_str()) {
+        Some("auto") => Ok(WsProto::Auto),
+        Some("h1") => Ok(WsProto::H1),
+        Some("h2") => Ok(WsProto::H2),
+        _ => {
+            let kw = &tokens[i];
+            Err(ConfigError::new(kw.line, kw.col, format!("{}'{}' has to be 'auto', 'h1' or 'h2'.", server_prefix(server), kw.text)))
+        }
+    }
+}
+
 /// `pool-max-conn <max>` (`srv_parse_pool_max_conn`): `atoi`, so text that is not a number
 /// reads as 0, and anything below -1 is refused.
 fn parse_pool_max_conn(tokens: &[Token], i: usize, who: Option<&str>) -> Result<i32, ConfigError> {
@@ -1841,6 +1860,10 @@ fn parse_default_server_settings(
             }
             "proto" => {
                 cfg.proto_h2 = parse_server_proto(tokens, i, None)? == "h2";
+                i += 1;
+            }
+            "ws" => {
+                cfg.ws = parse_server_ws(tokens, i, None)?;
                 i += 1;
             }
             "cookie" => {
@@ -2845,6 +2868,7 @@ pub fn parse_dynamic_server(
     let mut track = base.track;
     let mut agent = base.agent;
     let mut proto_h2 = base.proto_h2;
+    let mut ws = base.ws;
     let mut weight = base.weight;
     let mut backup = base.backup;
     let mut tfo = base.tfo;
@@ -2887,7 +2911,6 @@ pub fn parse_dynamic_server(
                 | "sigalgs"
                 | "tls-tickets"
                 | "guid"
-                | "ws"
                 | "idle-ping"
                 | "init-state"
                 | "minconn"
@@ -3055,6 +3078,10 @@ pub fn parse_dynamic_server(
                 proto_h2 = parse_server_proto(&tokens, i, None).map_err(|e| e.message)? == "h2";
                 i += 1;
             }
+            "ws" => {
+                ws = parse_server_ws(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
             "cookie" => {
                 cookie = Some(server_kw_arg(&tokens, i, None, "expects <value> as argument..").map_err(|e| e.message)?.text.clone());
                 i += 1;
@@ -3161,6 +3188,7 @@ pub fn parse_dynamic_server(
         observe,
         error_limit,
         on_error,
+        ws,
         ..crate::ast::server::ServerPool::default()
     };
     let server = Server {

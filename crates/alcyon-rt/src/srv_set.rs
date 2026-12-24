@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::check::{ServerCheckConfig, ServerStatus};
+use alcyon_config::ast::WsProto;
 use crate::engine::{Proxy, ProxyIdInfo, RateCtr, SrvPoolCfg};
 use crate::track::Track;
 use alcyon_stick_table::{KeyCell, KeyId, ServerKey, ServerKeyType};
@@ -1192,7 +1193,17 @@ fn pp_tlv_fmts(count: usize, extras: &alcyon_config::ast::ServerExtras) -> Optio
 
 fn pool_cfg(s: &alcyon_config::Server, mode_http: bool) -> SrvPoolCfg {
     let p = s.pool.as_deref().copied().unwrap_or_default();
-    SrvPoolCfg { max_conn: p.max_conn, low_conn: p.low_conn, purge_delay_ms: p.purge_delay, h2: mode_http && s.proto_h2, max_reuse: p.max_reuse }
+    let h2 = mode_http && s.proto_h2;
+    // `srv_check_reuse_ws`: without `proto`, what `alpn` says counts, one protocol and no more.
+    // Under `ws auto` `HAProxy` always takes an idle connection, whatever `alpn` lists
+    // (measured on 3.6-dev1).
+    let alpn = s.ssl.as_deref().filter(|t| t.ssl && !s.proto_h2).map_or(&[][..], |t| &t.alpn);
+    let (ws_h2, own) = match p.ws {
+        WsProto::Auto => (h2, true),
+        WsProto::H1 => (false, if alpn.is_empty() { !h2 } else { alpn == ["http/1.1"] }),
+        WsProto::H2 => (true, if alpn.is_empty() { h2 } else { alpn == ["h2"] }),
+    };
+    SrvPoolCfg { max_conn: p.max_conn, low_conn: p.low_conn, purge_delay_ms: p.purge_delay, h2, max_reuse: p.max_reuse, ws_h2: mode_http && ws_h2, ws_apart: mode_http && !own }
 }
 
 /// The idle connection settings of each server of a proxy, and its `proto h2` in `mode http`

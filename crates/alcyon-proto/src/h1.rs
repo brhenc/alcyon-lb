@@ -395,6 +395,8 @@ const SEEN_TE: u8 = 2;
 const SEEN_CONN: u8 = 4;
 /// An `Upgrade` header.
 const SEEN_UPGRADE: u8 = 8;
+/// An `Upgrade` header that lists `websocket`.
+const SEEN_WEBSOCKET: u8 = 16;
 
 /// The [`H1Parser`] `seen` bit of a header name.
 fn seen_bit(name: &[u8]) -> u8 {
@@ -555,6 +557,13 @@ impl H1Parser {
         self.seen & SEEN_UPGRADE != 0
     }
 
+    /// Whether an `Upgrade` header listed `websocket`, whatever `Connection` said
+    /// (`H1_MF_UPG_WEBSOCKET`): what makes a request a WebSocket for the server's `ws`.
+    #[must_use]
+    pub fn saw_websocket(&self) -> bool {
+        self.seen & SEEN_WEBSOCKET != 0
+    }
+
     /// Finalizes parsing on connection close / EOF (for HTTP/1.0 close delimiter fallback).
     pub fn finish(&mut self, htx: &mut HtxSlice<'_>) {
         if matches!(
@@ -604,6 +613,9 @@ impl H1Parser {
             } else if name.eq_ignore_ascii_case("sec-websocket-key") {
                 key |= value.len() == 24;
             }
+        }
+        if websocket {
+            self.seen |= SEEN_WEBSOCKET;
         }
         if conn_upg && websocket && !key
             && self.acc() & crate::vio::VIO_WEBSOCKET_KEY == 0
