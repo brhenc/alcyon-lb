@@ -862,6 +862,63 @@ mod tests {
         Ok(slowest)
     }
 
+    /// A client that is gone during a download gets a few probes until the idle timeout. All that
+    /// was not acknowledged was sent again at each, twice as much every time, and once the table
+    /// of sent packets was full there was no end to it: the watchdog aborted the process (T687).
+    #[test]
+    fn a_client_that_vanishes_is_probed_and_no_more() {
+        let mut t = Conn::new(QuicConfig { max_idle_timeout: Some(Duration::from_secs(30)), ..QuicConfig::default() });
+        let id = t.s.open_stream(t.h, StreamDirection::Unidirectional).expect("stream");
+        // A fast client, until now.
+        if let Some(c) = t.s.conn_mut(t.h) {
+            c.recovery.cc.cwnd = 1 << 30;
+            c.recovery.rtt.smoothed_rtt = Duration::from_millis(1);
+            c.recovery.rtt.rttvar = Duration::from_micros(100);
+        }
+        while t.s.write_stream(t.h, id, &[7; 16_384], false).expect("write") > 0 {}
+        let mut buf = [0u8; 2048];
+        let mut bursts = Vec::new();
+        while t.s.conn_ref(t.h).is_some() {
+            let mut n = 0;
+            while t.s.poll_transmit(t.now, &mut buf).is_some() {
+                n += 1;
+                assert!(n < 100_000, "no end to it, after {bursts:?}");
+            }
+            bursts.push(n);
+            t.now = t.s.poll_timeout().expect("a timer").max(t.now);
+            let now = t.now;
+            t.s.handle_timeout(now);
+        }
+        assert!(bursts[0] > 50, "a download");
+        assert!(bursts.len() > 5 && bursts[1..].iter().all(|n| *n <= 2), "{bursts:?}");
+    }
+
+    /// Small packets fill the table of sent packets before the window: data waits then, and what
+    /// is given up for a probe is sent again, also when it went over a path since left.
+    #[test]
+    fn a_full_table_of_sent_packets_holds_data_back() {
+        let mut t = Conn::new(QuicConfig::default());
+        let id = t.s.open_stream(t.h, StreamDirection::Unidirectional).expect("stream");
+        if let Some(c) = t.s.conn_mut(t.h) {
+            c.recovery.cc.cwnd = 1 << 30;
+        }
+        let mut buf = [0u8; 2048];
+        let mut sent = 0;
+        for _ in 0..10_000 {
+            assert_eq!(t.s.write_stream(t.h, id, b"small", false).expect("write"), 5);
+            while t.s.poll_transmit(t.now, &mut buf).is_some() {
+                sent += 1;
+            }
+        }
+        assert!((1000..3000).contains(&sent), "{sent} packets");
+        let lost = |t: &Conn| t.c().recovery.lost_packets;
+        assert_eq!(lost(&t), 0, "nothing was given up for new data");
+        // The path is left: the oldest packet goes for the probe, and its data is not forgotten.
+        let cid = t.cids()[1];
+        t.send("10.0.0.2:1000", cid, &[Frame::Ping], 1200);
+        assert!(lost(&t) > 0 && t.c().streams.has_pending_tx());
+    }
+
     #[test]
     fn every_response_arrives_whatever_the_address_does() {
         let mut bad = Vec::new();

@@ -191,7 +191,7 @@ impl FusedConn {
             if self.app.rx_acks.ack_needed || self.recovery.loss_probes[2] > 0 {
                 return true;
             }
-            if self.recovery.cc.available_window() >= 64
+            if self.recovery.may_send()
                 && (self.handshake_done_queued
                     || self.path.queued
                     || self.ack_freq_to_send.is_some()
@@ -1062,7 +1062,7 @@ impl FusedEndpoint {
 
         // 3. 1-RTT packet (HANDSHAKE_DONE + ACK + ACK_FREQUENCY + control + STREAM), coalesced if room remains.
         let app_probe = conn.recovery.loss_probes[2] > 0;
-        let cc_allow = conn.recovery.cc.available_window() >= 64 || app_probe;
+        let cc_allow = conn.recovery.may_send() || app_probe;
         let app_want_data = cc_allow
             && (conn.handshake_done_queued
                 || conn.path.queued
@@ -2182,7 +2182,7 @@ impl QuicTransport for FusedEndpoint {
                         if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
                             conn.handshake_done_queued = true;
                         }
-                        conn.recovery.unacked_packets(2, &mut lost);
+                        conn.recovery.probed_packets(&mut lost);
                         requeue_lost_packets(conn, 2, &lost, cfg_af, pkt_thresh);
                     }
                 }

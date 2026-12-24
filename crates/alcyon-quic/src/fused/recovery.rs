@@ -358,9 +358,9 @@ impl SentSpace {
                 self.in_flight_ack_eliciting = self.in_flight_ack_eliciting.saturating_sub(1);
             }
             cc.remove_in_flight(u64::from(evicted.size));
-            return Some(evicted);
         }
-        None
+        // One of a path the connection has left is not in flight, and yet may carry data (T687).
+        (evicted.in_flight || evicted.ack_eliciting).then_some(evicted)
     }
 
     fn trim_front(&mut self) {
@@ -643,6 +643,16 @@ impl RecoveryState {
         }
         self.spaces[level].on_sent(pkt);
         evicted
+    }
+
+    /// Whether 1-RTT data may be sent, a probe aside: the window has room, and so has the table
+    /// of sent packets. A full one gives the oldest up for each new one, whose room in the
+    /// window and data then make the next: without a client that acknowledges, for ever (T687).
+    #[inline]
+    #[must_use]
+    pub fn may_send(&self) -> bool {
+        let sp = &self.spaces[2];
+        self.cc.available_window() >= 64 && (sp.queue.len() < self.max_sent_space_entries || sp.in_flight_ack_eliciting == 0)
     }
 
     /// Goes on with the RTT and the congestion control of another path, from packet `first_pn`
@@ -942,17 +952,12 @@ impl RecoveryState {
         Some(level)
     }
 
-    /// Collects unacked packets in `level` (for PTO retransmission of CRYPTO/STREAM/control).
-    pub fn unacked_packets(&self, level: usize, out: &mut Vec<SentPacket>) {
+    /// The oldest unacknowledged 1-RTT packets, as many as a PTO sends probes: their frames go
+    /// again (RFC 9002 6.2.4). The rest is found lost when a probe is acknowledged. All of them
+    /// here doubled what was in flight at each PTO (T687).
+    pub fn probed_packets(&self, out: &mut Vec<SentPacket>) {
         out.clear();
-        if self.spaces[level].discarded {
-            return;
-        }
-        for pkt in &self.spaces[level].queue {
-            if !pkt.acked && !pkt.declared_lost && pkt.ack_eliciting {
-                out.push(*pkt);
-            }
-        }
+        out.extend(self.spaces[2].queue.iter().filter(|p| !p.acked && !p.declared_lost && p.ack_eliciting).take(2));
     }
 }
 
@@ -1138,7 +1143,7 @@ mod tests {
         let probe_lvl = rec.on_timeout(pto_at, true, Duration::from_millis(25), &mut lost);
         assert_eq!(probe_lvl, Some(2));
         assert_eq!(rec.loss_probes[2], 2);
-        rec.unacked_packets(2, &mut lost);
+        rec.probed_packets(&mut lost);
         assert_eq!(lost.len(), 1);
         assert_eq!(lost[0].pn, 6);
 
@@ -1240,12 +1245,12 @@ mod tests {
         rec.spaces[2].base_pn = 0;
         rec.on_ack_received(2, &ack, t0 + Duration::from_millis(10), true, Duration::from_millis(25), 3, false, &mut acked, &mut lost);
 
-        // Discarded space early returns in on_ack_received, detect_lost_packets, unacked_packets.
+        // Discarded space early returns in on_ack_received, detect_lost_packets, probed_packets.
         rec.discard_space(2);
         let out = rec.on_ack_received(2, &ack, t0 + Duration::from_millis(15), true, Duration::from_millis(25), 3, false, &mut acked, &mut lost);
         assert_eq!(out.newly_acked_count, 0);
         rec.detect_lost_packets(2, t0 + Duration::from_millis(15), &mut lost);
-        rec.unacked_packets(2, &mut lost);
+        rec.probed_packets(&mut lost);
         assert!(lost.is_empty());
     }
 }

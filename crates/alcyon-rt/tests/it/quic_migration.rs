@@ -41,6 +41,11 @@ struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         common::stop(&mut self.child);
+        // An abort ends it as well, and is no soft stop.
+        let status = self.child.try_wait();
+        if !std::thread::panicking() {
+            assert!(matches!(status, Ok(Some(st)) if st.success()), "alcyon ended with {status:?}");
+        }
     }
 }
 
@@ -589,6 +594,27 @@ fn a_copied_packet_does_not_take_the_connection_away() {
         assert_eq!(c.wait(id, "after the copy").len(), 500_000);
     }
     assert!(s.cli("show quic").contains(&c.at().to_string()));
+}
+
+/// Clients that are gone in the middle of a download, as after a lost network: the worker
+/// probes for them now and then, and serves the others.
+#[test]
+fn clients_that_vanish_do_not_keep_a_worker_busy() {
+    let s = Server::start(1, "", "");
+    for _ in 0..3 {
+        let mut c = Client::connect(s.quic);
+        let id = c.open("/big/40000000", 0);
+        while c.raw[&id].len() < 30_000_000 {
+            c.step();
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < end {
+        let start = Instant::now();
+        let mut c = Client::connect(s.quic);
+        c.get("/src", "somebody else");
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?} for a small request", start.elapsed());
+    }
 }
 
 /// The old process of a reload keeps a client that does not move. One that does reaches the
