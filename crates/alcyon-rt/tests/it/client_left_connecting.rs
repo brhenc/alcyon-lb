@@ -147,6 +147,8 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
         drop(s);
         got
     });
+    // A client or a server still there would hold the stop until it is killed.
+    drop((kept, server));
     common::stop(&mut child);
     got
 }
