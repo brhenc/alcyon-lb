@@ -24,7 +24,7 @@ use crate::proxy_state::{ProxiesView, StickView};
 use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
-use crate::txn::MsgState;
+use crate::txn::{ClientMethod, MsgState};
 use crate::proxy::{sess_flags, ClientProto, NOLINGER_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
@@ -19454,7 +19454,13 @@ impl EngineDispatcher<'_> {
     /// `stats_check_uri`: only GET, HEAD and POST reach the stats applet; any other method
     /// is an ordinary request (a PUT to the stats URI goes to the backend).
     fn stats_method_ok(sess: &TcpSession) -> bool {
-        matches!(sess.req_method.as_deref(), Some("GET" | "HEAD" | "POST"))
+        Self::client_method(sess) != ClientMethod::Other
+    }
+
+    /// The method the client sent, whatever `set-method` made of it since.
+    fn client_method(sess: &TcpSession) -> ClientMethod {
+        let written = sess.strm.txn.as_ref().and_then(|t| t.client_method);
+        written.unwrap_or_else(|| ClientMethod::of(sess.req_method.as_deref()))
     }
 
     fn is_stats_request(req_uri: &str, configured_uri: Option<&str>) -> bool {
@@ -19825,7 +19831,7 @@ impl EngineDispatcher<'_> {
         // cross-site one; the form's own verbs are `stats_process_http_post`'s, answered by a
         // redirect to the page. The dashboard's script (JSON requests) and the verbs only Alcyon
         // has (weight, maxconn, counters, sessions) go on below.
-        let is_post = entry.sess.req_method.as_deref() == Some("POST");
+        let is_post = Self::client_method(&entry.sess) == ClientMethod::Post;
         let admin_ok = is_post && Self::stats_admin_allowed(&entry.sess, proxies, serving);
         if is_post {
             let hdrs = Self::stats_req_headers(&entry.sess);
@@ -21391,7 +21397,7 @@ impl EngineDispatcher<'_> {
             if Self::stats_method_ok(&entry.sess) && Self::is_stats_request(req_uri, configured_uri) {
                 // An admin POST is read whole before it acts (`AN_REQ_HTTP_BODY`): held here
                 // until its body is, then back past the rules that already ran.
-                if entry.sess.req_method.as_deref() == Some("POST") && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
+                if Self::client_method(&entry.sess) == ClientMethod::Post && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
                     let at = proxies[proxy_idx].http_req_rules.len();
                     match wait_for_request_body(entry, &proxies[proxy_idx], false, at, None, 0, false, now) {
                         BodyWait::Ready => {}
@@ -24394,6 +24400,10 @@ fn req_set_method(sess: &mut TcpSession, method: String) -> bool {
     sess.with_htx_mut(|htx| {
         let _ = htx.set_method(&method);
     });
+    let sent = ClientMethod::of(sess.req_method.as_deref());
+    if let Some(txn) = sess.strm.txn.as_mut() {
+        txn.client_method.get_or_insert(sent);
+    }
     sess.req_method.set(&method);
     sess.htx_modified = true;
     true

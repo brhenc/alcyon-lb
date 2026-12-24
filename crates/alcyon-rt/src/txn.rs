@@ -2274,6 +2274,26 @@ fn htx_head_size_general(head: &[u8], request: bool) -> Option<u64> {
     Some(size)
 }
 
+/// The methods the stats page knows; any other request to its URI is an ordinary one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientMethod {
+    /// `GET` or `HEAD`.
+    Read,
+    Post,
+    Other,
+}
+
+impl ClientMethod {
+    #[must_use]
+    pub fn of(method: Option<&str>) -> Self {
+        match method {
+            Some("GET" | "HEAD") => Self::Read,
+            Some("POST") => Self::Post,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One request and its response.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2310,6 +2330,9 @@ pub struct HttpTxn {
     /// The client asked for a HEAD. The response is framed by the method the server
     /// answered (a rule may have rewritten it), and the client gets its head alone.
     pub client_head: bool,
+    /// The method the client sent, once `set-method` has written another over it (`HAProxy`'s
+    /// `txn->meth`, set as the head is parsed and by nothing after): who gets the stats page.
+    pub client_method: Option<ClientMethod>,
     /// The request went out on a server connection that had already carried one
     /// (`HAProxy`'s `SF_SRV_REUSED`). If it closes before any response, the client
     /// connection is closed with nothing sent, so the client retries.
@@ -2510,6 +2533,7 @@ impl HttpTxn {
             srv_reused: false,
             keepalive_lost: false,
             client_head: false,
+            client_method: None,
             error: None,
             quiet: false,
             aborted: false,
