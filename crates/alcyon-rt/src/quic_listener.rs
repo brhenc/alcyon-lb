@@ -1685,11 +1685,15 @@ impl QuicListener {
         std::mem::take(&mut self.released)
     }
 
-    /// Whether this listener still has work a soft stop must wait for: a connection that has
-    /// not yet finished closing, or a backend request in flight.
+    /// Whether this listener still has work a soft stop must wait for: a connection that is
+    /// open or has yet to send its close, or a backend request in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        !self.relays.is_empty() || self.endpoint.connection_count() > 0
+        !self.relays.is_empty()
+            || match &self.endpoint {
+                QuicBackend::Quinn(e) => e.is_busy(),
+                QuicBackend::Fused(e) => e.connection_count() > 0,
+            }
     }
 
     /// Sends GOAWAY once on a connection's control stream.

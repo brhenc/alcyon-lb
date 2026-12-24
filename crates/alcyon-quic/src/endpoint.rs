@@ -1242,6 +1242,15 @@ impl QuicTransport for QuicEndpoint {
 }
 
 impl QuicEndpoint {
+    /// Whether a soft stop has something to wait for: a connection still open, or its last
+    /// datagrams. One that is closed (RFC 9000 10.2) stays three probe timeouts more, only to
+    /// answer late packets.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        !self.pending_transmits.is_empty() || !self.to_poll.is_empty()
+            || self.active_handles.iter().any(|&h| self.slots.get(h as usize).and_then(|s| s.live.as_ref()).is_some_and(|l| !l.conn.is_closed()))
+    }
+
     /// The TLS session of `conn` as the `ssl_fc*` fetches read it.
     #[must_use]
     pub fn tls_facts(&self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {

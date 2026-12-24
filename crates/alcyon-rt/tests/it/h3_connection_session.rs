@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct Rig {
-    _alcyon: common::Alcyon,
+    alcyon: common::Alcyon,
     dir: std::path::PathBuf,
     sock: String,
     quic: u16,
@@ -56,7 +56,7 @@ fn start(tag: &str, global_extra: &str, fe_extra: &str) -> Rig {
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
-    Rig { _alcyon: alcyon, dir, sock, quic: quic.port() }
+    Rig { alcyon, dir, sock, quic: quic.port() }
 }
 
 fn cli(sock: &str, cmd: &str) -> String {
@@ -214,5 +214,26 @@ fn global_maxconn_refuses_the_connections_beyond_it() {
     assert_eq!((s["scur"], s["stot"], s["req_tot"]), (3, 3, 3), "{s:?}");
     assert_eq!((i["CurrConns"], i["CurrSslConns"], i["CumSslConns"]), (3, 3, 3));
     assert_eq!(p.line(), "closed");
+}
+}
+
+crate::h3_both_paths! {
+/// A closed connection is not waited for: its peer needs nothing more. `HAProxy` leaves at once
+/// too. The slow answers of this client make a long round trip, and the time a connection stays
+/// closing (RFC 9000 10.2, three times the probe timeout) follows it.
+fn a_soft_stop_does_not_wait_for_closing_connections() {
+    use crate::quic_0rtt::{request, Client, Profile};
+    let mut rig = start("closing", "", "");
+    let mut c = Client::to(([127, 0, 0, 1], rig.quic).into(), &Profile::new());
+    c.send();
+    std::thread::sleep(Duration::from_millis(900));
+    c.finish();
+    c.control();
+    let id = c.open(&request("/", 0));
+    assert_eq!(c.response(id), "200");
+    c.settle();
+    let start = Instant::now();
+    common::stop(&mut rig.alcyon.0);
+    assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
 }
 }
