@@ -421,7 +421,9 @@ impl Expr {
         self.eval_line(registry, ctx) || self.alternates.iter().any(|e| e.eval(registry, ctx))
     }
 
-    fn eval_line(&self, registry: &Registry, ctx: &SampleContext) -> bool {
+    /// [`Self::eval`] of this line alone.
+    #[must_use]
+    pub fn eval_line(&self, registry: &Registry, ctx: &SampleContext) -> bool {
         // No list of the samples and no copy of the converters: each sample is matched as it
         // comes (T437).
         let test = |smp: &Smp| match self.matcher {
@@ -1106,17 +1108,5 @@ mod tests {
         let ctx = SampleContext { phase: &crate::PhaseCtx { htx: Some(&htx), ..Default::default() }, live: None };
         assert!(first.eval(&registry, &ctx));
         assert!(!Expr::parse("path /a").unwrap().eval(&registry, &ctx));
-    }
-
-    #[test]
-    fn a_pattern_list_waits_for_the_payload_like_its_members() {
-        let list = Expr::parse("req.payload(0,0) -m sub abc de").unwrap().matcher.unwrap();
-        assert_eq!(list.min_pattern_len(), 2);
-        assert!(list.may_match_later(false));
-        assert!(!list.may_match_later(true));
-        let reg = Expr::parse("req.payload(0,0) -m reg ^a b$").unwrap().matcher.unwrap();
-        assert!(reg.may_match_later(true));
-        let beg = Expr::parse("req.payload(0,0) -m beg a b").unwrap().matcher.unwrap();
-        assert!(!beg.may_match_later(false));
     }
 }

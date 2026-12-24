@@ -169,35 +169,6 @@ pub(crate) fn match_word(smp: &[u8], pattern: &[u8], delimiters: &[u8], icase: b
 }
 
 impl Matcher {
-    /// The shortest sample this matcher can accept, for deciding whether to wait for more
-    /// payload; a list answers with its shortest pattern.
-    #[must_use]
-    pub fn min_pattern_len(&self) -> usize {
-        match self {
-            Matcher::Str { target, .. } => target.len(),
-            Matcher::Beg { prefix, .. } => prefix.len(),
-            Matcher::End { suffix, .. } => suffix.len(),
-            Matcher::Sub { sub, .. } => sub.len(),
-            Matcher::Bin(target) => target.len(),
-            Matcher::Any(list) => list.iter().map(Matcher::min_pattern_len).min().unwrap_or(1),
-            Matcher::File(f) => f.min_pattern_len(),
-            _ => 1,
-        }
-    }
-
-    /// Whether a non-match on a payload that may still grow is not final: an unanchored
-    /// substring, a suffix or a regex can match once more bytes arrive.
-    #[must_use]
-    pub fn may_match_later(&self, ends_with_newline: bool) -> bool {
-        match self {
-            Matcher::Sub { .. } => !ends_with_newline,
-            Matcher::End { .. } | Matcher::Reg(_) => true,
-            Matcher::Any(list) => list.iter().any(|m| m.may_match_later(ends_with_newline)),
-            Matcher::File(f) => f.may_match_later(ends_with_newline),
-            _ => false,
-        }
-    }
-
     /// Compiles a matcher pattern from method name and pattern string.
     ///
     /// # Errors
@@ -517,18 +488,6 @@ mod tests {
             assert!(!dir("//", smp), "{smp:?}");
         }
         assert!(!Matcher::compile("dom", ".").unwrap().matches(&Sample::Str("a.b".into())));
-    }
-
-    #[test]
-    fn a_list_knows_its_shortest_pattern() {
-        let m = |method: &str, p: &str| Matcher::compile(method, p).unwrap();
-        assert_eq!(m("str", "abc").min_pattern_len(), 3);
-        assert_eq!(m("beg", "ab").min_pattern_len(), 2);
-        assert_eq!(m("end", "a").min_pattern_len(), 1);
-        assert_eq!(m("bin", "0a0b").min_pattern_len(), 2);
-        assert_eq!(m("int", "5").min_pattern_len(), 1);
-        assert_eq!(Matcher::Any(vec![m("sub", "abc"), m("beg", "de")]).min_pattern_len(), 2);
-        assert_eq!(Matcher::Any(Vec::new()).min_pattern_len(), 1);
     }
 
     #[test]

@@ -541,6 +541,7 @@ mod proxy_v2_ssl_tlvs;
 mod proxy_v2_tlv_fetch_location;
 mod proxy_v2_unique_id;
 mod content_rules_whole_head;
+mod content_rules_when_decided;
 mod reads_per_request;
 mod stream_object;
 mod redispatch;

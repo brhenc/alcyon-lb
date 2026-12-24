@@ -11973,16 +11973,14 @@ fn eval_tcp_req_content_rules(
     let has_content = !req_bytes.is_empty() || sess.req_head_pending;
     let expired = sess.local.inspect_exp.is_expired(now);
     let client_closed = sess.cli_state == ScState::ShutR || sess.cli_state == ScState::Closed;
-    let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed;
+    // `tcp_inspect_request`: a full buffer has no room for the data a rule would wait for.
+    let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed && !sess.core.req.is_full();
 
     // In HTTP mode `HAProxy` creates the stream, and so runs these rules, once the mux has a
     // whole, valid head (`h1_process_demux`): a connection closed, timed out or refused (400)
     // before that has none run, and `inspect-delay` ending lets none run early.
     if sess.facts.mode == Mode::Http && !sess.has_htx && !sess.req_head_pending {
         return if client_closed { ContentEvalResult::Done } else { ContentEvalResult::Waiting };
-    }
-    if !has_content && can_wait {
-        return ContentEvalResult::Waiting;
     }
 
     // `HAProxy` resumes at the action that waited (`s->current_rule`), so that those before it
@@ -12017,7 +12015,9 @@ fn eval_tcp_req_content_rules(
         ssl_bc: sess.core.srv_xprt.ssl_facts(),
         ssl_s_leaf: sess.core.srv_xprt.peer_leaf(),
         ssl_s_chain: sess.core.srv_xprt.peer_chain(),
-        req_body: if has_content { Some(req_bytes) } else { None },
+        // A TCP stream's rules run on what is there, be it nothing: a server that speaks first
+        // is not kept from it by an `inspect-delay` no rule needs.
+        req_body: (has_content || sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         req_entity: (sess.facts.mode == Mode::Http).then_some(&entity as &dyn alcyon_sample::RequestEntity),
         raw_req: (sess.facts.mode == Mode::Tcp).then_some(req_bytes),
         fc_tcp_fd: sess.fc_tcp_fd(),
@@ -12325,36 +12325,13 @@ fn eval_tcp_req_content_rules(
 }
 
 /// Whether a sample of the response may still change while more of it can arrive
-/// (`SMP_F_MAY_CHANGE`): `smp_fetch_payload` sets it with no length or not enough bytes
-/// yet, `smp_fetch_len` always (src/payload.c). The FIX converters decide it themselves
-/// from the message (`sample_conv_fix_is_valid`, `sample_conv_fix_tag_value`): only a
-/// message that needs more data may change.
+/// (`SMP_F_MAY_CHANGE`): `smp_fetch_len` always sets it, the others say themselves
+/// (`src/payload.c`).
 fn res_sample_may_change(expr: &Expr, rep: &[u8]) -> bool {
-    if expr.fetch_name == "res.len" {
-        return true;
-    }
-    if let Some(wait) = alcyon_sample::raw_may_change(&expr.fetch_name, &expr.fetch_args, rep) {
-        return wait;
-    }
-    if expr.fetch_name != "res.payload" {
-        return false;
-    }
-    let arg = |i: usize| expr.fetch_args.get(i).and_then(|a| a.trim().parse::<usize>().ok()).unwrap_or(0);
-    let (off, len) = (arg(0), arg(1));
-    if off.saturating_add(len) > rep.len() {
-        // `too_short`: the fetch itself fails, and may succeed with more data.
-        return true;
-    }
-    let payload = if len == 0 { &rep[off..] } else { &rep[off..off + len] };
-    match expr.converters.first().map(|(name, args)| (name.as_str(), args)) {
-        Some(("fix_is_valid", _)) => {
-            alcyon_sample::fix::validate_message(payload) == alcyon_sample::fix::Validity::NeedMoreData
-        }
-        Some(("fix_tag_value", args)) => {
-            let id = args.first().and_then(|a| alcyon_sample::fix::tag_id(a.trim()));
-            id.is_some_and(|id| alcyon_sample::fix::tag_value(payload, id) == alcyon_sample::fix::TagValue::NeedMoreData)
-        }
-        _ => len == 0,
+    match expr.fetch_name.as_str() {
+        "res.len" => true,
+        "res.payload" => crate::proxy::payload_may_change(expr, rep),
+        fetch => alcyon_sample::raw_may_change(fetch, &expr.fetch_args, rep) == Some(true),
     }
 }
 
@@ -17257,7 +17234,7 @@ impl EngineDispatcher<'_> {
                 // only once the handshake is done (`HAProxy` starts the request's analysers
                 // after it); until then this pass waits, as one that has no content to look
                 // at yet.
-                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() && entry.sess.cli_xprt.is_ready() {
+                if !entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) && !entry.sess.is_done() && entry.sess.cli_xprt.is_ready() && !entry.sess.handshake_pending() {
                     let proxy_idx = entry.route.proxy_idx;
                     // The request's capture slots exist from the first rule that can fill one:
                     // `begin_http_stream` keeps what these rules wrote in the slots no header fills.
