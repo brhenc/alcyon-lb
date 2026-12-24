@@ -63,6 +63,9 @@ pub struct QuicConfig {
     /// acknowledge only every `threshold + 1` ack-eliciting packets, or after `max_delay`
     /// (default off: HAProxy sends no ACK_FREQUENCY, so the A/B stays fair).
     pub ack_frequency: Option<(u32, Duration)>,
+    /// Clients may move a connection to another address on purpose (T687, fused transport).
+    /// One whose address a NAT changed is followed either way.
+    pub migration: bool,
     /// Anti-amplification factor limit for unvalidated peer paths (default: 3, per RFC 9000 §8.1).
     pub anti_amplification_factor: u64,
 }
@@ -90,6 +93,7 @@ impl Default for QuicConfig {
             require_retry: false,
             retry_threshold: 100,
             ack_frequency: None,
+            migration: true,
             anti_amplification_factor: 3,
         }
     }

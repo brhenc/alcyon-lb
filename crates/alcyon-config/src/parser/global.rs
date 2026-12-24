@@ -1237,6 +1237,19 @@ pub(crate) fn parse_global_directive(
         }
         // Q0 (Alcyon-only): reach `QuicConfig::ack_frequency` in `engine.rs`, where the QUIC
         // listener is built, and from there `quinn_proto::TransportConfig`.
+        // T687 (Alcyon-only): reaches `QuicConfig::migration` in `open_quic_bind` (`engine.rs`).
+        "tune.alcyon.quic-migration" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            global.quic_migration = Some(match tokens.get(1).map(|t| t.text.as_str()) {
+                Some("on") => true,
+                Some("off") => false,
+                Some(other) => return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects 'on' or 'off', got '{other}'.", kw.text))),
+                None => return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects 'on' or 'off'.", kw.text))),
+            });
+            Ok(())
+        }
         "tune.alcyon.quic-ack-frequency" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
@@ -3488,6 +3501,18 @@ mod strtol_octal_tests {
         assert_eq!(strtol_octal("-0"), 0);
         // Trailing bytes are ignored (not an error).
         assert_eq!(strtol_octal("600x"), 0o600);
+    }
+
+    #[test]
+    fn tune_alcyon_quic_migration_parses_and_refuses_bad_args() {
+        let parse = crate::parse_config;
+        let got = |s: &str| parse(&format!("global\n  tune.alcyon.quic-migration{s}\n")).map(|c| c.global.expect("g").quic_migration);
+        assert_eq!(got(" on").expect("on"), Some(true));
+        assert_eq!(got(" off").expect("off"), Some(false));
+        for (args, want) in [("", "expects 'on' or 'off'."), (" yes", "got 'yes'"), (" on x", "unexpected argument 'x'")] {
+            let e = got(args).expect_err(args).to_string();
+            assert!(e.contains(want), "{e}");
+        }
     }
 
     #[test]

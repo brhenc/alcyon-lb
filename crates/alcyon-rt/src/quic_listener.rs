@@ -414,6 +414,15 @@ pub struct QuicListener {
     wake: Vec<alcyon_sched::TaskRef>,
     /// An owner wrote to the transport since the last `send_batch`.
     dirty: bool,
+    /// The bind address's connection ID key and lanes, and this worker's number (T687);
+    /// `None` for a listener that is not a worker's, or not of the fused transport.
+    steering: Option<(Arc<crate::quic_steer::Steering>, usize)>,
+    /// Something is in this worker's lane.
+    steered: bool,
+    /// The lane's queue while it is served: the two are exchanged.
+    steered_in: VecDeque<crate::quic_steer::Steered>,
+    steered_to: Vec<u16>,
+    moved: Vec<(u32, ConnHandle, SocketAddr)>,
 }
 
 /// What the listener keeps of one connection (Q1: the maps by connection ID it replaces).
@@ -606,7 +615,7 @@ impl QuicListener {
         mode: alcyon_config::QuicTransportMode,
     ) -> io::Result<Self> {
         let config = quic_config.unwrap_or_default();
-        let endpoint = match mode {
+        let mut endpoint = match mode {
             alcyon_config::QuicTransportMode::Quinn => {
                 let server_config = config
                     .build_server_config(tls)
@@ -631,11 +640,21 @@ impl QuicListener {
                 QuicBackend::Fused(endpoint)
             }
         };
+        let mut steering = None;
+        if let (Some(w), QuicBackend::Fused(ep)) = (worker, &mut endpoint) {
+            if let Some(id) = u16::try_from(w).ok().filter(|_| w < alcyon_quic::fused::path::CidKey::MAX_WORKERS) {
+                let s = crate::quic_steer::Steering::join(addr, w, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
+                ep.set_cid_key(Arc::clone(s.key()), id);
+                steering = Some((s, w));
+            }
+        }
         let socket = match worker.and_then(|w| take_prebound(addr, w)) {
             Some(s) => s,
             None => DgramSocket::bind(addr)?,
         };
-        Ok(Self::from_socket(addr, socket, endpoint))
+        let mut ql = Self::from_socket(addr, socket, endpoint);
+        ql.steering = steering;
+        Ok(ql)
     }
 
     /// Wraps a bound UDP socket and an already-configured endpoint.
@@ -681,6 +700,11 @@ impl QuicListener {
             new_owned: Vec::new(),
             wake: Vec::new(),
             dirty: false,
+            steering: None,
+            steered: false,
+            steered_in: VecDeque::new(),
+            steered_to: Vec::new(),
+            moved: Vec::new(),
         }
     }
 
@@ -695,6 +719,59 @@ impl QuicListener {
     /// number and ends the connection when they are done). 0 is no limit.
     pub fn set_stream_max_total(&mut self, n: u32) {
         self.stream_max_total = n;
+    }
+
+    /// Another worker left datagrams for this one's connections (`Signal::QuicSteered`).
+    pub fn mark_steered(&mut self) {
+        self.steered = self.steering.is_some();
+        self.ready |= self.steered;
+    }
+
+    /// The workers left datagrams for since the last call, each to be signalled.
+    pub fn take_steered_to(&mut self) -> std::vec::Drain<'_, u16> {
+        self.steered_to.drain(..)
+    }
+
+    /// The owned connections whose client's address changed since the last call: the owner's
+    /// entry and the new address, which the client has shown to be its own (T687).
+    pub fn take_moved(&mut self) -> Vec<(u32, ConnHandle, SocketAddr)> {
+        std::mem::take(&mut self.moved)
+    }
+
+    /// The client of `conn` now has the address `remote`.
+    #[cold]
+    fn follow(&mut self, conn: ConnHandle, remote: SocketAddr) {
+        let Some(slot) = slot_of(&mut self.conns, conn) else { return };
+        let changed = slot.peer.replace(remote) != Some(remote);
+        if let Some((idx, task)) = slot.owned.as_ref().and_then(|oc| oc.owner) {
+            if changed {
+                self.moved.push((idx, conn, remote));
+            }
+            // Its requests waited for this.
+            push_wake(&mut self.wake, task);
+        }
+        // A socket of its own is what keeps the datagrams of a stopping process (`pin_peers`).
+        if changed && self.stopping {
+            if !self.pinned.iter().any(|(p, _)| *p == remote) {
+                let local = self.endpoint.local_ip_of(conn);
+                self.pin(remote, local);
+            }
+            self.release_pinned();
+        }
+    }
+
+    /// Hands the endpoint the datagrams other workers read for it; how many.
+    #[cold]
+    fn recv_steered(&mut self, now: Instant) -> usize {
+        self.steered = false;
+        let Some((steering, worker)) = &self.steering else { return 0 };
+        steering.take(*worker, &mut self.steered_in);
+        let n = self.steered_in.len();
+        for d in self.steered_in.drain(..) {
+            // One this worker does not know either is dropped: it is not sent round.
+            let _ = self.endpoint.handle_datagram(now, d.src, d.dst, &d.data);
+        }
+        n
     }
 
     /// Connections admitted since the last call, each for the engine to give an owner
@@ -763,6 +840,11 @@ impl QuicListener {
         }
         for (id, code) in oc.stopped.drain(..) {
             let _ = mux.on_stop_sending(id, code);
+        }
+        // Requests wait until the address they come from is known to be the client's
+        // (`follow` wakes the owner then): a rule on `src` is to see the right one (T687).
+        if matches!(&self.endpoint, QuicBackend::Fused(ep) if ep.settled_remote(conn_id).is_none()) {
+            return OwnerConn::Open;
         }
         let mut i = 0;
         while i < oc.read.len() {
@@ -1162,7 +1244,7 @@ impl QuicListener {
     /// sleep, the socket may have nothing left to wake it (T560).
     #[must_use]
     pub fn has_backlog(&self) -> bool {
-        self.rx_len > 0 || self.endpoint.has_deferred()
+        self.rx_len > 0 || self.steered || self.endpoint.has_deferred()
     }
 
     /// Receives incoming datagrams and passes them to the QUIC transport, `RX_PER_PASS` at
@@ -1180,18 +1262,23 @@ impl QuicListener {
     /// Returns an error if a non-transient socket error occurs.
     pub fn recv_batch(&mut self, now: Instant) -> io::Result<usize> {
         self.fill_ring()?;
-        let mut n = 0;
+        let mut n = if self.steered { self.recv_steered(now) } else { 0 };
+        let limit = n + RX_PER_PASS;
         let mut accepted = 0;
         loop {
             let mut since_read = 0;
-            while self.rx_len > 0 && n < RX_PER_PASS {
+            while self.rx_len > 0 && n < limit {
                 let i = self.rx_head;
                 let meta = self.rx_meta[i];
                 self.rx_head = (i + 1) % RX_RING;
                 self.rx_len -= 1;
                 n += 1;
                 let Some(src) = meta.src.filter(|_| !meta.truncated) else { continue };
-                let _ = self.endpoint.handle_datagram(now, src, meta.dst, &self.recv_raw_bufs[i][..meta.len]);
+                if let Ok(alcyon_quic::DatagramOutcome::Elsewhere(w)) = self.endpoint.handle_datagram(now, src, meta.dst, &self.recv_raw_bufs[i][..meta.len]) {
+                    if self.steering.as_ref().is_some_and(|(s, _)| s.send(usize::from(w), src, meta.dst, &self.recv_raw_bufs[i][..meta.len])) {
+                        self.steered_to.push(w);
+                    }
+                }
                 since_read += 1;
                 if since_read >= BATCH_SIZE {
                     since_read = 0;
@@ -1473,6 +1560,7 @@ impl QuicListener {
                     }
                 }
                 // Room on a stream an owner writes: it writes the rest (T509).
+                TransportEvent::PathSettled { conn, remote } => self.follow(conn, remote),
                 TransportEvent::StreamWritable { conn, .. } => {
                     self.owned_news(conn, None, None);
                 }

@@ -6765,6 +6765,8 @@ fn open_quic_bind(
         streams = streams.min(total);
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
+    // T687: off, a client is asked not to move and gets no connection ID to do it with.
+    qc.migration = g.and_then(|g| g.quic_migration) != Some(false);
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
     // Q-6: `fused` is the default QUIC transport in mux mode; `quinn` remains selectable via
     // `tune.alcyon.quic-transport quinn` or `ALCYON_QUIC_TRANSPORT=quinn`. Relay mode stays on
@@ -9161,6 +9163,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             crate::buf_wait::offer_shelved();
             self.wake_buffer_waiters();
         }
+        if sig & Signal::QuicSteered as u8 != 0 {
+            for ql in &mut self.quic_listeners {
+                ql.mark_steered();
+            }
+        }
     }
 
     /// Shuts down this worker's streams `f` names; how many.
@@ -9617,6 +9624,62 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 }
                 self.quic_listeners[q_idx].set_owner(conn, idx, task);
                 self.scheduler.tasklet_wakeup(task, Class::Urgent, state::WOKEN_IO);
+            }
+        }
+    }
+
+    /// Clients of HTTP/3 connections that have another address (T687): `src` is the new one for
+    /// the requests that follow, while one that runs keeps its own. From another IP address
+    /// the connection is judged as a new one is: the `tcp-request connection` and `session`
+    /// rules run again, so that nobody gets past them by moving, and what they track is tracked
+    /// for the new address and no longer for the old.
+    fn follow_quic_moves(&mut self) {
+        for q_idx in 0..self.quic_listeners.len() {
+            let Some(proxy_idx) = self.quic_listeners[q_idx].frontend() else { continue };
+            let local = self.quic_listeners[q_idx].addr();
+            for (idx, conn, peer) in self.quic_listeners[q_idx].take_moved() {
+                let Some(e) = self.sessions.get_mut(idx) else { continue };
+                if e.sess.h3_owner().is_none_or(|h| h.conn != conn || h.listener as usize != q_idx) {
+                    continue;
+                }
+                let sess = &mut e.sess;
+                let before = sess.facts.fc_src;
+                if before.is_some_and(|b| b.ip() == peer.ip()) {
+                    // Unless a rule had set another `src`.
+                    if sess.local.client_addr == before {
+                        sess.local.client_addr = Some(peer);
+                    }
+                    sess.facts.fc_src = Some(peer);
+                    continue;
+                }
+                let emit_val = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: self.any_connect_log, hostname: &self.log_send_hostname };
+                let step_emit = self.any_step_log.then_some(&emit_val);
+                let mut tracked = crate::proxy::TrackedSc::default();
+                let ConnEvalOutcome::Accept(client_addr, server_addr, fc_src, fc_dst, _, _, vars) =
+                    eval_tcp_req_conn_rules(&self.proxies[proxy_idx], &self.proxies, sample_registry(), Some(peer), Some(local), None, Some(&mut tracked), step_emit, None)
+                else {
+                    untrack_slots(&self.proxies, &tracked);
+                    self.proxies[proxy_idx].counters().denied_conn.fetch_add(1, Ordering::Relaxed);
+                    self.quic_listeners[q_idx].refuse(conn);
+                    continue;
+                };
+                untrack_slots(&self.proxies, &std::mem::replace(&mut sess.tracked_sc, tracked));
+                sess.local.client_addr = client_addr;
+                sess.local.server_addr = server_addr;
+                sess.facts.fc_src = fc_src;
+                sess.facts.fc_dst = fc_dst;
+                sess.sess_addr = None;
+                if !vars.is_empty() {
+                    sess.strm.vars.copy_scope_from(&vars, alcyon_sample::vars::Scope::Sess);
+                }
+                stream_timeouts_enter(&self.proxies, proxy_idx, proxy_idx, sess);
+                let proxies = &self.proxies;
+                let out = with_stream_vars(sess, &proxies[proxy_idx], |sess| eval_tcp_req_session_rules(&proxies[proxy_idx], proxies, sample_registry(), sess, step_emit));
+                CURRENT_TIMEOUTS.set(None);
+                if out != SessionEvalOutcome::Accept {
+                    self.proxies[proxy_idx].counters().denied_sess.fetch_add(1, Ordering::Relaxed);
+                    self.quic_listeners[q_idx].refuse(conn);
+                }
             }
         }
     }
@@ -10204,8 +10267,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
+            for ql in &mut self.quic_listeners {
+                for w in ql.take_steered_to() {
+                    self.mailboxes.signal(usize::from(w), crate::mailbox::Signal::QuicSteered);
+                }
+            }
             self.admit_quic_connections();
             self.adopt_quic_owners();
+            self.follow_quic_moves();
             self.adopt_quic_streams();
             self.sync_quic_backend_fds();
             let mut quic_wake = std::mem::take(&mut self.wake_scratch);

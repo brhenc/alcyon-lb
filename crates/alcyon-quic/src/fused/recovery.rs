@@ -49,6 +49,8 @@ pub const CTRL_MAX_STREAMS_BIDI: u16 = 1 << 2;
 pub const CTRL_MAX_STREAMS_UNI: u16 = 1 << 3;
 pub const CTRL_ACK_FREQUENCY: u16 = 1 << 4;
 pub const CTRL_PING: u16 = 1 << 5;
+/// `NEW_CONNECTION_ID` or `RETIRE_CONNECTION_ID` frames: `PathState` knows which (T687).
+pub const CTRL_PATH: u16 = 1 << 8;
 
 /// Inline record of one `STREAM` frame transmitted in a 1-RTT packet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -596,6 +598,8 @@ pub struct RecoveryState {
     pub ack_freq_requested_delay: Duration,
     /// Highest 1-RTT packet number previously acknowledged by an ACK-only packet.
     last_app_largest_acked: Option<u64>,
+    /// First 1-RTT packet of the current path: earlier ones say nothing of its RTT (T687).
+    path_first_pn: u64,
     /// Per-connection cap on tracked entries per [`SentSpace`], computed once from `send_window`.
     max_sent_space_entries: usize,
 }
@@ -621,6 +625,7 @@ impl RecoveryState {
             ack_freq_requested_threshold: None,
             ack_freq_requested_delay: Duration::from_millis(25),
             last_app_largest_acked: None,
+            path_first_pn: 0,
             max_sent_space_entries: sent_space_cap(send_window),
         }
     }
@@ -638,6 +643,25 @@ impl RecoveryState {
         }
         self.spaces[level].on_sent(pkt);
         evicted
+    }
+
+    /// Goes on with the RTT and the congestion control of another path, from packet `first_pn`
+    /// on, and returns those of the path left (RFC 9000 9.4). What is in flight there counts
+    /// for neither: it may still be acknowledged, or be found lost once a packet of the new
+    /// path is, which the probe asked for here makes sure of.
+    pub fn change_path(&mut self, rtt: RttEstimator, mut cc: CongestionController, first_pn: u64) -> (RttEstimator, CongestionController) {
+        cc.remove_in_flight(u64::MAX);
+        for sp in &mut self.spaces {
+            for pkt in &mut sp.queue {
+                pkt.in_flight = false;
+            }
+            sp.in_flight_ack_eliciting = 0;
+            sp.loss_time = None;
+        }
+        self.path_first_pn = first_pn;
+        self.pto_count = 0;
+        self.loss_probes[2] = 1;
+        (std::mem::replace(&mut self.rtt, rtt), std::mem::replace(&mut self.cc, cc))
     }
 
     pub fn discard_space(&mut self, level: usize) {
@@ -725,7 +749,7 @@ impl RecoveryState {
 
         // Update RTT if largest_acked was newly acknowledged and at least one ack-eliciting packet was acked.
         if let Some(sent_time) = largest_newly_acked_sent {
-            if any_newly_acked_ae {
+            if any_newly_acked_ae && ack.largest_acked >= self.path_first_pn {
                 let latest_rtt = now.saturating_duration_since(sent_time);
                 let ack_delay_us = ack.ack_delay.checked_shl(u32::from(peer_ack_delay_exp.min(20))).unwrap_or(u64::MAX);
                 let ack_delay = if level == 2 {
