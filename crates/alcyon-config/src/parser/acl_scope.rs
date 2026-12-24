@@ -11,6 +11,8 @@
 use std::cell::RefCell;
 
 use super::{ConfigError, Token};
+use crate::ast::global::WarnStyle;
+use crate::ast::AclCondition;
 
 const PREDEFINED: &[&str] = &[
     "TRUE", "FALSE", "LOCALHOST", "HTTP", "HTTP_1.0", "HTTP_1.1", "HTTP_2.0", "HTTP_3.0", "METH_CONNECT", "METH_DELETE",
@@ -23,7 +25,8 @@ struct Scope {
     /// False outside `parse_str`: the condition parser is then called on its own (unit
     /// tests) and checks nothing.
     active: bool,
-    acls: Vec<String>,
+    /// Each with the first keyword of its expressions that [`has_many_forms`].
+    acls: Vec<(String, Option<String>)>,
     /// `frontend`, `backend` or `proxy` (a `listen`), and the proxy's name.
     kind: &'static str,
     proxy: String,
@@ -31,6 +34,37 @@ struct Scope {
     line: Vec<String>,
     /// A `global` line above had `expose-experimental-directives`.
     experimental: bool,
+    /// What the last `on-unreliable-rules` above says.
+    unreliable: Unreliable,
+}
+
+/// How access rules that are easy to bypass are reported (`on-unreliable-rules`).
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Unreliable {
+    #[default]
+    Notice,
+    Warn,
+    Ignore,
+}
+
+/// The predefined ACLs on the URL, with the keyword `default_acl_list` has for each.
+const PREDEFINED_ON_URL: &[(&str, &str)] = &[("HTTP_URL_ABS", "url_reg"), ("HTTP_URL_SLASH", "url_beg"), ("HTTP_URL_STAR", "url")];
+
+/// The keyword an ACL expression starts with: without arguments and converters.
+fn keyword(expr: &str) -> &str {
+    expr.split(['(', ',', ' ']).next().unwrap_or("")
+}
+
+/// Whether what `kw` matches has other forms that mean the same to a server (`%`-encoding,
+/// case, `/./`): the fetches with `SMP_USE__MAY_ALIAS` and the ACL keywords made of them.
+fn has_many_forms(kw: &str) -> bool {
+    const FETCHES: &[&str] = &[
+        "base", "base32", "base32+src", "baseq", "capture.req.uri", "path", "pathq", "query", "req.body_param", "url", "url32", "url32+src",
+        "url_param", "urlp", "urlp_val",
+    ];
+    const MATCHES: &[&str] = &["beg", "dir", "dom", "end", "len", "reg", "sub"];
+    FETCHES.contains(&kw)
+        || kw.rsplit_once('_').is_some_and(|(fetch, m)| matches!(fetch, "base" | "path" | "url" | "urlp") && MATCHES.contains(&m))
 }
 
 thread_local! {
@@ -45,6 +79,49 @@ pub(crate) fn begin() {
 /// `expose-experimental-directives` was read: the experimental actions that follow are allowed.
 pub(crate) fn allow_experimental() {
     SCOPE.with(|s| s.borrow_mut().experimental = true);
+}
+
+/// `on-unreliable-rules` was read: it is for the rules that follow.
+pub(crate) fn set_unreliable(how: Unreliable) {
+    SCOPE.with(|s| s.borrow_mut().unreliable = how);
+}
+
+/// Reports the access rule `http-request <action>` on `line` if a match on contents of many
+/// equivalent forms makes its condition true (`acl_cond_find_positive_use`, `src/acl.c`).
+pub(crate) fn report_unreliable(line: usize, action: &str, cond: &AclCondition) {
+    let found = SCOPE.with(|s| {
+        let s = s.borrow();
+        let style = match s.unreliable {
+            Unreliable::Notice => WarnStyle::Notice,
+            Unreliable::Warn => WarnStyle::Spaced,
+            Unreliable::Ignore => return None,
+        };
+        let what = cond.terms.iter().filter(|t| t.negated != cond.is_if).find_map(|t| {
+            if let Some(expr) = t.name.strip_prefix("{ ") {
+                return Some(keyword(expr)).filter(|kw| has_many_forms(kw)).map(|kw| format!("'{kw}'"));
+            }
+            // A declared one comes before the predefined one of its name.
+            let kw = match s.acls.iter().find(|(name, _)| *name == t.name) {
+                Some((_, kw)) => kw.as_deref(),
+                None => PREDEFINED_ON_URL.iter().find(|(name, _)| *name == t.name).map(|(_, kw)| *kw),
+            };
+            kw.map(|kw| format!("'{kw}' (from ACL '{}')", t.name))
+        });
+        what.map(|what| (style, what))
+    });
+    let Some((style, what)) = found else { return };
+    let at = if style == WarnStyle::Notice { "config : parsing {at} : " } else { "" };
+    let word = if cond.is_if { "if" } else { "unless" };
+    super::warn::push(
+        line,
+        style,
+        &format!(
+            "{at}'http-request {action}' applies when {what} matches a pattern, which may be bypassed since HTTP allows many equivalent \
+             forms of a same request (case, %-encoding, '//', '/./', '/../', '\\', etc). Only rejecting what was not explicitly accepted \
+             is reliable (e.g. 'http-request {action} unless <accepted>'). If this rule is only an extra filter, add 'no-warn' before \
+             '{word}' to silence this warning. See 'Secure filtering of HTTP requests' in the configuration manual."
+        ),
+    );
 }
 
 /// Whether `expose-experimental-directives` has been read so far in this parse.
@@ -81,11 +158,13 @@ pub(crate) fn enter_line(tokens: &[Token]) {
 }
 
 /// Records an `acl` line that parsed.
-pub(crate) fn declare(name: &str) {
+pub(crate) fn declare(name: &str, expr: &str) {
     SCOPE.with(|s| {
         let mut s = s.borrow_mut();
-        if s.active && !s.acls.iter().any(|a| a == name) {
-            s.acls.push(name.to_string());
+        let kw = || Some(keyword(expr)).filter(|kw| has_many_forms(kw)).map(str::to_string);
+        match s.acls.iter_mut().find(|(a, _)| a == name) {
+            Some((_, first)) => *first = first.take().or_else(kw),
+            None => s.acls.push((name.to_string(), kw())),
         }
     });
 }
@@ -95,7 +174,7 @@ pub(crate) fn declare(name: &str) {
 pub(crate) fn check_term(name: &str, at: &Token) -> Result<(), ConfigError> {
     SCOPE.with(|s| {
         let s = s.borrow();
-        if !s.active || PREDEFINED.contains(&name) || s.acls.iter().any(|a| a == name) {
+        if !s.active || PREDEFINED.contains(&name) || s.acls.iter().any(|(a, _)| a == name) {
             return Ok(());
         }
         let w = |i: usize| s.line.get(i).map_or("", String::as_str);

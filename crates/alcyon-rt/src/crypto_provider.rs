@@ -34,15 +34,15 @@ pub fn apply(config: &Config) -> io::Result<()> {
 /// `set ssl crypto-provider <name>`: the answer. Every TLS configuration is built on the new
 /// provider first; the swap happens only when all of them are, so a failure changes nothing.
 #[must_use]
-pub fn set(args: &str) -> String {
+pub fn set(args: &str) -> Result<String, String> {
     let words: Vec<&str> = args.split_whitespace().collect();
     let Some(p) = (if let [one] = words.as_slice() { TlsCryptoProvider::from_name(one) } else { None }) else {
-        return "'set ssl crypto-provider' expects 'ring' or 'ring-alcyon'.".to_string();
+        return Err("'set ssl crypto-provider' expects 'ring' or 'ring-alcyon'.".to_string());
     };
     let was = alcyon_tls::provider::active();
     match alcyon_tls::provider::swap(p) {
-        Ok(n) => format!("Crypto provider is now '{}' for new handshakes ({n} TLS configurations built for it).", p.name()),
-        Err(e) => format!("Crypto provider unchanged ('{}'): {e}", was.name()),
+        Ok(n) => Ok(format!("Crypto provider is now '{}' for new handshakes ({n} TLS configurations built for it).", p.name())),
+        Err(e) => Err(format!("Crypto provider unchanged ('{}'): {e}", was.name())),
     }
 }
 

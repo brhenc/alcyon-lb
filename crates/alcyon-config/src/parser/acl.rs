@@ -15,7 +15,7 @@ pub(crate) fn parse_acl(acls: &mut Vec<AclRule>, tokens: &[Token], kw: &Token) -
     let name = tokens[1].text.clone();
     validate_acl_regexes(&tokens[2..])?;
     let expr = acl_expr_parts(&tokens[2..]).join(" ");
-    acl_scope::declare(&name);
+    acl_scope::declare(&name, &expr);
     acls.push(AclRule { name, expr });
     Ok(())
 }

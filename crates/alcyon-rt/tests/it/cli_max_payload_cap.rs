@@ -44,7 +44,7 @@ fn start(limit: Option<usize>) -> Alcyon {
 fn start_with(limit: Option<usize>, bufsize: Option<usize>) -> Alcyon {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tag = format!("alcyon_t251_{}_{n}", std::process::id());
+    let tag = format!("alcyon_t251_max_{}_{n}", std::process::id());
     let tmp = std::env::temp_dir();
     let (sock, cfg, map) = (tmp.join(format!("{tag}.sock")), tmp.join(format!("{tag}.cfg")), tmp.join(format!("{tag}.map")));
     std::fs::write(&map, "k0 v0\n").expect("map");

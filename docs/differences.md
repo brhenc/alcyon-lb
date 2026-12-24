@@ -283,14 +283,52 @@ Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/tls_ha
   own, not queued behind the data at `MSG_PEEK` time) and so can differ from HAProxy on a
   race between the two.
 
-## `set ssl cert` on a certificate a bind uses is refused (C0226, until C0225)
+## Replacing a certificate at runtime (`set ssl cert` / `commit ssl cert`, T685)
 
-`new ssl cert`, `set ssl cert` / `commit ssl cert` / `abort ssl cert` on an entry `new` made,
-`del ssl cert` and the `show ssl cert` states (`Empty`, `Unused`, `Used`) answer as HAProxy
-does. HAProxy's `commit` on a certificate a bind loaded rebuilds that bind's certificate.
-Alcyon cannot rebuild a bind's handshake certificate yet, so it refuses the `set` on such a
-file (`replacing a certificate a bind uses is not implemented ... Can't update <file>!`) rather
-than accept a commit that `show ssl cert` would report and no handshake would serve.
+A commit on a certificate that binds use reaches every one of them, HTTP/3 binds included, as in
+HAProxy: the next handshakes get the new certificate and are chosen by its names; open connections
+go on. What differs:
+
+- The payload is a certificate with its key in one PEM. The names HAProxy takes for one part of
+  an entry (`set ssl cert <file>.key`, `.ocsp`, `.sctl`, `.issuer`) are not known.
+- A crypto provider swap (`set ssl crypto-provider`) keeps what was committed.
+
+## `crt-list`: what is different (T685)
+
+`crt-list` on a `bind` line, its filters, the options in brackets, and `show`, `add` and
+`del ssl crt-list` work as on HAProxy. What differs:
+
+- **Options refused by name**, at load and at runtime: `client-sigalgs`,
+  `curves`, `ecdhe`, `ktls`, `npn`, `sigalgs`, `ocsp-update`, the file keywords of a `crt-store`
+  line (`ocsp`, `issuer`, `key`, `sctl`, `alias`), and a version below TLS 1.2. HAProxy accepts them.
+- On a QUIC `bind` (`quic4@`, `quic6@`) a line with options is refused; lines without them work.
+- Adding a line with options reads the CA and CRL files it names from the disk again. HAProxy
+  uses the ones it read at the start.
+- A certificate named through a `crt-store` (`@store/name`) is listed under the path of its file.
+
+## `tune.alcyon.reported-version <x.y.z[-text]>`: an Alcyon-only global keyword (T685)
+
+The version `show info` and `show version` give, instead of Alcyon's own. Off by default. Tools
+that ask HAProxy for its version need it: the Data Plane API adds a server at runtime only from
+HAProxy 2.6 on, and takes Alcyon's own number for an older one. It then reloads for each change,
+or refuses the ones that have no reload to fall back to. It changes nothing else.
+
+## Commands the Data Plane API and the ingress controller ask for (T685)
+
+- `acme status` is an empty table: Alcyon has no ACME client.
+- `show profiling status` says `off`. The other forms of `show profiling` say that Alcyon has no
+  profiler.
+- HAProxy's ingress controller up to 3.4.4 writes `master-worker` in the configuration. HAProxy
+  3.5 and later refuse that word, and so does Alcyon: a controller that still writes it can run
+  neither. Everything else it writes and asks for works.
+
+## Going to the background: `daemon`, `-D` and the pidfile (T685)
+
+The answers, the exit codes and when the pidfile appears are HAProxy's. HAProxy reads the
+configuration and forks; a program with threads cannot do that safely, so Alcyon starts itself
+again and waits until that process is ready. So the configuration is read twice, and a
+`ssl-passphrase-cmd` can run twice. If a file changes between the two readings, the second one
+counts, and its errors are reported like those of the first.
 
 ## An IP address as the SNI to a server is not sent (T538)
 
@@ -1023,7 +1061,11 @@ keywords (`dynamic_ok`) that Alcyon implements (63 keywords: `addr`, `agent-addr
 `track`, `verify`, `verifyhost`, `weight`), and refuses every other HAProxy `add server` keyword
 rather than parsing and silently dropping it:
 
-* **Deferred to T641**: `from`.
+* `from` takes the settings of a `default-server` line, named or not, of any backend, or `none`. It
+  refuses `from srv:<a server>` (the line of a server is not kept), a setting an added server cannot
+  have on Alcyon (`minconn`, `max-reuse`, `slowstart`, `non-stick`, `redir`, `on-marked-down`,
+  `on-marked-up`, `init-state`, ...), each by its name, and a named `default-server` in a `defaults` section does not
+  load.
 * **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `check-pool-conn-name`,
   `check-reuse-pool`, `ciphers`, `ciphersuites`, `client-sigalgs`, `curves`, `force-sslv3`,
   `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`, `healthcheck`, `http-hardening`,
@@ -1064,12 +1106,11 @@ them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/lis
 
 HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
 `-ciphersuites` and `ssl-default-bind-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
-only the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`); any other word
-(`no-tls-tickets`, `prefer-client-ciphers`, ...) is refused naming the word. `strict-sni` is
-accepted and implemented on the `bind` line only; the `ssl-default-{bind,server}-options` form
-is refused naming the word. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
+the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`), and for binds
+`strict-sni`, `no-strict-sni`, `prefer-client-ciphers` and `tls-tickets` too; any other word is
+refused naming it. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
 `ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
-`checks/tcp-check-client-hello.vtc`, `ssl/del_ssl_crt-list.vtc`.
+`checks/tcp-check-client-hello.vtc`.
 
 `ssl-default-server-curves` is implemented: it sets the key-exchange groups of every `server` line that
 names none of its own (the server line's `curves` overrides it), filtered through the provider's
@@ -1417,7 +1458,7 @@ A CBC token whose IV is longer than 16 bytes is refused; HAProxy uses the first 
   certificate <name> (missing private key or "jwt" option not set to "on")`.
 - HAProxy reads the configuration in order, and a `crt-store` that comes after the rule is unknown
   to it. Alcyon finds the certificate wherever it is.
-- The option is read on a `crt-store` `load` line only (Alcyon has no `crt-list`).
+- The option is read on a `crt-store` `load` line only, not in a `crt-list`.
 
 ## `peers` sections: what is not there, and what is done differently (T681)
 

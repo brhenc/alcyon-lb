@@ -549,7 +549,7 @@ pub(crate) fn finish_tls(sections: &mut [Reading], global: Option<&GlobalSection
             e
         })?;
         let [proxy] = all;
-        if let Some(b) = proxy.binds.first().filter(|b| b.crt.is_empty()) {
+        if let Some(b) = proxy.binds.first().filter(|b| b.crt.is_empty() && b.crt_lists.is_none()) {
             return Err(ConfigError::alerts(vec![(
                 b.line,
                 format!("Proxy '{}': no SSL certificate specified for bind '{}' at {{at}} (use 'crt').", s.local, b.display_addr()),

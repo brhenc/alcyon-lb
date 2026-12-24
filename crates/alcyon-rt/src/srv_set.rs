@@ -2944,6 +2944,7 @@ impl ServerSetMut<'_> {
                 continue;
             }
             let who = format!("'server {}/{}'", section, s.id);
+            // `validate_tls` built them once already, and said which line an error is on.
             self.0.srv.server_tls[i] = crate::srv_tls::ServerTls::from_server(s, mode_http, &who)?.map(Arc::new);
             self.0.srv.server_check_tls[i] = crate::srv_tls::CheckTls::from_server(s, &who)?.map(Arc::new);
         }
@@ -3143,6 +3144,12 @@ impl ServerSetMut<'_> {
             port_ofst,
             hash_key,
         );
+        // Every added server is given a number; `srv_f_forced_id` is about the `id` keyword.
+        if dynamic && extras.puid.is_empty() {
+            if let Some(f) = self.0.ids.srv.server_forced_ids.get_mut(slot) {
+                *f = false;
+            }
+        }
         if slot >= base_len {
             if let Some(t) = self.0.ids.rows.as_deref() {
                 self.0.srv.cells.added_or_init(slot).ensure_per_thread(t.threads());

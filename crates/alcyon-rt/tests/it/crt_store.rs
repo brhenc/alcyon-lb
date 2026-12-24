@@ -364,7 +364,7 @@ fn e6_bind_undefined_store_ref() {
         &format!(
             "'bind 127.0.0.1:{port}' in section 'frontend' : unable to stat SSL certificate from file '@web/nosuch' : No such file or directory."
         ),
-        Some("Failed to read metadata for @web/nosuch: No such file or directory"),
+        None,
     );
 }
 
@@ -379,7 +379,7 @@ fn e7_bind_store_ref_two_slashes() {
         &format!(
             "'bind 127.0.0.1:{port}' in section 'frontend' : unable to stat SSL certificate from file '@web/<d>/ecdsa.crt' : No such file or directory."
         ),
-        Some("Failed to read metadata for @web/<d>/ecdsa.crt: No such file or directory"),
+        None,
     );
 }
 

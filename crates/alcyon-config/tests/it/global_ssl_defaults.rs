@@ -24,11 +24,19 @@ fn refused(line: &str, needle: &str) {
 }
 
 #[test]
-fn bind_options_other_than_versions_are_refused_by_name() {
-    refused("ssl-default-bind-options strict-sni", "'strict-sni' is not supported");
-    refused("ssl-default-bind-options no-tls-tickets prefer-client-ciphers", "'prefer-client-ciphers'");
-    refused("ssl-default-bind-options ssl-min-ver TLSv1.2 prefer-client-ciphers", "'prefer-client-ciphers'");
-    refused("ssl-default-bind-options strict-sni", "'ssl-default-bind-options'");
+fn bind_options_nothing_reads_are_refused_by_name() {
+    refused("ssl-default-bind-options no-alpn", "'no-alpn' is not supported");
+    refused("ssl-default-bind-options no-tls-tickets generate-certificates", "'generate-certificates'");
+    refused("ssl-default-bind-options no-alpn", "'ssl-default-bind-options'");
+}
+
+#[test]
+fn bind_flags_of_several_lines_add_up() {
+    let flags = |lines: &str| global(lines).unwrap().global.unwrap().ssl_default_bind_flags;
+    let f = flags("ssl-default-bind-options prefer-client-ciphers strict-sni no-tls-tickets\n  ssl-default-bind-options ssl-min-ver TLSv1.2");
+    assert!(f.prefer_client_ciphers && f.strict_sni && f.no_tls_tickets);
+    let f = flags("ssl-default-bind-options strict-sni no-tls-tickets\n  ssl-default-bind-options no-strict-sni tls-tickets");
+    assert_eq!(f, alcyon_config::ast::BindFlags::default());
 }
 
 #[test]
@@ -107,4 +115,17 @@ fn per_line_cipher_keywords_are_refused() {
     assert!(e.contains("unable to set SSL curves list to 'NOPE'"), "server curves: {e}");
     let e = parse_str(&format!("{TAIL}backend b\n  default-server ssl curves NOPE\n  server s 127.0.0.1:3\n")).expect_err("curves").to_string();
     assert!(e.contains("unable to set SSL curves list to 'NOPE'"), "default-server curves: {e}");
+}
+
+/// `tune.alcyon.reported-version` takes what the readers of `show info` can parse.
+#[test]
+fn the_reported_version_is_a_version() {
+    for v in ["3.6.0", "3.6.0-alcyon", "10.0.12-dev1-c28e77"] {
+        let cfg = global(&format!("tune.alcyon.reported-version {v}")).unwrap();
+        assert_eq!(cfg.global.unwrap().reported_version.as_deref(), Some(v));
+    }
+    for v in ["", "3.6", "3.6.0.1", "3..0", "v3.6.0", "3.6.x", "3.6.0-", "3.6.0-a_b", "3.6.123456"] {
+        refused(&format!("tune.alcyon.reported-version {v}"), "'tune.alcyon.reported-version' expects a version such as '3.6.0'");
+    }
+    refused("tune.alcyon.reported-version 3.6.0 x", "unexpected argument 'x'");
 }

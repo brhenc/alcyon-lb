@@ -355,6 +355,19 @@ impl Default for SslExtraFiles {
     }
 }
 
+/// What `ssl-default-bind-options` sets besides versions. A bind takes them over at its `ssl`
+/// word; what the line says behind it wins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BindFlags {
+    /// `no-tls-tickets`: no TLS 1.2 session tickets (RFC 5077); session-ID resumption still
+    /// works.
+    pub no_tls_tickets: bool,
+    /// `strict-sni`: a client whose server name matches no certificate is refused.
+    pub strict_sni: bool,
+    /// `prefer-client-ciphers`: the suite is chosen by the client's order.
+    pub prefer_client_ciphers: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalSection {
     /// `node <name>`: the name `show info` and the stats page report (`global.node`); `None` is the host name.
@@ -434,6 +447,9 @@ pub struct GlobalSection {
     /// `tune.alcyon.peers-lanes <n>`: how many connections at most share the tables between this
     /// process and another Alcyon; `None` is 1.
     pub peers_lanes: Option<usize>,
+    /// `tune.alcyon.reported-version <x.y.z[-text]>`: the version `show info` and `show version`
+    /// give; `None` is Alcyon's own.
+    pub reported_version: Option<String>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
     /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
@@ -682,8 +698,8 @@ pub struct GlobalSection {
     /// The memory budget in megabytes, `-m` on the command line (`global.rlimit_memmax`): it
     /// sizes `maxconn` and is what `Memmax_MB` shows; it is not a limit on the process.
     pub memmax_mb: Option<u32>,
-    /// Background daemon mode.
-    pub daemon: bool,
+    /// The line of `daemon`: go to the background (`bin/alcyon/daemon.rs`).
+    pub daemon: Option<usize>,
     /// User name for privilege dropping.
     pub user: Option<String>,
     /// Group name for privilege dropping.
@@ -698,7 +714,7 @@ pub struct GlobalSection {
     /// Non-fatal messages of the `global` keywords, printed while the configuration loads.
     pub load_warnings: Vec<LoadWarning>,
     /// Pidfile path.
-    pub pidfile: Option<String>,
+    pub pidfile: Option<(usize, String)>,
     /// `server-state-file` (T490): the file `load-server-state-from-file global` reads;
     /// relative to `server-state-base`, or else to the working directory.
     pub server_state_file: Option<String>,
@@ -742,10 +758,8 @@ pub struct GlobalSection {
     /// canonical IANA names, in the order the list gave them. `None` when the global section
     /// did not set it.
     pub ssl_default_server_curves: Option<Vec<&'static str>>,
-    /// `ssl-default-bind-options no-tls-tickets`: binds that name neither `tls-tickets` nor
-    /// `no-tls-tickets` issue no TLS 1.2 session tickets (RFC 5077); session-ID resumption
-    /// still works.
-    pub no_tls_tickets: bool,
+    /// The words of `ssl-default-bind-options` that are not versions.
+    pub ssl_default_bind_flags: BindFlags,
     /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
     /// in a single TLS record; 0 means no limit. Alcyon has no streamer flag, so it is applied
     /// to every record (HAProxy stops limiting once a stream is detected).
@@ -1035,6 +1049,7 @@ impl Default for GlobalSection {
             extra_stats_sockets: Default::default(),
             peers_updates_at_once: Default::default(),
             peers_lanes: Default::default(),
+            reported_version: Default::default(),
             maxrewrite: Default::default(),
             logurilen: Default::default(),
             cookielen: Default::default(),
@@ -1142,7 +1157,7 @@ impl Default for GlobalSection {
             ssl_default_bind_versions: Default::default(),
             ssl_default_server_versions: Default::default(),
             ssl_default_server_curves: Default::default(),
-            no_tls_tickets: Default::default(),
+            ssl_default_bind_flags: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),
             tune_ssl_keylog: false,

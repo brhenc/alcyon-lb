@@ -546,6 +546,20 @@ impl AbstractBind {
     }
 }
 
+/// The `crt-list` files of a `bind` line, and where a name in them is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrtLists {
+    /// Each file, and how many `crt` keywords precede it on the line.
+    pub files: Vec<(usize, String)>,
+    /// What a relative certificate name in them follows: the `crt-base` with its slash, or the
+    /// directory of `default-path`; empty for the current directory.
+    pub base: String,
+    /// The same for the CA and CRL files in the options of a line: the `ca-base`.
+    pub ca_base: String,
+    /// The limit of an `allow-0rtt` among them, or why the bind cannot have it.
+    pub early_data: Option<Result<u32, String>>,
+}
+
 /// Bind configuration for frontend listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindConfig {
@@ -569,9 +583,12 @@ pub struct BindConfig {
     pub quic: bool,
     pub ssl: bool,
     pub crt: Vec<String>,
+    /// `crt-list <file>`, or only the `crt-base` for the `crt` directories (boxed: few binds
+    /// have one).
+    pub crt_lists: Option<Box<CrtLists>>,
     /// `strict-sni`: refuse the handshake (alert 112) when the SNI matches no certificate.
     /// The last of `strict-sni` / `no-strict-sni` on the line wins (`HAProxy`'s behaviour).
-    pub strict_sni: bool,
+    pub strict_sni: Option<bool>,
     /// `default-crt <file>`: the certificate served when the SNI matches no certificate of
     /// the bind (`None` when the line sets none). The first one given wins; the certificate is
     /// also registered in the SNI tree, like a `crt` one.

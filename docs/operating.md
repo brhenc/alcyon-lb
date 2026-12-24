@@ -219,9 +219,9 @@ no command (HAProxy's worker interactive mode) prints nothing.
 Checked on 2026-12-23 against HAProxy 3.6-dev1.
 
 - `help` lists HAProxy's commands, but these answer "Unknown command": `show activity`, `show cache`,
-  `show dev`, `show fd`, `show filter ...`, `show libs`, `show profiling`, `show tasks`, `show threads`,
-  `show trace`, `trace`, `set profiling`, `debug counters`, the `acme` commands, and of the `ssl` ones those
-  for `ca-file`, `crl-file`, `crt-list`, `jwt`, OCSP, `show ssl providers`, `show ssl sni` and `dump ssl cert`.
+  `show dev`, `show fd`, `show filter ...`, `show libs`, `show tasks`, `show threads`,
+  `show trace`, `trace`, `set profiling`, `debug counters`, `acme renew` and `acme challenge_ready`, and of the `ssl` ones those
+  that change a `ca-file` or `crl-file`, those for `jwt` and OCSP, `show ssl providers`, `show ssl sni` and `dump ssl cert`.
 - `show startup-logs` on the stats socket is empty; on the master socket it is not.
 - Everything the parser refuses (Lua, `cache`, FastCGI, `compression`, ...): the configuration does not load,
   see [differences.md](differences.md). HTTP/3 works and is experimental.

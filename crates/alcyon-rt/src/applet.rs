@@ -518,10 +518,15 @@ impl CliLevel {
     #[must_use]
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
+        // One entry of a table, and what a ring holds: more than their names and sizes.
+        let word = |n| cmd.split_whitespace().nth(n);
+        if (is("show table") && matches!(word(3), Some("key" | "ptr"))) || (is("show events") && word(2).is_some()) {
+            return Self::Operator;
+        }
         for p in [
             "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
-            "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
-            "set severity-output", "set timeout", "user",
+            "show backend", "show default-server", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
+            "set severity-output", "set timeout", "user", "echo", "get weight", "show ssl cert", "show ssl crl-file", "show quic",
             // `set anon global-key` is not listed here, so it stays admin-only.
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
@@ -533,8 +538,8 @@ impl CliLevel {
             }
         }
         for p in [
-            "show env", "get var", "get weight", "show sess", "show quic", "show activity", "show fd", "show startup-logs",
-            "show errors", "show ssl cert", "operator",
+            "show env", "get var", "show sess", "show activity", "show fd", "show startup-logs",
+            "show errors", "operator", "set table", "clear table",
         ] {
             if is(p) {
                 return Self::Operator;
@@ -695,6 +700,8 @@ enum PayloadKind {
     Patref,
     /// A `set ssl cert` payload, run by `handle_set_ssl_cert`.
     SetCert,
+    /// The line of an `add ssl crt-list`, run by `handle_ssl_crtlist_add`.
+    AddCrtList,
 }
 
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
@@ -784,6 +791,37 @@ enum SetDataType {
     HttpFailRate,
     GlitchCnt,
     GlitchRate,
+}
+
+/// The settings the `from <value>` of an `add server` in backend `own` names (`_srv_parse_from`,
+/// src/server.c): `None` for `from none` and for a backend without a `default-server`.
+fn dynamic_origin<'a>(
+    mut proxies: impl Iterator<Item = &'a crate::engine::Proxy>,
+    own: &'a crate::engine::Proxy,
+    value: &str,
+) -> Result<Option<alcyon_config::ast::DefaultServerConfig>, String> {
+    let mut find = |name: &str| if name.is_empty() { Some(own) } else { proxies.find(|p| p.has_backend && p.name == name) };
+    if value == "none" {
+        Ok(None)
+    } else if let Some(name) = value.strip_prefix("be:") {
+        let p = find(name).ok_or_else(|| format!("from: unknown backend or defaults instance '{name}'."))?;
+        Ok(p.ids.default_servers.as_deref().and_then(|d| d.unnamed.clone()))
+    } else if let Some(name) = value.strip_prefix("srv:") {
+        let (be, srv) = name.split_once('/').unwrap_or(("", name));
+        if srv.is_empty() {
+            return Err("from: require <backend>/<server>.".to_string());
+        }
+        let p = find(be).ok_or_else(|| format!("from: unknown backend or defaults '{be}'."))?;
+        // The server wins over a default-server of the same name (`server_find_by_name2`).
+        // What a `server` line said is not kept once the server runs.
+        if p.srv_set().find(srv).is_some() {
+            return Err(format!("from: '{srv}' is a server, only a default-server is supported for dynamic server"));
+        }
+        let named = p.ids.default_servers.as_deref().and_then(|d| d.named.get(srv));
+        named.cloned().map(Some).ok_or_else(|| format!("from: unknown server '{srv}' in backend '{}'.", p.name))
+    } else {
+        Err(format!("invalid '{value}' value for 'from' keyword."))
+    }
 }
 
 impl CliApplet {
@@ -955,6 +993,7 @@ impl CliApplet {
                     match pl.kind {
                         PayloadKind::Patref => self.run_patref(&pl.cmd, Some(&pl.body)),
                         PayloadKind::SetCert => self.handle_set_ssl_cert(&pl.cmd, &pl.body),
+                        PayloadKind::AddCrtList => self.handle_ssl_crtlist_add(&pl.cmd, Some(&pl.body)),
                     }
                 } else {
                     pl.body.push_str(line);
@@ -1034,24 +1073,24 @@ impl CliApplet {
         // `args[0]` is `set`, `args[1]` is `rate-limit` (src/cli.c).
         let w = cli_words(cmd);
         let (Some(setting), Some(target)) = (w.get(2).map(String::as_str), w.get(3).map(String::as_str)) else {
-            return self.finish_msg(Self::RATE_LIMIT_ONLY_SUPPORTS);
+            return self.finish_err(Self::RATE_LIMIT_ONLY_SUPPORTS);
         };
         if target != "global" || !matches!(setting, "connections" | "sessions" | "ssl-sessions" | "http-compression") {
-            return self.finish_msg(Self::RATE_LIMIT_ONLY_SUPPORTS);
+            return self.finish_err(Self::RATE_LIMIT_ONLY_SUPPORTS);
         }
         if setting == "http-compression" {
             // Alcyon has no HTTP compression: there is no rate to limit, so the setting is
             // refused rather than stored where nothing would read it (docs/differences.md).
-            return self.finish_msg("Alcyon does not implement HTTP compression; 'http-compression' cannot be rate-limited.");
+            return self.finish_err("Alcyon does not implement HTTP compression; 'http-compression' cannot be rate-limited.");
         }
         let Some(v_str) = w.get(4) else {
-            return self.finish_msg("Expects an integer value.");
+            return self.finish_err("Expects an integer value.");
         };
         // C's `atoi` returns an `int`: a digit string whose value wraps negative in 32 bits
         // is refused, measured (setting `2147483648` leaves the previous value).
         let v = atoi(v_str) as i32;
         if v < 0 {
-            return self.finish_msg("Value out of range.");
+            return self.finish_err("Value out of range.");
         }
         if setting == "connections" {
             crate::ratelimit::set_conns(v);
@@ -1106,7 +1145,7 @@ impl CliApplet {
         };
         if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
             // The expert check comes before the level check (src/cli.c:907), whatever the level.
-            self.finish_msg("This command is restricted to expert mode only.");
+            self.finish_err("This command is restricted to expert mode only.");
         } else if self.level < CliLevel::required_for(cmd) {
             self.finish_err("Permission denied");
         } else if cmd == "user" || cmd == "operator" {
@@ -1128,7 +1167,7 @@ impl CliApplet {
             let msg = format!("# socket lvl processes\n{}", self.socket_list);
             self.finish_raw(&msg);
         } else if cmd == "show version" {
-            self.finish_msg(env!("CARGO_PKG_VERSION"));
+            self.finish_msg(crate::stats::reported_version().unwrap_or(env!("CARGO_PKG_VERSION")));
         } else if cmd == "prompt" {
             self.interactive = true;
             self.out_buf.extend_from_slice(b"\n> ");
@@ -1155,7 +1194,10 @@ impl CliApplet {
             self.handle_debug_dev_hash(cmd);
         } else if cmd == "show events" || cmd.starts_with("show events ") {
             let args: Vec<&str> = cmd["show events".len()..].split_whitespace().collect();
-            let events = crate::ring::show_events(&args);
+            let (severity, events) = crate::ring::show_events(&args);
+            if let Some(severity) = severity {
+                self.out_buf.extend_from_slice(self.severity_tag(severity).as_bytes());
+            }
             self.out_buf.extend_from_slice(&events);
             if self.interactive {
                 self.out_buf.extend_from_slice(b"\n> ");
@@ -1169,6 +1211,8 @@ impl CliApplet {
             self.handle_show_env(cmd);
         } else if cmd == "show errors" || cmd.starts_with("show errors ") {
             self.handle_show_errors(cmd, ctx);
+        } else if cmd == "show default-server" || cmd.starts_with("show default-server ") {
+            self.handle_show_default_server(cmd, ctx);
         } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
@@ -1222,12 +1266,7 @@ impl CliApplet {
             let be_filter = cmd.strip_prefix("show servers state").map(str::trim).filter(|s| !s.is_empty());
             if let Some(target) = be_filter {
                 if !ctx.proxies.iter().any(|p| p.name == target || p.ids.iid.to_string() == target) {
-                    self.out_buf.extend_from_slice(b"Can't find backend.\n");
-                    if self.interactive {
-                        self.out_buf.extend_from_slice(b"\n> ");
-                    } else {
-                        self.is_done = true;
-                    }
+                    self.finish_err("Can't find backend.");
                     return;
                 }
             }
@@ -1381,11 +1420,7 @@ impl CliApplet {
                     );
                 }
             }
-            if self.interactive {
-                self.out_buf.extend_from_slice(b"\n> ");
-            } else {
-                self.is_done = true;
-            }
+            self.close_command();
         } else if cmd == "show schema json" || cmd.starts_with("show schema json ") {
             // The schema of `show stat json` / `show info json`, as the stats page's `;json-schema`.
             self.finish_raw(include_str!("stats_json_schema.json").trim_end_matches('\n'));
@@ -1397,10 +1432,10 @@ impl CliApplet {
             self.handle_show_table(cmd, ctx);
         } else if cmd == "clear table" || cmd.starts_with("clear table ") {
             let msg = Self::clear_table(cmd, ctx);
-            self.finish_msg(&msg);
+            self.finish_err(&msg);
         } else if cmd == "set table" || cmd.starts_with("set table ") {
             let msg = Self::set_table(cmd, ctx);
-            self.finish_msg(&msg);
+            self.finish_err(&msg);
         } else if cmd == "show tls-keys" || cmd.starts_with("show tls-keys ") {
             let target = cmd.strip_prefix("show tls-keys").map(str::trim).unwrap_or("");
             self.handle_show_tls_keys(target);
@@ -1409,16 +1444,20 @@ impl CliApplet {
             self.handle_set_ssl_tls_key(rest);
         } else if let Some(rest) = cmd.strip_prefix("set ssl crypto-provider").filter(|r| r.is_empty() || r.starts_with(' ')) {
             // T460 (Alcyon-only, admin): the provider of the handshakes from now on.
-            let msg = crate::crypto_provider::set(rest);
-            self.finish_msg(&msg);
+            match crate::crypto_provider::set(rest) {
+                Ok(msg) => self.finish_msg(&msg),
+                Err(msg) => self.finish_err(&msg),
+            }
         } else if cmd == "show ssl crypto-provider" {
             // T460 (Alcyon-only): the provider and the handshakes of each, then the empty line.
-            self.finish_msg(&crate::crypto_provider::show());
+            self.finish_err(&crate::crypto_provider::show());
         } else if cmd == "show ssl cert" || cmd.starts_with("show ssl cert ") {
             // `show ssl cert` lists the certificate files a bind loaded; `show ssl cert <file>`
             // shows one of them. The details come from the in-memory certificates loaded at
             // load time, not a re-read of the disk.
             self.handle_show_ssl_cert(cmd["show ssl cert".len()..].trim());
+        } else if cmd == "show ssl crt-list" || cmd.starts_with("show ssl crt-list ") {
+            self.handle_ssl_crtlist_show(cmd);
         } else if cmd == "show http-hardening" || cmd.starts_with("show http-hardening ") {
             self.handle_show_http_hardening(cmd["show http-hardening".len()..].trim());
         } else if cmd == "show ssl ca-file" || cmd.starts_with("show ssl ca-file ") {
@@ -1426,17 +1465,40 @@ impl CliApplet {
             // `show ssl ca-file <file>[:<index>]` shows one. The details come from the
             // in-memory certificates loaded at load time, not a re-read of the disk.
             self.handle_show_ssl_cafile(cmd["show ssl ca-file".len()..].trim());
+        } else if cmd == "show ssl crl-file" || cmd.starts_with("show ssl crl-file ") {
+            self.handle_show_ssl_crlfile(cmd["show ssl crl-file".len()..].trim());
+        } else if cmd == "acme status" {
+            // Alcyon has no ACME client (the parser refuses its sections), so no certificate is
+            // ever listed.
+            self.finish_raw("# certificate\tsection\tstate\texpiration date (UTC)\texpires in\tscheduled date (UTC)\tscheduled in");
+        } else if cmd == "show profiling" || cmd.starts_with("show profiling ") {
+            if cmd["show profiling".len()..].trim() == "status" {
+                self.finish_raw(
+                    "Per-task CPU profiling              : off           # set profiling tasks {on|auto|off}\n\
+                     Memory usage profiling              : off           # set profiling memory {on|off}",
+                );
+            } else {
+                self.finish_err("Alcyon has no profiler: only 'show profiling status' is supported.");
+            }
         } else if cmd == "show resolvers" || cmd.starts_with("show resolvers ") {
             // The section counters worker 0's resolver tasks publish (`crate::resolvers`).
             let id = cmd["show resolvers".len()..].split_whitespace().next();
-            let out = crate::resolvers::show(id);
-            self.finish_msg(out.trim_end_matches('\n'));
+            match crate::resolvers::show(id) {
+                Ok(out) => self.finish_raw(&out),
+                Err(msg) => self.finish_err(msg),
+            }
         } else if cmd == "show peers" || cmd.starts_with("show peers ") {
-            self.finish_raw(&crate::peers::show(&cmd["show peers".len()..]));
+            match crate::peers::show(&cmd["show peers".len()..]) {
+                Ok(out) => self.finish_raw(&out),
+                Err(msg) => self.finish_err(msg),
+            }
         } else if cmd == "show pools" || cmd.starts_with("show pools ") {
             let args: Vec<&str> = cmd["show pools".len()..].split_whitespace().collect();
             // The answer ends with the empty line already, also when it is the error.
             let output = alcyon_alloc::global_pool_registry().show_pools(&args);
+            if output.starts_with("Expects ") {
+                self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Err).as_bytes());
+            }
             self.out_buf.extend_from_slice(output.as_bytes());
             if self.interactive {
                 self.out_buf.extend_from_slice(b"> ");
@@ -1467,11 +1529,11 @@ impl CliApplet {
         } else if let Some(target) = cmd.strip_prefix("enable agent ") {
             self.handle_set_agent_enabled(target.trim(), true, ctx);
         } else if cmd == "enable agent" {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
         } else if let Some(target) = cmd.strip_prefix("disable agent ") {
             self.handle_set_agent_enabled(target.trim(), false, ctx);
         } else if cmd == "disable agent" {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
         } else if let Some(target) = cmd.strip_prefix("enable health").filter(|t| t.is_empty() || t.starts_with(' ')) {
             self.handle_set_health_enabled(target, true, ctx);
         } else if let Some(target) = cmd.strip_prefix("disable health").filter(|t| t.is_empty() || t.starts_with(' ')) {
@@ -1536,23 +1598,23 @@ impl CliApplet {
             std::process::exit(i32::from(code as u8));
         } else if cmd == "debug dev log" || cmd.starts_with("debug dev log ") {
             if !self.expert {
-                self.finish_msg("This command is restricted to expert mode only.");
+                self.finish_err("This command is restricted to expert mode only.");
             } else {
                 self.handle_debug_dev_log(cmd, ctx);
             }
         } else if cmd == "debug dev loop" || cmd.starts_with("debug dev loop ") {
             if !self.expert {
-                self.finish_msg("This command is restricted to expert mode only.");
+                self.finish_err("This command is restricted to expert mode only.");
             } else if cmd.split_whitespace().nth(4) == Some("isolated") {
                 // HAProxy stops every other thread for the loop; Alcyon cannot (T361 slice 5).
-                self.finish_msg("'debug dev loop ... isolated' is not supported: Alcyon has no thread isolation.");
+                self.finish_err("'debug dev loop ... isolated' is not supported: Alcyon has no thread isolation.");
             } else {
                 Self::debug_dev_loop(cmd);
                 self.finish_msg("");
             }
         } else if cmd == "debug dev delay" || cmd.starts_with("debug dev delay ") {
             if !self.expert {
-                self.finish_msg("This command is restricted to expert mode only.");
+                self.finish_err("This command is restricted to expert mode only.");
             } else {
                 Self::debug_dev_delay(cmd);
                 self.finish_msg("");
@@ -1563,7 +1625,7 @@ impl CliApplet {
         } else if cmd == "get var" || cmd.starts_with("get var ") {
             self.handle_get_var(cmd["get var".len()..].trim());
         } else if cmd.starts_with("set var ") && !self.experimental {
-            self.finish_msg("This command is restricted to experimental mode only.");
+            self.finish_err("This command is restricted to experimental mode only.");
         } else if let Some(target) = cmd.strip_prefix("set var ") {
             self.handle_set_var(&cli_words(target).join(" "));
         } else if cmd == "help" || cmd.starts_with("help ") {
@@ -1576,6 +1638,14 @@ impl CliApplet {
             self.handle_kill(cmd.strip_prefix("kill").unwrap_or("").trim());
         } else if cmd == "set rate-limit" || cmd.starts_with("set rate-limit ") {
             self.handle_set_rate_limit(cmd);
+        } else if cmd == "add ssl crt-list" || cmd.starts_with("add ssl crt-list ") {
+            if let Some((cmd, end)) = payload_marker(cmd) {
+                self.payload = Some(Payload { cmd, head: 0, body: String::new(), end, kind: PayloadKind::AddCrtList });
+            } else {
+                self.handle_ssl_crtlist_add(cmd, None);
+            }
+        } else if cmd == "del ssl crt-list" || cmd.starts_with("del ssl crt-list ") {
+            self.handle_ssl_crtlist_del(cmd);
         } else if cmd == "new ssl cert" || cmd.starts_with("new ssl cert ") {
             self.handle_ssl_cert_new(cmd["new ssl cert".len()..].trim());
         } else if cmd == "del ssl cert" || cmd.starts_with("del ssl cert ") {
@@ -1587,7 +1657,7 @@ impl CliApplet {
         } else if cmd == "set ssl cert" || cmd.starts_with("set ssl cert ") {
             // The payload carries the certificate; without a `<<` marker there is no
             // payload and the command refuses at once (as the oracle's parse does).
-            if let Some((cmd, end)) = Self::payload_marker(cmd) {
+            if let Some((cmd, end)) = payload_marker(cmd) {
                 self.payload = Some(Payload {
                     cmd,
                     head: 0,
@@ -1600,7 +1670,7 @@ impl CliApplet {
             }
         } else if Self::is_patref_command(cmd) {
             if cmd.starts_with("add map ") {
-                if let Some((cmd, end)) = Self::payload_marker(cmd) {
+                if let Some((cmd, end)) = payload_marker(cmd) {
                     self.payload = Some(Payload {
                         cmd,
                         head: 0,
@@ -1652,18 +1722,6 @@ impl CliApplet {
             && matches!(w[0].as_str(), "show" | "add" | "set" | "del" | "clear" | "prepare" | "commit" | "get")
     }
 
-    /// The payload start marker at the end of an `add map` line, as `HAProxy`'s master
-    /// CLI takes it: the last word starts with `<<` (the word is the whole line's tail
-    /// after the last blank), and the pattern after `<<` is at most 64 characters (a
-    /// longer one is not a payload there either). `None` when the line carries no
-    /// marker; otherwise the command with the marker word cut off and the
-    /// end-of-payload pattern (empty for a bare `<<`).
-    fn payload_marker(cmd: &str) -> Option<(String, String)> {
-        let pos = cmd.rfind(|c| c == ' ' || c == '\t')?;
-        let pat = cmd[pos + 1..].strip_prefix("<<")?;
-        (pat.len() <= 64).then(|| (cmd[..pos].to_string(), pat.to_string()))
-    }
-
     /// A line whose only word is a payload start marker: there is no command before it,
     /// and `HAProxy` refuses the line instead of gathering a payload.
     fn payload_without_command(cmd: &str) -> bool {
@@ -1690,10 +1748,17 @@ impl CliApplet {
                 alcyon_sample::patref::get_map(words.get(2).copied(), words.get(3).copied(), crate::buf::get_bufsize())
             }
         } else {
-            alcyon_sample::patref::command(words[0], kind, &words[2..], payload)
+            alcyon_sample::patref::run(words[0], kind, &words[2..], payload)
         };
-        self.out_buf.extend_from_slice(out.as_bytes());
-        self.finish_msg("");
+        match out {
+            // The number of a new version is a message, the entries are data.
+            Ok(out) if words[0] == "prepare" => self.finish_msg(&out),
+            Ok(out) => {
+                self.out_buf.extend_from_slice(out.as_bytes());
+                self.close_command();
+            }
+            Err(msg) => self.finish_err(&msg),
+        }
     }
 
     /// `publish backend <be>` and `unpublish backend <be>` (`cli_parse_publish_backend` and
@@ -1708,7 +1773,7 @@ impl CliApplet {
                 .proxies
                 .iter()
                 .any(|p| p.disabled_backends.iter().any(|n| n == target));
-            self.finish_msg(if disabled { "No effect on a disabled backend." } else { "No such backend." });
+            self.finish_err(if disabled { "No effect on a disabled backend." } else { "No such backend." });
             return;
         }
         for p in ctx.proxies.iter().filter(|p| p.has_backend && p.name == target) {
@@ -1727,7 +1792,7 @@ impl CliApplet {
         let mut words = args.split_whitespace();
         let name = words.next().unwrap_or("");
         if words.next().is_some() {
-            self.finish_msg("Usage: del backend <name>.");
+            self.finish_err("Usage: del backend <name>.");
             return;
         }
         let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
@@ -1741,7 +1806,7 @@ impl CliApplet {
         };
         // `be_check_for_deletion`: the same refusals the `wait be-removable` condition runs.
         if let Some(msg) = self.be_check_for_deletion(px, false) {
-            self.finish_msg(msg);
+            self.finish_err(msg);
             return;
         }
         // Close the door: no switching rule enters the backend from here on.
@@ -1760,17 +1825,17 @@ impl CliApplet {
         let words = cli_words(rest);
         let be_name = words.first().map(String::as_str).unwrap_or("");
         if be_name.is_empty() {
-            self.finish_msg("Require backend name.");
+            self.finish_err("Require backend name.");
             return;
         }
         if let Some(bad) = alcyon_config::invalid_name_char(be_name) {
-            self.finish_msg(&format!("Invalid character '{bad}' in backend name."));
+            self.finish_err(&format!("Invalid character '{bad}' in backend name."));
             return;
         }
         let from_kw = words.get(1).map(String::as_str);
         let def_name = words.get(2).map(String::as_str).unwrap_or("");
         if from_kw != Some("from") || def_name.is_empty() {
-            self.finish_msg("Usage: add backend <name> from <defproxy>.");
+            self.finish_err("Usage: add backend <name> from <defproxy>.");
             return;
         }
         let mut mode_override: Option<alcyon_config::Mode> = None;
@@ -1779,7 +1844,7 @@ impl CliApplet {
         while i < words.len() {
             let key = words[i].as_str();
             let Some(val) = words.get(i + 1).map(String::as_str).filter(|v| !v.is_empty()) else {
-                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                self.finish_err("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
                 return;
             };
             if key == "mode" && mode_override.is_none() {
@@ -1787,18 +1852,18 @@ impl CliApplet {
                     "tcp" => mode_override = Some(alcyon_config::Mode::Tcp),
                     "http" => mode_override = Some(alcyon_config::Mode::Http),
                     "log" | "spop" => {
-                        self.finish_msg("Dynamic backends are compatible with only TCP or HTTP mode.");
+                        self.finish_err("Dynamic backends are compatible with only TCP or HTTP mode.");
                         return;
                     }
                     _ => {
-                        self.finish_msg("Unknown proxy mode.");
+                        self.finish_err("Unknown proxy mode.");
                         return;
                     }
                 }
             } else if key == "guid" && guid_arg.is_none() {
                 guid_arg = Some(val);
             } else {
-                self.finish_msg("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
+                self.finish_err("Usage: add backend <name> from <defproxy> [mode <px_mode>] [guid <val>].");
                 return;
             }
             i += 2;
@@ -1808,11 +1873,11 @@ impl CliApplet {
             .iter()
             .find(|d| d.name.as_deref() == Some(def_name))
         else {
-            self.finish_msg(&format!("Cannot find default proxy '{def_name}'."));
+            self.finish_err(&format!("Cannot find default proxy '{def_name}'."));
             return;
         };
         if defpx.mode.is_none() && mode_override.is_none() {
-            self.finish_msg(&format!(
+            self.finish_err(&format!(
                 "Mode is required as '{def_name}' default proxy does not explicitly defines it."
             ));
             return;
@@ -1828,7 +1893,7 @@ impl CliApplet {
                 (true, false) => "frontend",
                 _ => "backend",
             };
-            self.finish_msg(&format!(
+            self.finish_err(&format!(
                 "Error during backend creation : name is already used by other proxy '{cap} {be_name}'."
             ));
             return;
@@ -1838,7 +1903,7 @@ impl CliApplet {
             .iter()
             .any(|d| d.name.as_deref() == Some(be_name))
         {
-            self.finish_msg(&format!(
+            self.finish_err(&format!(
                 "Error during backend creation : name is already used by other proxy 'defaults {be_name}'."
             ));
             return;
@@ -1851,7 +1916,7 @@ impl CliApplet {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Err(err) = guids.insert(g, format!("backend {be_name}")) {
-                self.finish_msg(&format!("Error during backend creation : GUID insertion : {err}."));
+                self.finish_err(&format!("Error during backend creation : GUID insertion : {err}."));
                 return;
             }
         }
@@ -1903,7 +1968,7 @@ impl CliApplet {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(g);
                 }
-                self.finish_msg(&format!("Error during backend creation : {e}"));
+                self.finish_err(&format!("Error during backend creation : {e}"));
                 return;
             }
         };
@@ -1942,7 +2007,7 @@ impl CliApplet {
         let srv_idx = srv.index();
         // `srv_check_for_deletion`: the same refusals the `wait srv-removable` condition runs.
         if let Some(msg) = self.srv_check_for_deletion(px, &srv) {
-            self.finish_msg(msg);
+            self.finish_err(msg);
             return;
         }
         // Close the door: from here on, no path may assign the server (C2), and the
@@ -2001,7 +2066,7 @@ impl CliApplet {
             return;
         };
         if srv.name_refd() || srv.non_purgeable() {
-            self.finish_msg("This server cannot be removed at runtime due to other configuration elements pointing to it.");
+            self.finish_err("This server cannot be removed at runtime due to other configuration elements pointing to it.");
             return;
         }
         let raw = srv.raw_status().unwrap_or(0);
@@ -2111,7 +2176,7 @@ impl CliApplet {
         let mut words = args.split_whitespace();
         let name = words.next().unwrap_or("");
         if words.next().is_some() {
-            self.finish_msg("Usage: purge backend <name>.");
+            self.finish_err("Usage: purge backend <name>.");
             return;
         }
         let Some(mut guard) = RetireGuard::acquire_or_wait(ctx) else {
@@ -2123,7 +2188,7 @@ impl CliApplet {
             return;
         };
         if let Some(msg) = self.be_check_for_deletion(px, true) {
-            self.finish_msg(msg);
+            self.finish_err(msg);
             return;
         }
         // All servers are flagged for purge: the backend goes retiring.
@@ -2199,6 +2264,7 @@ impl CliApplet {
     /// written straight to the buffer (not through `output_msg`) because an empty `echo` still
     /// answers, and `output_msg` would swallow an empty message.
     fn handle_echo(&mut self, rest: &str) {
+        self.out_buf.extend_from_slice(self.severity_tag(LogLevel::Info).as_bytes());
         self.out_buf.extend_from_slice(cli_words(rest).join(" ").as_bytes());
         self.out_buf.push(b'\n');
         self.close_command();
@@ -2216,12 +2282,12 @@ impl CliApplet {
             words.remove(0);
         }
         let Some(duration) = words.first().copied() else {
-            self.finish_msg("Expects a duration in milliseconds.");
+            self.finish_err("Expects a duration in milliseconds.");
             return;
         };
         // `-h` in the duration slot shows the help, as the condition slot does.
         if duration == "-h" {
-            self.finish_msg(WAIT_USAGE);
+            self.finish_err(WAIT_USAGE);
             return;
         }
         let Some(ms) = parse_wait_duration(duration) else {
@@ -2235,17 +2301,17 @@ impl CliApplet {
         let condition = match words.get(1).copied() {
             None => WaitCondition::None,
             Some("-h") => {
-                self.finish_msg(WAIT_USAGE);
+                self.finish_err(WAIT_USAGE);
                 return;
             }
             Some(cond) => match cond {
                 "srv-removable" | "srv-unknown" => {
                     let Some(arg) = words.get(2).copied() else {
-                        self.finish_msg("Missing server name (<backend>/<server>).");
+                        self.finish_err("Missing server name (<backend>/<server>).");
                         return;
                     };
                     let Some((be, sv)) = arg.split_once('/').filter(|(_, s)| !s.is_empty()) else {
-                        self.finish_msg("Require 'backend/server'.");
+                        self.finish_err("Require 'backend/server'.");
                         return;
                     };
                     if cond == "srv-removable" {
@@ -2256,7 +2322,7 @@ impl CliApplet {
                 }
                 "be-removable" | "be-unknown" => {
                     let Some(arg) = words.get(2).copied() else {
-                        self.finish_msg("Missing backend name.");
+                        self.finish_err("Missing backend name.");
                         return;
                     };
                     if cond == "be-removable" {
@@ -2373,11 +2439,11 @@ impl CliApplet {
             return;
         }
         let Some(target) = words.first().map(String::as_str) else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let Some((be_name, sv_name)) = target.split_once('/').filter(|(b, s)| !b.is_empty() && !s.is_empty()) else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
@@ -2385,17 +2451,17 @@ impl CliApplet {
             return;
         };
         let Some((be, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == be_name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
         if !Self::be_supports_dynamic_srv(px) {
-            self.finish_msg(&format!(
+            self.finish_err(&format!(
                 "Backend does not support dynamic servers : backend '{be_name}' uses a non dynamic load balancing method."
             ));
             return;
         }
         if px.srv_set().find(sv_name).is_some() {
-            self.finish_msg("Already exists a server with the same name in backend.");
+            self.finish_err("Already exists a server with the same name in backend.");
             return;
         }
         // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use.
@@ -2405,7 +2471,7 @@ impl CliApplet {
         // leaves the server with no address, so it stays in maintenance.
         if let Some(addr) = words.get(1) {
             if addr.starts_with("udp@") || addr.starts_with("udp4@") || addr.starts_with("udp6@") {
-                self.finish_msg(&format!(
+                self.finish_err(&format!(
                     "unsupported transport for server address in '{}' backend.",
                     px.mode.name()
                 ));
@@ -2417,10 +2483,10 @@ impl CliApplet {
         for w in &words[1..] {
             parse_args.push(w.as_str());
         }
-        let (mut server, extras) = match alcyon_config::parse_dynamic_server(be_name, &parse_args) {
+        let (mut server, extras) = match alcyon_config::parse_dynamic_server(&parse_args, &|from| dynamic_origin(ctx.proxies.iter(), px, from)) {
             Ok(res) => res,
             Err(msg) => {
-                self.finish_msg(&msg);
+                self.finish_err(&msg);
                 return;
             }
         };
@@ -2434,7 +2500,7 @@ impl CliApplet {
                  'ssl-server-verify none' in the global section to disable server-side verifications by default."
             };
             if !verify_none || e.explicit {
-                self.finish_msg(msg);
+                self.finish_err(msg);
                 return;
             }
         }
@@ -2447,7 +2513,7 @@ impl CliApplet {
         }
         let puid = if let Some(&(_, id)) = extras.puid.first() {
             if let Some(other) = px.srv_set().by_puid(id) {
-                self.finish_msg(&format!("'id' : custom id {id} already used by 'server {}'.", other.name()));
+                self.finish_err(&format!("'id' : custom id {id} already used by 'server {}'.", other.name()));
                 return;
             }
             id
@@ -2464,7 +2530,7 @@ impl CliApplet {
                     .as_deref()
                     .is_some_and(alcyon_config::ast::ProxyCheckTemplate::has_connect_port);
             if !has_port {
-                self.finish_msg(&format!(
+                self.finish_err(&format!(
                     "config: backend '{be_name}': server '{sv_name}' has neither service port nor check port nor tcp_check rule 'connect' with port information."
                 ));
                 return;
@@ -2473,15 +2539,15 @@ impl CliApplet {
         let track_obj = if let Some(spec) = server.track.as_deref() {
             let (tpx_name, tsv_name) = alcyon_config::parser::tracked_target(be_name, spec);
             let Some((tpx_idx, tpx)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == tpx_name) else {
-                self.finish_msg(&format!("unable to find required proxy '{tpx_name}' for tracking."));
+                self.finish_err(&format!("unable to find required proxy '{tpx_name}' for tracking."));
                 return;
             };
             let Some(tsv) = tpx.srv_set().find(tsv_name) else {
-                self.finish_msg(&format!("unable to find required server '{tsv_name}' for tracking."));
+                self.finish_err(&format!("unable to find required server '{tsv_name}' for tracking."));
                 return;
             };
             if tsv.is_dynamic() {
-                self.finish_msg(&format!("unable to use {tpx_name}/{tsv_name} for tracking as it is a dynamic server."));
+                self.finish_err(&format!("unable to use {tpx_name}/{tsv_name} for tracking as it is a dynamic server."));
                 return;
             }
             let ts_idx = tsv.index();
@@ -2489,7 +2555,7 @@ impl CliApplet {
                 || tpx.server_agent_config(ts_idx).is_some_and(|a| a.enabled)
                 || tpx.srv_set().track(ts_idx).is_some();
             if !has_check_or_track {
-                self.finish_msg(&format!(
+                self.finish_err(&format!(
                     "unable to use {tpx_name}/{tsv_name} for tracking as it does not have any check nor agent enabled."
                 ));
                 return;
@@ -2506,7 +2572,7 @@ impl CliApplet {
         let tls = match crate::srv_tls::ServerTls::from_server(&server, px.mode == alcyon_config::Mode::Http, &who) {
             Ok(t) => t.map(Arc::new),
             Err(e) => {
-                self.finish_msg(&e.to_string());
+                self.finish_err(&e.to_string());
                 return;
             }
         };
@@ -2514,7 +2580,7 @@ impl CliApplet {
             match crate::srv_tls::CheckTls::from_server(&server, &who) {
                 Ok(t) => t.map(Arc::new),
                 Err(e) => {
-                    self.finish_msg(&e.to_string());
+                    self.finish_err(&e.to_string());
                     return;
                 }
             }
@@ -2543,11 +2609,11 @@ impl CliApplet {
     /// scope is looked in; any other name is not found.
     fn handle_get_var(&mut self, var_name: &str) {
         if var_name.is_empty() {
-            self.finish_msg("Missing process-wide variable identifier.");
+            self.finish_err("Missing process-wide variable identifier.");
             return;
         }
         let Some(smp) = var_name.starts_with("proc.").then(|| alcyon_sample::vars::get_proc(var_name)).flatten() else {
-            self.finish_msg("Variable not found.");
+            self.finish_err("Variable not found.");
             return;
         };
         // The value cast to a string (`bin` stops at its first NUL byte), a byte that is not printable
@@ -2589,7 +2655,7 @@ impl CliApplet {
                 match parsed {
                     Ok(e) => e.eval_sample(registry, &ctx).unwrap_or_else(|| alcyon_sample::Sample::Str(expr.to_string())),
                     Err(err) => {
-                        self.finish_msg(&err);
+                        self.finish_err(&err);
                         return;
                     }
                 }
@@ -2618,15 +2684,42 @@ impl CliApplet {
         }
     }
 
+    /// `show default-server [<backend>]` (src/proxy.c `cli_io_handler_show_default_server`): what
+    /// `add server ... from` can name, a `*` before each backend's first line.
+    fn handle_show_default_server(&mut self, cmd: &str, ctx: &AppletContext) {
+        let only = cmd.split_whitespace().nth(2);
+        if only.is_some_and(|n| !ctx.proxies.iter().any(|p| p.has_backend && p.name == n)) {
+            self.finish_err("Can't find backend.");
+            return;
+        }
+        let mut out = String::new();
+        for p in ctx.proxies.iter().filter(|p| p.has_backend && only.is_none_or(|n| p.name == n)) {
+            let Some(d) = p.ids.default_servers.as_deref() else { continue };
+            let unnamed = d.unnamed.iter().map(|_| p.name.clone());
+            let named = d.named.keys().map(|n| format!("{}/{n}", p.name));
+            for (i, name) in unnamed.chain(named).enumerate() {
+                out.push_str(if i == 0 { "* " } else { "  " });
+                out.push_str(&name);
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            self.close_command();
+        } else {
+            self.finish_msg(&out);
+        }
+    }
+
     /// `show env [var]` (src/cli.c `cli_parse_show_env`): dumps every environment variable as
     /// a `KEY=VALUE\n` line (or a single one when a name is given), ending with a blank line.
     /// A missing name answers `Variable not found`.
     fn handle_show_env(&mut self, cmd: &str) {
         let var = cmd.split_whitespace().nth(2);
         let out = match var {
-            Some(var) => std::env::var(var)
-                .map(|v| format!("{var}={v}\n"))
-                .unwrap_or_else(|_| "Variable not found\n".to_string()),
+            Some(var) => match std::env::var(var) {
+                Ok(v) => format!("{var}={v}\n"),
+                Err(_) => return self.finish_err("Variable not found"),
+            },
             None => {
                 let mut out = String::new();
                 for (k, v) in std::env::vars() {
@@ -2635,7 +2728,7 @@ impl CliApplet {
                 out
             }
         };
-        self.finish_msg(&out);
+        self.finish_raw(&out);
     }
 
     /// `set timeout cli <delay>` (src/cli.c `cli_parse_set_timeout`): the CLI connection's idle
@@ -2741,7 +2834,7 @@ impl CliApplet {
         let args: Vec<&str> = cmd.split_whitespace().skip(2).collect();
         let fmt = Self::stat_format(&args);
         if args.iter().any(|a| *a == "float") {
-            self.finish_msg("'show info float' is not supported by Alcyon.");
+            self.finish_err("'show info float' is not supported by Alcyon.");
             return;
         }
         let desc = args.iter().any(|a| *a == "desc");
@@ -2779,8 +2872,7 @@ impl CliApplet {
                 None => match name.parse::<i32>() {
                     Ok(iid) if iid != 0 => Some(iid),
                     _ => {
-                        self.out_buf.extend_from_slice(b"No such proxy.\n");
-                        self.end_stat_answer();
+                        self.finish_err("No such proxy.");
                         return;
                     }
                 },
@@ -2828,12 +2920,7 @@ impl CliApplet {
     fn handle_show_servers_conn(&mut self, be_filter: Option<&str>, ctx: &AppletContext) {
         if let Some(target) = be_filter {
             if !ctx.proxies.iter().any(|p| p.has_backend && (p.name == target || p.ids.iid.to_string() == target)) {
-                self.out_buf.extend_from_slice(b"Can't find backend.\n");
-                if self.interactive {
-                    self.out_buf.extend_from_slice(b"\n> ");
-                } else {
-                    self.is_done = true;
-                }
+                self.finish_err("Can't find backend.");
                 return;
             }
         }
@@ -2916,7 +3003,7 @@ impl CliApplet {
             if words.get(1) == Some(&"proxy") {
                 words.drain(..2);
             } else {
-                self.finish_msg("Invalid statistics domain.");
+                self.finish_err("Invalid statistics domain.");
                 return;
             }
         }
@@ -2932,7 +3019,7 @@ impl CliApplet {
             } else {
                 let id = atoi(filter[0]) as i32;
                 if id == 0 {
-                    self.finish_msg("No such proxy.");
+                    self.finish_err("No such proxy.");
                     return;
                 }
                 iid_filter = Some(id);
@@ -3385,7 +3472,7 @@ impl CliApplet {
         }) {
             Some(t) => t,
             None => {
-                self.finish_msg("No such table");
+                self.finish_err("No such table");
                 return;
             }
         };
@@ -3398,14 +3485,14 @@ impl CliApplet {
                 let filters = match self.parse_table_filters(table, &parts) {
                     Ok(f) => f,
                     Err(msg) => {
-                        self.finish_msg(&msg);
+                        self.finish_err(&msg);
                         return;
                     }
                 };
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), filters, None, self.level >= CliLevel::Operator));
             }
             Some(_) => {
-                self.finish_msg("Optional argument only supports \"data.<store_data_type>\" <operator> <value> or key <key> or ptr <ptr>");
+                self.finish_err("Optional argument only supports \"data.<store_data_type>\" <operator> <value> or key <key> or ptr <ptr>");
             }
             None => {
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), None, self.level >= CliLevel::Operator));
@@ -3424,7 +3511,7 @@ impl CliApplet {
         let key = match key {
             Some(k) if !k.is_empty() => k,
             _ => {
-                self.finish_msg("Key value expected");
+                self.finish_err("Key value expected");
                 return;
             }
         };
@@ -3433,22 +3520,17 @@ impl CliApplet {
         let key = match self.parse_show_key(table.config().key_type, key) {
             Ok(k) => k,
             Err(ShowKeyError::Binary) => {
-                self.finish_msg("Showing keys from tables of type other than ip, ipv6, string and integer is not supported");
+                self.finish_err("Showing keys from tables of type other than ip, ipv6, string and integer is not supported");
                 return;
             }
             Err(ShowKeyError::Invalid) => {
-                self.finish_msg("Invalid key");
+                self.finish_err("Invalid key");
                 return;
             }
         };
         match table.get_entry(&key) {
             Ok(Some(_)) => {
-                // Only `operator` or higher may see an entry.
-                if self.level < CliLevel::Operator {
-                    self.finish_msg("Permission denied");
-                    return;
-                }
-                // One entry: the dump streams it with the `key` filter.
+                // `CliLevel::required_for` has asked for `operator`. One entry: the dump streams it with the `key` filter.
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
@@ -3462,14 +3544,14 @@ impl CliApplet {
         let ptr = match ptr {
             Some(p) if p.starts_with("0x") => p,
             _ => {
-                self.finish_msg("Pointer expected (0xffff notation)");
+                self.finish_err("Pointer expected (0xffff notation)");
                 return;
             }
         };
         if !ptr[2..].is_empty() && ptr[2..].bytes().all(|b| b.is_ascii_hexdigit()) {
-            self.finish_msg("No entry can be found matching ptr.");
+            self.finish_err("No entry can be found matching ptr.");
         } else {
-            self.finish_msg("Malformed ptr.");
+            self.finish_err("Malformed ptr.");
         }
     }
 
@@ -3744,7 +3826,7 @@ impl CliApplet {
     /// stream on the server, on every worker.
     fn handle_shutdown_sessions_server(&mut self, target: &str, ctx: &mut AppletContext) {
         match Self::find_server(target, ctx) {
-            Err(msg) => self.finish_msg(msg),
+            Err(msg) => self.finish_err(msg),
             Ok((be, srv)) => self.ask_shutdown(SessFilter::Server { be, srv }, false, ctx),
         }
     }
@@ -3753,7 +3835,7 @@ impl CliApplet {
     /// on the backend's servers, on every worker.
     fn handle_shutdown_sessions_backend(&mut self, target: &str, ctx: &mut AppletContext) {
         match ctx.proxies.iter().position(|p| p.name == target.trim()) {
-            None => self.finish_msg("No such backend."),
+            None => self.finish_err("No such backend."),
             Some(be) => self.ask_shutdown(SessFilter::Backend(be), false, ctx),
         }
     }
@@ -3763,7 +3845,7 @@ impl CliApplet {
     fn handle_shutdown_session(&mut self, arg: &str, ctx: &mut AppletContext) {
         let id = strtoul0(arg.split_whitespace().next().unwrap_or(""));
         if id == 0 {
-            self.finish_msg("Session pointer expected (use 'show sess').");
+            self.finish_err("Session pointer expected (use 'show sess').");
         } else {
             self.ask_shutdown(SessFilter::Id(id), true, ctx);
         }
@@ -3785,12 +3867,12 @@ impl CliApplet {
         match args.first().copied() {
             Some("help") => return self.finish_msg(SHOW_SESS_HELP),
             Some(a @ ("all" | "older")) => {
-                return self.finish_msg(&format!(
+                return self.finish_err(&format!(
                     "'show sess {a}' is not supported by Alcyon: it prints the long format, of which Alcyon has only the one-line form."
                 ));
             }
             Some(a) if strtoul0(a) != 0 => {
-                return self.finish_msg(
+                return self.finish_err(
                     "'show sess <id>' is not supported by Alcyon: it prints the long format, of which Alcyon has only the one-line form.",
                 );
             }
@@ -3803,39 +3885,39 @@ impl CliApplet {
             let next = args.get(i + 1).copied();
             match a {
                 "show-uri" => opts.uri = true,
-                "susp" => return self.finish_msg("'show sess susp' is not supported by Alcyon."),
-                "server" | "backend" | "frontend" if set => return self.finish_msg(one_of),
+                "susp" => return self.finish_err("'show sess susp' is not supported by Alcyon."),
+                "server" | "backend" | "frontend" if set => return self.finish_err(one_of),
                 "server" => {
                     let Some(t) = next else {
-                        return self.finish_msg("Missing server name (<backend>/<server>).");
+                        return self.finish_err("Missing server name (<backend>/<server>).");
                     };
                     match Self::find_server(t, ctx) {
                         Ok(bs) => opts.srv = Some(bs),
-                        Err(msg) => return self.finish_msg(msg),
+                        Err(msg) => return self.finish_err(msg),
                     }
                     i += 1;
                 }
                 "backend" => {
                     let Some(n) = next else {
-                        return self.finish_msg("Missing backend name.");
+                        return self.finish_err("Missing backend name.");
                     };
                     let Some(be) = ctx.proxies.iter().position(|p| p.has_backend && p.name == n) else {
-                        return self.finish_msg("No such backend.");
+                        return self.finish_err("No such backend.");
                     };
                     opts.be = Some(be);
                     i += 1;
                 }
                 "frontend" => {
                     let Some(n) = next else {
-                        return self.finish_msg("Missing frontend name.");
+                        return self.finish_err("Missing frontend name.");
                     };
                     let Some(fe) = ctx.proxies.iter().position(|p| p.has_frontend && p.name == n) else {
-                        return self.finish_msg("No such frontend.");
+                        return self.finish_err("No such frontend.");
                     };
                     opts.fe = Some(fe);
                     i += 1;
                 }
-                _ => return self.finish_msg(&format!("Unsupported option '{a}', try 'help' for more info.")),
+                _ => return self.finish_err(&format!("Unsupported option '{a}', try 'help' for more info.")),
             }
             i += 1;
         }
@@ -3851,7 +3933,7 @@ impl CliApplet {
         let mut i = 0;
         let invalid_field = "Invalid field, use 'help' for more options.";
         let refuse = |this: &mut Self, what: &str| {
-            this.finish_msg(&format!(
+            this.finish_err(&format!(
                 "'show quic {what}' is not supported by Alcyon: it prints more than the one-line form, which is all Alcyon has."
             ));
         };
@@ -3880,7 +3962,7 @@ impl CliApplet {
                     if ["tp", "sock", "pktns", "cc", "mux"].contains(&f) {
                         seen = true;
                     } else if seen || fields.next().is_some() {
-                        return self.finish_msg(invalid_field);
+                        return self.finish_err(invalid_field);
                     } else {
                         break;
                     }
@@ -3895,7 +3977,7 @@ impl CliApplet {
         if let Some(&a) = args.get(i) {
             if let Some(hex) = a.strip_prefix("0x") {
                 if u64::from_str_radix(hex, 16).is_err() {
-                    return self.finish_msg("Invalid quic_conn pointer.");
+                    return self.finish_err("Invalid quic_conn pointer.");
                 }
                 return refuse(self, a);
             } else if a.starts_with("all") {
@@ -3905,7 +3987,7 @@ impl CliApplet {
             } else if a.starts_with("be") {
                 filter = QuicFilter::Backend;
             } else {
-                return self.finish_msg("Invalid argument, use 'help' for more options.");
+                return self.finish_err("Invalid argument, use 'help' for more options.");
             }
         }
         let g = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
@@ -4007,6 +4089,88 @@ impl CliApplet {
         out
     }
 
+    /// `show ssl crt-list [-n] [<list>]` (`cli_parse_dump_crtlist`): the lists and `crt`
+    /// directories, or the lines of one, with their numbers for `-n`.
+    fn handle_ssl_crtlist_show(&mut self, cmd: &str) {
+        use std::fmt::Write as _;
+        let words = cli_words(cmd);
+        let numbers = words.get(3).is_some_and(|w| w == "-n");
+        let Some(list) = words.get(if numbers { 4 } else { 3 }) else {
+            if numbers {
+                self.finish_err("'show ssl crt-list -n' expects a filename or a directory");
+            } else {
+                self.finish_raw(&alcyon_tls::tcp::crtlist::names().join("\n"));
+            }
+            return;
+        };
+        let Some((name, entries)) = alcyon_tls::tcp::crtlist::entries(list) else {
+            self.finish_err("didn't find the specified filename");
+            return;
+        };
+        let mut out = format!("# {name}\n");
+        for e in &entries {
+            out.push_str(&e.crt);
+            if numbers {
+                let _ = write!(out, ":{}", e.num);
+            }
+            if let Some(o) = &e.options {
+                let _ = write!(out, " [{o}]");
+            }
+            for f in e.filters.iter() {
+                let _ = write!(out, " {f}");
+            }
+            out.push('\n');
+        }
+        self.finish_raw(&out);
+    }
+
+    /// `add ssl crt-list <list> <cert>`, or `<list> <<` with the line as the payload
+    /// (`cli_parse_add_crtlist`).
+    fn handle_ssl_crtlist_add(&mut self, cmd: &str, payload: Option<&str>) {
+        use alcyon_tls::tcp::crtlist::Added;
+        let words = cli_words(cmd);
+        let (Some(list), crt) = (words.get(3), words.get(4)) else {
+            self.finish_err("'add ssl crtlist' expects a filename and a certificate name");
+            return;
+        };
+        if payload.is_none() && crt.is_none() {
+            self.finish_err("'add ssl crtlist' expects a filename and a certificate name");
+            return;
+        }
+        match alcyon_tls::tcp::crtlist::add(list, crt.map(|c| c.as_ref()), payload) {
+            // `cli_io_handler_add_crtlist` writes its progress without a severity.
+            Added::Done { crt, list, dots } => {
+                self.finish_raw(&format!("Inserting certificate '{crt}' in crt-list '{list}'{}\nSuccess!", ".".repeat(dots)));
+            }
+            Added::Failed { crt, list, why } => {
+                self.finish_raw(&format!("Inserting certificate '{crt}' in crt-list '{list}'\n{why}\nFailed!"));
+            }
+            Added::Refused(why) => self.finish_err(&format!("Can't edit the crt-list: {why}")),
+        }
+    }
+
+    /// `del ssl crt-list <list> <cert>[:<line>]` (`cli_parse_del_crtlist`).
+    fn handle_ssl_crtlist_del(&mut self, cmd: &str) {
+        use alcyon_tls::tcp::crtlist::Kept;
+        let words = cli_words(cmd);
+        let (Some(list), Some(crt)) = (words.get(3), words.get(4)) else {
+            self.finish_err("'del ssl crtlist' expects a filename and a certificate name");
+            return;
+        };
+        match alcyon_tls::tcp::crtlist::del(list, crt) {
+            Ok((crt, list)) => self.finish_notice(&format!("Entry '{crt}' deleted in crtlist '{list}'!")),
+            Err(Kept::Refused(why)) => self.finish_err(&format!("Can't delete the entry: {why}")),
+            Err(Kept::Default { crt, binds }) => {
+                let mut why = format!("Can't delete the entry: certificate '{crt}' cannot be deleted, it is used as default certificate by the following frontends:");
+                for line in binds {
+                    let (file, line) = u32::try_from(line).ok().and_then(crate::engine::config_file_line).unwrap_or(("<cfg>", 0));
+                    why.push_str(&format!("\n\t- {file}:{line}"));
+                }
+                self.finish_err(&why);
+            }
+        }
+    }
+
     /// `new ssl cert <file>` (`cli_parse_new_cert`): create an empty certificate entry
     /// in the registry. The path need not exist on disk; a name already known (a bind
     /// loaded it, or an earlier `new` made it) is refused. Only the first word is used.
@@ -4016,7 +4180,7 @@ impl CliApplet {
             return;
         };
         match alcyon_tls::config::new_cert_file(std::path::Path::new(path)) {
-            Ok(()) => self.finish_msg(&format!("New empty certificate store '{path}'!")),
+            Ok(()) => self.finish_notice(&format!("New empty certificate store '{path}'!")),
             Err(()) => self.finish_err(&format!("Certificate '{path}' already exists!")),
         }
     }
@@ -4031,7 +4195,7 @@ impl CliApplet {
         };
         match alcyon_tls::config::del_cert_file(std::path::Path::new(path)) {
             alcyon_tls::config::DelCert::Deleted => {
-                self.finish_msg(&format!("Certificate '{path}' deleted!"));
+                self.finish_notice(&format!("Certificate '{path}' deleted!"));
             }
             alcyon_tls::config::DelCert::NotFound => {
                 self.finish_err(&format!(
@@ -4059,18 +4223,23 @@ impl CliApplet {
             self.finish_err("'commit ssl cert' expects a filename");
             return;
         };
+        use alcyon_tls::config::CommitCert;
         match alcyon_tls::config::commit_cert_file(std::path::Path::new(path)) {
-            alcyon_tls::config::CommitCert::Committed { dots } => {
-                let mut msg = format!("Committing {path}");
-                for _ in 0..dots {
-                    msg.push('.');  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                }
-                msg.push_str("\nSuccess!");
-                self.finish_msg(&msg);
+            // `cli_io_handler_commit_cert` writes its progress without a severity.
+            CommitCert::Committed { dots } => {
+                self.finish_raw(&format!("Committing {path}{}\nSuccess!", ".".repeat(dots)));
             }
-            alcyon_tls::config::CommitCert::NoTransaction => {
+            CommitCert::Failed(why) => self.finish_raw(&format!("Committing {path}\n{why}.\nFailed!")),
+            CommitCert::NoTransaction => {
                 self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
             }
+            CommitCert::OtherTransaction(other) => self.finish_err(&format!(
+                "The ongoing transaction is about '{}' but you are trying to set '{path}'\nCan't commit {path}!",
+                other.display()
+            )),
+            CommitCert::Mismatch => self.finish_err(&format!(
+                "inconsistencies between private key and certificate loaded '{path}'.\nCan't commit {path}!"
+            )),
         }
     }
 
@@ -4081,10 +4250,14 @@ impl CliApplet {
             self.finish_err("'abort ssl cert' expects a filename");
             return;
         };
-        if alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
-            self.finish_msg(&format!("Transaction aborted for certificate '{path}'!"));
-        } else {
-            self.finish_err("No ongoing transaction!");
+        use alcyon_tls::config::AbortCert;
+        match alcyon_tls::config::abort_cert_file(std::path::Path::new(path)) {
+            AbortCert::Aborted => self.finish_notice(&format!("Transaction aborted for certificate '{path}'!")),
+            AbortCert::NoTransaction => self.finish_err("No ongoing transaction!"),
+            AbortCert::OtherTransaction(other) => self.finish_err(&format!(
+                "The ongoing transaction is about '{}' but you are trying to abort a transaction for '{path}'",
+                other.display()
+            )),
         }
     }
 
@@ -4099,19 +4272,20 @@ impl CliApplet {
         };
         match alcyon_tls::config::set_cert_file(std::path::Path::new(path), payload) {
             alcyon_tls::config::SetCert::Created => {
-                self.finish_msg(&format!("Transaction created for certificate {path}!"));
+                self.finish_notice(&format!("Transaction created for certificate {path}!"));
             }
             alcyon_tls::config::SetCert::Updated => {
-                self.finish_msg(&format!("Transaction updated for certificate {path}!"));
+                self.finish_notice(&format!("Transaction updated for certificate {path}!"));
             }
             alcyon_tls::config::SetCert::NotReferenced => {
                 self.finish_err(&format!(
                     "Can't replace a certificate which is not referenced by the configuration!\nCan't update {path}!"
                 ));
             }
-            alcyon_tls::config::SetCert::InUse => {
+            alcyon_tls::config::SetCert::OtherTransaction(other) => {
                 self.finish_err(&format!(
-                    "replacing a certificate a bind uses is not implemented (the handshake would keep the old one)\nCan't update {path}!"
+                    "The ongoing transaction is about '{}' but you are trying to set '{path}'\nCan't update {path}!",
+                    other.display()
                 ));
             }
             alcyon_tls::config::SetCert::LoadError(e) => {
@@ -4123,44 +4297,57 @@ impl CliApplet {
     }
 
     fn handle_show_ssl_cert(&mut self, target: &str) {
+        use alcyon_tls::config::CertStatus;
+        let transaction = alcyon_tls::config::cert_transaction();
         if target.is_empty() {
-            // The list: a `# filename` header, then one line per entry, sorted by path.
-            let names = alcyon_tls::config::cert_file_names();
-            let mut out = String::from("# filename\n");
-            for name in &names {
+            // The transaction in flight, then a `# filename` header and one line per entry,
+            // sorted by path.
+            let mut out = String::new();
+            if let Some((path, _)) = &transaction {
+                out.push_str(&format!("# transaction\n*{}\n", path.display()));
+            }
+            out.push_str("# filename\n");
+            for name in &alcyon_tls::config::cert_file_names() {
                 out.push_str(&name.to_string_lossy());
                 out.push('\n');
             }
-            self.finish_raw(&out.trim_end_matches('\n'));
+            self.finish_raw(out.trim_end_matches('\n'));
             return;
         }
-        // The details of one certificate file, matched against the name used in the config.
-        let path = std::path::Path::new(target);
-        let Some((status, certs, chain_path)) = alcyon_tls::config::cert_file_entry(path) else {
+        // The details of one certificate file, matched against the name used in the config, or
+        // of the transaction on it (`*<file>`).
+        let entry = match target.strip_prefix('*') {
+            Some(name) => transaction.filter(|(p, _)| p == std::path::Path::new(name)).map(|(_, certs)| (None, certs, None)),
+            None => alcyon_tls::config::cert_file_entry(std::path::Path::new(target)).map(|(s, certs, chain)| (Some(s), certs, chain)),
+        };
+        let Some((status, certs, chain_path)) = entry else {
             self.finish_err("Can't display the certificate: Not found or the certificate is a bundle!");
             return;
         };
-        let display = path.display().to_string();
-        let mut out = String::new();
-        out.push_str(&format!("Filename: {}\n", display));
-        if status == alcyon_tls::config::CertStatus::Used {
-            out.push_str(&format!("Crt filename: {}\n", display));
-            out.push_str(&format!("Key filename: {}\n", display));
-            out.push_str(&format!("OCSP filename: {}\n", format!("{}.ocsp", display)));
-            out.push_str(&format!("SCTL filename: {}\n", format!("{}.sctl", display)));
+        let display = target.strip_prefix('*').unwrap_or(target);
+        let mut out = format!("Filename: {target}\n");
+        if status.is_none_or(|s| s == CertStatus::Used) {
+            out.push_str(&format!("Crt filename: {display}\n"));
+            out.push_str(&format!("Key filename: {display}\n"));
+            out.push_str(&format!("OCSP filename: {display}.ocsp\n"));
+            out.push_str(&format!("SCTL filename: {display}.sctl\n"));
         }
         out.push_str("Option: ocsp-update off\n");
         out.push_str("Option: jwt off\n");
         match status {
-            alcyon_tls::config::CertStatus::Empty => {
+            None => {
+                out.push_str("Status: Uncommitted\n");
+                Self::push_cert_details(&mut out, &certs);
+            }
+            Some(CertStatus::Empty) => {
                 // `new` made it and no `commit` filled it: no certificate detail at all.
                 out.push_str("Status: Empty\n");
             }
-            alcyon_tls::config::CertStatus::Unused => {
+            Some(CertStatus::Unused) => {
                 out.push_str("Status: Unused\n");
                 Self::push_cert_details(&mut out, &certs);
             }
-            alcyon_tls::config::CertStatus::Used => {
+            Some(CertStatus::Used) => {
                 // The certificate is loaded and bound to a listener, and no transaction
                 // or `jwt` option is in effect: it is `Used` (see `show_cert_detail`
                 // in the HAProxy source).
@@ -4272,6 +4459,45 @@ impl CliApplet {
         self.finish_raw(&out.trim_end_matches('\n'));
     }
 
+    /// `show ssl crl-file` lists the CRL files a `bind` or `server` loaded; `show ssl crl-file
+    /// <file>[:<index>]` prints its lists, or one of them (`show_crl_detail`). There are no
+    /// transactions on them, so a name with a `*` is never found.
+    fn handle_show_ssl_crlfile(&mut self, target: &str) {
+        use alcyon_tls::x509;
+        use std::fmt::Write as _;
+        if target.is_empty() {
+            let names = alcyon_tls::config::crl_file_names();
+            self.finish_raw(&names.iter().fold(String::from("# filename\n"), |out, n| out + &n.display().to_string() + "\n"));
+            return;
+        }
+        let (file, index) = match target.split_once(':') {
+            Some((file, index)) => match index.parse::<usize>() {
+                Ok(i) if i > 0 => (file, Some(i)),
+                _ => return self.finish_err(&format!("wrong CRL index after colons in '{target}'!")),
+            },
+            None => (target, None),
+        };
+        let file = file.strip_prefix('\\').unwrap_or(file);
+        let Some((lists, used)) = alcyon_tls::config::crl_file_lists(std::path::Path::new(file)) else {
+            return self.finish_err("Can't display the CRL file : Not found!");
+        };
+        let mut out = format!("Filename: {file}\nStatus: {}\n", if used { "Used" } else { "Unused" });
+        let date = |t| x509::asn1_time_text(t).unwrap_or_else(|| "Bad time value".into());
+        for (n, der) in (1..).zip(&lists).filter(|(n, _)| index.is_none_or(|i| i == *n)) {
+            let _ = writeln!(out, " \nCertificate Revocation List #{n}:");
+            let Some(crl) = x509::Crl::parse(der.as_ref()) else { continue };
+            let issuer = x509::dn_oneline(crl.issuer).unwrap_or_default();
+            let _ = writeln!(out, "Version {}\nSignature Algorithm: {}", u16::from(crl.version) + 1, x509::sig_alg_long_name(crl.sig_oid));
+            let _ = writeln!(out, "Issuer: {}\nLast Update: {}", String::from_utf8_lossy(&issuer), date(crl.last_update));
+            let _ = writeln!(out, "Next Update: {}", crl.next_update.map(date).unwrap_or_default());
+            out.push_str(if crl.revoked.is_empty() { "No Revoked Certificates.\n" } else { "Revoked Certificates:\n" });
+            for (serial, at) in &crl.revoked {
+                let _ = writeln!(out, "    Serial Number: {}\n        Revocation Date: {}", x509::serial_hex(serial), date(*at));
+            }
+        }
+        self.finish_raw(&out);
+    }
+
     /// One connection as `dump_quic_oneline` prints it: `%p[%02u]/%-.12s ` padded to 36
     /// columns, the state, `%9llu %6llu %6llu`, the two addresses `%15s:%-5s`, the CIDs. The
     /// columns Alcyon has no value for (bytes and packets in flight, both CIDs) print `-`.
@@ -4335,7 +4561,7 @@ impl CliApplet {
         };
         if held.iter().sum::<u64>() != 0 {
             // The backend is back exactly as it was before the door: `guard` restores it.
-            self.finish_msg("Backend still has attached streams on it.");
+            self.finish_err("Backend still has attached streams on it.");
             return true;
         }
         // The line where the delete reaches the data path: from the epoch this table
@@ -4356,7 +4582,7 @@ impl CliApplet {
                     return false;
                 };
                 let hit = counts.iter().sum::<usize>() > 0;
-                self.finish_msg(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
+                self.finish_err(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
                 true
             }
             Pending::DynCookie { published } => {
@@ -4527,7 +4753,7 @@ impl CliApplet {
                 let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
                 s.store_status(prev);
                 guard.disarm();
-                self.finish_msg("Server still has connections attached to it, cannot remove it.");
+                self.finish_err("Server still has connections attached to it, cannot remove it.");
                 true
             }
             Pending::Retire { counts, published, be, srv, prev, mut guard } => {
@@ -4597,7 +4823,7 @@ impl CliApplet {
                 let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
                 s.store_status(prev);
                 guard.disarm();
-                self.finish_msg("Server still has connections attached to it, cannot remove it.");
+                self.finish_err("Server still has connections attached to it, cannot remove it.");
                 true
             }
             Pending::AddServer { published, mut guard, be, srv, resolved_check } => {
@@ -4791,7 +5017,7 @@ impl CliApplet {
                 self.finish_err("No such backend.");
             } else if let Some((p_idx, s_idx)) = found {
                 crate::engine::clear_server_counters(&ctx.proxies[p_idx], s_idx);
-                self.finish_msg("Server counters cleared.");
+                self.finish_notice("Server counters cleared.");
             } else {
                 self.finish_err("No such server.");
             }
@@ -4813,21 +5039,21 @@ impl CliApplet {
 
     fn handle_set_agent_enabled(&mut self, target: &str, enabled: bool, ctx: &mut AppletContext) {
         let Some((px_name, sv_name)) = target.split_once('/').filter(|(p, s)| !p.is_empty() && !s.is_empty()) else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let Some((p_idx, px)) = ctx.proxies.iter().enumerate().find(|(_, p)| p.has_backend && p.name == px_name) else {
-            self.finish_msg("No such backend.");
+            self.finish_err("No such backend.");
             return;
         };
         let Some(sv) = px.srv_set().find(sv_name) else {
-            self.finish_msg("No such server.");
+            self.finish_err("No such server.");
             return;
         };
         let s_idx = sv.index();
         if !px.server_agent_config(s_idx).is_some_and(|a| a.enabled) {
             if enabled {
-                self.finish_msg("Agent was not configured on this server, cannot enable.");
+                self.finish_err("Agent was not configured on this server, cannot enable.");
             } else {
                 self.finish_msg("");
             }
@@ -4853,11 +5079,11 @@ impl CliApplet {
     fn handle_set_health_enabled(&mut self, args: &str, enabled: bool, ctx: &mut AppletContext) {
         let (p, s) = match Self::find_server(args.split_whitespace().next().unwrap_or(""), ctx) {
             Ok(found) => found,
-            Err(e) => return self.finish_msg(e),
+            Err(e) => return self.finish_err(e),
         };
         // Without a check there is nothing to stop, and nothing to start.
         if !crate::track::set_check_enabled(ctx.proxies, ctx.checks, p, s, enabled, ctx.now) && enabled {
-            return self.finish_msg("Health check was not configured on this server, cannot enable.");
+            return self.finish_err("Health check was not configured on this server, cannot enable.");
         }
         if enabled {
             if let Some(check) = ctx.check_index.get(p, s, ctx.checks).and_then(|ci| ctx.checks.get(ci)) {
@@ -4913,7 +5139,7 @@ impl CliApplet {
             return;
         }
         let Some(idx) = registry.iter().position(|e| e.name == arg) else {
-            self.finish_msg("Unknown http-hardening profile.");
+            self.finish_err("Unknown http-hardening profile.");
             return;
         };
         let rows = crate::http_hardening::options_at(idx as u32);
@@ -4933,12 +5159,12 @@ impl CliApplet {
         let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.len() != 3 {
-            self.finish_msg("Usage: set http-hardening <name> <option> {on|off}");
+            self.finish_err("Usage: set http-hardening <name> <option> {on|off}");
             return;
         }
         let name = parts[0];
         let Some(idx) = registry.iter().position(|e| e.name == name) else {
-            self.finish_msg("Unknown http-hardening profile.");
+            self.finish_err("Unknown http-hardening profile.");
             return;
         };
         let opt = parts[1];
@@ -4946,7 +5172,7 @@ impl CliApplet {
             "on" => true,
             "off" => false,
             _ => {
-                self.finish_msg("Expects 'on' or 'off'.");
+                self.finish_err("Expects 'on' or 'off'.");
                 return;
             }
         };
@@ -4967,7 +5193,7 @@ impl CliApplet {
                     .map(|o| o.bit)
                     .or_else(|| alcyon_proto::option_by_number(opt.parse().unwrap_or(0)).map(|o| o.bit));
                 let Some(bit) = bit else {
-                    self.finish_msg("Unknown http-hardening option.");
+                    self.finish_err("Unknown http-hardening option.");
                     return;
                 };
                 if on { old_mask | bit } else { old_mask & !bit }
@@ -5028,7 +5254,7 @@ impl CliApplet {
                     Err(msg) => self.finish_err(msg),
                 }
             }
-            _ => self.finish_msg("No such target or invalid maxconn."),
+            _ => self.unknown_command(&format!("set maxconn {rest}")),
         }
     }
 
@@ -5117,7 +5343,7 @@ impl CliApplet {
 
     fn handle_enable_server(&mut self, target: &str, ctx: &mut AppletContext) {
         let Some((px_name, sv_name)) = target.split_once('/') else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let mut found_px = false;
@@ -5146,7 +5372,7 @@ impl CliApplet {
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
-        self.finish_msg(if !found_px {
+        self.finish_err(if !found_px {
             "No such backend."
         } else if !found_sv {
             "No such server."
@@ -5159,7 +5385,7 @@ impl CliApplet {
 
     fn handle_disable_server(&mut self, target: &str, ctx: &mut AppletContext) {
         let Some((px_name, sv_name)) = target.split_once('/') else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let mut found_px = false;
@@ -5188,7 +5414,7 @@ impl CliApplet {
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
-        self.finish_msg(if !found_px {
+        self.finish_err(if !found_px {
             "No such backend."
         } else if !found_sv {
             "No such server."
@@ -5206,7 +5432,7 @@ impl CliApplet {
     /// parses as 0). A size at or above `tune.bufsize` is refused. Extra words are ignored.
     fn handle_debug_dev_write(&mut self, cmd: &str) {
         if !self.expert {
-            self.finish_msg("This command is restricted to expert mode only.");
+            self.finish_err("This command is restricted to expert mode only.");
             return;
         }
         let size = cmd.split_whitespace().nth(3);
@@ -5343,6 +5569,13 @@ impl CliApplet {
         self.close_command();
     }
 
+    /// A warning: what `set server <srv> addr|fqdn` answers, whether it changed anything or not
+    /// (`cli_msg(appctx, LOG_WARNING, warning)`, src/server.c).
+    fn finish_warning(&mut self, msg: &str) {
+        self.output_msg(msg, LogLevel::Warning);
+        self.close_command();
+    }
+
     /// An error reply (e.g. `No such frontend.`, `Permission denied`): the message with the
     /// connection's severity tag when armed.
     fn finish_err(&mut self, msg: &str) {
@@ -5427,7 +5660,7 @@ impl CliApplet {
         const USAGE: &str = "usage: set server <backend>/<server> addr | agent | agent-addr | agent-port | agent-send | check-addr | check-port | fqdn | health | name | ssl | state | weight";
         let parts: Vec<&str> = rest.split_whitespace().collect();
         let Some(&target) = parts.first() else {
-            self.finish_msg("Require 'backend/server'.");
+            self.finish_err("Require 'backend/server'.");
             return;
         };
         let loc = match Self::find_server(target, ctx) {
@@ -5446,14 +5679,14 @@ impl CliApplet {
                     Some("maint") => ServerStatus::Maint,
                     Some("drain") => ServerStatus::Drain,
                     _ => {
-                        self.finish_msg("'set server <srv> state' expects 'ready', 'drain' and 'maint'.");
+                        self.finish_err("'set server <srv> state' expects 'ready', 'drain' and 'maint'.");
                         return;
                     }
                 };
                 // A `del server` waiting for its workers has closed the door on this
                 // server: its state must not be left until that wait ends (C2).
                 if ctx.proxies[p_idx].srv_set().status_at(s_idx) == Some(crate::check::RETIRING) {
-                    self.finish_msg("The server is being deleted; its state cannot be changed.");
+                    self.finish_err("The server is being deleted; its state cannot be changed.");
                     return;
                 }
                 crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, status, crate::srvlog::Cause::Cli);
@@ -5463,7 +5696,7 @@ impl CliApplet {
             Some("health") => {
                 // `cli_parse_set_server`: a tracker has no health of its own.
                 if !crate::track::tracked_label(&ctx.proxies[p_idx], s_idx).is_empty() {
-                    self.finish_msg("cannot change health on a tracking server.");
+                    self.finish_err("cannot change health on a tracking server.");
                     return;
                 }
                 match parts.get(2).copied() {
@@ -5479,7 +5712,7 @@ impl CliApplet {
                         crate::track::apply_health(ctx.proxies, ctx.checks, p_idx, s_idx, up, crate::srvlog::Cause::Cli);
                     }
                     _ => {
-                        self.finish_msg("'set server <srv> health' expects 'up', 'stopping', or 'down'.");
+                        self.finish_err("'set server <srv> health' expects 'up', 'stopping', or 'down'.");
                         return;
                     }
                 }
@@ -5488,15 +5721,15 @@ impl CliApplet {
             Some("addr") => {
                 // No address, so no family to keep (`srv_update_addr_port`, measured).
                 if ctx.proxies[p_idx].server_rmaint(s_idx) {
-                    self.finish_msg("Update for the current server address family is only supported through configuration file.");
+                    self.finish_warning("Update for the current server address family is only supported through configuration file.");
                     return;
                 }
                 let Some(&ip_s) = parts.get(2) else {
-                    self.finish_msg("set server <b>/<s> addr requires an address and optionally a port.");
+                    self.finish_err("set server <b>/<s> addr requires an address and optionally a port.");
                     return;
                 };
                 let Ok(ip) = ip_s.parse::<std::net::IpAddr>() else {
-                    self.finish_msg(&format!("Invalid addr '{ip_s}'"));
+                    self.finish_warning(&format!("Invalid addr '{ip_s}'"));
                     return;
                 };
                 let old = ctx.proxies[p_idx].srv_set().addr_at(s_idx);
@@ -5507,7 +5740,7 @@ impl CliApplet {
                         // HAProxy keeps the low 16 bits of what it parsed.
                         Ok(n) => new_port = (n & 0xffff) as u16,
                         Err(_) => {
-                            self.finish_msg(&format!("problem converting port '{p_s}' to an int"));
+                            self.finish_warning(&format!("problem converting port '{p_s}' to an int"));
                             return;
                         }
                     }
@@ -5522,7 +5755,7 @@ impl CliApplet {
                     msg.push_str(&format!("{sep}port changed from '{}' to '{}'", old.port(), new.port()));
                 }
                 if msg.is_empty() {
-                    self.finish_msg("nothing changed");
+                    self.finish_warning("nothing changed");
                     return;
                 }
                 msg.push_str(" by 'stats socket command'");
@@ -5531,39 +5764,39 @@ impl CliApplet {
                 if let Some(check) = ctx.checks.iter_mut().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
                     check.addr = new;
                 }
-                self.finish_msg(&msg);
+                self.finish_warning(&msg);
             }
             Some("fqdn") => {
                 // `cli_parse_set_server` (`server.c:6065`), then `srv_update_fqdn` and
                 // `srv_set_fqdn`; the answer is the reply, nothing is logged (measured).
                 let Some(&name) = parts.get(2) else {
-                    self.finish_msg("set server <b>/<s> fqdn requires a FQDN.");
+                    self.finish_err("set server <b>/<s> fqdn requires a FQDN.");
                     return;
                 };
                 let px = &ctx.proxies[p_idx];
                 if px.server_resolvers(s_idx).is_none() {
-                    self.finish_msg("set server <b>/<s> fqdn failed because no resolution is configured.");
+                    self.finish_err("set server <b>/<s> fqdn failed because no resolution is configured.");
                     return;
                 }
                 if px.server_srv_record(s_idx).is_some() {
-                    self.finish_msg("set server <b>/<s> fqdn failed because SRV resolution is configured.");
+                    self.finish_err("set server <b>/<s> fqdn failed because SRV resolution is configured.");
                     return;
                 }
                 const BY: &str = " by 'stats socket command'";
                 let cur = px.server_hostname(s_idx);
                 if cur.as_deref() == Some(name) {
-                    self.finish_msg(&format!("no need to change the FDQN{BY}"));
+                    self.finish_warning(&format!("no need to change the FDQN{BY}"));
                     return;
                 }
                 if name.len() > 255 || alcyon_config::server_state_file::invalid_domain(name) {
-                    self.finish_msg(&format!("invalid fqdn '{name}'{BY}"));
+                    self.finish_warning(&format!("invalid fqdn '{name}'{BY}"));
                     return;
                 }
                 // `resolv_str_to_dn_label`: an empty label (a final dot aside) is refused.
                 let dn = |n: &str| n.strip_suffix('.').unwrap_or(n).to_ascii_lowercase();
                 let new_dn = dn(name);
                 if new_dn.is_empty() || new_dn.split('.').any(str::is_empty) {
-                    self.finish_msg(&format!("could not update {target} FQDN{BY}"));
+                    self.finish_warning(&format!("could not update {target} FQDN{BY}"));
                     return;
                 }
                 // The same name but for case or a final dot is the same resolution: the
@@ -5572,49 +5805,52 @@ impl CliApplet {
                     px.set_server_hostname(s_idx, name);
                     crate::resolvers::request_fqdn(p_idx, s_idx, name);
                 }
-                self.finish_msg(&format!("{target} changed its FQDN from {} to {name}{BY}", cur.as_deref().unwrap_or("(null)")));
+                self.finish_warning(&format!("{target} changed its FQDN from {} to {name}{BY}", cur.as_deref().unwrap_or("(null)")));
             }
             Some("name") => {
                 let Some(&new) = parts.get(2) else {
-                    self.finish_msg("set server <b>/<s> name requires a new name.");
+                    self.finish_err("set server <b>/<s> name requires a new name.");
                     return;
                 };
-                self.finish_msg(Self::rename_server(ctx, p_idx, s_idx, new));
+                match Self::rename_server(ctx, p_idx, s_idx, new) {
+                    Ok(()) => self.finish_notice("Server name updated."),
+                    Err(msg) => self.finish_err(msg),
+                }
             }
-            _ => self.finish_msg(USAGE),
+            _ => self.finish_err(USAGE),
         }
     }
 
     /// `srv_update_server_name` (`server.c`): the refusals in HAProxy's order, or "" once done.
-    fn rename_server(ctx: &AppletContext, p_idx: usize, s_idx: usize, new: &str) -> &'static str {
+    fn rename_server(ctx: &AppletContext, p_idx: usize, s_idx: usize, new: &str) -> Result<(), &'static str> {
         let px = &ctx.proxies[p_idx];
         if new.chars().any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-'))) {
-            return "Server name contains invalid characters.";
+            return Err("Server name contains invalid characters.");
         }
         if new.len() >= 64 {
-            return "Server name too long.";
+            return Err("Server name too long.");
         }
         let srv = px.srv_set().at(s_idx).expect("server of find_server");
         let cur_status = srv.raw_status().unwrap_or(0);
         if ServerStatus::from(cur_status) != ServerStatus::Maint {
-            return "Server must be in maintenance mode to be renamed (set server <b>/<s> state maint).";
+            return Err("Server must be in maintenance mode to be renamed (set server <b>/<s> state maint).");
         }
         let old = srv.name();
         if px.use_servers.iter().any(|r| r.server == *old)
             || crate::track::is_tracked(ctx.proxies, p_idx, s_idx)
             || srv.name_refd()
         {
-            return "Cannot rename: server's name is statically referenced (use-server, track, or sample argument).";
+            return Err("Cannot rename: server's name is statically referenced (use-server, track, or sample argument).");
         }
         if old == new {
-            return "Server name updated.";
+            return Ok(());
         }
         if px.srv_set().find(new).is_some() {
-            return "A server with the same name already exists in this backend.";
+            return Err("A server with the same name already exists in this backend.");
         }
         crate::stderr_line!("[NOTICE]   ({}) : Server {}/{new} renamed from '{old}'.", std::process::id(), px.name);
         srv.rename(new);
-        "Server name updated."
+        Ok(())
     }
 
     fn handle_get_weight(&mut self, target: &str, ctx: &mut AppletContext) {
@@ -5891,6 +6127,18 @@ pub fn split_commands(line: &str) -> Vec<&str> {
     }
     out.push(&line[start..]);
     out
+}
+
+/// The payload start marker at the end of a command, as `HAProxy`'s CLIs take it (the process's
+/// and the master's): the last word starts with `<<` (the word is the whole line's tail after
+/// the last blank), and the pattern after `<<` is at most 64 characters (a longer one is not a
+/// payload there either). `None` when the line carries no marker; otherwise the command with the
+/// marker word cut off and the end-of-payload pattern (empty for a bare `<<`).
+#[must_use]
+pub fn payload_marker(cmd: &str) -> Option<(String, String)> {
+    let pos = cmd.rfind([' ', '\t'])?;
+    let pat = cmd[pos + 1..].strip_prefix("<<")?;
+    (pat.len() <= 64).then(|| (cmd[..pos].to_string(), pat.to_string()))
 }
 
 /// Parse a `wait` duration in milliseconds, as `parse_time_err` with the default unit of ms.

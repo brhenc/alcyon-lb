@@ -106,7 +106,7 @@ fn section(out: &mut String, s: &Section, now: Instant) {
 }
 
 /// The answer to `show peers <args>`.
-pub(crate) fn show(args: &str) -> String {
+pub(crate) fn show(args: &str) -> Result<String, &'static str> {
     let mut args = args.split_whitespace().peekable();
     // `dict` asks for the strings the peers number. None is kept here: the only type that has
     // them, `server_key`, is not stored.
@@ -114,7 +114,7 @@ pub(crate) fn show(args: &str) -> String {
     let wanted = args.next();
     let sections = sections();
     if wanted.is_some_and(|w| sections.iter().all(|s| s.name != w)) {
-        return "No such peers\n".to_owned();
+        return Err("No such peers");
     }
     let now = Instant::now();
     let mut out = String::new();
@@ -124,7 +124,7 @@ pub(crate) fn show(args: &str) -> String {
         }
         section(&mut out, s, now);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

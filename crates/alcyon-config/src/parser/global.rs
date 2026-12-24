@@ -1770,6 +1770,15 @@ pub(crate) fn parse_global_directive(
             global.h2_workaround_bogus_websocket_clients = true;
             Ok(())
         }
+        // Lets QUIC run over a TLS library that has no support for it; HAProxy ignores it where
+        // the library has, and Alcyon's always does.
+        "limited-quic" => match tokens.get(1) {
+            Some(extra) => {
+                let text = format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text);
+                Err(ConfigError::new(kw.line, kw.col, text))
+            }
+            None => Ok(()),
+        },
         // `zero-warning` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load.
         "zero-warning" => {
             global.zero_warning = true;
@@ -2046,6 +2055,23 @@ pub(crate) fn parse_global_directive(
             global.peers_lanes = Some(n);
             Ok(())
         }
+        // Alcyon only: read by `show info` and `show version` (`stats::reported_version`).
+        "tune.alcyon.reported-version" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.alcyon.reported-version' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let is_version = |v: &str| {
+                let (numbers, text) = v.split_once('-').map_or((v, None), |(n, t)| (n, Some(t)));
+                numbers.split('.').count() == 3
+                    && numbers.split('.').all(|n| (1..=5).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+                    && text.is_none_or(|t| !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+            };
+            let Some(v) = tokens.get(1).filter(|t| is_version(&t.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.alcyon.reported-version' expects a version such as '3.6.0' or '3.6.0-alcyon'."));
+            };
+            global.reported_version = Some(v.text.clone());
+            Ok(())
+        }
         // `cfg_parse_global` (src/cfgparse-global.c); reaches `show info` and the stats page
         // through `GlobalSection::node` / `description` (`alcyon-rt` `stats.rs`).
         "node" => {
@@ -2068,7 +2094,7 @@ pub(crate) fn parse_global_directive(
             Ok(())
         }
         "daemon" => {
-            global.daemon = true;
+            global.daemon = Some(kw.line);
             Ok(())
         }
         // Removed in HAProxy 3.5 (`cfg_parse_global`, src/cfgparse-global.c): the mode is
@@ -2214,9 +2240,19 @@ pub(crate) fn parse_global_directive(
             }
         }
         "pidfile" => {
-            if tokens.len() >= 2 {
-                global.pidfile = Some(tokens[1].text.clone());
+            if global.pidfile.is_some() {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: "'pidfile' already specified. Continuing.".into(),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
             }
+            let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'pidfile' expects a file name as an argument."));
+            };
+            global.pidfile = Some((kw.line, name.text.clone()));
             Ok(())
         }
         "http-err-codes" | "http-fail-codes" => {
@@ -2514,15 +2550,10 @@ pub(crate) fn parse_global_directive(
         }
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
         "ssl-default-bind-options" => {
-            let (range, no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-bind-options")?;
-            global.ssl_default_bind_versions = range;
-            global.no_tls_tickets = no_tls_tickets;
-            Ok(())
+            super::tls_versions::default_options(tokens, &mut global.ssl_default_bind_versions, Some(&mut global.ssl_default_bind_flags))
         }
         "ssl-default-server-options" => {
-            let (range, _no_tls_tickets) = super::tls_versions::default_options_range(tokens, "ssl-default-server-options")?;
-            global.ssl_default_server_versions = range;
-            Ok(())
+            super::tls_versions::default_options(tokens, &mut global.ssl_default_server_versions, None)
         }
         // Options that switch a poller or a kernel feature off. Alcyon always polls with epoll and
         // does not splice, so they change nothing it does; what they change is the answer of
@@ -2761,6 +2792,22 @@ pub(crate) fn parse_global_directive(
         // refuses the keyword, so no deployed process can be made to.
         "alcyon.debug.panic" => {
             global.debug_panic = Some(parse_debug_panic(tokens, kw, cfg!(debug_assertions))?);
+            Ok(())
+        }
+        "on-unreliable-rules" => {
+            use super::acl_scope::Unreliable;
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            super::acl_scope::set_unreliable(match tokens.get(1).map(|t| t.text.as_str()) {
+                Some("warn") => Unreliable::Warn,
+                Some("notice") => Unreliable::Notice,
+                Some("ignore") => Unreliable::Ignore,
+                _ => {
+                    let why = format!("'{}' expects either 'warn', 'notice' or 'ignore' as argument.", kw.text);
+                    return Err(ConfigError::new(kw.line, kw.col, why));
+                }
+            });
             Ok(())
         }
         "expose-experimental-directives" => {

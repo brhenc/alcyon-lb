@@ -13,7 +13,7 @@
 use super::{ConfigError, Token};
 use crate::ast::TlsVersion;
 
-pub(crate) use crate::ast::TlsRange;
+pub(crate) use crate::ast::{BindFlags, TlsRange};
 
 fn parse_version(t: &Token, prefix: &str) -> Result<TlsVersion, ConfigError> {
     match t.text.as_str() {
@@ -78,36 +78,37 @@ pub(crate) fn version_keyword(range: &mut TlsRange, tokens: &[Token], i: usize, 
     Ok(Some(last))
 }
 
-/// The version range of an `ssl-default-*-options` line. The bind form also takes
-/// `no-tls-tickets` (its result is the second element); any other word is refused: nothing
-/// reads it (`strict-sni`, `no-tls-tickets` on the server form, ...), and accepting it would
-/// drop it silently.
+/// Reads an `ssl-default-*-options` line into `range` and, for the bind form, `flags`; both keep
+/// what earlier lines set. Any other word is refused (`no-tls-tickets` on the server form, ...):
+/// nothing reads it, and accepting it would drop it silently.
 ///
 /// # Errors
-/// As [`version_keyword`], named after `keyword`; and any word that is not a version keyword
-/// (or `no-tls-tickets` on the server form).
-pub(crate) fn default_options_range(tokens: &[Token], keyword: &str) -> Result<(TlsRange, bool), ConfigError> {
-    let prefix = format!("'{keyword}'");
-    let mut range = TlsRange::default();
-    let mut no_tls_tickets = false;
+/// As [`version_keyword`], named after the keyword; and any word that is neither a version
+/// keyword nor one of `flags`.
+pub(crate) fn default_options(tokens: &[Token], range: &mut TlsRange, mut flags: Option<&mut BindFlags>) -> Result<(), ConfigError> {
+    let prefix = format!("'{}'", tokens[0].text);
     let mut i = 1;
     while i < tokens.len() {
-        if let Some(last) = version_keyword(&mut range, tokens, i, &prefix)? {
+        if let Some(last) = version_keyword(range, tokens, i, &prefix)? {
             i = last + 1;
             continue;
         }
-        // The bind form only: the server form still refuses it.
-        if tokens[i].text == "no-tls-tickets" && keyword == "ssl-default-bind-options" {
-            no_tls_tickets = true;
-            i += 1;
-            continue;
-        }
         let t = &tokens[i];
-        return Err(ConfigError::new(
-            t.line,
-            t.col,
-            format!("{prefix} : '{}' is not supported: Alcyon does not implement it, and would run without it.", t.text),
-        ));
+        match (t.text.as_str(), flags.as_deref_mut()) {
+            ("no-tls-tickets", Some(f)) => f.no_tls_tickets = true,
+            ("tls-tickets", Some(f)) => f.no_tls_tickets = false,
+            ("strict-sni", Some(f)) => f.strict_sni = true,
+            ("no-strict-sni", Some(f)) => f.strict_sni = false,
+            ("prefer-client-ciphers", Some(f)) => f.prefer_client_ciphers = true,
+            _ => {
+                return Err(ConfigError::new(
+                    t.line,
+                    t.col,
+                    format!("{prefix} : '{}' is not supported: Alcyon does not implement it, and would run without it.", t.text),
+                ));
+            }
+        }
+        i += 1;
     }
-    Ok((range, no_tls_tickets))
+    Ok(())
 }

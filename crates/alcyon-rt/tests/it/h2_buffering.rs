@@ -69,7 +69,7 @@ fn start() -> (Alcyon, SocketAddr) {
     let (srv, held) = stalled_server();
     let fe = common::reserve_addr();
     let cfg = format!(
-        "defaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 2s\n\
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 10s\n  timeout server 10s\n  timeout connect 2s\n\
          frontend fe\n  bind {fe} proto h2\n  default_backend be\n\
          backend be\n  server s1 {srv}\n"
     );
