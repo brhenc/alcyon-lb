@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
 
-const fn index(p: TlsCryptoProvider) -> u8 {
+pub(crate) const fn index(p: TlsCryptoProvider) -> u8 {
     match p {
         TlsCryptoProvider::Ring => 0,
         TlsCryptoProvider::RingAlcyon => 1,
@@ -129,7 +129,8 @@ pub fn register(c: Weak<dyn Rebuild>) {
 /// The first configuration that does not build on `p`: then nothing is published and the
 /// provider is unchanged.
 pub fn swap(p: TlsCryptoProvider) -> Result<usize, String> {
-    // Held throughout: two swaps at once are one after the other.
+    // Two swaps at once are one after the other, and so are a swap and a certificate commit.
+    let _change = crate::tcp::change();
     let mut r = REGISTRY.lock().unwrap_or_else(PoisonError::into_inner);
     r.live.retain(|w| w.strong_count() > 0);
     r.swept = r.live.len();

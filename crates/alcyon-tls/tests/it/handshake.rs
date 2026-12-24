@@ -64,6 +64,7 @@ fn test_sni_multi_cert_dispatch() {
         crt.push(path.to_string_lossy().to_string());
     }
     let bind = BindConfig {
+        crt_lists: None,
         line: 0,
         sock: None,
         client_auth: None,
@@ -72,7 +73,7 @@ fn test_sni_multi_cert_dispatch() {
         abstract_bind: None,
         quic: false,
         ssl: true,
-        strict_sni: false,
+        strict_sni: None,
         default_crt: None,
         default_crt_pos: 0,
         crt,

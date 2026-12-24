@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::struct_excessive_bools)]
 
+#[path = "alcyon/daemon.rs"]
+mod daemon;
 #[path = "alcyon/identity.rs"]
 mod identity;
 #[path = "alcyon/master.rs"]
@@ -47,7 +49,10 @@ struct CliOptions {
     pid_file: Option<PathBuf>,
     quiet: bool,
     verbose: bool,
+    /// `-D`; it beats `foreground`.
     daemon_mode: bool,
+    /// `-d`, `-db` or `-Ws`: `daemon` in the configuration is not followed.
+    foreground: bool,
     debug_mode: bool,
     master_worker: bool,
     systemd_notify: bool,
@@ -331,11 +336,11 @@ fn parse_cli_args(args: &[String]) -> (String, CliOptions) {
             }
             "-db" => {
                 opts.debug_mode = false;
-                opts.daemon_mode = false;
+                opts.foreground = true;
             }
             "-d" => {
                 opts.debug_mode = true;
-                opts.daemon_mode = false;
+                opts.foreground = true;
             }
             "-W" => {
                 opts.master_worker = true;
@@ -343,7 +348,7 @@ fn parse_cli_args(args: &[String]) -> (String, CliOptions) {
             "-Ws" => {
                 opts.master_worker = true;
                 opts.systemd_notify = true;
-                opts.daemon_mode = false;
+                opts.foreground = true;
             }
             "-p" => {
                 i += 1;
@@ -659,6 +664,12 @@ fn main() {
     alcyon_rt::globalconn::record_inherited_fds();
     // A panic anywhere is a bug and takes the whole process down (T238).
     alcyon_rt::crash::abort_on_panic();
+    let detached = daemon::Detached::enter().unwrap_or_else(|e| {
+        alcyon_rt::stderr_line!("Failed to daemonize: {e}");
+        process::exit(1);
+    });
+    // For the process that stays in daemon mode: the configuration changes the environment.
+    let start_env: Vec<_> = env::vars_os().collect();
     let raw_args: Vec<String> = env::args().collect();
     let (program, opts) = parse_cli_args(&raw_args);
     // `HAProxy` evaluates a `-cc` condition before anything else and exits: 0 for true, 1
@@ -797,6 +808,19 @@ fn main() {
     // `setenv`, `presetenv`, `unsetenv` and `resetenv` change the environment of the process,
     // and of the children it starts. No thread exists yet, which `set_var` needs.
     alcyon_config::env::apply_to_process(&config.env_ops);
+
+    // What the command line makes of two global keywords.
+    if let Some(g) = config.global.as_mut() {
+        use alcyon_config::ast::global::{LoadWarning, WarnStyle};
+        if let (Some(_), Some((line, _))) = (&opts.pid_file, &g.pidfile) {
+            let text = "'pidfile' already specified. Continuing.".to_string();
+            g.load_warnings.push(LoadWarning { line: *line, alert: false, text, style: WarnStyle::Spaced });
+        }
+        if let (true, Some(line)) = (opts.systemd_notify, g.daemon) {
+            let text = "config : 'daemon' is not compatible with -Ws (master-worker mode for systemd), ignoring.".to_string();
+            g.load_warnings.push(LoadWarning { line, alert: false, text, style: WarnStyle::Bare });
+        }
+    }
 
     // The startup switches, read once from the global section: `quiet` (or the `-q`
     // command-line option) silences everything the configuration load prints on stderr, as
@@ -938,43 +962,21 @@ fn main() {
     // 7. Diagnostic reporting
     report_diagnostics(&opts);
 
-    // 7.5 Daemon mode
-    if opts.daemon_mode && env::var("ALCYON_DAEMON_CHILD").is_err() {
-        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from(&program));
-        let mut cmd = process::Command::new(exe);
-        cmd.args(env::args().skip(1));
-        cmd.env("ALCYON_DAEMON_CHILD", "1");
-        cmd.stdin(process::Stdio::null());
-        cmd.stdout(process::Stdio::null());
-        cmd.stderr(process::Stdio::null());
-        match cmd.spawn() {
-            Ok(child) => {
-                if let Some(ref pidfile) = opts.pid_file {
-                    if let Err(err) = std::fs::write(pidfile, format!("{}\n", child.id())) {
-                        alcyon_rt::stderr_line!("Cannot create pidfile '{}': {}", pidfile.display(), err);
-                        process::exit(1);
-                    }
-                }
-                process::exit(0);
-            }
-            Err(e) => {
-                alcyon_rt::stderr_line!("Failed to daemonize: {e}");
-                process::exit(1);
-            }
-        }
+    // 7.5 Daemon mode: `-D`, or `daemon` in the configuration unless an option keeps this
+    //     process in the foreground. A worker of a master and the process a reload starts are
+    //     in the background already.
+    let daemon = opts.daemon_mode || (!opts.foreground && config.global.as_ref().is_some_and(|g| g.daemon.is_some()));
+    if let Some(d) = &detached {
+        d.speak();
+    } else if daemon && !opts.check_only && !reload_child && master_dir.is_none() {
+        daemon::launch(&raw_args[1..], start_dir.as_deref(), start_env, quiet);
     }
 
-
-    // 8. Write PID file if requested (-p <pidfile>). A process started by a reload waits
-    //    until it has taken over: if its configuration fails to load, the pidfile must go
-    //    on naming the process that is still serving.
-    if let Some(ref pidfile) = opts.pid_file {
-        if !reload_child && master_dir.is_none() {
-            if !handle_pid_file(pidfile) {
-                process::exit(1);
-            }
-        }
-    }
+    // 8. The pidfile (`-p`, else `pidfile`) is written once everything is bound, in daemon and
+    //    master-worker mode only, as `HAProxy` does: a start that fails leaves it naming the
+    //    process that still serves.
+    let pid_file = opts.pid_file.clone().or_else(|| config.global.as_ref()?.pidfile.as_ref().map(|(_, p)| PathBuf::from(p)));
+    let pid_file = pid_file.filter(|_| (daemon || opts.master_worker) && master_dir.is_none());
 
     // 8b. `tune.memory.prealloc` needs `maxconn` or `-m` to size the pools, and must fit `-m`
     //     (T468); under `-c` too.
@@ -994,7 +996,10 @@ fn main() {
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
-            alcyon_rt::stderr_line!("Configuration error: {e}");
+            for line in name_places(&config_starts, &e.to_string()).lines() {
+                config_alert(line);
+            }
+            config_alert("Fatal errors found in configuration.");
             process::exit(1);
         }
         if warned {
@@ -1089,7 +1094,8 @@ fn main() {
     //     while its workers drop theirs, as `HAProxy`'s does.
     let identity = identity::Identity::from_config(&config);
     if master_dir.is_none() && (master_sock.is_some() || (opts.master_worker && identity.any())) {
-        master::run(master_sock.as_ref(), &raw_args[1..], start_dir, opts.systemd_notify) }
+        master::run(master_sock.as_ref(), &raw_args[1..], start_dir, opts.systemd_notify, pid_file, detached)
+    }
 
     // `tune.renice.startup` and `tune.renice.runtime`: applied on the main thread before any
     // worker thread is spawned, so `setpriority(PRIO_PROCESS, ...)` (which only affects the
@@ -1139,6 +1145,9 @@ fn main() {
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
     );
+    if let Some(v) = config.global.as_ref().and_then(|g| g.reported_version.as_deref()) {
+        alcyon_rt::stats::set_reported_version(v);
+    }
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
     alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
@@ -1270,7 +1279,7 @@ fn main() {
     let shared_proxies = match Engine::build_shared_state(&config) {
         Ok(p) => p,
         Err(err) => {
-            alcyon_rt::stderr_line!("Failed to build shared state: {err}");
+            alcyon_rt::stderr_line!("Failed to build shared state: {}", name_places(&config_starts, &err.to_string()));
             process::exit(1);
         }
     };
@@ -1496,6 +1505,7 @@ fn main() {
     let mut worker_cost: Option<usize> = None;
     for worker_id in 0..nbthread {
         let config_clone = std::sync::Arc::clone(&config);
+        let starts = config_starts.clone();
         let proxies_clone = shared_proxies.clone();
         let idle_pools = std::sync::Arc::clone(&idle_pools);
         let mailboxes = mailboxes.clone();
@@ -1534,7 +1544,7 @@ fn main() {
             let mut engine = match started {
                 Ok(eng) => eng,
                 Err(err) => {
-                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {}): {}", worker_id, err);
+                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
                     let _ = ready_tx.send(Err(()));
                     return;
                 }
@@ -1628,12 +1638,8 @@ fn main() {
     // `HAProxy`'s order (src/haproxy.c `main`): the pidfile is written before the chroot,
     // the old processes are signalled before the user changes (it may no longer be allowed
     // to), and a chroot or identity that fails exits 1 before anything is served.
-    if reload_child {
-        if let Some(ref pidfile) = opts.pid_file {
-            if !handle_pid_file(pidfile) {
-                abort_start(&go, threads);
-            }
-        }
+    if pid_file.as_deref().is_some_and(|p| !handle_pid_file(p)) {
+        abort_start(&go, threads);
     }
     if !identity::chroot(&program, &identity) {
         abort_start(&go, threads);
@@ -1666,6 +1672,10 @@ fn main() {
         if let Err(e) = alcyon_rt::systemd::notify_ready() {
             alcyon_rt::stderr_line!("[WARNING] systemd notify failed: {e}");
         }
+    }
+
+    if let Some(d) = detached {
+        d.ready();
     }
 
     let respawn = Respawn { args: raw_args[1..].to_vec(), dir: start_dir };

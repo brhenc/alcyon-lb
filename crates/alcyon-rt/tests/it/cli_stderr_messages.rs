@@ -50,7 +50,6 @@ fn bad_command_lines_say_why_and_exit_1() {
         (&["-Z"], "Unknown option: -Z"),
         (&["-c"], "Error: No configuration file specified. Use -f <path>."),
         (&["-C", "/nonexistent", "-f", "CFG", "-c"], "Cannot change directory to '/nonexistent'"),
-        (&["-p", "/nonexistent/d/pid", "-f", "CFG"], "Cannot create pidfile '/nonexistent/d/pid'"),
         (&["-f", "CFG", "-x", "/nonexistent/sock"], "Failed to get the sockets from the old process!"),
     ];
     for (args, want) in cases {
@@ -111,9 +110,20 @@ fn write_cfg(tag: &str, addr: std::net::SocketAddr) -> std::path::PathBuf {
 /// `-D` whose pidfile cannot be written, and a `-D` that cannot start the daemon.
 #[test]
 fn daemon_mode_failures_are_reported() {
-    let (code, err) = run(&["-D", "-p", "/nonexistent/d/pid", "-f", "CFG"]);
-    assert!(err.contains("Cannot create pidfile '/nonexistent/d/pid'"), "{err:?}");
-    assert_eq!(code, Some(1));
+    // Written once everything is bound, as HAProxy does.
+    let cfg = write_cfg("daemonpid", common::reserve_addr());
+    for mode in [&["-D"][..], &["-D", "-W"][..], &["-D", "-W", "-S", "/tmp/t342b-daemonpid.sock"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+            .args(mode)
+            .args(["-p", "/nonexistent/d/pid", "-f"])
+            .arg(&cfg)
+            .stdin(Stdio::null())
+            .output()
+            .expect("alcyon");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Cannot create pidfile '/nonexistent/d/pid'"), "{mode:?}: {err:?}");
+        assert_eq!(out.status.code(), Some(1), "{mode:?}");
+    }
     // A process limit of 1 (the user already runs more) makes the daemon's fork fail.
     let cfg = write_cfg("daemon", common::reserve_addr());
     let out = Command::new("sh")

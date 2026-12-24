@@ -2115,6 +2115,8 @@ pub struct ProxyIdInfo {
     /// Backend/listen check rules (`option httpchk`, `http-check`, `tcp-check`, `option *chk`)
     /// retained so runtime `add server ... check` resolves the section's check definition.
     pub check_rules: Option<Arc<alcyon_config::ast::ProxyCheckTemplate>>,
+    /// The section's `default-server` lines, for `add server ... from` and `show default-server`.
+    pub default_servers: Option<Arc<alcyon_config::DefaultServers>>,
     /// Global unique identifier (`guid <val>`, Decision P3).
     pub guid: Option<Box<str>>,
     /// Per-worker backend counter rows for dynamically added backends under `per-thread`.
@@ -4450,6 +4452,11 @@ fn last_rule_at(line: u32) -> Option<(&'static str, u32)> {
 
 #[inline]
 fn last_rule_lookup(line: u32) -> Option<(&'static str, u32)> {
+    config_file_line(line)
+}
+
+/// The file a line of the configuration text is in, and its line there.
+pub(crate) fn config_file_line(line: u32) -> Option<(&'static str, u32)> {
     let files = CONFIG_FILES.get()?;
     let (first, path) = files.iter().rev().find(|(first, _)| *first <= line)?;
     Some((path.as_str(), line - first + 1))
@@ -6627,16 +6634,35 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
     let servers = config
         .listens
         .iter()
-        .map(|l| (&l.name, &l.servers, l.mode))
-        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, b.mode)));
-    for (name, servers, mode) in servers {
+        .map(|l| (&l.name, &l.servers, &l.server_extras, l.mode))
+        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, &b.server_extras, b.mode)));
+    for (name, servers, extras, mode) in servers {
         for s in servers {
             let who = format!("'server {}/{}'", name, s.id);
-            crate::srv_tls::ServerTls::from_server(s, mode == Mode::Http, &who)?;
-            crate::srv_tls::CheckTls::from_server(s, &who)?;
+            let placed = |e| server_error(extras, &s.id, &e);
+            crate::srv_tls::ServerTls::from_server(s, mode == Mode::Http, &who).map_err(placed)?;
+            crate::srv_tls::CheckTls::from_server(s, &who).map_err(placed)?;
         }
     }
     config.peers.iter().try_for_each(|p| crate::peers::tls(p, &stores, config).map(|_| ()))
+}
+
+/// A `server` line's load error with the line in front, as `[{at:<line>}]`: the printer turns
+/// that into the file and its line.
+fn server_error(extras: &alcyon_config::ast::ServerExtras, id: &str, e: &io::Error) -> io::Error {
+    let place = extras.name_lines.get(id).map(|line| format!("[{{at:{line}}}] : ")).unwrap_or_default();
+    io::Error::new(e.kind(), format!("{place}{e}"))
+}
+
+/// The kind of section `name` is, for an error about one of its binds.
+fn bind_section(config: &Config, name: &str) -> &'static str {
+    if config.listens.iter().any(|l| l.name == name) {
+        "listen"
+    } else if config.frontends.iter().any(|f| f.name == name) {
+        "frontend"
+    } else {
+        "peers"
+    }
 }
 
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
@@ -6661,13 +6687,15 @@ pub(crate) fn bind_tls_for(
     if !bind.ssl {
         return Ok(None);
     }
-    if bind.crt.is_empty() {
+    if bind.crt.is_empty() && bind.crt_lists.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "'{section}': bind {} has 'ssl' but no 'crt'; refusing to start \
+                "parsing [{{at:{}}}] : 'bind {}' in section '{}' : 'ssl' but no 'crt'; refusing to start \
                  rather than serve cleartext on a port configured for TLS",
-                bind.display_addr()
+                bind.line,
+                bind.display_addr(),
+                bind_section(config, section)
             ),
         ));
     }
@@ -6679,7 +6707,7 @@ pub(crate) fn bind_tls_for(
     let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("'{section}': bind {} ssl: {e}", bind.display_addr()),
+            format!("parsing [{{at:{}}}] : 'bind {}' in section '{}' : {e}", bind.line, bind.display_addr(), bind_section(config, section)),
         )
     })?;
     Ok(Some(cfg))
@@ -6956,7 +6984,8 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 quic: false,
                 ssl: false,
                 crt: vec![],
-                strict_sni: false,
+                strict_sni: None,
+                crt_lists: None,
                 default_crt: None,
                 default_crt_pos: 0,
                 issuers_chain_path: None,
@@ -7128,6 +7157,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
                 listen.tcp_check,
             )
             .map(Arc::new),
+            default_servers: alcyon_config::DefaultServers::from_section(listen.default_server.as_ref(), &listen.named_default_servers).map(Arc::new),
             guid: listen.guid.clone(),
             bwlim_filters: listen.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
@@ -7574,6 +7604,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
                 be.tcp_check,
             )
             .map(Arc::new),
+            default_servers: alcyon_config::DefaultServers::from_section(be.default_server.as_deref(), &be.named_default_servers).map(Arc::new),
             guid: be.guid.clone(),
             bwlim_filters: be.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
@@ -8534,7 +8565,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     quic: false,
                     ssl: false,
                     crt: vec![],
-                    strict_sni: false,
+                    strict_sni: None,
+                    crt_lists: None,
                     default_crt: None,
                     default_crt_pos: 0,
                     issuers_chain_path: None,

@@ -58,10 +58,23 @@ impl Built {
             curves: ssl.curves.clone(),
         };
         let with_sni = alcyon_tls::tcp::build_backend_client_config_with(&opts, provider)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {e}")))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {}", missing_file(ssl, e))))?;
         let mut without = (*with_sni).clone();
         without.enable_sni = false;
         Ok(Self { with_sni, without_sni: Arc::new(without), provider, maxrecord: opts.maxrecord as u32 })
+    }
+}
+
+/// `e`, or what `HAProxy` says when the reason is a file that is not there: of a `ca-file`, two
+/// lines (`srv_parse_ca_file`); of a `crt`, one.
+fn missing_file(ssl: &ServerSsl, e: String) -> String {
+    let missing = |p: Option<&str>| p.and_then(|p| Some((p.to_string(), std::fs::metadata(p).err()?)));
+    if let Some((ca, _)) = missing(ssl.ca_file.as_deref()).filter(|_| e.contains("the ca-file")) {
+        return format!("{e}\n'ca-file' : unable to load {ca}.");
+    }
+    match missing(ssl.crt.as_deref()).filter(|(p, _)| e.contains(p.as_str())) {
+        Some((crt, err)) => alcyon_tls::config::no_certificate(&crt, &err),
+        None => e,
     }
 }
 

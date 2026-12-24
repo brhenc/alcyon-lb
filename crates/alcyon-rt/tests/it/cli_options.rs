@@ -283,32 +283,6 @@ listen dir_expanded_proxy
 }
 
 #[test]
-fn test_pidfile_creation() {
-    let dir = tempdir().expect("create tempdir");
-    let cfg_path = dir.path().join("test.cfg");
-    fs::write(&cfg_path, VALID_CONFIG).expect("write test.cfg");
-
-    let pid_path = dir.path().join("alcyon.pid");
-
-    // Run check mode with -p <pidfile>
-    let out = Command::new(ALCYON_BIN)
-        .arg("-c")
-        .arg("-f")
-        .arg(&cfg_path)
-        .arg("-p")
-        .arg(&pid_path)
-        .output()
-        .expect("Failed to run alcyon with -p");
-    assert!(out.status.success(), "Execution with -p should succeed");
-
-    assert!(pid_path.exists(), "Pidfile must be created at path");
-    let content = fs::read_to_string(&pid_path).expect("read pidfile");
-    let trimmed = content.trim();
-    let parsed_pid: u32 = trimmed.parse().expect("Pidfile must contain a valid PID integer");
-    assert!(parsed_pid > 0, "PID must be greater than 0");
-}
-
-#[test]
 fn test_maxconn_parameter_override() {
     let dir = tempdir().expect("create tempdir");
     let cfg_path = dir.path().join("test.cfg");

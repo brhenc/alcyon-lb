@@ -1196,16 +1196,15 @@ fn show_table(t: &PatTable, kind: RefKind) -> String {
 /// answer in one `tune.bufsize` trash chunk, and a piece that does not fit is dropped
 /// whole — a value longer than the chunk leaves the line truncated after
 /// `key="..."` instead of losing the connection (T281).
-#[must_use]
-pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
-    let missing = "Missing map identifier and/or key.\n";
+///
+/// # Errors
+/// What the CLI answers for a missing argument or an unknown reference.
+pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> Result<String, String> {
+    let missing = "Missing map identifier and/or key.";
     let (Some(id), Some(key)) = (id, key) else {
-        return missing.to_string();
+        return Err(missing.to_string());
     };
-    let r = match find_any("map", id) {
-        Ok(r) => r,
-        Err(e) => return format!("{e}\n"),
-    };
+    let r = find_any("map", id)?;
     let keys = *lock(&r.map_keys);
     let vals = *lock(&r.map_vals);
     let hit = {
@@ -1271,23 +1270,22 @@ pub fn get_map(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
         }
     }
     put(&mut line, "\n");
-    line
+    Ok(line)
 }
 
 /// `get acl <id> <value>` (`HAProxy`'s `cli_parse_get_acl`, reusing
 /// `cli_io_handler_map_lookup`): one line per ACL reader of the file, in the order they
 /// were registered, each saying whether the sample matched one of the reader's patterns
 /// and, when it did, the first one, in file order.
-#[must_use]
-pub fn get_acl(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
-    let missing = "Missing ACL identifier and/or key.\n";
+///
+/// # Errors
+/// What the CLI answers for a missing argument or an unknown reference.
+pub fn get_acl(id: Option<&str>, key: Option<&str>, limit: usize) -> Result<String, String> {
+    let missing = "Missing ACL identifier and/or key.";
     let (Some(id), Some(key)) = (id, key) else {
-        return missing.to_string();
+        return Err(missing.to_string());
     };
-    let r = match find(RefKind::Acl, id) {
-        Ok(r) => r,
-        Err(e) => return format!("{e}\n"),
-    };
+    let r = find(RefKind::Acl, id)?;
     let t = read(&r.entries);
     let sample = crate::sample::Sample::Str(key.to_string());
     let mut out = String::new();
@@ -1314,7 +1312,7 @@ pub fn get_acl(id: Option<&str>, key: Option<&str>, limit: usize) -> String {
         put(&mut line, "\n");
         out.push_str(&line);
     }
-    out
+    Ok(out)
 }
 
 /// Runs `show|add|set|del|clear|prepare|commit map|acl <args>` (`verb` and `kind` already
@@ -1339,7 +1337,10 @@ fn versioned<'a>(args: &[&'a str]) -> (Option<u32>, Option<&'a str>) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Result<String, String> {
+///
+/// # Errors
+/// What the CLI answers when it refuses the command.
+pub fn run(verb: &str, kind: RefKind, args: &[&str], payload: Option<&str>) -> Result<String, String> {
     let word = kind.word();
     let unknown = || format!("Unknown {} identifier. Please use #<id> or <file>.", if kind == RefKind::Map { "map" } else { "ACL" });
     let missing_id = || format!("Missing {} identifier.", if kind == RefKind::Map { "map" } else { "ACL" });

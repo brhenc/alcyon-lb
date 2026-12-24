@@ -118,6 +118,7 @@ pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
 pub(crate) mod tls_versions;
+pub mod crt_list;
 pub mod ticket_keys;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
@@ -1253,8 +1254,15 @@ fn apply_ssl_bases(
         .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
         .chain(lf_binds);
     for bind in binds {
-        for crt in &mut bind.crt {
+        for crt in bind.crt.iter_mut().chain(&mut bind.default_crt) {
             under_base(crt_base, crt);
+        }
+        // A `crt` may be a directory, a list too.
+        if let Some(base) = crt_base.filter(|_| bind.crt_lists.is_some() || !bind.crt.is_empty()) {
+            bind.crt_lists.get_or_insert_default().base = format!("{base}/");
+        }
+        if let (Some(lists), Some(base)) = (bind.crt_lists.as_deref_mut(), ca_base) {
+            lists.ca_base = format!("{base}/");
         }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
@@ -1272,10 +1280,19 @@ fn apply_ssl_bases(
             rebase_server_ssl(ssl, crt_base, ca_base);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
-    for ds in defaults {
+    for ds in default_servers_mut(listens, backends) {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
     }
+}
+
+/// Every `default-server` of the configuration: the unnamed ones, and the named ones that
+/// `add server ... from srv:<name>` reads again at run time.
+fn default_servers_mut<'a>(
+    listens: &'a mut [ListenSection],
+    backends: &'a mut [BackendSection],
+) -> impl Iterator<Item = &'a mut crate::ast::DefaultServerConfig> {
+    let listens = listens.iter_mut().flat_map(|l| l.default_server.iter_mut().chain(l.named_default_servers.values_mut()));
+    listens.chain(backends.iter_mut().flat_map(|b| b.default_server.as_deref_mut().into_iter().chain(b.named_default_servers.values_mut())))
 }
 
 /// `ca-base` rewrites a ring server's `ca-file`, the same way it rewrites a server's.
@@ -1363,8 +1380,18 @@ fn resolve_ssl_paths(
         .chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()))
         .chain(lf_binds);
     for bind in binds {
-        for crt in &mut bind.crt {
+        for crt in bind.crt.iter_mut().chain(&mut bind.default_crt) {
             *crt = crate::default_path::resolve_path_last_file(crt);
+        }
+        if let Some(lists) = bind.crt_lists.as_deref_mut() {
+            for (_, file) in &mut lists.files {
+                *file = crate::default_path::resolve_path_last_file(file);
+            }
+            // The base is what comes before the name.
+            for base in [&mut lists.base, &mut lists.ca_base] {
+                let of = crate::default_path::resolve_path_last_file(&format!("{base}x"));
+                *base = of.strip_suffix('x').unwrap_or_default().to_string();
+            }
         }
         if let Some(ca) = bind.client_auth.as_deref_mut() {
             for slot in [&mut ca.ca_file, &mut ca.ca_verify_file, &mut ca.crl_file] {
@@ -1382,8 +1409,7 @@ fn resolve_ssl_paths(
             resolve_server_ssl(ssl);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
-    for ds in defaults {
+    for ds in default_servers_mut(listens, backends) {
         resolve_server_ssl(&mut ds.ssl);
     }
 }
@@ -1664,7 +1690,7 @@ fn check_rings(rings: &mut [crate::ast::RingSection], global_ssl_server_verify_n
 
 /// Global `ssl-default-bind-options` / `ssl-default-server-options`: the TLS version bounds
 /// a `bind` or a `server` line that names none gets, one bound at a time (a line's own
-/// `ssl-min-ver` wins, the default's `ssl-max-ver` still applies). Done once the whole file
+/// `ssl-min-ver` wins, the default's `ssl-max-ver` still applies), and a bind's other flags. Done once the whole file
 /// is read, because the keyword may come after the lines.
 ///
 /// # Errors
@@ -1676,7 +1702,7 @@ fn apply_ssl_default_versions(
     backends: &mut [BackendSection],
 ) -> Result<(), ConfigError> {
     let default = global.ssl_default_bind_versions;
-    let no_tls_tickets = global.no_tls_tickets;
+    let flags = global.ssl_default_bind_flags;
     let mut alerts = Vec::new();
     let binds = listens
         .iter_mut()
@@ -1690,10 +1716,9 @@ fn apply_ssl_default_versions(
         }
         bind.min_ver = range.min;
         bind.max_ver = range.max;
-        // The default `no-tls-tickets` applies to the binds that name neither.
-        if bind.tls_tickets.is_none() {
-            bind.tls_tickets = Some(!no_tls_tickets);
-        }
+        bind.tls_tickets.get_or_insert(!flags.no_tls_tickets);
+        bind.strict_sni.get_or_insert(flags.strict_sni);
+        bind.prefer_client_ciphers |= flags.prefer_client_ciphers;
     }
     if !alerts.is_empty() {
         return Err(ConfigError::alerts(alerts));
@@ -1739,7 +1764,7 @@ fn apply_early_data(
     let limit = bufsize.saturating_sub(maxrewrite.max(1)).clamp(1, EARLY_DATA_CAP);
     let no_cache = global.and_then(|g| g.tune_ssl_cachesize) == Some(0);
     let binds = listens.iter_mut().flat_map(|l| l.binds.iter_mut()).chain(frontends.iter_mut().flat_map(|f| f.binds.iter_mut()));
-    for bind in binds.filter(|b| b.ssl && b.allow_0rtt.is_some()) {
+    for bind in binds.filter(|b| b.ssl && (b.allow_0rtt.is_some() || b.crt_lists.is_some())) {
         let why = if bind.quic {
             "is not supported on a QUIC bind"
         } else if bind.tls_tickets == Some(true) || bind.tls_ticket_keys.is_some() {
@@ -1747,9 +1772,21 @@ fn apply_early_data(
         } else if no_cache {
             "needs the session cache: it cannot be used with 'tune.ssl.cachesize 0'"
         } else {
-            bind.allow_0rtt = Some(u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT));
+            let limit = u32::try_from(limit).unwrap_or(EARLY_DATA_DEFAULT);
+            if bind.allow_0rtt.is_some() {
+                bind.allow_0rtt = Some(limit);
+            }
+            if let Some(lists) = bind.crt_lists.as_deref_mut() {
+                lists.early_data = Some(Ok(limit));
+            }
             continue;
         };
+        if let Some(lists) = bind.crt_lists.as_deref_mut() {
+            lists.early_data = Some(Err(why.to_string()));
+        }
+        if bind.allow_0rtt.is_none() {
+            continue;
+        }
         return Err(ConfigError::new(1, 1, format!("bind '{}' : 'allow-0rtt' {why} in Alcyon.", bind.addr)));
     }
     Ok(())

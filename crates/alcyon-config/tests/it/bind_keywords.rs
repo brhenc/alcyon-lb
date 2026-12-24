@@ -128,7 +128,7 @@ fn bind_keywords_missing_their_argument_are_refused() {
 #[test]
 fn unimplemented_security_keywords_are_refused_in_both_sections() {
     let refused = [
-        "ssl crt-list /tmp/l",
+        "ssl curves P-384",
     ];
     for b in refused {
         for f in [in_listen, in_frontend] {
@@ -619,14 +619,14 @@ fn bind_tcp_ss_parses_the_save_mode() {
 #[test]
 fn bind_strict_sni_and_default_crt_are_parsed() {
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem strict-sni").unwrap();
-    assert!(cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(true));
     assert!(cfg.frontends[0].binds[0].default_crt.is_none());
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem strict-sni no-strict-sni").unwrap();
-    assert!(!cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(false));
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem no-strict-sni strict-sni").unwrap();
-    assert!(cfg.frontends[0].binds[0].strict_sni);
+    assert_eq!(cfg.frontends[0].binds[0].strict_sni, Some(true));
 
     let cfg = in_frontend("bind 127.0.0.1:8080 ssl crt /tmp/c.pem default-crt /tmp/d.pem").unwrap();
     assert_eq!(cfg.frontends[0].binds[0].default_crt.as_deref(), Some("/tmp/d.pem"));
@@ -744,4 +744,14 @@ fn tls_ticket_keys_refuses_invalid_base64() {
     // The oracle's message (review 2026-12-19; the model asserted its own wording).
     assert!(err.contains("unable to decode base64 key on line 1"), "{err}");
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `prefer-client-ciphers` has no argument: the word after it is a keyword of its own.
+#[test]
+fn the_word_after_prefer_client_ciphers_is_read() {
+    let line = "bind 127.0.0.1:8080 ssl crt /tmp/x.pem prefer-client-ciphers";
+    for f in [in_listen, in_frontend] {
+        let err = f(&format!("{line} nonsense")).expect_err("an unknown keyword").to_string();
+        assert!(err.contains("unknown keyword 'nonsense'"), "{err}");
+    }
 }

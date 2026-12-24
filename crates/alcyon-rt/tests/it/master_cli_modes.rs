@@ -278,3 +278,89 @@ fn m8_expert_experimental() {
         assert_eq!(master_cmd(&m.sock, "experimental-mode on;@1 show cli level"), "Permission denied!\n");
     }
 }
+
+/// Send `chunks` one at a time without closing the write half, reading an answer after each;
+/// then what comes until the connection ends (`None`: it was still open after a second).
+fn exchange(sock: &Path, chunks: &[&str]) -> (String, bool) {
+    let mut s = UnixStream::connect(sock).expect("connect master socket");
+    s.set_read_timeout(Some(Duration::from_millis(1000))).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16384];
+    for c in chunks {
+        s.write_all(c.as_bytes()).expect("write");
+        match s.read(&mut buf) {
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(_) => {}
+        }
+    }
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return (String::from_utf8(out).unwrap(), true),
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(_) => return (String::from_utf8(out).unwrap(), false),
+        }
+    }
+}
+
+/// T685: the connection stays open after a command, prompt or not, until `quit` or the
+/// client's end: what dataplaneapi and the ingress controller count on when they put `;quit`
+/// behind a command.
+#[test]
+fn t685_a_session_lasts_until_quit() {
+    let m = Master::start("");
+    assert_eq!(exchange(&m.sock, &["show cli level\n"]), ("admin\n\n".into(), false));
+    assert_eq!(exchange(&m.sock, &["show cli level\n@1 show cli level\n"]), ("admin\n\nadmin\n\n".into(), false));
+    assert_eq!(exchange(&m.sock, &["show cli level;quit\nshow cli level\n"]), ("admin\n\n".into(), true));
+}
+
+/// T685: a command with a payload goes to the worker with its payload, whatever follows it.
+#[test]
+fn t685_a_payload_is_forwarded_to_the_worker() {
+    let m = Master::start("");
+    let cert = |c: &str| format!("@1 new ssl cert /x/{c}.pem;");
+    // The way the client-native library writes it.
+    let (out, eof) = exchange(
+        &m.sock,
+        &[&format!("set severity-output number;{}@1 set ssl cert /x/a.pem <<\nnot a certificate\n\n;quit\n", cert("a"))],
+    );
+    assert!(out.contains("Can't update /x/a.pem!"), "{out:?}");
+    assert!(out.contains("[3]:"), "{out:?}");
+    assert!(eof, "quit after the payload closes the session: {out:?}");
+    // A pattern of its own: an empty line belongs to the payload.
+    let (out, eof) = exchange(&m.sock, &["@1 set ssl cert /x/a.pem <<%E%\nnot a\n\ncertificate\n%E%\n@1 show cli level\n"]);
+    assert!(out.contains("Can't update /x/a.pem!"), "{out:?}");
+    assert!(out.ends_with("admin\n\n"), "the next line is a command again: {out:?}");
+    assert!(!eof);
+    // The master's own command swallows a payload.
+    assert_eq!(exchange(&m.sock, &["show cli level <<\nshow proc\n\n"]), ("admin\n\n".into(), false));
+}
+
+/// T685: with the prompt on, a payload's lines are asked for with `+ `.
+#[test]
+fn t685_a_payload_has_a_prompt_of_its_own() {
+    let m = Master::start("");
+    let (out, eof) = exchange(
+        &m.sock,
+        &["prompt\n", "@1 set ssl cert /x/none.pem <<\n", "not a certificate\n", "\n", "quit\n"],
+    );
+    assert!(out.starts_with("master> + + "), "{out:?}");
+    assert!(out.contains("Can't update /x/none.pem!"), "{out:?}");
+    assert!(out.contains("\n\nmaster> "), "{out:?}");
+    assert!(eof);
+}
+
+/// T685: a client that leaves in the middle of a payload takes only its own session along.
+#[test]
+fn t685_a_client_that_leaves_inside_a_payload_is_forgotten() {
+    let m = Master::start("");
+    for sent in ["@1 set ssl cert /x/a.pem <<\n", "@1 set ssl cert /x/a.pem <<\nhalf a line"] {
+        let mut s = UnixStream::connect(&m.sock).expect("connect");
+        s.write_all(sent.as_bytes()).expect("write");
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("the session ends");
+        assert!(!out.contains("/x/a.pem"), "the command was run: {out:?}");
+    }
+    assert_eq!(exchange(&m.sock, &["show cli level\n"]).0, "admin\n\n");
+}

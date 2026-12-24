@@ -17,7 +17,7 @@ rustls24 = { workspace = true }
 rustls24-ring = { workspace = true }
 alcyon-stick-table = { path = "../alcyon-stick-table" }
 alcyon-peers.workspace = true
-rustix = { version = "0.38", features = ["event", "net", "fs", "process", "std", "system", "time"] }
+rustix = { version = "0.38", features = ["event", "net", "fs", "process", "std", "stdio", "system", "time"] }
 alcyon-mmsg = { path = "../alcyon-mmsg" }
 alcyon-quic = { path = "../alcyon-quic" }
 alcyon-dns = { path = "../alcyon-dns" }

@@ -32,10 +32,11 @@ fn default_bind() -> BindConfig {
         unix: None,
         abstract_bind: None,
         quic: false, ssl: true,
-        strict_sni: false,
+        strict_sni: None,
         default_crt: None,
         default_crt_pos: 0,
         crt: vec![],
+        crt_lists: None,
         issuers_chain_path: None,
         skip_self_issued_ca: false,
         alpn: vec![],
@@ -92,7 +93,7 @@ fn test_cert_path_does_not_exist() {
     bind.crt = vec!["/tmp/does_not_exist.pem".to_string()];
 
     let err = from_bind_config(&bind).unwrap_err();
-    assert!(err.contains("Failed to read metadata for /tmp/does_not_exist.pem") || err.contains("Failed to open file /tmp/does_not_exist.pem"));
+    assert!(err.contains("unable to stat SSL certificate from file '/tmp/does_not_exist.pem' : No such file or directory."));
 }
 
 #[test]
@@ -270,10 +271,11 @@ mod alpn {
             unix: None,
         abstract_bind: None,
             quic: false, ssl: true,
-        strict_sni: false,
+        strict_sni: None,
         default_crt: None,
         default_crt_pos: 0,
             crt: vec![crt],
+            crt_lists: None,
             issuers_chain_path: None,
             skip_self_issued_ca: false,
             alpn,
@@ -367,10 +369,11 @@ mod versions {
         abstract_bind: None,
             quic,
             ssl: true,
-        strict_sni: false,
+        strict_sni: None,
         default_crt: None,
         default_crt_pos: 0,
             crt: vec![path.to_string_lossy().to_string()],
+            crt_lists: None,
             issuers_chain_path: None,
             skip_self_issued_ca: false,
             alpn: vec!["http/1.1".to_string()],

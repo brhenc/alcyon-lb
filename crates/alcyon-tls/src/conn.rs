@@ -570,8 +570,11 @@ impl TlsCtx {
                 let hello = accepted.client_hello();
                 // The certificate this ClientHello gets, for `ssl_f_*`: the resolver
                 // answers the same way when rustls asks it.
-                self.tls_info.local_cert = bind.resolver.credentials_for(&hello).map(crate::transport::LocalCert::Tcp);
-                self.tls_info.crt_name = bind.resolver.name_for(&hello);
+                let cert = bind.resolver.find_for(&hello);
+                self.tls_info.local_cert = cert.and_then(|i| bind.resolver.cert(i)).cloned().map(crate::transport::LocalCert::Tcp);
+                self.tls_info.crt_name = cert.and_then(|i| bind.resolver.path(i)).cloned();
+                // The options of its `crt-list` line hold from here on.
+                let bind = cert.and_then(|i| bind.variant(i)).unwrap_or(bind);
                 let ours = &bind.config.alpn_protocols;
                 let disjoint = !ours.is_empty()
                     && hello.alpn().is_some_and(|mut theirs| theirs.all(|t| !ours.iter().any(|o| o.as_ref() == t)));

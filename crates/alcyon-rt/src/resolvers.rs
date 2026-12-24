@@ -146,16 +146,16 @@ pub fn with_stats<R>(f: impl FnOnce(&[SectionStats]) -> R) -> R {
 /// always has a `default` section; Alcyon does not (design §2.8), so with no section it says what
 /// `HAProxy` says for an empty list.
 #[must_use]
-pub fn show(id: Option<&str>) -> String {
+pub fn show(id: Option<&str>) -> Result<String, &'static str> {
     use std::fmt::Write as _;
     with_stats(|all| {
         if let Some(id) = id {
             if !all.iter().any(|s| &*s.name == id) {
-                return "Can't find that resolvers section\n".to_string();
+                return Err("Can't find that resolvers section");
             }
         }
         if all.is_empty() {
-            return "No resolvers found\n".to_string();
+            return Ok("No resolvers found\n".to_string());
         }
         let mut out = String::new();
         for s in all.iter().filter(|s| id.is_none_or(|i| i == &*s.name)) {
@@ -167,7 +167,7 @@ pub fn show(id: Option<&str>) -> String {
                 }
             }
         }
-        out
+        Ok(out)
     })
 }
 
@@ -1883,12 +1883,12 @@ mod tests {
     #[test]
     fn show_resolvers_without_sections_and_with_an_unknown_id() {
         *STATS.lock().unwrap() = Vec::new();
-        assert_eq!(show(None), "No resolvers found\n");
+        assert_eq!(show(None).as_deref(), Ok("No resolvers found\n"));
         let mut c = [0u64; 16];
         c[C_NX] = 7;
         *STATS.lock().unwrap() = vec![SectionStats { name: "r".into(), nameservers: vec![("ns1".into(), c)] }];
-        assert_eq!(show(Some("zz")), "Can't find that resolvers section\n");
-        let text = show(Some("r"));
+        assert_eq!(show(Some("zz")), Err("Can't find that resolvers section"));
+        let text = show(Some("r")).unwrap();
         assert!(text.starts_with("Resolvers section r\n nameserver ns1:\n  sent:         0\n"), "{text}");
         assert!(text.contains("\n  nx:           7\n"), "{text}");
         *STATS.lock().unwrap() = Vec::new();

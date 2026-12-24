@@ -4,7 +4,9 @@
 //! TLS configuration types and builders for `alcyon-tls`.
 
 use crate::enckey::EncKey;
+use crate::tcp::crtlist::{self, Line};
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use std::sync::Arc;
 
 /// What `show ssl cert <file>` prints for one certificate file: the certificates the bind
 /// loaded (the leaf first, then the chain, after `issuers-chain-path` completion), and the
@@ -15,15 +17,14 @@ use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 ///
 /// The same entry also carries the CLI state of `new`/`set`/`commit`/`abort`/`del ssl cert`:
 /// an entry made by `new` starts `Empty`, becomes `Unused` on the first `commit`, and a
-/// file a bind loaded is `Used`. A `set` holds its payload in `pending` until `commit`
-/// installs it or `abort` drops it; at most one transaction per file at a time.
+/// file a live bind serves is `Used`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CertStatus {
     /// Created by `new ssl cert`, no certificate yet.
     Empty,
     /// Filled by a `commit`, but no bind uses it.
     Unused,
-    /// A bind loaded it at config load.
+    /// A live bind serves it.
     Used,
 }
 
@@ -45,57 +46,46 @@ impl PendingCert {
 }
 
 #[derive(Debug)]
-pub struct CertFile {
-    pub certs: Vec<CertificateDer<'static>>,
+struct CertFile {
+    certs: Vec<CertificateDer<'static>>,
     /// The issuer file that completed the chain (`issuers-chain-path`), when the chain came
     /// from one. `None` for a PEM that carries its own chain or has none.
-    pub chain_path: Option<std::path::PathBuf>,
-    /// `Empty` (from `new`), `Unused` (committed, no bind) or `Used` (a bind loaded it).
-    pub status: CertStatus,
-    /// How many binds loaded this file at config load: `del` refuses while it is non-zero,
-    /// and `commit` prints one `.` per bind.
-    pub binds: usize,
-    /// The payload of an in-flight `set` transaction, if any.
-    pending: Option<PendingCert>,
+    chain_path: Option<std::path::PathBuf>,
 }
 
-static CERT_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CertFile>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Every certificate file and the transaction in flight: `HAProxy` has one at a time, whatever
+/// the file (`ckchs_transaction`, `src/ssl_ckch.c`).
+struct CertFiles {
+    files: std::collections::BTreeMap<std::path::PathBuf, CertFile>,
+    transaction: Option<(std::path::PathBuf, PendingCert)>,
+}
 
-fn cert_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CertFile>> {
+static CERT_FILES: std::sync::Mutex<CertFiles> =
+    std::sync::Mutex::new(CertFiles { files: std::collections::BTreeMap::new(), transaction: None });
+
+fn cert_files() -> std::sync::MutexGuard<'static, CertFiles> {
     CERT_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Record a certificate file and the certificates it holds, as loaded for a bind. Called once
-/// per bind; the value is cloned so the registry owns its copy and can outlive the bind's
-/// `BindPlan`. A file loaded by several binds keeps one entry, with `binds` counted up.
-pub fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>, chain_path: Option<std::path::PathBuf>) {
-    let mut files = cert_files();
-    match files.get_mut(&path) {
-        Some(entry) => {
-            entry.binds += 1;
-            entry.status = CertStatus::Used;
-        }
-        None => {
-            files.insert(
-                path,
-                CertFile { certs, chain_path, status: CertStatus::Used, binds: 1, pending: None },
-            );
-        }
-    }
+/// Record a certificate file and the certificates it holds, as loaded for a bind; the first
+/// bind's is kept (a file several binds load is one entry, and what was committed since the
+/// start stays when a crypto provider swap reads the files again).
+fn register_cert_file(path: std::path::PathBuf, certs: Vec<CertificateDer<'static>>, chain_path: Option<std::path::PathBuf>) {
+    cert_files().files.entry(path).or_insert(CertFile { certs, chain_path });
 }
+
+/// `issuers-chain-path` and `ssl-skip-self-issued-ca` (both global) as the binds were loaded
+/// with them, for the certificates of a `set ssl cert`. `None` when neither is set.
+static CHAIN_RULES: std::sync::Mutex<Option<(Option<IssuerIndex>, bool)>> = std::sync::Mutex::new(None);
 
 /// `new ssl cert <file>`: create an empty entry. `Err(())` when the name is already known
 /// (a bind loaded it, or an earlier `new` made it). The path need not exist on disk.
 pub fn new_cert_file(path: &std::path::Path) -> Result<(), ()> {
-    let mut files = cert_files();
-    if files.contains_key(path) {
+    let mut reg = cert_files();
+    if reg.files.contains_key(path) {
         return Err(());
     }
-    files.insert(
-        path.to_path_buf(),
-        CertFile { certs: Vec::new(), chain_path: None, status: CertStatus::Empty, binds: 0, pending: None },
-    );
+    reg.files.insert(path.to_path_buf(), CertFile { certs: Vec::new(), chain_path: None });
     Ok(())
 }
 
@@ -103,50 +93,49 @@ pub fn new_cert_file(path: &std::path::Path) -> Result<(), ()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelCert {
     Deleted,
+    /// The transaction in flight is this file's.
+    OngoingTransaction,
     /// No entry under this name.
     NotFound,
-    /// A bind loaded this file; the in-use decision is `entry.binds > 0`.
+    /// A live bind serves it.
     InUse,
-    /// A `set` transaction is in flight for this file.
-    OngoingTransaction,
 }
 
 /// `del ssl cert <file>`: remove an entry no bind uses and with no transaction in flight.
 pub fn del_cert_file(path: &std::path::Path) -> DelCert {
-    let mut files = cert_files();
-    let Some(entry) = files.get(path) else {
-        return DelCert::NotFound;
-    };
-    if entry.binds > 0 {
-        return DelCert::InUse;
-    }
-    if entry.pending.is_some() {
+    let mut reg = cert_files();
+    if reg.transaction.as_ref().is_some_and(|(p, _)| p == path) {
         return DelCert::OngoingTransaction;
     }
-    files.remove(path);
+    if !reg.files.contains_key(path) {
+        return DelCert::NotFound;
+    }
+    if crate::tcp::uses(path) > 0 {
+        return DelCert::InUse;
+    }
+    reg.files.remove(path);
+    crate::tcp::forget(path);
     DelCert::Deleted
 }
 
-/// Why a `set ssl cert` refused.
+/// The answer of a `set ssl cert`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetCert {
     /// First `set` on this file: a transaction was created.
     Created,
     /// A transaction was already in flight for this file: its payload was replaced.
     Updated,
+    /// The transaction in flight is this other file's.
+    OtherTransaction(std::path::PathBuf),
     /// No entry under this name.
     NotReferenced,
-    /// A bind loaded this file. HAProxy's `commit` would rebuild the bind's certificate;
-    /// Alcyon cannot yet (C0225), so the `set` is refused rather than committed to the
-    /// registry alone, where `show ssl cert` would report a certificate no handshake serves.
-    InUse,
     /// The payload is not a certificate and key.
     LoadError(String),
 }
 
 /// Parse a `set ssl cert` payload (PEM bytes, not a file): the certificates it holds
 /// and its private key, if any (a certificate-only payload is accepted).
-fn parse_cert_payload(payload: &str) -> Result<(Vec<CertificateDer<'static>>, Option<PrivateKeyDer<'static>>), String> {
+fn parse_cert_payload(payload: &str) -> Result<PendingCert, String> {
     // Nothing is decrypted at runtime (`crate::passphrase`); without this the payload would pass
     // for one that has no key.
     if matches!(crate::enckey::find_encrypted_key(payload.as_bytes()), EncKey::Encrypted(_)) {
@@ -160,99 +149,119 @@ fn parse_cert_payload(payload: &str) -> Result<(Vec<CertificateDer<'static>>, Op
         return Err("no start line".to_string());
     }
     let key = rustls_pemfile::private_key(&mut payload.as_bytes()).map_err(|e| e.to_string())?;
-    Ok((certs, key))
+    Ok(PendingCert { certs, key })
 }
 
 /// `set ssl cert <file>` with a payload: hold the parsed certificates and key as the
-/// file's pending transaction until `commit` or `abort`.
+/// transaction until `commit` or `abort`.
 pub fn set_cert_file(path: &std::path::Path, payload: &str) -> SetCert {
-    let (certs, key) = match parse_cert_payload(payload) {
-        Ok(parsed) => parsed,
+    let mut reg = cert_files();
+    if let Some((other, _)) = reg.transaction.as_ref().filter(|(p, _)| p != path) {
+        return SetCert::OtherTransaction(other.clone());
+    }
+    if !reg.files.contains_key(path) {
+        return SetCert::NotReferenced;
+    }
+    let pending = match parse_cert_payload(payload) {
+        Ok(p) => p,
         Err(e) => return SetCert::LoadError(e),
     };
-    let mut files = cert_files();
-    let Some(entry) = files.get_mut(path) else {
-        return SetCert::NotReferenced;
-    };
-    if entry.binds > 0 {
-        drop(certs);
-        if let Some(mut key) = key {
-            zeroize::Zeroize::zeroize(&mut key);
+    match reg.transaction.replace((path.to_path_buf(), pending)) {
+        Some((_, old)) => {
+            old.drop_zeroed();
+            SetCert::Updated
         }
-        return SetCert::InUse;
-    }
-    let updated = entry.pending.is_some();
-    entry.pending = Some(PendingCert { certs, key });
-    if updated {
-        SetCert::Updated
-    } else {
-        SetCert::Created
+        None => SetCert::Created,
     }
 }
 
-/// Why a `commit ssl cert` refused, or what it installed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The answer of a `commit ssl cert`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommitCert {
-    /// The pending payload is installed; one `.` per bind (zero for an unused entry).
+    /// The payload is what the binds serve now; one `.` per use (zero for an unused entry).
     Committed { dots: usize },
-    /// No `set` transaction in flight for this file.
+    /// No `set` transaction in flight.
     NoTransaction,
+    /// The transaction in flight is this other file's.
+    OtherTransaction(std::path::PathBuf),
+    /// The key is not the certificate's. The transaction stays.
+    Mismatch,
+    /// Why no bind changed: the payload had no key a bind can use, or a bind could not be built. The transaction is gone.
+    Failed(String),
 }
 
-/// `commit ssl cert <file>`: install the pending payload. The previous certificate and
-/// key are freed with it, and the pending key's bytes are zeroed before the drop.
+/// `commit ssl cert <file>`: every bind that serves the file serves the payload from now on
+/// ([`crate::tcp`]'s `renew`), and connections already open keep what they have.
 pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
-    let mut files = cert_files();
-    let Some(entry) = files.get_mut(path) else {
-        return CommitCert::NoTransaction;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+    // In this order everywhere: a provider swap registers files too.
+    let _change = crate::tcp::change();
+    let mut reg = cert_files();
+    let unreadable = match &reg.transaction {
+        None => return CommitCert::NoTransaction,
+        Some((other, _)) if other != path => return CommitCert::OtherTransaction(other.clone()),
+        Some((_, p)) => {
+            let unfit = p.key.as_ref().and_then(|k| crate::tcp::credentials(&p.certs, k, crate::provider::active()).err());
+            if unfit == Some(crate::tcp::Unfit::Mismatch) {
+                return CommitCert::Mismatch;
+            }
+            matches!(unfit, Some(crate::tcp::Unfit::Key(_)))
+        }
     };
-    let Some(pending) = entry.pending.take() else {
+    let Some((_, mut pending)) = reg.transaction.take() else {
         return CommitCert::NoTransaction;
     };
-    let PendingCert { certs, key } = pending;
-    entry.certs = certs;
-    entry.status = if entry.binds > 0 { CertStatus::Used } else { CertStatus::Unused };
-    let dots = entry.binds;
-    // The installed entry holds certificates only; the key is zeroed before it drops.
-    if let Some(mut key) = key {
-        zeroize::Zeroize::zeroize(&mut key);
-    }
-    CommitCert::Committed { dots }
-}
-
-/// `abort ssl cert <file>`: drop the pending payload, zeroing its key. `true` when a
-/// transaction was in flight.
-pub fn abort_cert_file(path: &std::path::Path) -> bool {
-    let mut files = cert_files();
-    let Some(entry) = files.get_mut(path) else {
-        return false;
+    let chain_path = match &*CHAIN_RULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        Some((issuers, skip)) => finish_chain(&mut pending.certs, issuers, *skip),
+        None => None,
     };
-    match entry.pending.take() {
-        Some(pending) => {
+    let dots = crate::tcp::uses(path);
+    let done = match &pending.key {
+        Some(key) if !unreadable => crate::tcp::commit(path, &pending.certs, key).map_err(|e| format!("unable to load SSL certificate from file '{}': {e}", path.display())),
+        _ if dots > 0 => Err(format!("unable to load SSL private key into SSL Context '{}': passed a null parameter", path.display())),
+        _ => Ok(()),
+    };
+    if done.is_ok() {
+        reg.files.insert(path.to_path_buf(), CertFile { certs: pending.certs.clone(), chain_path });
+    }
+    // The signing keys are made; the bytes they were made from go.
+    pending.drop_zeroed();
+    done.err().map_or(CommitCert::Committed { dots }, CommitCert::Failed)
+}
+
+/// The answer of an `abort ssl cert`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AbortCert {
+    Aborted,
+    NoTransaction,
+    /// The transaction in flight is this other file's.
+    OtherTransaction(std::path::PathBuf),
+}
+
+/// `abort ssl cert <file>`: drop the pending payload, zeroing its key.
+pub fn abort_cert_file(path: &std::path::Path) -> AbortCert {
+    let mut reg = cert_files();
+    match reg.transaction.take() {
+        None => AbortCert::NoTransaction,
+        Some((p, pending)) if p == path => {
             pending.drop_zeroed();
-            true
+            AbortCert::Aborted
         }
-        None => false,  // covercheck: waived C-BATCH1221-challenge-defensive-residue
+        Some(other) => {
+            let name = other.0.clone();
+            reg.transaction = Some(other);
+            AbortCert::OtherTransaction(name)
+        }
     }
 }
 
-/// The names of every certificate file loaded by a bind, sorted, as `show ssl cert` lists them.
-pub fn cert_file_names() -> Vec<std::path::PathBuf> {
-    CERT_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .keys()
-        .cloned()
-        .collect()
+/// The file of the transaction in flight and its certificates, for `show ssl cert`.
+pub fn cert_transaction() -> Option<(std::path::PathBuf, Vec<CertificateDer<'static>>)> {
+    cert_files().transaction.as_ref().map(|(p, c)| (p.clone(), c.certs.clone()))
 }
 
-/// The in-memory DER of every certificate in the named file, `None` when no bind loaded it.
-pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'static>>> {
-    CERT_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-        .map(|c| c.certs.clone())
+/// The names of every certificate file, sorted, as `show ssl cert` lists them.
+pub fn cert_file_names() -> Vec<std::path::PathBuf> {
+    cert_files().files.keys().cloned().collect()
 }
 
 /// A snapshot of the named file's entry: status, certificates and chain path. `None`
@@ -260,17 +269,16 @@ pub fn cert_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'sta
 pub fn cert_file_entry(
     path: &std::path::Path,
 ) -> Option<(CertStatus, Vec<CertificateDer<'static>>, Option<std::path::PathBuf>)> {
-    cert_files().get(path).map(|e| (e.status, e.certs.clone(), e.chain_path.clone()))
-}
-
-/// The issuer file that completed the chain of the named file, when it came from
-/// `issuers-chain-path`. `None` when the PEM carried its own chain or no chain at all.
-pub fn cert_file_chain_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
-    CERT_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(path)
-        .and_then(|c| c.chain_path.clone())
+    let reg = cert_files();
+    let e = reg.files.get(path)?;
+    let status = if e.certs.is_empty() {
+        CertStatus::Empty
+    } else if crate::tcp::uses(path) > 0 {
+        CertStatus::Used
+    } else {
+        CertStatus::Unused
+    };
+    Some((status, e.certs.clone(), e.chain_path.clone()))
 }
 
 /// What `show ssl ca-file` remembers about one CA file: the DER of every certificate it holds,
@@ -372,6 +380,18 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// What the system says of `e`, without the number Rust adds.
+fn strerror(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or_default().to_string()
+}
+
+/// The refusal of a certificate file that is not there (`ssl_sock_load_cert`).
+#[must_use]
+pub fn no_certificate(path: &str, e: &std::io::Error) -> String {
+    format!("unable to stat SSL certificate from file '{path}' : {}.", strerror(e))
+}
+
 /// Loads CA certificates from a PEM file or directory into a root store.
 ///
 /// # Errors
@@ -379,7 +399,7 @@ pub(crate) fn unix_now() -> u64 {
 pub fn load_ca_file(path: &std::path::Path) -> Result<rustls24::RootCertStore, String> {
     let mut root_store = rustls24::RootCertStore::empty();
     let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to open CA file {}: {}", path.display(), e))?;
+        .map_err(|e| format!("Couldn't open the ca-file '{}' ({}).", path.display(), strerror(&e)))?;
     let mut reader = std::io::BufReader::new(file);
     let mut count = 0;
     for item in rustls_pemfile::read_all(&mut reader) {
@@ -534,8 +554,40 @@ pub fn load_server_ca(path: &std::path::Path) -> Result<rustls24::RootCertStore,
     load_ca_file(path)
 }
 
-/// Loads the PEM-encoded CRLs of a `crl-file`.
-pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
+/// What `show ssl crl-file` remembers about one CRL file: the DER of its lists, in file order,
+/// and whether a `bind` uses it.
+#[derive(Clone)]
+struct CrlFileEntry {
+    lists: Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>,
+    used_by_bind: bool,
+}
+
+/// The CRL files read since the start.
+static CRL_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn crl_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> {
+    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether a line of the configuration names the `crl-file` `path`.
+pub(crate) fn crl_file_known(path: &std::path::Path) -> bool {
+    crl_files().contains_key(path)
+}
+
+/// The names of every CRL file loaded, sorted.
+#[must_use]
+pub fn crl_file_names() -> Vec<std::path::PathBuf> {
+    crl_files().keys().cloned().collect()
+}
+
+/// The DER of every list in a loaded CRL file, in file order, and whether a `bind` uses it.
+#[must_use]
+pub fn crl_file_lists(path: &std::path::Path) -> Option<(Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, bool)> {
+    crl_files().get(path).map(|e| (e.lists.clone(), e.used_by_bind))
+}
+
+/// Loads the PEM-encoded CRLs of the `crl-file` of a `bind` or of a server.
+pub(crate) fn load_crl_file(path: &std::path::Path, for_bind: bool) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't open the crl-file '{}' ({e})", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut crls = Vec::new();
@@ -548,6 +600,10 @@ pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_
     if crls.is_empty() {
         return Err(format!("No CRL found in {}", path.display()));
     }
+    let mut files = crl_files();
+    let entry = files.entry(path.to_path_buf()).or_insert_with(|| CrlFileEntry { lists: Vec::new(), used_by_bind: false });
+    entry.lists.clone_from(&crls);
+    entry.used_by_bind |= for_bind;
     Ok(crls)
 }
 
@@ -609,7 +665,7 @@ use crate::ticket_keys::KeyRing as TicketKeyRing;
 /// What [`crate::tcp`] builds a bind from (TCP and QUIC alike).
 pub(crate) struct BindPlan {
     pub(crate) alpn: Vec<Vec<u8>>,
-    pub(crate) pairs: Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>,
+    pub(crate) pairs: Vec<PlanCert>,
     pub(crate) verify: BindVerify,
     pub(crate) ca_file: Option<std::path::PathBuf>,
     pub(crate) ca_verify_file: Option<std::path::PathBuf>,
@@ -633,10 +689,8 @@ pub(crate) struct BindPlan {
     pub(crate) session_lifetime: u32,
     /// `strict-sni`: an SNI that matches no certificate refuses the handshake.
     pub(crate) strict_sni: bool,
-    /// The index into `pairs` of the `default-crt` certificate, which is served instead of
-    /// the first `crt` when the SNI matches no certificate. `None`: the first `crt` is the
-    /// default, as HAProxy does.
-    pub(crate) default_crt_idx: Option<usize>,
+    /// The `crt-list` files and `crt` directories of the line.
+    pub(crate) lists: Vec<Arc<str>>,
     /// The shared ring for the bind's `tls-ticket-keys <file>`, or `None` when the bind
     /// names no key file (the default random ticketer).
     pub(crate) ticket_keys: Option<std::sync::Arc<TicketKeyRing>>,
@@ -650,6 +704,17 @@ pub(crate) struct BindPlan {
     pub(crate) prefer_client_ciphers: bool,
 }
 
+/// A certificate of a bind and its key.
+pub(crate) struct PlanCert {
+    pub(crate) certs: Vec<CertificateDer<'static>>,
+    pub(crate) key: PrivateKeyDer<'static>,
+    pub(crate) path: std::path::PathBuf,
+    /// The first of the bind, or its `default-crt`.
+    pub(crate) default: bool,
+    /// The list it comes from.
+    pub(crate) line: Option<Line>,
+}
+
 impl BindPlan {
     pub(crate) fn single(
         certs: Vec<CertificateDer<'static>>,
@@ -658,7 +723,7 @@ impl BindPlan {
     ) -> Self {
         Self {
             alpn,
-            pairs: vec![(certs, key, std::path::PathBuf::from("(memory)"))],
+            pairs: vec![PlanCert { certs, key, path: std::path::PathBuf::from("(memory)"), default: true, line: None }],
             verify: BindVerify::None,
             ca_file: None,
             ca_verify_file: None,
@@ -673,7 +738,7 @@ impl BindPlan {
             session_cache_size: SESSION_CACHE_SIZE,
             session_lifetime: SESSION_LIFETIME,
             strict_sni: false,
-            default_crt_idx: None,
+            lists: Vec::new(),
             ticket_keys: None,
             ciphers: None,
             ciphersuites: None,
@@ -682,6 +747,85 @@ impl BindPlan {
     }
 
     pub(crate) fn of(bind: &BindConfig, stores: &CrtStoreMap, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
+        // The `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings, with the
+        // `HAProxy` defaults when the global section did not set them.
+        let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
+        let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
+        // The certificates of the `crt`, `crt-list` and `default-crt` keywords, in the order of
+        // the line.
+        let bases = bind.crt_lists.as_deref().map_or(("", ""), |l| (l.base.as_str(), l.ca_base.as_str()));
+        let mut loader = Loader { bases, stores, extra_files, del_ext, pairs: Vec::new(), lists: Vec::new() };
+        let of_lists = bind.crt_lists.as_deref();
+        for pos in 0..=bind.crt.len() {
+            // `default-crt <file>`: a certificate for when the SNI matches none, beside the first
+            // one (HAProxy loads it as a default and also registers it in the SNI tree, like a
+            // `crt` one). The first `default-crt` on the line wins.
+            if let Some(path) = bind.default_crt.as_deref().filter(|_| bind.default_crt_pos == pos) {
+                let at = loader.pairs.len();
+                loader.crt(path)?;
+                let Some(default) = loader.pairs.get_mut(at) else {
+                    return Err(format!("No certificates loaded for default-crt '{path}'"));
+                };
+                default.default = true;
+            }
+            if let Some(lists) = of_lists {
+                for (_, file) in lists.files.iter().filter(|(p, _)| *p == pos) {
+                    loader.list(file).map_err(|e| format!("'crt-list' : {e}"))?;
+                }
+            }
+            if let Some(crt) = bind.crt.get(pos) {
+                loader.crt(crt)?;
+            }
+        }
+        let Loader { mut pairs, lists, .. } = loader;
+        if bind.default_crt.is_some() {
+            if bind.strict_sni == Some(true) {
+                // HAProxy warns that the two keywords together leave the certificates unused
+                // as a fallback: strict-sni refuses the handshake instead.
+                alcyon_config::stderr_line!(
+                    "[WARNING]  ({}) : bind {}: both 'default-crt' and 'strict-sni' keywords are used in bind '{}' at [<cfg>:{}], certificates won't be used as fallback (use 'crt' instead).",
+                    std::process::id(),
+                    bind.display_addr(),
+                    bind.display_addr(),
+                    bind.line
+                );
+            }
+        }
+        match pairs.first_mut() {
+            Some(first) => first.default = true,
+            // Every handshake is refused until `add ssl crt-list` gives it one.
+            None if bind.strict_sni == Some(true) && !lists.is_empty() => {
+                alcyon_config::stderr_line!(
+                    "[WARNING]  ({}) : no SSL certificate specified for bind '{}' at [<cfg>:{}], ssl connections will fail (use 'crt').",
+                    std::process::id(),
+                    bind.display_addr(),
+                    bind.line
+                );
+            }
+            None => return Err("No certificates loaded for bind".to_string()),
+        }
+        // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
+        // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
+        // read here, once, and the result is baked into the certificate vectors, so nothing runs
+        // per handshake.
+        let issuer_index = bind.issuers_chain_path.as_deref().map(|p| load_issuer_index(std::path::Path::new(p)));
+        let mut chain_paths: Vec<Option<std::path::PathBuf>> = Vec::new();
+        for PlanCert { certs, .. } in &mut pairs {
+            chain_paths.push(finish_chain(certs, &issuer_index, bind.skip_self_issued_ca));
+        }
+        if issuer_index.is_some() || bind.skip_self_issued_ca {
+            *CHAIN_RULES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((issuer_index, bind.skip_self_issued_ca));
+        }
+        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
+        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
+        for (PlanCert { certs, path, .. }, chain_path) in pairs.iter().zip(chain_paths) {
+            register_cert_file(path.clone(), certs.clone(), chain_path);
+        }
+        Self::settings(bind, pairs, lists, session_cache_size, session_lifetime)
+    }
+
+    /// The plan of `bind` with these certificates.
+    pub(crate) fn settings(bind: &BindConfig, pairs: Vec<PlanCert>, lists: Vec<Arc<str>>, session_cache_size: usize, session_lifetime: u32) -> Result<Self, String> {
         // Advertise only what the runtime can actually serve.
         //
         // The default offer was `h2, http/1.1`, and curl duly negotiated h2 against
@@ -718,75 +862,6 @@ impl BindPlan {
                 unsupported.join(", ")
             ));
         }
-        // The `ssl-load-extra-files` / `ssl-load-extra-del-ext` global settings, with the
-        // `HAProxy` defaults when the global section did not set them.
-        let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
-        let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
-        // Each `crt` keyword's pairs, in line order; the `default-crt` is inserted at the
-        // position its keyword had on the line (after the `crt` keywords that precede it),
-        // so the line order of the default candidates is preserved.
-        let mut pairs = Vec::new();
-        let mut crt_pair_ends: Vec<usize> = Vec::new();
-        for crt_path_str in &bind.crt {
-            // A `crt-store` entry is looked up by its reference (e.g. `@web/e`). A `crt` path
-            // with no matching store entry falls back to reading the file directly.
-            if let Some(entry) = stores.get(crt_path_str) {
-                pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
-            } else {
-                pairs.extend(load_certs_from_path(std::path::Path::new(crt_path_str), &extra_files, del_ext)?);
-            }
-            crt_pair_ends.push(pairs.len());
-        }
-        // `default-crt <file>`: the certificate served when the SNI matches no certificate,
-        // instead of the first `crt` (HAProxy loads it as the default and also registers it
-        // in the SNI tree, like a `crt` one). The first `default-crt` on the line wins.
-        let mut default_crt_idx = None;
-        if let Some(path) = bind.default_crt.as_deref() {
-            let insert_at = if bind.default_crt_pos == 0 {
-                0
-            } else {
-                crt_pair_ends[bind.default_crt_pos - 1]
-            };
-            let mut default_pairs = Vec::new();
-            if let Some(entry) = stores.get(path) {
-                default_pairs.push((entry.0.clone(), entry.1.clone_key(), entry.2.clone()));
-            } else {
-                default_pairs.extend(load_certs_from_path(std::path::Path::new(path), &extra_files, del_ext)?);
-            }
-            if default_pairs.is_empty() {
-                return Err(format!("No certificates loaded for default-crt '{path}'"));
-            }
-            default_crt_idx = Some(insert_at);
-            pairs.splice(insert_at..insert_at, default_pairs);
-            if bind.strict_sni {
-                // HAProxy warns that the two keywords together leave the certificates unused
-                // as a fallback: strict-sni refuses the handshake instead.
-                alcyon_config::stderr_line!(
-                    "[WARNING]  ({}) : bind {}: both 'default-crt' and 'strict-sni' keywords are used in bind '{}' at [<cfg>:{}], certificates won't be used as fallback (use 'crt' instead).",
-                    std::process::id(),
-                    bind.display_addr(),
-                    bind.display_addr(),
-                    bind.line
-                );
-            }
-        }
-        if pairs.is_empty() {
-            return Err("No certificates loaded for bind".to_string());
-        }
-        // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
-        // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
-        // read here, once, and the result is baked into the certificate vectors, so nothing runs
-        // per handshake.
-        let issuer_index = bind.issuers_chain_path.as_deref().map(|p| load_issuer_index(std::path::Path::new(p)));
-        let mut chain_paths: Vec<Option<std::path::PathBuf>> = Vec::new();
-        for (certs, _, _) in &mut pairs {
-            chain_paths.push(finish_chain(certs, &issuer_index, bind.skip_self_issued_ca));
-        }
-        // Record each certificate file and its in-memory DER so `show ssl cert` can show what
-        // is loaded; `HAProxy` shows the in-memory certificate, not a re-read of the file.
-        for ((certs, _, path), chain_path) in pairs.iter().zip(chain_paths) {
-            register_cert_file(path.clone(), certs.clone(), chain_path);
-        }
         Ok(Self {
             alpn: supported.iter().map(|s| s.as_bytes().to_vec()).collect(),
             pairs,
@@ -803,8 +878,8 @@ impl BindPlan {
             keylog: bind.ssl_keylog,
             session_cache_size,
             session_lifetime,
-            strict_sni: bind.strict_sni,
-            default_crt_idx,
+            strict_sni: bind.strict_sni == Some(true),
+            lists,
             ticket_keys: ticket_keys_for(bind)?,
             ciphers: bind.ciphers.clone(),
             ciphersuites: bind.ciphersuites.clone(),
@@ -838,34 +913,13 @@ pub(crate) fn wrong_tag(file_path: &std::path::Path) -> String {
     format!("unable to load certificate from file '{}': wrong tag.", file_path.display())
 }
 
-/// The signature algorithm of a certificate, as HAProxy ranks default-certificate candidates:
-/// ECDSA (2) beats RSA (1) beats DSA (0) and anything unrecognised. The default certificate is
-/// chosen among the implicit default (the first `crt`) and the explicit `default-crt` by this
-/// priority, ties broken by insertion order.
-pub(crate) fn cert_sig_priority(der: &[u8]) -> u8 {
-    let Some(mut cert) = Der::new(der).child() else { return 0 };
-    let Some(_tbs) = cert.tlv() else { return 0 };
-    let Some(sig_alg) = cert.tlv() else { return 0 };
-    let Some(oid) = Der::new(sig_alg.value).tlv() else { return 0 };
-    if oid.tag != 0x06 { return 0; }
-    let v = oid.value;
-    if v.len() >= 5 && v[0] == 0x2a && v[1] == 0x86 && v[2] == 0x48 && v[3] == 0xce && v[4] == 0x3d {
-        // 1.2.840.10045 (ECDSA) or 1.2.840.10040 (DSA)
-        if v.len() >= 7 && v[5] == 0x04 && v[6] == 0x03 { return 2; }
-        return 0;
-    }
-    if v.len() >= 5 && v[0] == 0x2a && v[1] == 0x86 && v[2] == 0x48 && v[3] == 0x86 && v[4] == 0xf7 {
-        return 1; // RSA
-    }
-    0
-}
-
-/// The names a certificate is served for: its dNSName SANs, or its subject CN without any.
+/// The names a certificate is served for: its dNSName SANs, and its subject CN after them
+/// (`ckch_inst_new_load_store`, `src/ssl_sock.c`).
 pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
     let Some(cert_der) = certs.first() else { return Vec::new() };
     let mut names = extract_dns_sans(cert_der.as_ref());
-    if names.is_empty() {
-        if let Some(cn) = extract_subject_cn(cert_der.as_ref()) {
+    if let Some(cn) = extract_subject_cn(cert_der.as_ref()) {
+        if !names.contains(&cn) {
             names.push(cn);
         }
     }
@@ -914,6 +968,23 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
         let _ = write!(k, "|default-crt:{dc}:{}:{}", m.len(), t.as_nanos());
     }
+    if let Some(lists) = bind.crt_lists.as_deref() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (pos, file) in &lists.files {
+            // Its name too: `add ssl crt-list` edits one list, not every list that reads the same.
+            let _ = write!(k, "|crt-list {pos}:{file}:");
+            // The text itself: it says what the names are.
+            let text = std::fs::read(file).ok()?;
+            k.push_str(&String::from_utf8_lossy(&text));
+            for e in crtlist::read(file, (&lists.base, &lists.ca_base)).ok()?.0 {
+                if !e.crt.starts_with('@') && seen.insert(Arc::clone(&e.crt)) {
+                    let m = std::fs::metadata(&*e.crt).ok()?;
+                    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    let _ = write!(k, "|{}:{}:{}", e.crt, m.len(), t.as_nanos());
+                }
+            }
+        }
+    }
     for c in &bind.crt {
         let path = std::path::Path::new(c);
         let mut files = Vec::new();
@@ -934,27 +1005,87 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     Some(k)
 }
 
-fn load_certs_from_path(
-    path: &std::path::Path,
-    extra_files: &alcyon_config::SslExtraFiles,
+/// Whether a file of a `crt` directory is not a certificate of its own but what belongs to one
+/// (`<crt>.key`, ...), or hidden: `crtlist_load_cert_dir`'s test, which wants a dot in a hidden
+/// file's name (it always has one).
+fn beside_a_certificate(name: &std::ffi::OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    let ext = name.iter().rposition(|&b| b == b'.').map(|dot| &name[dot..]);
+    name.first() == Some(&b'.') || matches!(ext, Some(b".issuer" | b".ocsp" | b".sctl" | b".key"))
+}
+
+/// Reads what the `crt`, `crt-list` and `default-crt` keywords of a line name.
+struct Loader<'a> {
+    /// What a relative certificate name of a list follows, and a CA or CRL file in its options.
+    bases: (&'a str, &'a str),
+    stores: &'a CrtStoreMap,
+    extra_files: alcyon_config::SslExtraFiles,
     del_ext: bool,
-) -> Result<Vec<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf)>, String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("Failed to read metadata for {}: {}", path.display(), e))?;
-    if metadata.is_dir() {
-        let mut all = Vec::new();
-        let entries = std::fs::read_dir(path).map_err(|e| format!("Failed to read directory {}: {}", path.display(), e))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("Failed to read directory entry in {}: {}", path.display(), e))?;
-            let entry_path = entry.path();
-            if entry_path.is_file() {
-                let (certs, key) = load_cert_file(&entry_path, extra_files, del_ext)?;
-                all.push((certs, key, entry_path));
+    pairs: Vec<PlanCert>,
+    lists: Vec<Arc<str>>,
+}
+
+impl Loader<'_> {
+    /// One certificate: an entry of a `crt-store` by its reference (`@web/e`), else a file.
+    fn one(&mut self, path: &str, line: Option<Line>) -> Result<(), String> {
+        let (certs, key, path) = if let Some(entry) = self.stores.get(path) {
+            (entry.0.clone(), entry.1.clone_key(), entry.2.clone())
+        } else if let Some(p) = self.pairs.iter().find(|p| p.path == std::path::Path::new(path)) {
+            // A list may name one on many lines.
+            (p.certs.clone(), p.key.clone_key(), p.path.clone())
+        } else {
+            let path = std::path::PathBuf::from(path);
+            let (certs, key) = load_cert_file(&path, &self.extra_files, self.del_ext)?;
+            (certs, key, path)
+        };
+        self.pairs.push(PlanCert { certs, key, path, default: false, line });
+        Ok(())
+    }
+
+    /// What a `crt` names: a certificate, or a directory of them.
+    fn crt(&mut self, path: &str) -> Result<(), String> {
+        if self.stores.get(path).is_some() {
+            return self.one(path, None);
+        }
+        let metadata = std::fs::metadata(path).map_err(|e| no_certificate(path, &e))?;
+        if !metadata.is_dir() {
+            return self.one(path, None);
+        }
+        let name: Arc<str> = crtlist::name_of(path).into();
+        let entries = std::fs::read_dir(path).map_err(|e| format!("Failed to read directory {path}: {e}"))?;
+        // By name (`scandir` with `alphasort` in `crtlist_load_cert_dir`): the first one is the
+        // bind's default certificate.
+        let files = entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>();
+        let mut files = files.map_err(|e| format!("Failed to read directory entry in {path}: {e}"))?;
+        files.sort_unstable();
+        let mut found = Vec::new();
+        for file in files {
+            let file_path = format!("{name}/{}", file.to_string_lossy());
+            if !beside_a_certificate(&file) && std::path::Path::new(&file_path).is_file() {
+                self.one(&file_path, Some(Line { list: Arc::clone(&name), num: 0, filters: Arc::new([]), options: None }))?;
+                found.push(crtlist::Entry { crt: file_path.into(), num: 0, filters: Arc::new([]), options: None });
             }
         }
-        Ok(all)
-    } else {
-        let (certs, key) = load_cert_file(path, extra_files, del_ext)?;
-        Ok(vec![(certs, key, path.to_path_buf())])
+        crtlist::register(&name, true, self.bases, found, 0);
+        self.lists.push(name);
+        Ok(())
+    }
+
+    /// The certificates of a `crt-list` file.
+    fn list(&mut self, file: &str) -> Result<(), String> {
+        let name: Arc<str> = crtlist::name_of(file).into();
+        let (mut entries, lines) = crtlist::read(&name, self.bases)?;
+        for e in &mut entries {
+            self.one(&e.crt, Some(Line { list: Arc::clone(&name), num: e.num, filters: Arc::clone(&e.filters), options: e.options.clone() }))
+                .map_err(|why| format!("error processing line {} in file '{name}' : {why}", e.num))?;
+            // By its file, as the other commands know the certificate of a `crt-store`.
+            if let Some(c) = self.pairs.last() {
+                e.crt = c.path.to_string_lossy().into();
+            }
+        }
+        crtlist::register(&name, false, self.bases, entries, lines);
+        self.lists.push(name);
+        Ok(())
     }
 }
 
@@ -1588,60 +1719,6 @@ fn finish_chain(
 }
 
 #[cfg(test)]
-mod sig_priority_tests {
-    use super::cert_sig_priority;
-
-    /// A minimal DER certificate whose signatureAlgorithm is the given OID, so the priority
-    /// walk can be exercised without a real certificate.
-    fn der_with_oid(oid: &[u8]) -> Vec<u8> {
-        let tbs = [0x30, 0x00]; // empty tbsCertificate
-        let mut sig_alg_content = vec![0x06, oid.len() as u8];
-        sig_alg_content.extend_from_slice(oid);
-        let mut sig_alg = vec![0x30, sig_alg_content.len() as u8];
-        sig_alg.extend_from_slice(&sig_alg_content);
-        let mut outer_content = tbs.to_vec();
-        outer_content.extend_from_slice(&sig_alg);
-        let mut outer = vec![0x30, outer_content.len() as u8];
-        outer.extend_from_slice(&outer_content);
-        outer
-    }
-
-    #[test]
-    fn p256_ecdsa_is_2() {
-        // 1.2.840.10045.4.3.2 (ecdsa-with-SHA256)
-        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]);
-        assert_eq!(cert_sig_priority(&der), 2);
-    }
-
-    #[test]
-    fn ecdsa_with_other_params_is_0() {
-        // 1.2.840.10045.4.1 (ecdsa-with-SHA224): ECDSA-like, but not the SHA-256 one
-        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01]);
-        assert_eq!(cert_sig_priority(&der), 0);
-    }
-
-    #[test]
-    fn rsa_is_1() {
-        // 1.2.840.113549.1.1.1 (sha256WithRSAEncryption)
-        let der = der_with_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]);
-        assert_eq!(cert_sig_priority(&der), 1);
-    }
-
-    #[test]
-    fn unknown_oid_is_0() {
-        // 1.2.3.4
-        let der = der_with_oid(&[0x2a, 0x03, 0x04]);
-        assert_eq!(cert_sig_priority(&der), 0);
-    }
-
-    #[test]
-    fn garbage_is_0() {
-        assert_eq!(cert_sig_priority(&[]), 0);
-        assert_eq!(cert_sig_priority(&[0xff, 0xff]), 0);
-    }
-}
-
-#[cfg(test)]
 mod ca_roots {
     use super::roots_from;
 
@@ -1685,6 +1762,7 @@ mod ticket_keys_for_tests {
             abstract_bind: None,
             quic: false, ssl: true,
             crt: vec![],
+            crt_lists: None,
             issuers_chain_path: None,
             skip_self_issued_ca: false,
             alpn: vec![],
@@ -1699,7 +1777,7 @@ mod ticket_keys_for_tests {
             tls_tickets: None,
             allow_0rtt: None,
             tls_ticket_keys: Some(path.to_path_buf()),
-            strict_sni: false,
+            strict_sni: None,
             default_crt: None,
             default_crt_pos: 0,
             ciphers: None,

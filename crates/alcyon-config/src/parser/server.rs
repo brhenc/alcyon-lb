@@ -2688,16 +2688,68 @@ fn suggest_dynamic_keyword(word: &str) -> Option<&'static str> {
     best.map(|(_, w)| w)
 }
 
-/// Parses `add server <be>/<srv> <addr>[:<port>] [params...]` without `default-server`
-/// inheritance (unless `from`, which is refused until T641).
+/// The `default-server` lines of one backend, kept for `add server ... from` and
+/// `show default-server` on the CLI.
+#[derive(Debug, Default)]
+pub struct DefaultServers {
+    /// The unnamed one: `from be:`.
+    pub unnamed: Option<DefaultServerConfig>,
+    /// The ones with a name, in the order `show default-server` lists them: `from srv:<name>`.
+    pub named: std::collections::BTreeMap<String, DefaultServerConfig>,
+}
+
+impl DefaultServers {
+    /// What a section leaves for run time; `None` when it has no `default-server`, or only one
+    /// that `from none` emptied.
+    #[must_use]
+    pub fn from_section(
+        unnamed: Option<&DefaultServerConfig>,
+        named: &std::collections::HashMap<String, DefaultServerConfig>,
+    ) -> Option<Self> {
+        let unnamed = unnamed.filter(|d| **d != DefaultServerConfig::default()).cloned();
+        (unnamed.is_some() || !named.is_empty())
+            .then(|| Self { unnamed, named: named.iter().map(|(k, v)| (k.clone(), v.clone())).collect() })
+    }
+}
+
+/// The first setting of `d` that a server added at run time cannot have in Alcyon. `add server`
+/// refuses these keywords, so a `default-server` that brings one is refused the same way.
+/// (`resolvers` and `init-addr` are not among them: an added server is never resolved, in
+/// `HAProxy` either.)
+fn setting_not_dynamic(d: &DefaultServerConfig) -> Option<&'static str> {
+    [
+        (d.minconn.is_some_and(|m| m > 0), "minconn"),
+        (d.max_reuse.is_some_and(|m| m >= 0), "max-reuse"),
+        (d.slowstart.is_some_and(|v| v > 0), "slowstart"),
+        (d.non_stick, "non-stick"),
+        (d.cc.is_some(), "cc"),
+        (d.redir.is_some(), "redir"),
+        (d.pool_conn_name.is_some(), "pool-conn-name"),
+        (d.http_hardening.is_some(), "http-hardening"),
+        (d.on_marked_down_shutdown, "on-marked-down"),
+        (d.on_marked_up_shutdown_backup, "on-marked-up"),
+        (d.init_state != crate::ast::server::InitState::None, "init-state"),
+        (d.healthcheck.is_some(), "healthcheck"),
+    ]
+    .into_iter()
+    .find_map(|(set, name)| set.then_some(name))
+}
+
+/// Parses `add server <be>/<srv> <addr>[:<port>] [from <origin>] [params...]`. Without `from`
+/// the server starts from the documented defaults, not from the backend's `default-server`
+/// (`_srv_parse_from`, src/server.c).
 ///
 /// `args` starts at `<srv>` (`args[0] = srv`, `args[1] = addr`, `args[2..] = keywords`).
+/// `origin` finds the settings a `from` value names: `None` for the documented defaults.
 ///
 /// # Errors
 /// Returns HAProxy-compatible CLI refusal messages on invalid arguments, refused options,
 /// or unknown keywords.
 #[allow(clippy::too_many_lines)]
-pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerExtras), String> {
+pub fn parse_dynamic_server(
+    args: &[&str],
+    origin: &dyn Fn(&str) -> Result<Option<DefaultServerConfig>, String>,
+) -> Result<(Server, ServerExtras), String> {
     if args.len() < 2 || args[0].is_empty() || args[1].is_empty() {
         return Err("'server' expects <name> and <addr>[:<port>] as arguments.".to_string());
     }
@@ -2733,48 +2785,62 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
         .collect();
     let kw_tok = tok("server");
 
-    let mut ssl = ServerSsl::default();
-    let mut ppv2_tlvs = Vec::new();
-    let mut maxconn = None;
-    let mut maxqueue = None;
-    let mut pool_max_conn = -1i32;
-    let mut pool_low_conn = 0u32;
-    let mut pool_purge_delay = 5000u32;
-    let mut fastinter = None;
-    let mut downinter = None;
-    let mut check_addr = None;
-    let mut observe = ObserveMode::None;
-    let mut error_limit = 10u32;
-    let mut on_error = OnErrorMode::FailCheck;
-    let mut check_send_proxy = false;
-    let mut check_via_socks4 = false;
-    let mut source = None;
-    let mut check = false;
-    let mut inter = None;
-    let mut fall = None;
-    let mut rise = None;
-    let mut check_port = None;
-    let mut check_proto = None;
-    let mut track: Option<Box<str>> = None;
-    let mut agent = AgentCheckConfig::default();
-    let mut proto_h2 = false;
-    let mut weight = None;
-    let mut backup = false;
-    let mut tfo = false;
-    let mut send_proxy = false;
-    let mut send_proxy_v2 = false;
-    let mut cookie = None;
-    let mut proxy_v2_options = 0u8;
-    let mut disabled = false;
-    let mut puid = 0u32;
-    let mut hash_key = crate::ast::HashKey::Id;
-
     let mut i = 3;
+    let base = if tokens.get(3).is_some_and(|t| t.text == "from") {
+        let value = args.get(3).filter(|v| !v.is_empty()).ok_or("from: missing value.")?;
+        let base = origin(value)?;
+        if args.get(4) == Some(&"from") {
+            return Err("'from' keyword can only be specified once.".to_string());
+        }
+        i = 5;
+        base.unwrap_or_default()
+    } else {
+        DefaultServerConfig::default()
+    };
+    if let Some(kw) = setting_not_dynamic(&base) {
+        return Err(format!("from: '{kw}' is not supported for dynamic server"));
+    }
+
+    let mut ssl = base.ssl;
+    let mut ppv2_tlvs = base.ppv2_tlvs;
+    let mut maxconn = base.maxconn;
+    let mut maxqueue = base.maxqueue;
+    let mut pool_max_conn = base.pool_max_conn.unwrap_or(-1);
+    let mut pool_low_conn = base.pool_low_conn.unwrap_or(0);
+    let mut pool_purge_delay = base.pool_purge_delay.unwrap_or(5000);
+    let mut fastinter = base.fastinter;
+    let mut downinter = base.downinter;
+    let mut check_addr = base.check_addr;
+    let mut observe = base.observe;
+    let mut error_limit = base.error_limit.unwrap_or(10);
+    let mut on_error = base.on_error;
+    let mut check_send_proxy = base.check_send_proxy;
+    let mut check_via_socks4 = base.check_via_socks4;
+    let mut source = base.source;
+    let mut check = base.check;
+    let mut inter = base.inter;
+    let mut fall = base.fall;
+    let mut rise = base.rise;
+    let mut check_port = base.check_port;
+    let mut check_proto = base.check_proto;
+    let mut track = base.track;
+    let mut agent = base.agent;
+    let mut proto_h2 = base.proto_h2;
+    let mut weight = base.weight;
+    let mut backup = base.backup;
+    let mut tfo = base.tfo;
+    let mut send_proxy = base.send_proxy;
+    let mut send_proxy_v2 = base.send_proxy_v2;
+    let mut cookie = base.cookie;
+    let mut proxy_v2_options = base.proxy_v2_options;
+    let mut disabled = base.disabled;
+    let mut puid = 0u32;
+    let mut hash_key = base.hash_key.unwrap_or(crate::ast::HashKey::Id);
+
     while i < tokens.len() {
         let word = tokens[i].text.as_str();
-        // `from` is deferred until T641.
         if word == "from" {
-            return Err("'from' is not yet supported for dynamic server (T641).".to_string());
+            return Err("'from' is a positional keyword. It must be specified before any other server setting.".to_string());
         }
         // HAProxy dynamic_ok keywords that Alcyon refuses (either unimplemented or cannot safely drop).
         if matches!(
@@ -3029,6 +3095,9 @@ pub fn parse_dynamic_server(_be: &str, args: &[&str]) -> Result<(Server, ServerE
     if check_via_socks4 {
         extras.check_via_socks4.push(0);
     }
+    if let Some(addr) = base.socks4 {
+        extras.socks4.push((0, addr));
+    }
     if let Some(s) = source {
         extras.source.push((0, s));
     }
@@ -3118,8 +3187,9 @@ mod dynamic_server_tests {
 
     #[test]
     fn parse_dynamic_server_accepts_and_refuses_expected_keywords() {
+        use crate::ast::DefaultServerConfig;
+        let parse_dynamic_server = |args: &[&str]| super::parse_dynamic_server(args, &|_| Ok(None));
         let (srv, extras) = parse_dynamic_server(
-            "be",
             &["s1", "127.0.0.1:8080", "weight", "10", "id", "42", "backup", "maxconn", "64"],
         )
         .expect("valid dynamic server");
@@ -3130,7 +3200,7 @@ mod dynamic_server_tests {
         assert_eq!(extras.puid, vec![(0, 42)]);
 
         let (ssl_srv, _) =
-            parse_dynamic_server("be", &["s2", "127.0.0.1:8443", "ssl", "verify", "none"])
+            parse_dynamic_server(&["s2", "127.0.0.1:8443", "ssl", "verify", "none"])
                 .expect("ssl verify none");
         assert!(ssl_srv.ssl.is_some());
 
@@ -3139,18 +3209,17 @@ mod dynamic_server_tests {
             vec!["s3", "127.0.0.1:8080", "check-reuse-pool"],
             vec!["s3", "127.0.0.1:8080", "check-pool-conn-name", "p1"],
         ] {
-            let err = parse_dynamic_server("be", &bad).unwrap_err();
+            let err = parse_dynamic_server(&bad).unwrap_err();
             assert!(err.contains("is not supported for dynamic server"), "expected refusal, got: {err}");
         }
 
-        let err_chk_trk = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "check", "track", "be/s1"]).unwrap_err();
+        let err_chk_trk = parse_dynamic_server(&["s3", "127.0.0.1:8080", "check", "track", "be/s1"]).unwrap_err();
         assert_eq!(err_chk_trk, "unable to enable checks and tracking at the same time!");
 
-        let err_ag_noport = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "agent-check"]).unwrap_err();
+        let err_ag_noport = parse_dynamic_server(&["s3", "127.0.0.1:8080", "agent-check"]).unwrap_err();
         assert!(err_ag_noport.contains("does not have agent port"), "got: {err_ag_noport}");
 
         let (chk_srv, chk_ex) = parse_dynamic_server(
-            "be",
             &[
                 "s_chk",
                 "127.0.0.1:8080",
@@ -3205,35 +3274,59 @@ mod dynamic_server_tests {
         assert!(ssl_cfg.no_check_sni_auto);
         assert_eq!(ssl_cfg.check_alpn, vec!["http/1.1".to_string()]);
 
-        let (trk_srv, _) = parse_dynamic_server("be", &["s_trk", "127.0.0.1:8080", "track", "be/s1"]).expect("track");
+        let (trk_srv, _) = parse_dynamic_server(&["s_trk", "127.0.0.1:8080", "track", "be/s1"]).expect("track");
         assert_eq!(trk_srv.track.as_deref(), Some("be/s1"));
 
-        let err_from = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "from", "tmpl"]).unwrap_err();
-        assert!(err_from.contains("'from'"), "unexpected error: {err_from}");
+        // What `from` names comes first, the line's own keywords after it.
+        let tmpl = |value: &str| {
+            assert_eq!(value, "srv:tmpl");
+            let socks4 = Some("127.0.0.1:1080".parse().unwrap());
+            Ok(Some(DefaultServerConfig { weight: Some(9), maxconn: Some(4), socks4, ..DefaultServerConfig::default() }))
+        };
+        let (from, from_ex) =
+            super::parse_dynamic_server(&["s3", "127.0.0.1:8080", "from", "srv:tmpl", "weight", "8"], &tmpl).expect("from");
+        assert_eq!((from.weight, from.maxconn, from_ex.socks4.len()), (Some(8), Some(4), 1));
+        // A setting an added server cannot have is refused by its name.
+        let d = DefaultServerConfig::default;
+        for (cfg, kw) in [
+            (DefaultServerConfig { minconn: Some(1), ..d() }, "minconn"),
+            (DefaultServerConfig { max_reuse: Some(0), ..d() }, "max-reuse"),
+            (DefaultServerConfig { slowstart: Some(1), ..d() }, "slowstart"),
+            (DefaultServerConfig { non_stick: true, ..d() }, "non-stick"),
+            (DefaultServerConfig { cc: Some("cubic".into()), ..d() }, "cc"),
+            (DefaultServerConfig { redir: Some("/x".into()), ..d() }, "redir"),
+            (DefaultServerConfig { pool_conn_name: Some("src".into()), ..d() }, "pool-conn-name"),
+            (DefaultServerConfig { http_hardening: Some(1), ..d() }, "http-hardening"),
+            (DefaultServerConfig { on_marked_down_shutdown: true, ..d() }, "on-marked-down"),
+            (DefaultServerConfig { on_marked_up_shutdown_backup: true, ..d() }, "on-marked-up"),
+            (DefaultServerConfig { healthcheck: Some("h".into()), ..d() }, "healthcheck"),
+        ] {
+            let e = super::parse_dynamic_server(&["s3", "127.0.0.1:8080", "from", "be:"], &|_| Ok(Some(cfg.clone()))).unwrap_err();
+            assert_eq!(e, format!("from: '{kw}' is not supported for dynamic server"));
+        }
 
-        let err_nodyn = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "init-addr", "none"]).unwrap_err();
+        let err_nodyn = parse_dynamic_server(&["s3", "127.0.0.1:8080", "init-addr", "none"]).unwrap_err();
         assert!(err_nodyn.contains("option is not accepted for dynamic server"), "unexpected error: {err_nodyn}");
 
-        let err_unk = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weigth", "5"]).unwrap_err();
+        let err_unk = parse_dynamic_server(&["s3", "127.0.0.1:8080", "weigth", "5"]).unwrap_err();
         assert!(err_unk.contains("did you mean 'weight' maybe ?"), "unexpected error: {err_unk}");
 
-        let err_w = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "weight", "257"]).unwrap_err();
+        let err_w = parse_dynamic_server(&["s3", "127.0.0.1:8080", "weight", "257"]).unwrap_err();
         assert!(err_w.contains("is not within 0 and 256"), "unexpected error: {err_w}");
 
-        let err_quic = parse_dynamic_server("be", &["s3", "quic4@127.0.0.1:443"]).unwrap_err();
+        let err_quic = parse_dynamic_server(&["s3", "quic4@127.0.0.1:443"]).unwrap_err();
         assert!(err_quic.contains("QUIC"), "unexpected error: {err_quic}");
 
-        let err_fqdn = parse_dynamic_server("be", &["s3", "bad..host:8080"]).unwrap_err();
+        let err_fqdn = parse_dynamic_server(&["s3", "bad..host:8080"]).unwrap_err();
         assert!(err_fqdn.contains("DNS resolution"), "unexpected error: {err_fqdn}");
 
-        let err_id0 = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "id", "0"]).unwrap_err();
+        let err_id0 = parse_dynamic_server(&["s3", "127.0.0.1:8080", "id", "0"]).unwrap_err();
         assert!(err_id0.contains("custom id"), "unexpected error: {err_id0}");
 
-        let err_nomatch = parse_dynamic_server("be", &["s3", "127.0.0.1:8080", "zzzzzzzzzz"]).unwrap_err();
+        let err_nomatch = parse_dynamic_server(&["s3", "127.0.0.1:8080", "zzzzzzzzzz"]).unwrap_err();
         assert_eq!(err_nomatch, "unknown keyword 'zzzzzzzzzz'.");
 
         let (full, full_ex) = parse_dynamic_server(
-            "be",
             &[
                 "s_full",
                 "example.com:8080",

@@ -4,24 +4,53 @@
 //! Server certificate resolver backed by `EbMbTree` (`AlcyonCertResolver`).
 //!
 //! $O(k)$ exact domain and wildcard SNI lookup without dynamic hash collisions or regex
-//! matching; [`crate::tcp::CertResolver`] serves rustls 0.24 from it.
+//! matching; [`crate::tcp::CertResolver`] serves rustls 0.24 from it. The choice is
+//! `ssl_sock_choose_sni_ctx`'s (`src/ssl_clienthello.c`): several certificates may have one name,
+//! and the client gets the ECDSA one when it can verify it, else the RSA one.
 
 use ebtree::EbMbTree;
+use std::borrow::Cow;
 use std::sync::Arc;
+
+/// What a certificate signs with, as far as the choice between two is concerned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sig {
+    Ecdsa,
+    Rsa,
+    #[default]
+    Other,
+}
+
+/// What signatures a client verifies.
+#[derive(Clone, Copy, Debug)]
+pub struct Verifies {
+    pub ecdsa: bool,
+    pub rsa: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Cert<K> {
+    key: Arc<K>,
+    /// The configured path/name: what `ssl_fc_crtname` reads.
+    path: Option<Arc<str>>,
+    sig: Sig,
+    /// The names its own wildcards do not cover (`!name` in a `crt-list`), in lower case.
+    not: Box<[Box<str>]>,
+}
 
 /// Fast, memory-safe certificate resolver using `ebtree::EbMbTree`.
 ///
 /// `K` is what a name resolves to: rustls 0.24's `Credentials` for a bind ([`crate::tcp`]).
 #[derive(Clone, Debug)]
 pub struct AlcyonCertResolver<K> {
-    certs: Vec<Arc<K>>,
-    /// The configured path/name of each cert, parallel to `certs` (`None` when the entry was
-    /// added without one). What `ssl_fc_crtname` reads.
-    paths: Vec<Option<Arc<str>>>,
+    certs: Vec<Cert<K>>,
+    /// The certificates of each name of the trees, in the order they were added.
+    named: Vec<Vec<u32>>,
     exact_tree: EbMbTree,
+    /// By what follows the `*.`.
     wildcard_tree: EbMbTree,
-    default_cert: Option<Arc<K>>,
-    default_path: Option<Arc<str>>,
+    /// What a client without a name, or with one nothing matches, gets the best of.
+    defaults: Vec<u32>,
     /// `strict-sni`: an SNI that matches no certificate refuses the handshake instead of
     /// falling back to the default.
     strict_sni: bool,
@@ -33,6 +62,21 @@ impl<K> Default for AlcyonCertResolver<K> {
     }
 }
 
+/// The best certificate so far, by [`Sig`]: the first of each.
+#[derive(Default)]
+struct Found([Option<u32>; 3]);
+
+impl Found {
+    fn add(&mut self, sig: Sig, idx: u32) {
+        self.0[sig as usize].get_or_insert(idx);
+    }
+
+    fn best(&self, client: Verifies) -> Option<u32> {
+        let [ecdsa, rsa, other] = self.0;
+        ecdsa.filter(|_| client.ecdsa).or(rsa.filter(|_| client.rsa)).or(other).or(ecdsa).or(rsa)
+    }
+}
+
 impl<K> AlcyonCertResolver<K> {
     /// Creates an empty certificate resolver.
     #[must_use]
@@ -40,24 +84,17 @@ impl<K> AlcyonCertResolver<K> {
         Self::empty()
     }
 
-
     /// Creates an empty certificate resolver for keys of type `K`.
     #[must_use]
     pub fn empty() -> Self {
         Self {
             certs: Vec::new(),
-            paths: Vec::new(),
+            named: Vec::new(),
             exact_tree: EbMbTree::new_unique(),
             wildcard_tree: EbMbTree::new_unique(),
-            default_cert: None,
-            default_path: None,
+            defaults: Vec::new(),
             strict_sni: false,
         }
-    }
-
-    /// Sets the default fallback certificate returned when SNI is absent or matches no entry.
-    pub fn set_default_cert(&mut self, cert: Arc<K>) {
-        self.set_default_cert_with_path(cert, None);
     }
 
     /// Sets `strict-sni`: an SNI that matches no certificate refuses the handshake.
@@ -71,109 +108,118 @@ impl<K> AlcyonCertResolver<K> {
         self.strict_sni
     }
 
-    /// As [`Self::set_default_cert`], with the configured path/name of the certificate.
-    pub fn set_default_cert_with_path(&mut self, cert: Arc<K>, path: Option<Arc<str>>) {
-        self.default_cert = Some(cert);
-        self.default_path = path;
+    /// Adds a certificate for `patterns`, which are a certificate's names or the filters of a
+    /// `crt-list` line (`ckch_inst_add_cert_sni`, `src/ssl_sock.c`): `name`, `*.name`, `!name` (not
+    /// this one, for the wildcards beside it) and `*` (a default certificate, as `default`
+    /// makes it).
+    pub fn add(&mut self, patterns: &[String], key: Arc<K>, path: Option<Arc<str>>, sig: Sig, default: bool) {
+        let idx = u32::try_from(self.certs.len()).unwrap_or(u32::MAX);
+        let mut not = Vec::new();
+        let mut is_default = default;
+        for pattern in patterns {
+            let pattern = pattern.to_ascii_lowercase();
+            if let Some(name) = pattern.strip_prefix('!') {
+                if !name.starts_with('*') && !name.is_empty() {
+                    not.push(name.into());
+                }
+            } else if pattern == "*" {
+                is_default = true;
+            } else if let Some(suffix) = pattern.strip_prefix('*') {
+                // The lookup is by what follows the first dot of a name: nothing else matches.
+                if let Some(suffix) = suffix.strip_prefix('.') {
+                    Self::name(&mut self.wildcard_tree, &mut self.named, suffix, idx);
+                }
+            } else if !pattern.is_empty() {
+                Self::name(&mut self.exact_tree, &mut self.named, &pattern, idx);
+            }
+        }
+        if is_default {
+            self.defaults.push(idx);
+        }
+        self.certs.push(Cert { key, path, sig, not: not.into() });
     }
 
-    /// The configured path/name of the default certificate, if it has one.
-    #[must_use]
-    pub fn default_path(&self) -> Option<Arc<str>> {
-        self.default_path.clone()
+    fn name(tree: &mut EbMbTree, named: &mut Vec<Vec<u32>>, name: &str, idx: u32) {
+        if let Some(group) = tree.lookup(name.as_bytes()).and_then(|g| named.get_mut(g as usize)) {
+            if group.last() != Some(&idx) {
+                group.push(idx);
+            }
+        } else {
+            tree.insert(name.as_bytes(), u32::try_from(named.len()).unwrap_or(u32::MAX));
+            named.push(vec![idx]);
+        }
     }
 
-    /// Returns the default fallback certificate, if configured.
+    /// Sets the default fallback certificate returned when SNI is absent or matches no entry.
+    pub fn set_default_cert(&mut self, cert: Arc<K>) {
+        self.add(&[], cert, None, Sig::Other, true);
+    }
+
+    /// The first default certificate.
     #[must_use]
-    pub fn default_cert(&self) -> Option<Arc<K>> {
-        self.default_cert.clone()
+    pub fn default_cert(&self) -> Option<&Arc<K>> {
+        self.cert(*self.defaults.first()?)
     }
 
     /// Adds a certificate for an exact domain name (e.g. `"example.com"`, `"api.example.com"`).
     pub fn add_exact(&mut self, domain: &str, cert: Arc<K>) {
-        self.add_exact_with_path(domain, cert, None);
-    }
-
-    /// As [`Self::add_exact`], with the configured path/name of the certificate.
-    pub fn add_exact_with_path(&mut self, domain: &str, cert: Arc<K>, path: Option<Arc<str>>) {
-        let cert_idx = u32::try_from(self.certs.len()).unwrap_or(u32::MAX);
-        self.certs.push(cert);
-        self.paths.push(path);
-        let domain_lower = domain.to_ascii_lowercase();
-        self.exact_tree.insert(domain_lower.as_bytes(), cert_idx);
+        self.add(&[domain.to_string()], cert, None, Sig::Other, false);
     }
 
     /// Adds a certificate for a wildcard domain pattern (e.g. `"*.example.com"` or `"example.com"`).
     pub fn add_wildcard(&mut self, wildcard_domain: &str, cert: Arc<K>) {
-        self.add_wildcard_with_path(wildcard_domain, cert, None);
+        let suffix = wildcard_domain.strip_prefix("*.").unwrap_or(wildcard_domain);
+        self.add(&[format!("*.{suffix}")], cert, None, Sig::Other, false);
     }
 
-    /// As [`Self::add_wildcard`], with the configured path/name of the certificate.
-    pub fn add_wildcard_with_path(&mut self, wildcard_domain: &str, cert: Arc<K>, path: Option<Arc<str>>) {
-        let cert_idx = u32::try_from(self.certs.len()).unwrap_or(u32::MAX);
-        self.certs.push(cert);
-        self.paths.push(path);
-        let domain_lower = wildcard_domain.to_ascii_lowercase();
-        let suffix = domain_lower.strip_prefix("*.").unwrap_or(&domain_lower);
-        self.wildcard_tree.insert(suffix.as_bytes(), cert_idx);
-    }
-
-    /// Registers a domain or wildcard certificate, with the configured path/name of the
-    /// certificate. If `domain_pattern` starts with `*.`, it is registered as a wildcard,
-    /// otherwise as an exact match.
-    pub fn add_cert_with_path(&mut self, domain_pattern: &str, cert: Arc<K>, path: Option<Arc<str>>) {
-        if domain_pattern.starts_with("*.") {
-            self.add_wildcard_with_path(domain_pattern, cert, path);
-        } else {
-            self.add_exact_with_path(domain_pattern, cert, path);
+    /// The certificate of a client that asks for `sni` and verifies `client`: its index.
+    #[must_use]
+    pub fn find(&self, sni: Option<&str>, client: Verifies) -> Option<u32> {
+        let mut found = Found::default();
+        if let Some(sni) = sni {
+            let sni = if sni.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(sni.to_ascii_lowercase()) } else { Cow::Borrowed(sni) };
+            let group = |g: Option<u32>| g.and_then(|g| self.named.get(g as usize)).into_iter().flatten().filter_map(|&i| Some((i, self.certs.get(i as usize)?)));
+            for (i, c) in group(self.exact_tree.lookup(sni.as_bytes())) {
+                found.add(c.sig, i);
+            }
+            if let Some((_, parent)) = sni.split_once('.') {
+                for (i, c) in group(self.wildcard_tree.lookup(parent.as_bytes())) {
+                    if !c.not.iter().any(|n| **n == *sni) {
+                        found.add(c.sig, i);
+                    }
+                }
+            }
         }
+        if let Some(best) = found.best(client) {
+            return Some(best);
+        }
+        if self.strict_sni {
+            return None;
+        }
+        for &i in &self.defaults {
+            if let Some(c) = self.certs.get(i as usize) {
+                found.add(c.sig, i);
+            }
+        }
+        found.best(client)
     }
 
-    /// Resolves a domain name directly to its key (or the default).
+    /// The certificate at `idx`, which [`Self::find`] gave.
+    #[must_use]
+    pub fn cert(&self, idx: u32) -> Option<&Arc<K>> {
+        self.certs.get(idx as usize).map(|c| &c.key)
+    }
+
+    /// The configured path/name of the certificate at `idx`, if it has one.
+    #[must_use]
+    pub fn path(&self, idx: u32) -> Option<&Arc<str>> {
+        self.certs.get(idx as usize)?.path.as_ref()
+    }
+
+    /// Resolves a domain name directly to its key (or the default), for a client that verifies
+    /// every kind.
     #[must_use]
     pub fn resolve_domain(&self, sni: &str) -> Option<Arc<K>> {
-        let sni_lower = sni.to_ascii_lowercase();
-        let sni_bytes = sni_lower.as_bytes();
-
-        // 1. Exact match lookup in exact EbMbTree
-        if let Some(idx) = self.exact_tree.lookup(sni_bytes) {
-            return self.certs.get(idx as usize).cloned();
-        }
-
-        // 2. Wildcard match lookup: foo.example.com -> matches wildcard for example.com
-        if let Some(dot_pos) = sni_lower.find('.') {
-            let parent_suffix = &sni_lower[dot_pos + 1..];
-            if let Some(idx) = self.wildcard_tree.lookup(parent_suffix.as_bytes()) {
-                return self.certs.get(idx as usize).cloned();
-            }
-        }
-
-        // 3. Fallback to default cert, unless `strict-sni` refuses the handshake.
-        if self.strict_sni {
-            return None;
-        }
-        self.default_cert.clone()
-    }
-
-    /// The configured path/name of the certificate a domain name resolves to, or the
-    /// default's, if the default has one.
-    #[must_use]
-    pub fn path_for_domain(&self, sni: &str) -> Option<Arc<str>> {
-        let sni_lower = sni.to_ascii_lowercase();
-        let sni_bytes = sni_lower.as_bytes();
-
-        if let Some(idx) = self.exact_tree.lookup(sni_bytes) {
-            return self.paths.get(idx as usize).and_then(|p| p.clone());
-        }
-        if let Some(dot_pos) = sni_lower.find('.') {
-            let parent_suffix = &sni_lower[dot_pos + 1..];
-            if let Some(idx) = self.wildcard_tree.lookup(parent_suffix.as_bytes()) {
-                return self.paths.get(idx as usize).and_then(|p| p.clone());
-            }
-        }
-        if self.strict_sni {
-            return None;
-        }
-        self.default_path.clone()
+        self.find(Some(sni), Verifies { ecdsa: true, rsa: true }).and_then(|i| self.cert(i)).cloned()
     }
 }
