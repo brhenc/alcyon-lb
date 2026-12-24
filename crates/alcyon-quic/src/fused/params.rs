@@ -5,6 +5,7 @@
 
 use crate::config::QuicConfig;
 use crate::connection::{ConnectionId, MAX_CID_LEN};
+use crate::fused::path::PEER_CIDS;
 use crate::fused::varint;
 
 /// Transport parameter IDs (RFC 9000 §18.2).
@@ -122,9 +123,9 @@ impl TransportParams {
             initial_max_streams_uni: config.max_concurrent_uni_streams.min(1 << 60),
             ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT,
             max_ack_delay_ms: DEFAULT_MAX_ACK_DELAY_MS,
-            // Q-2 does not support connection migration.
-            disable_active_migration: true,
-            active_connection_id_limit: DEFAULT_ACTIVE_CID_LIMIT,
+            // `tune.alcyon.quic-migration` (T687).
+            disable_active_migration: !config.migration,
+            active_connection_id_limit: PEER_CIDS as u64,
             initial_source_connection_id: Some(scid),
             retry_source_connection_id: rscid,
             min_ack_delay_us: config.ack_frequency.map(|_| 1_000),

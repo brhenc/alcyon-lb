@@ -4,13 +4,14 @@
 //! `FusedEndpoint`: Alcyon's own QUIC v1 server endpoint (Q-2 handshake skeleton).
 //!
 //! Covers:
-//! - Direct O(1) CID slab routing (8-byte masked `(slot, gen)` server CIDs).
+//! - Routing by the connection IDs we issued ([`CidKey`], T687).
 //! - Initial, Handshake, and minimal 1-RTT (`HANDSHAKE_DONE` / `ACK`) packet spaces.
 //! - `CRYPTO` reassembly into `rustls24::quic::ServerHandshake`.
 //! - Transport parameters encode/decode and RFC 9000 §8.1 anti-amplification budget.
 //! - `quic-force-retry` and `tune.quic.fe.sec.retry-threshold` with stateless Retry tokens.
 //! - 0-RTT on a bind with `allow-0rtt` (`early.rs`).
-//! - No connection migration, no GSO, no ECN.
+//! - Clients that change address: `migrate.rs` (T687).
+//! - No GSO, no ECN.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -34,13 +35,14 @@ use crate::fused::header::{
     QUIC_VERSION_1,
 };
 use crate::fused::params::TransportParams;
+use crate::fused::path::{self, cid_key, CidKey, CidTable, Elsewhere, PathState, SCID_LEN};
 use crate::fused::protect::{
     decrypt_after_hp, encode_pn_len, initial_keys_v1, open_in_place, remove_header_protection,
     seal_in_place,
 };
 use crate::fused::recovery::{
     AckTracker, RecoveryState, SentPacket, CTRL_ACK_FREQUENCY, CTRL_HANDSHAKE_DONE, CTRL_NEW_TOKEN,
-    CTRL_PING,
+    CTRL_PATH, CTRL_PING,
 };
 use crate::fused::retry::build_retry_packet;
 use crate::fused::streams::StreamTable;
@@ -48,9 +50,7 @@ use crate::transport::{DatagramOutcome, QuicTransport, TransportEvent, Transmit}
 
 #[path = "early.rs"]
 mod early;
-
-/// Fixed length of server-generated Connection IDs encoding `(slot_idx, gen)`.
-const SCID_LEN: usize = 8;
+mod migrate;
 
 /// Minimum client Initial datagram size required by RFC 9000 §14.1.
 const MIN_INITIAL_DGRAM_LEN: usize = 1200;
@@ -161,6 +161,8 @@ struct FusedConn {
     app_next_keys: Option<rq::PacketKeySet>,
     /// Early data, on a bind that takes it, once the `ClientHello` is read.
     early: Option<Box<early::EarlyState>>,
+    /// Its paths and connection IDs (T687).
+    path: PathState,
 }
 
 impl FusedConn {
@@ -196,8 +198,9 @@ impl FusedConn {
             if self.app.rx_acks.ack_needed || self.recovery.loss_probes[2] > 0 {
                 return true;
             }
-            if self.recovery.cc.available_window() >= 64
+            if self.recovery.may_send()
                 && (self.handshake_done_queued
+                    || self.path.queued
                     || self.ack_freq_to_send.is_some()
                     || self.app.crypto_tx.has_unsent()
                     || self.streams.has_pending_tx()
@@ -219,6 +222,7 @@ impl FusedConn {
             .chain(self.idle_deadline)
             .chain(self.early.as_deref().and_then(early::EarlyState::deadline))
             .min()
+            .map_or(self.path.validation.timer, |t| Some(self.path.validation.timer.map_or(t, |p| p.min(t))))
     }
 }
 
@@ -249,8 +253,14 @@ pub struct FusedEndpoint {
     bind: Arc<BindTls>,
     token_key: TokenKey,
     reset_key: ResetKey,
-    /// Per-endpoint random XOR mask for 8-byte slab-encoded server CIDs.
-    cid_mask: [u8; SCID_LEN],
+    /// Makes our connection IDs, and tells which worker of the bind address made one (T687).
+    cid_key: Arc<CidKey>,
+    worker: u16,
+    next_cid: u32,
+    /// Whether a connection here has moved, ever: until then none needs asking.
+    any_moved: bool,
+    /// The connection of every ID a client may use.
+    cids: CidTable<ConnHandle>,
     /// Monotonic epoch for Retry token timestamps.
     epoch: Instant,
     /// Direct CID slab: indexed by `ConnHandle::index()`.
@@ -307,15 +317,18 @@ impl FusedEndpoint {
     ) -> Result<Self> {
         let token_key = TokenKey::new().map_err(QuicError::Tls)?;
         let reset_key = ResetKey::new().map_err(QuicError::Tls)?;
-        let mut cid_mask = [0u8; SCID_LEN];
-        provider::fill_random(provider::active(), &mut cid_mask).map_err(|e| QuicError::Tls(format!("QUIC CID mask: {e:?}")))?;
+        let cid_key = Arc::new(Self::new_cid_key()?);
         let early = (bind.config.max_early_data_size != 0).then(Box::default);
         Ok(Self {
             config,
             bind,
             token_key,
             reset_key,
-            cid_mask,
+            cid_key,
+            worker: 0,
+            next_cid: 0,
+            any_moved: false,
+            cids: CidTable::default(),
             epoch: Instant::now(),
             slots: Vec::new(),
             free_slots: Vec::new(),
@@ -346,34 +359,6 @@ impl FusedEndpoint {
     #[allow(clippy::panic)]
     fn initial_suite() -> rq::Suite {
         rq::Suite::try_from(provider::quic_initial_suite(provider::active())).unwrap_or_else(|_| panic!("initial QUIC suite missing"))
-    }
-
-    fn encode_scid(&self, idx: u32, gen: u32) -> ConnectionId {
-        let mut raw = [0u8; SCID_LEN];
-        raw[0..4].copy_from_slice(&idx.to_be_bytes());
-        raw[4..8].copy_from_slice(&gen.to_be_bytes());
-        for (b, m) in raw.iter_mut().zip(self.cid_mask) {
-            *b ^= m;
-        }
-        ConnectionId::new(&raw)
-    }
-
-    fn decode_scid(&self, dcid: &[u8]) -> Option<ConnHandle> {
-        if dcid.len() != SCID_LEN {
-            return None;
-        }
-        let mut raw = [0u8; SCID_LEN];
-        for (i, &b) in dcid.iter().enumerate() {
-            raw[i] = b ^ self.cid_mask[i];
-        }
-        let idx = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let gen = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        let slot = self.slots.get(idx as usize)?;
-        if slot.gen == gen && slot.live.is_some() {
-            Some(ConnHandle::new(idx, gen))
-        } else {
-            None
-        }
     }
 
     fn half_open_count(&self) -> u64 {
@@ -442,7 +427,8 @@ impl FusedEndpoint {
             slot.gen
         };
         let handle = ConnHandle::new(idx, gen);
-        let scid = self.encode_scid(idx, gen);
+        let cid = self.new_cid(handle);
+        let scid = ConnectionId::new(&cid.to_be_bytes());
 
         let reset_token = self.reset_key.reset_token(scid.as_bytes());
         let tp = TransportParams::for_server(&self.config, odcid, scid, rscid, reset_token);
@@ -500,6 +486,7 @@ impl FusedEndpoint {
             app_prev_remote: None,
             app_next_keys: None,
             early: None,
+            path: PathState::new(cid),
         };
 
         self.slots[idx as usize].live = Some(conn);
@@ -535,10 +522,13 @@ impl FusedEndpoint {
             sink.ack_only_rcvd.fetch_add(acks.ack_only_received, Ordering::Relaxed);
             sink.excess.fetch_add(acks.ack_frequency_excess, Ordering::Relaxed);
         }
+        for cid in conn.path.local_cids() {
+            self.cids.remove(&cid);
+        }
         self.initial_dcids.retain(|_, h| *h != handle);
         self.active_handles.retain(|&i| i != handle.index() as u32);
         self.free_slots.push(handle.index() as u32);
-        if !conn.address_validated {
+        if !conn.address_validated && conn.path.fallback.is_none() {
             self.dec_half_open();
         }
         if !conn.reported_closed {
@@ -597,6 +587,7 @@ impl FusedEndpoint {
         let mut peer_closed: Option<(u64, Vec<u8>)> = None;
         let mut protocol_err: Option<(u64, &'static str)> = None;
         let mut deferred_ack: Option<AckFrame<'_>> = None;
+        let mut challenge = None;
 
         let iter = FrameIter::new(payload);
         for item in iter {
@@ -760,6 +751,18 @@ impl FusedEndpoint {
                         conn.streams.on_max_streams(bidi, max_streams);
                     }
                 }
+                // One response a packet: a packet full of challenges is no amplifier.
+                Frame::PathChallenge(data) if level == 2 => {
+                    ack_eliciting = true;
+                    challenge = Some(data);
+                }
+                Frame::PathResponse(_) | Frame::NewConnectionId { .. } | Frame::RetireConnectionId(_) if level == 2 => {
+                    ack_eliciting = true;
+                    protocol_err = self.on_path_frame(handle, &frame, now);
+                    if protocol_err.is_some() {
+                        break;
+                    }
+                }
                 Frame::ConnectionClose(cc) => {
                     peer_closed = Some((cc.error_code, cc.reason.to_vec()));
                     break;
@@ -785,6 +788,9 @@ impl FusedEndpoint {
             return;
         }
 
+        if let Some(data) = challenge {
+            self.answer_challenge(handle, data, now);
+        }
         if let Some(ack) = deferred_ack {
             self.apply_ack_frame(handle, level, &ack, now, !ack_eliciting);
         }
@@ -883,6 +889,9 @@ impl FusedEndpoint {
                             conn.recovery.discard_space(1);
                         }
                     }
+                    if (pkt.ctrl_flags & CTRL_PATH) != 0 {
+                        conn.path.on_acked(pkt.pn);
+                    }
                     for &sf in pkt.stream_slice() {
                         conn.streams.on_stream_frame_acked(sf, &mut fin_acked);
                     }
@@ -976,6 +985,7 @@ impl FusedEndpoint {
         }
         if discard_initial_cid {
             self.forget_initial_dcid(handle);
+            self.issue_cids(handle);
         }
         if let Some(ev) = completed_event {
             self.event_queue.push_back(ev);
@@ -1072,9 +1082,10 @@ impl FusedEndpoint {
 
         // 3. 1-RTT packet (HANDSHAKE_DONE + ACK + ACK_FREQUENCY + control + STREAM), coalesced if room remains.
         let app_probe = conn.recovery.loss_probes[2] > 0;
-        let cc_allow = conn.recovery.cc.available_window() >= 64 || app_probe;
+        let cc_allow = conn.recovery.may_send() || app_probe;
         let app_want_data = cc_allow
             && (conn.handshake_done_queued
+                || conn.path.queued
                 || conn.ack_freq_to_send.is_some()
                 || conn.app.crypto_tx.has_unsent()
                 || conn.streams.has_pending_tx()
@@ -1102,6 +1113,7 @@ impl FusedEndpoint {
                 af_spec,
                 cc_allow,
                 app_probe,
+                (cc_allow && conn.path.queued).then_some(&mut conn.path),
                 now,
                 &mut buf[pos..room],
             ) {
@@ -1258,6 +1270,12 @@ impl FusedEndpoint {
     /// Defers new connection handshakes until [`Self::accept_deferred`] (T560).
     pub const fn defer_accepts(&mut self) {
         self.deferring = true;
+    }
+
+    /// Whether [`QuicTransport::poll_event`] has something.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.event_queue.is_empty()
     }
 
     /// Whether a new connection waits for [`Self::accept_deferred`].
@@ -1418,6 +1436,9 @@ fn requeue_lost_packets(
                     e.token_due = true;
                 }
             }
+            if (pkt.ctrl_flags & CTRL_PATH) != 0 {
+                conn.path.on_lost(pkt.pn);
+            }
             conn.streams.on_control_lost(pkt);
             for &sf in pkt.stream_slice() {
                 conn.streams.on_stream_frame_lost(sf);
@@ -1451,6 +1472,7 @@ fn validate_peer_params(
             conn.max_udp_payload = conn.max_udp_payload.min(peer_mtu);
             conn.recovery.cc.set_max_datagram_size(conn.max_udp_payload);
             conn.peer_max_ack_delay = Duration::from_millis(tp.max_ack_delay_ms);
+            conn.path.allow_local(tp.active_connection_id_limit);
             conn.peer_ack_delay_exp = u8::try_from(tp.ack_delay_exponent).unwrap_or(3).min(20);
             if let (Some((thresh, delay)), Some(min_us)) = (cfg_af, tp.min_ack_delay_us) {
                 let req_us = u64::try_from(delay.as_micros()).unwrap_or(25_000).max(min_us);
@@ -1584,6 +1606,7 @@ fn encode_short_packet(
     ack_freq: Option<(u64, u64, u64, u64)>,
     cc_allow: bool,
     force_probe: bool,
+    path: Option<&mut PathState>,
     now: Instant,
     out: &mut [u8],
 ) -> Option<(usize, SentPacket)> {
@@ -1613,6 +1636,15 @@ fn encode_short_packet(
         if let Some(n) = space.rx_acks.encode(now, 3, true, &mut out[hdr_len + p_len..payload_end]) {
             p_len += n;
             space.rx_acks.on_ack_sent();
+        }
+    }
+
+    if let Some(path) = path {
+        let n = path.encode(pn, &mut out[hdr_len + p_len..payload_end]);
+        if n > 0 {
+            p_len += n;
+            ack_eliciting = true;
+            ctrl_flags |= CTRL_PATH;
         }
     }
 
@@ -1804,11 +1836,14 @@ impl QuicTransport for FusedEndpoint {
                     match lh.packet_type {
                         LongPacketType::Initial => {
                             let handle = self
-                                .decode_scid(dcid.as_bytes())
+                                .find_cid(dcid.as_bytes())
                                 .or_else(|| self.initial_dcids.get(&dcid).copied());
 
                             let handle = if let Some(h) = handle {
                                 h
+                            } else if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
+                                // The rest of a handshake whose client a NAT gave another address.
+                                return Ok(DatagramOutcome::Elsewhere(w));
                             } else {
                                 if total_dgram_len < MIN_INITIAL_DGRAM_LEN {
                                     offset = pkt_end;
@@ -1903,7 +1938,10 @@ impl QuicTransport for FusedEndpoint {
                             self.rx_scratch = rx_buf;
                         }
                         LongPacketType::Handshake => {
-                            let Some(handle) = self.decode_scid(dcid.as_bytes()) else {
+                            let Some(handle) = self.find_cid(dcid.as_bytes()) else {
+                                if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
+                                    return Ok(DatagramOutcome::Elsewhere(w));
+                                }
                                 offset = pkt_end;
                                 continue;
                             };
@@ -1940,7 +1978,7 @@ impl QuicTransport for FusedEndpoint {
                                     conn.bytes_received =
                                         conn.bytes_received.saturating_add((pkt_end - offset) as u64);
                                     conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
-                                    if !conn.address_validated {
+                                    if !conn.address_validated && conn.path.fallback.is_none() {
                                         conn.address_validated = true;
                                         became_validated = true;
                                     }
@@ -1976,9 +2014,17 @@ impl QuicTransport for FusedEndpoint {
                 }
                 PacketHeader::Short(sh) => {
                     let pkt_end = offset + sh.packet_end;
-                    let dcid = ConnectionId::new(sh.dcid);
                     let pn_offset = sh.pn_offset;
-                    if let Some(handle) = self.decode_scid(dcid.as_bytes()) {
+                    // Always of our length here; 0 is no ID of ours.
+                    let cid = cid_key(sh.dcid).unwrap_or(0);
+                    let known = self.cids.get(&cid).copied();
+                    if known.is_none() && !any_accepted {
+                        // Another worker's: the client's new address hashes to this socket.
+                        if let Some(w) = self.elsewhere(sh.dcid) {
+                            return Ok(DatagramOutcome::Elsewhere(w));
+                        }
+                    }
+                    if let Some(handle) = known {
                         let mut opened = Err(crate::fused::WireError::CryptoFailed);
                         if let Some(conn) = self
                             .slots
@@ -2053,17 +2099,31 @@ impl QuicTransport for FusedEndpoint {
                         if let Ok(op) = opened {
                             any_accepted = true;
                             let mut is_new = false;
+                            let mut moved = false;
+                            let mut newest = false;
                             if let Some(conn) = self.conn_mut(handle) {
-                                conn.bytes_received =
-                                    conn.bytes_received.saturating_add((pkt_end - offset) as u64);
+                                moved = conn.remote != remote;
+                                if !moved {
+                                    conn.bytes_received =
+                                        conn.bytes_received.saturating_add((pkt_end - offset) as u64);
+                                    conn.path.used_cid = cid;
+                                }
                                 conn.idle_deadline = conn.idle_timeout.map(|d| now + d);
                                 is_new = conn.app.rx_acks.record(op.pn, now);
+                                newest = conn.app.rx_acks.largest == Some(op.pn);
                             }
                             if is_new {
                                 let p_start = offset + op.header_len;
                                 let p_end = p_start + op.payload_len;
                                 let rx_buf = std::mem::take(&mut self.rx_scratch);
+                                if moved {
+                                    let from = Elsewhere { remote, local_ip, received: total_dgram_len, cid };
+                                    self.on_other_address(handle, from, newest, &rx_buf[p_start..p_end], now);
+                                }
                                 self.process_frames(handle, 2, &rx_buf[p_start..p_end], now);
+                                if moved {
+                                    self.end_other_address(handle);
+                                }
                                 self.rx_scratch = rx_buf;
                             }
                         }
@@ -2170,13 +2230,20 @@ impl QuicTransport for FusedEndpoint {
                         if conn.handshake_done_pn.is_some() && !conn.handshake_done_acked {
                             conn.handshake_done_queued = true;
                         }
-                        conn.recovery.unacked_packets(2, &mut lost);
+                        conn.recovery.probed_packets(&mut lost);
                         requeue_lost_packets(conn, 2, &lost, cfg_af, pkt_thresh);
                     }
                 }
             }
         }
 
+        // Only a move sets this timer.
+        let moved = if self.any_moved { &handles[..] } else { &[] };
+        for &handle in moved {
+            if self.conn_ref(handle).is_some_and(|c| c.path.validation.timer.is_some_and(|t| now >= t)) {
+                self.on_path_timer(handle, now);
+            }
+        }
         for handle in expired.drain(..) {
             self.remove_connection(handle, ERR_NO_ERROR, b"idle timeout".to_vec());
         }
@@ -2278,7 +2345,7 @@ mod tests {
     use quinn_proto::{ClientConfig, Connection, Dir, Endpoint, EndpointConfig, VarInt};
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    fn test_bind() -> Arc<BindTls> {
+    pub(super) fn test_bind() -> Arc<BindTls> {
         let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
         let cfg = alcyon_config::parse_config(&format!(
             "frontend f\n  mode http\n  bind quic4@127.0.0.1:4433 ssl crt {crt} alpn h3\n"
@@ -2287,7 +2354,7 @@ mod tests {
         alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls")
     }
 
-    fn make_client(server_addr: SocketAddr, now: Instant) -> (Endpoint, quinn_proto::ConnectionHandle, Connection) {
+    pub(super) fn make_client(server_addr: SocketAddr, now: Instant) -> (Endpoint, quinn_proto::ConnectionHandle, Connection) {
         let mut ccfg = ClientConfig::new(Arc::new(
             crate::crypto::QuicClientConfig::without_verification(&[b"h3"], provider::active())
                 .expect("client config"),
@@ -2300,7 +2367,7 @@ mod tests {
         (ep, h, c)
     }
 
-    fn pump(
+    pub(super) fn pump(
         now: Instant,
         server: &mut FusedEndpoint,
         cep: &mut Endpoint,
@@ -2634,12 +2701,11 @@ mod tests {
         assert_eq!(s2.handle_datagram(now, client_addr, None, &spoof).expect("spoof"), DatagramOutcome::Ignored);
 
         // Additional edge branches on s2:
-        // 1. Stale generation handle checks on conn_mut, conn_ref, decode_scid, remove_connection.
+        // 1. Stale generation handle checks on conn_mut, conn_ref, find_cid, remove_connection.
         let stale = ConnHandle::new(handle.index() as u32, handle.generation().wrapping_add(1));
         assert!(s2.conn_ref(stale).is_none());
         assert!(s2.conn_mut(stale).is_none());
-        let stale_cid = s2.encode_scid(stale.index() as u32, stale.generation());
-        assert!(s2.decode_scid(stale_cid.as_bytes()).is_none());
+        assert!(s2.find_cid(b"8 bytes.").is_none() && s2.find_cid(b"short").is_none());
         s2.remove_connection(stale, 0, Vec::new());
 
         // 2. Empty datagram, 0-RTT/Retry long headers, unknown-SCID Handshake, Initial/Handshake after discard.
@@ -2692,14 +2758,14 @@ mod tests {
             c.closing = None;
 
             let mut tiny = [0u8; 8];
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, now, &mut tiny).is_none());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, None, now, &mut tiny).is_none());
             // Empty streams + 1-byte HANDSHAKE_DONE with pn_len=1 pads to 4 bytes.
             c.streams = StreamTable::new(&TransportParams::default());
             let mut big = [0u8; 256];
             c.app.rx_acks.ack_needed = false;
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, true, None, true, false, now, &mut big).is_some());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, true, None, true, false, None, now, &mut big).is_some());
             // Empty short packet returns None.
-            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, now, &mut big).is_none());
+            assert!(encode_short_packet(c.dcid.as_bytes(), &mut c.app, &mut c.streams, false, false, None, true, false, None, now, &mut big).is_none());
             // Short close with 0-byte reason.
             let pc = PendingClose { error_code: 0, application: true, reason: Vec::new() };
             assert!(encode_close_packet(c, &pc, &mut big).is_some());

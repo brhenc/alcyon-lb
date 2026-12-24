@@ -308,7 +308,8 @@ fn an_absolute_target_is_normalised_by_its_scheme() {
     );
 }
 
-/// The controls: a non-default port for the scheme, a path that is already there, a query with no path, and origin-form, all reach the server as sent.
+/// The controls: a non-default port for the scheme, a path that is already there, a query
+/// with no path, and origin-form, all reach the server as sent.
 /// Without these the normalisation could strip every port and still pass the test above.
 #[test]
 fn a_target_without_a_default_port_reaches_the_server_as_sent() {

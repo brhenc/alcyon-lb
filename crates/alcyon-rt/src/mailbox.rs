@@ -171,6 +171,8 @@ pub enum Signal {
     ShelveBuffers = 1,
     /// Buffers were put on the shelf: wake this thread's buffer waiters.
     BuffersShelved = 2,
+    /// Another thread read datagrams of this one's QUIC connections (T687).
+    QuicSteered = 4,
 }
 
 /// One mailbox per worker.

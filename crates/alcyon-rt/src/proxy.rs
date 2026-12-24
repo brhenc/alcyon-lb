@@ -3391,6 +3391,9 @@ impl TcpSession {
         self.local.timeouts = owner.local.timeouts;
         self.conn_retries = owner.max_retries;
         self.max_retries = owner.max_retries;
+        // The client may have moved since the last stream (T687).
+        self.facts.fc_src = owner.facts.fc_src;
+        self.facts.fc_dst = owner.facts.fc_dst;
         self.h2_child_init(owner, owner_ref, stream);
     }
 

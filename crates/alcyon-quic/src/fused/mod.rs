@@ -22,6 +22,7 @@ pub mod endpoint;
 pub mod frame;
 pub mod header;
 pub mod params;
+pub mod path;
 pub mod protect;
 pub mod recovery;
 pub mod retry;

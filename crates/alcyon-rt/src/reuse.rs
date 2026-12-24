@@ -37,6 +37,7 @@ pub fn register_pools() {
     SCRATCH_STR.register();
     SCRATCH_BYTES.register();
     crate::logfmt::register_pools();
+    crate::quic_steer::register_pools();
     crate::txnlog::register_pools();
     crate::check::register_pools();
     alcyon_tls::conn::register_pools();
