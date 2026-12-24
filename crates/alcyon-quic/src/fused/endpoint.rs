@@ -212,8 +212,8 @@ impl FusedConn {
             .into_iter()
             .chain(self.app.rx_acks.ack_deadline)
             .chain(self.idle_deadline)
-            .chain(self.path.validation.timer)
             .min()
+            .map_or(self.path.validation.timer, |t| Some(self.path.validation.timer.map_or(t, |p| p.min(t))))
     }
 }
 
@@ -248,6 +248,8 @@ pub struct FusedEndpoint {
     cid_key: Arc<CidKey>,
     worker: u16,
     next_cid: u32,
+    /// Whether a connection here has moved, ever: until then none needs asking.
+    any_moved: bool,
     /// The connection of every ID a client may use.
     cids: CidTable<ConnHandle>,
     /// Monotonic epoch for Retry token timestamps.
@@ -313,6 +315,7 @@ impl FusedEndpoint {
             cid_key,
             worker: 0,
             next_cid: 0,
+            any_moved: false,
             cids: CidTable::default(),
             epoch: Instant::now(),
             slots: Vec::new(),

@@ -853,7 +853,7 @@ impl QuicListener {
         }
         // Requests wait until the address they come from is known to be the client's
         // (`follow` wakes the owner then): a rule on `src` is to see the right one (T687).
-        if matches!(&self.endpoint, QuicBackend::Fused(ep) if ep.settled_remote(conn_id).is_none()) {
+        if matches!(&self.endpoint, QuicBackend::Fused(ep) if ep.unsettled(conn_id)) {
             return OwnerConn::Open;
         }
         let mut i = 0;

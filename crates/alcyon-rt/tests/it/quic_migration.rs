@@ -546,6 +546,21 @@ fn the_connection_rules_judge_a_new_address() {
     }
 }
 
+/// A session variable a connection rule sets from `src` follows the client.
+#[test]
+fn a_variable_of_the_connection_rules_is_set_again() {
+    let s = Server::start(
+        1,
+        "",
+        "  tcp-request connection set-var(sess.from) src\n  http-request return status 200 content-type text/plain lf-string \"%[var(sess.from)]\" if { path /var }\n",
+    );
+    let mut c = Client::connect(s.quic);
+    assert_eq!(c.get("/var", "home"), "127.0.0.1");
+    c.migrate("127.0.0.2");
+    c.get("/src", "the move");
+    assert_eq!(c.get("/var", "another address"), "127.0.0.2");
+}
+
 /// `tune.alcyon.quic-migration off`: a client is told not to move. One moved by a NAT is served.
 #[test]
 fn switched_off_only_a_nat_is_followed() {

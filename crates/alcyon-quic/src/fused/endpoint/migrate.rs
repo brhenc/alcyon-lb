@@ -68,6 +68,13 @@ impl FusedEndpoint {
         self.conn_ref(conn).filter(|c| c.closing.is_none() && (c.address_validated || c.path.fallback.is_none())).map(|c| c.remote)
     }
 
+    /// Whether the client of `conn` has still to prove its address. Asked at each read.
+    #[inline]
+    #[must_use]
+    pub fn unsettled(&self, conn: ConnHandle) -> bool {
+        self.any_moved && self.settled_remote(conn).is_none()
+    }
+
     pub(super) fn find_cid(&self, dcid: &[u8]) -> Option<ConnHandle> {
         self.cids.get(&cid_key(dcid)?).copied()
     }
@@ -161,6 +168,7 @@ impl FusedEndpoint {
 
     fn migrate(&mut self, handle: ConnHandle, from: Elsewhere, now: Instant) {
         let initial_rtt = self.config.initial_rtt;
+        self.any_moved = true;
         let Some(conn) = self.conn_mut(handle) else { return };
         let before = conn.peer_cid();
         let first = conn.path.fallback.is_none();

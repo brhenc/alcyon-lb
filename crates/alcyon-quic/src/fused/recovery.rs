@@ -339,6 +339,7 @@ impl SentSpace {
         self.discarded = true;
     }
 
+    #[inline]
     pub fn evict_oldest_if_full(
         &mut self,
         max_entries: usize,
@@ -348,6 +349,12 @@ impl SentSpace {
         if self.queue.len() < max_entries {
             return None;
         }
+        self.evict_oldest(cc)
+    }
+
+    /// Out of line: this is per packet sent, and the table is hardly ever full.
+    #[cold]
+    fn evict_oldest(&mut self, cc: &mut CongestionController) -> Option<SentPacket> {
         let mut evicted = self.queue.pop_front()?;
         self.base_pn = self.base_pn.saturating_add(1);
         self.trim_front();
