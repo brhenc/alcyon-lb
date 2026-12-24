@@ -5582,11 +5582,8 @@ impl TcpSession {
         match r {
             Io::Eof => {
                 self.cli.shutdown_read();
-                self.cli_state = match self.cli_state {
-                    ScState::Ready | ScState::Established => ScState::ShutR,
-                    ScState::ShutW => ScState::Closed,
-                    other => other,
-                };
+                // `can_read` let us in: `Ready`, `Established` or `ShutW`.
+                self.cli_state = if self.cli_state == ScState::ShutW { ScState::Closed } else { ScState::ShutR };
                 self.client_left_connecting(false);
                 Ok((true, 0))
             }
