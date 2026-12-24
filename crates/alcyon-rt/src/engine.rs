@@ -14325,13 +14325,6 @@ fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[c
             c.quic_ack = Some(crate::proxy::QuicAckSrc { listener: h3.listener, conn: h3.conn, facts });
         }
     }
-    // An HTTP/2 owner stamps the first byte of each stream as it reads it; an HTTP/3
-    // one reads no bytes of its own. The stream's request head is in, which is where
-    // its idle time (`Ti`, since the connection's previous stream ended) stops and
-    // its own `TR` and `Ta` start (T529). Left unset, `TR` and `Ta` held the idle gap.
-    if owner.facts.client_proto == ClientProto::H3 {
-        sess.strm.log.first_byte_now();
-    }
 }
 
 /// The stream `child` of `owner` starts (T280): the server connection the connection kept,

@@ -510,7 +510,7 @@ fn a_stream_log_init_from_conn_copies_conn_fields_and_resets_per_stream() {
     use alcyon_rt::txnlog::{set_capture, StreamLog};
     let mut from = StreamLog::start(7, 9);
     from.t_handshake = 42;
-    from.first_byte_now();
+    let accepted = from.start;
     let mut to = StreamLog::start(0, 0);
     to.req_captures = vec![None; 5];
     set_capture(&mut to.req_captures[4], b"stale");
@@ -520,14 +520,17 @@ fn a_stream_log_init_from_conn_copies_conn_fields_and_resets_per_stream() {
     to.unique_id = Some("stale".into());
     to.status = Some(400);
     to.prio_class = -3;
-    to.init_from_conn(&from);
+    to.init_from_conn(&mut from);
     assert!(to.req_captures.is_empty() && to.res_captures.is_empty());
     assert!(to.request_line.as_deref().is_none() && to.unique_id.is_none());
     assert_eq!((to.status, to.prio_class), (None, 0));
     assert_eq!(
-        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.first_byte),
-        (7, 9, 42, from.first_byte)
+        (to.bytes_in_at_start, to.bytes_out_at_start, to.t_handshake, to.start),
+        (7, 9, 42, accepted)
     );
+    // T649: the stream's idle time ends now, and the connection's next stream counts from now.
+    assert_eq!((to.first_byte, from.t_handshake), (Some(from.start), 0));
+    assert!(from.start >= accepted);
     assert_ne!(to.uniq_id, from.uniq_id, "each child stream gets a fresh %rt uniq_id");
 }
 

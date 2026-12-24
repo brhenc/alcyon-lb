@@ -3420,7 +3420,7 @@ impl TcpSession {
         // the connection's store, `engine::conn_vars_enter`, E3-1.)
         // The log the connection started for its next stream: copy only the connection-level
         // timing/counter fields and reset per-stream fields in place (E3-3).
-        c.strm.log.init_from_conn(&owner.strm.log);
+        c.strm.log.init_from_conn(&mut owner.strm.log);
         // (The connection's `tracked_sc` is not copied: each run of the stream binds the
         // connection's slots via `enter_owner_sc`, E3-2; the child holds only its own
         // stream-level `track-sc*` slots.)
@@ -3689,7 +3689,10 @@ impl TcpSession {
         // connection's, live: E3-1, E3-2; stream-level `track-sc*` slots are never handed back.)
         self.local.stick_acct_in = self.local.stick_acct_in.max(child.local.stick_acct_in);
         self.local.stick_out_pending += child.local.stick_out_pending + child.strm.log.bytes_from_server;
+        // The next stream is still timed from where this one started (`init_from_conn`).
+        let start = self.core.strm.log.start;
         self.core.strm.log.reset(self.bytes_in, self.bytes_out);
+        self.core.strm.log.start = start;
         // The memory the stream held for its request is the next stream's (T437): kept by
         // its session when the connection keeps that for its next stream (`keep`, O1b).
         if let Some(o) = self.h2_owner_mut().filter(|_| !keep) {
@@ -5198,10 +5201,6 @@ impl TcpSession {
                 self.strm.log.first_byte_now();
                 self.fail_request(405);
             } else {
-                // The preface is the first request byte of the connection (t_idle, %Ti,
-                // runs from it, as the TLS owner read does); stamp it before the
-                // streams are created from it and clone the owner log.
-                self.strm.log.first_byte_now();
                 let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
                 // The global H2 tunables are fixed at load and shared through the engine's
                 // `Arc`; the engine set `self.h2_flood_config` when it admitted this
@@ -5589,7 +5588,6 @@ impl TcpSession {
                         // connection closed below, as HAProxy does, not dropped unsent.
                         let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
                         self.bytes_in += n as u64;
-                        self.strm.log.first_byte_now();
                         changed = true;
                     }
                     Io::Done(_) | Io::WouldBlock => {}
