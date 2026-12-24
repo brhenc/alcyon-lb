@@ -307,6 +307,7 @@ mod fail_alloc;
 mod fc_rcvd_proxy;
 mod fc_stream_info;
 mod fd_hygiene;
+mod fetch_points;
 mod fd_limits;
 mod fetch_arg_refusals;
 mod fetch_availability_by_rule;

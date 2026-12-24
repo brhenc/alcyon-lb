@@ -1010,7 +1010,7 @@ pub fn check_sample_refs(
         }
         let in_log = matches!(r.directive.as_str(), "log-format" | "error-log-format" | "log-format-sd");
         let part_missing = |fetch: &str| match r.directive.as_str() {
-            "http-response" | "http-after-response" => crate::rule_exprs::request_part(fetch, false),
+            "http-response" | "http-after-response" => crate::rule_exprs::request_part(fetch, true),
             // A `set-var-fmt`'s format is compiled against the checkpoint's flags
             // (`parse_store` in `HAProxy`'s `vars.c`): the matrix `Section::check` applies to
             // the rule's bare expression.
@@ -1020,9 +1020,8 @@ pub fn check_sample_refs(
                 fetch,
                 r.section.has_backend(),
             ),
-            _ if in_log && fetch == "hdr" => Some("HTTP request headers,HTTP response headers"),
-            _ if in_log => crate::rule_exprs::request_part(fetch, false)
-                .filter(|p| p.ends_with("headers"))
+            _ if in_log && matches!(fetch, "hdr" | "cookie") => Some("HTTP request headers,HTTP response headers"),
+            _ if in_log => crate::rule_exprs::request_part(fetch, true)
                 .or_else(|| crate::rule_exprs::response_part(fetch)),
             // A section without backend capability (a frontend) runs its request rules before a
             // backend is chosen (T455): the `SMP_USE_BKEND` fetches (`be_id`, `be_name`, the
@@ -1035,7 +1034,8 @@ pub fn check_sample_refs(
         if let Some(part) = (!r.acl).then(|| part_missing(crate::rule_exprs::leading_fetch(&r.expr))).flatten() {
             let fetch = crate::rule_exprs::leading_fetch(&r.expr);
             let why = format!("sample fetch <{fetch}> may not be reliably used here because it needs '{part}' which is not available here.");
-            let headers = part.ends_with("headers");
+            // What a message's end takes with it: its headers and its buffer.
+            let gone = part.ends_with("headers") || part.ends_with(" buffer");
             let refused = match r.directive.as_str() {
                 "http-request" | "http-response" | "http-after-response" => {
                     let kind = match r.section {
@@ -1052,7 +1052,7 @@ pub fn check_sample_refs(
                 "tcp-request" | "tcp-response" => Some(format!(
                     "sample fetch <{fetch}> may not be reliably used here because it needs '{part}' which is not available here"
                 )),
-                "log-format" | "error-log-format" | "log-format-sd" if headers => Some(format!("failed to parse {} : {why}", r.directive)),
+                "log-format" | "error-log-format" | "log-format-sd" if gone => Some(format!("failed to parse {} : {why}", r.directive)),
                 // The unique id is made from the request: neither the response nor the server
                 // is there yet (T341).
                 "unique-id-format" => Some(format!("failed to parse unique-id : {why}")),

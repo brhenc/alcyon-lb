@@ -4997,7 +4997,8 @@ impl Registry {
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
-            func: |ctx, _args| (!early_pending(&ctx.ssl_fc())).then(|| Sample::Bool(ctx.ssl_fc().has_crt)),
+            // No value without TLS (`smp_fetch_ssl_c_used`: no session, no sample).
+            func: |ctx, _args| (ctx.ssl_fc().used && !early_pending(&ctx.ssl_fc())).then(|| Sample::Bool(ctx.ssl_fc().has_crt)),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_c_san",
@@ -12382,12 +12383,12 @@ mod ssl_c_verify_tests {
         let r = Registry::new();
         let none: &[(&str, Vec<String>)] = &[];
 
-        // Plaintext: ssl_c_verify/ssl_c_err/ssl_c_ca_err give no sample; ssl_c_used is false.
+        // Plaintext: ssl_c_verify/ssl_c_err/ssl_c_ca_err/ssl_c_used give no sample.
         let plain = PhaseCtx::EMPTY.as_ctx();
         assert_eq!(r.eval("ssl_c_verify", &[], none, &plain), None);
         assert_eq!(r.eval("ssl_c_err", &[], none, &plain), None);
         assert_eq!(r.eval("ssl_c_ca_err", &[], none, &plain), None);
-        assert_eq!(r.eval("ssl_c_used", &[], none, &plain), Some(Sample::Bool(false)));
+        assert_eq!(r.eval("ssl_c_used", &[], none, &plain), None);
 
         // TLS without client cert (verify optional or none): 0/0/0, used=0.
         let mut tls_no_cert = PhaseCtx::EMPTY;

@@ -451,8 +451,9 @@ frontend fe
 /// `bytes_out_fetches.rs` (`0` during a rule pass, the finished count in the log's context).
 #[test]
 fn bytes_out_fetches_load() {
-    for f in ["req.bytes_out", "res.bytes_out"] {
-        for rule in [format!("http-request set-header x \"%[{f}]\""), format!("log-format \"%[{f}]\"")] {
+    // A request rule has not got the response's (refused: `fetch_points.rs`, T698).
+    for (f, place) in [("req.bytes_out", "http-request"), ("res.bytes_out", "http-response")] {
+        for rule in [format!("{place} set-header x \"%[{f}]\""), format!("log-format \"%[{f}]\"")] {
             let (code, out) = load(&rule);
             assert_eq!(code, Some(0), "{rule} refused: {out}");
         }

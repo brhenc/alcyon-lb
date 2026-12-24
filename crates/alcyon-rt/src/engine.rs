@@ -4890,6 +4890,7 @@ fn stream_sample_ctx_of<'a>(
     let fc_fd = cc.fc_tcp_fd();
     let bc_fd = s.srv.as_ref().map(|f| f.as_raw_fd());
     let tcp_info_reader: Option<fn(i32, u8) -> Option<u32>> = (fc_fd.is_some() || bc_fd.is_some()).then_some(crate::raw::tcp_info_val);
+    let srv = s.strm.log.server.map(|i| i.get() as usize - 1);
     alcyon_sample::PhaseCtx {
         proxies: Some(view),
         stick: Some(stick),
@@ -4928,6 +4929,10 @@ fn stream_sample_ctx_of<'a>(
         fe_id: Some(fe.ids.iid),
         be_name: Some(&be.name),
         be_id: Some(be.ids.iid),
+        be_max_retries: Some(be.retries),
+        cur_max_retries: Some(s.max_retries),
+        srv_id: srv.map(|i| be.server_puid(i)),
+        srv_name: srv.and_then(|i| be.srv_set().name_at(i)),
         so_name: facts.so_name.as_deref(),
         so_id: facts.so_id_opt(),
         captures_req_hdr: Some(&s.strm.log.req_captures),
@@ -5867,7 +5872,14 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     let origin = stream_log_origin(entry, err);
     // `t_close` is the same value the line's `%Tt` prints (`session_log_data` stamped it
     // into `data`), so `fc.timer.total` in the log-format reads the log's number.
-    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, None) }, live: None };
+    // The version stays with the transaction (`HTTP_MSGF_VER_11`) once the response is gone,
+    // and so does the stream's place on the server connection.
+    let log = &entry.core().strm.log;
+    let res_version = txn_status.map(|_| if log.srv_http10 { "HTTP/1.0" } else { "HTTP/1.1" });
+    let bs_id = log.connect.map(|_| entry.core().srv_xprt.h2().map_or(i64::from(entry.route().bs_id), |h| i64::from(h.stream_id())));
+    // The one stream of an HTTP/1 connection; the others' count is their connection's.
+    let h1 = (entry.child().is_none() && entry.facts().mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
+    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, res_version, bs_id, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, h1.as_ref()) }, live: None };
     let (line, sd) = with_sd(fe.log_format_sd(), fmt, &data, &ctx);
     fe.log_count.fetch_add(1, Ordering::Relaxed);
     Some((line, sd, err, level))
@@ -7385,7 +7397,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&listen.timeouts),
+            timeout_ms: timeouts_ms(&listen.timeouts, true),
             fin_ms: [
                 listen.timeouts.client_fin.map_or(0, millis_to_u32),
                 listen.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -7644,7 +7656,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&fe.timeouts),
+            timeout_ms: timeouts_ms(&fe.timeouts, false),
             fin_ms: [
                 fe.timeouts.client_fin.map_or(0, millis_to_u32),
                 fe.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -7834,7 +7846,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&be.timeouts),
+            timeout_ms: timeouts_ms(&be.timeouts, true),
             fin_ms: [
                 be.timeouts.client_fin.map_or(0, millis_to_u32),
                 be.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -12394,8 +12406,22 @@ fn eval_tcp_req_content_rules(
     let stick = StickView::for_rules(proxies, &sess.tracked_sc);
     // Built from the fields, as the headers below are: the rules change `vars` while this borrows.
     let entity = ReqEntity { req: &sess.core.req, txn: sess.core.strm.txn.as_ref(), head_pending: sess.req_head_pending, htx_tail: sess.core.htx_tail };
+    // The one stream of an HTTP/1 connection; a view of the connection would borrow all of `sess`.
+    let fc = (sess.h2_child().is_none() && sess.facts.mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
+    let fe = proxies.get(fe_idx).unwrap_or(proxy);
+    let mut facts = stream_facts::<false>(sess, None, true);
+    // The frontend's rules run before the request's analyser (`http_wait_for_request`) stamps
+    // the end of the head: no `req.timer.tq` yet.
+    if let Some(t) = facts.timers.as_mut().filter(|_| std::ptr::eq(fe, proxy)) {
+        t[1] = -1;
+    }
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
+        fe_name: Some(&fe.name),
+        fe_id: Some(fe.ids.iid),
+        fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+        sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
+        is_first_req: sess.local.is_first_req,
         stick: Some(&stick),
         client_addr: sess.local.client_addr,
         server_addr: sess.local.server_addr,
@@ -12437,7 +12463,7 @@ fn eval_tcp_req_content_rules(
         captures_res_hdr: Some(&sess.core.strm.log.res_captures),
         // The stream exists by the time these rules run: the timer fetches read its logs,
         // `-1` where nothing is stamped yet.
-        stream: Some(stream_facts::<false>(sess, None, true)),
+        stream: Some(facts),
         uniq_id: Some(sess.core.strm.log.uniq_id),
         ..Default::default()
     };
@@ -13165,10 +13191,13 @@ fn stream_timeouts(fe: &Proxy, be: &Proxy, set: Option<&crate::proxy::TimeoutsSe
 }
 
 /// [`Proxy::timeout_ms`] of a proxy's `timeouts`.
-fn timeouts_ms(t: &alcyon_config::TimeoutConfig) -> [u32; 6] {
+fn timeouts_ms(t: &alcyon_config::TimeoutConfig, backend: bool) -> [u32; 6] {
     #[cfg(debug_assertions)]
     alcyon_sample::work::note(alcyon_sample::work::Op::RunSetup, 1);
-    [t.client, t.server, t.connect, t.queue, t.tunnel, t.tarpit].map(|v| v.map_or(0, millis_to_u32))
+    // Without their own, the queue's and the tarpit's are `timeout connect`
+    // (`proxy_finalize`); a frontend has no `timeout connect`.
+    let connect = t.connect.filter(|_| backend);
+    [t.client, t.server, t.connect, t.queue.or(connect), t.tunnel, t.tarpit.or(connect)].map(|v| v.map_or(0, millis_to_u32))
 }
 
 /// Puts the timeouts of the stream that runs now where its fetches read them
@@ -18781,6 +18810,9 @@ impl EngineDispatcher<'_> {
         // The transaction is taken before the close line is built (`end_txn`), so the status
         // the close's `%ST` reads must live in the stream's log state too.
         entry.sess.core.strm.log.status = Some(status);
+        // What a log line reads of the server's response, with or without response rules.
+        entry.sess.core.strm.log.srv_status = status;
+        entry.sess.core.strm.log.srv_http10 = entry.sess.core.rep.readable().starts_with(b"HTTP/1.0");
         // A head back from a `wait-for-body` has lost the server's `close` (T439): what was
         // read of the head the server sent stands.
         txn.srv_reusable = (resume.is_none() || txn.srv_reusable)
@@ -19103,7 +19135,6 @@ impl EngineDispatcher<'_> {
 
         CURRENT_RES_STATUS.set(status);
         CURRENT_SRV_STATUS.set(status);
-        entry.sess.strm.log.srv_status = status;
         // `t_data - t_connect` (`smp_fetch_reX_timers`).
         let tr = entry.sess.strm.log.data.zip(entry.sess.strm.log.connect).map(|(d, c)| d.saturating_duration_since(c).as_millis());
         CURRENT_RES_TR.set(tr.map_or(-1, |ms| i64::try_from(ms).unwrap_or(i64::MAX)));
@@ -26939,6 +26970,8 @@ fn after_res_on_reply<'r>(
         // The reply is the proxy's own, and the rules read the same state they read on a server's.
         let view = ProxiesView(proxies);
         let stick = StickView::new(proxies, &sess.tracked_sc);
+        // A stream of an HTTP/2 or HTTP/3 connection has no view of it here.
+        let fc = sess.h2_child().is_none().then_some(crate::proxy::ConnView::H1 { glitches: sess.h1_glitches });
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&view),
             stick: Some(&stick),
@@ -26974,6 +27007,9 @@ fn after_res_on_reply<'r>(
             be_id: Some(proxies[be_idx].ids.iid),
             be_max_retries: Some(proxies[be_idx].retries),
             cur_max_retries: Some(sess.max_retries),
+            fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+            sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
+            act_conn: proxies[fe_idx].listener_act_conn(sess.so_id_opt()),
             res_version: Some(&version),
             res_htx: Some(&rh),
             unique_id: sess.strm.log.unique_id.as_deref(),
