@@ -45,13 +45,16 @@ pub struct H2Layer {
     /// The session was told the end of the server's side of the tunnel: from then on a read
     /// is for what our side still needs (the server's `WINDOW_UPDATE`s), or an idle connection's.
     end_told: bool,
+    /// The transport under the layer was read in the last [`Self::recv`] and left drained
+    /// ([`ServerXprt::drained`]); false when that call read nothing from it.
+    inner_drained: bool,
 }
 
 impl H2Layer {
     /// `inner` speaking h2 from now on, to a server of `http-hardening` profile `hardening`; `None` when the `h2c_srv` pool has no memory.
     #[must_use]
     pub fn new(inner: ServerXprt, hardening: Option<u32>) -> Option<Self> {
-        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false, hardening, end_told: false })
+        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false, hardening, end_told: false, inner_drained: false })
     }
 
     /// Frames still to write, or the transport's own bytes.
@@ -232,6 +235,7 @@ impl H2Layer {
     /// # Errors
     /// The transport's.
     pub fn recv(&mut self, fd: BorrowedFd<'_>, dst: &mut [u8]) -> io::Result<Io> {
+        self.inner_drained = false;
         if dst.is_empty() {
             return Ok(Io::WouldBlock);
         }
@@ -256,7 +260,9 @@ impl H2Layer {
             if self.eof || (self.codec.is_idle() && !self.codec.reusable()) {
                 return Ok(Io::Eof);
             }
-            match self.inner.recv_under_h2(fd, dst)? {
+            let r = self.inner.recv_under_h2(fd, dst)?;
+            self.inner_drained = self.inner.drained(r, dst.len());
+            match r {
                 Io::Done(0) | Io::WouldBlock => {
                     let _ = self.flush(fd)?;
                     return Ok(Io::WouldBlock);
@@ -277,6 +283,25 @@ impl H2Layer {
                 Io::Closed => return Ok(Io::Closed),
             }
         }
+    }
+}
+
+impl H2Layer {
+    /// Whether the [`Self::recv`] that came back short (`plain`) left nothing to read until
+    /// the poller reports the socket: the transport read in that call and drained, and
+    /// nothing the next call would answer without reading it (response text, frames held
+    /// for room, an error, the end of the transport or of the tunnel, an idle connection
+    /// that cannot be reused).
+    #[must_use]
+    pub fn drained(&self, plain: bool) -> bool {
+        plain
+            && self.inner_drained
+            && self.err.is_none()
+            && !self.eof
+            && self.codec.response().is_empty()
+            && !self.codec.has_held_error()
+            && !(self.codec.tunnel_ended() && !self.end_told)
+            && !(self.codec.is_idle() && !self.codec.reusable())
     }
 }
 

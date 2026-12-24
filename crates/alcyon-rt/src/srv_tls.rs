@@ -266,7 +266,29 @@ impl Configs {
 pub struct ServerTls {
     configs: Configs,
     /// The `sni` expression, or the automatic one in `mode http`.
-    sni: Option<Expr>,
+    sni: Sni,
+}
+
+/// The name a server connection sends in SNI.
+#[derive(Debug)]
+enum Sni {
+    /// None: no `sni`, and no automatic one (`no-sni-auto`, or not `mode http`).
+    None,
+    /// The automatic `req.hdr(host),field(1,:)` (`srv_configure_auto_sni`).
+    Auto(Expr),
+    /// The server's `sni` expression.
+    Expr(Expr),
+}
+
+/// What the SNI expression of a server reads ([`ServerTls::sni_reads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SniReads {
+    /// Nothing: the connection sends no SNI.
+    Nothing,
+    /// The request's headers only (the automatic SNI): a context with only those answers it.
+    ReqHeaders,
+    /// Anything of the stream.
+    Stream,
 }
 
 impl ServerTls {
@@ -280,6 +302,7 @@ impl ServerTls {
             return Ok(None);
         };
         let configs = Configs::build(ssl, &ssl.alpn, ws_alpn(server.ws(), &ssl.alpn), who, true)?;
+        let auto = ssl.sni.is_none();
         let sni = match ssl.sni.as_deref() {
             Some(e) => Some(e),
             None if mode_http && !ssl.no_sni_auto => Some("req.hdr(host),field(1,:)"),
@@ -301,7 +324,24 @@ impl ServerTls {
             Ok(expr)
         })
         .transpose()?;
+        let sni = match sni {
+            None => Sni::None,
+            Some(e) if auto => Sni::Auto(e),
+            Some(e) => Sni::Expr(e),
+        };
         Ok(Some(Self { configs, sni }))
+    }
+
+    /// What the SNI expression reads, for the context it is evaluated over: none for no SNI,
+    /// only the request's headers for the automatic one (T708: the full stream context
+    /// costs more than the fetch, at every request).
+    #[must_use]
+    pub fn sni_reads(&self) -> SniReads {
+        match self.sni {
+            Sni::None => SniReads::Nothing,
+            Sni::Auto(_) => SniReads::ReqHeaders,
+            Sni::Expr(_) => SniReads::Stream,
+        }
     }
 
     /// `f` of the name this connection sends in SNI, from the `sni` expression over the
@@ -309,7 +349,11 @@ impl ServerTls {
     /// only, so a text sample is lent to `f` and its string given back to the sample
     /// engine's spares afterwards: the automatic SNI allocates nothing per request.
     pub fn with_sni<R>(&self, registry: &Registry, ctx: &SampleContext<'_>, f: impl FnOnce(Option<&str>) -> R) -> R {
-        let Some(smp) = self.sni.as_ref().and_then(|e| e.eval_sample(registry, ctx)) else {
+        let expr = match &self.sni {
+            Sni::None => return f(None),
+            Sni::Auto(e) | Sni::Expr(e) => e,
+        };
+        let Some(smp) = expr.eval_sample(registry, ctx) else {
             return f(None);
         };
         let r = match &smp {

@@ -1906,6 +1906,17 @@ fn with_server_sni<R>(
     let Some(tls) = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i))) else {
         return f(None);
     };
+    match tls.sni_reads() {
+        crate::srv_tls::SniReads::Nothing => return f(None),
+        // The automatic SNI reads the request's headers only (`req.hdr`: the HTX, else the
+        // parsed list), which is all this context has: the same sample, without a stream
+        // context built for every request (T708).
+        crate::srv_tls::SniReads::ReqHeaders => {
+            let ctx = alcyon_sample::PhaseCtx { htx_slice: sess.core.htx_slice(), req_headers: sess.core.req_headers.as_deref(), ..Default::default() };
+            return tls.with_sni(sample_registry(), &ctx.as_ctx(), f);
+        }
+        crate::srv_tls::SniReads::Stream => {}
+    }
     let stick = StickView::new(proxies, &sess.tracked_sc);
     let fc = crate::proxy::ConnView::from_conn(sess);
     tls.with_sni(sample_registry(), &stream_sample_ctx(sess, &proxies[fe_idx], &proxies[be_idx], &ProxiesView(proxies), &stick, fc.as_ref()).as_ctx(), f)
