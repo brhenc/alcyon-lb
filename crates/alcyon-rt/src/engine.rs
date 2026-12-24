@@ -8025,6 +8025,11 @@ fn build_check_state(
     };
     check.tls = proxy.srv_set().check_tls_at(server_idx).cloned();
     if !is_dynamic {
+        // Without an `init-state` the counter starts where the parser left it: `rise` under a
+        // `default-server`, else 0 (`server/server_settings`).
+        if check.config.init_state == alcyon_config::InitState::None {
+            check.health = proxy.server_init_health(server_idx);
+        }
         if let Some(r) = proxy.ids.restored(server_idx) {
             let published = proxy.srv_set().status_cell(server_idx).map_or(0, |s| s.load(Ordering::Relaxed));
             check.status = if published == crate::check::DRAIN_DOWN { ServerStatus::Down } else { ServerStatus::from(published) };

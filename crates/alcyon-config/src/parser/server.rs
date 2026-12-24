@@ -338,9 +338,9 @@ pub(crate) fn parse_server(
         extras.unix.push((index, path));
     }
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
-    // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
-    // is none, and for a server `disabled` after it.
-    let mut health = if disabled { 0 } else { base.and_then(|d| d.rise).unwrap_or(0) };
+    // copies the one of `default-server`, 2 if it gives none, `srv_parse_check_rise` sets it
+    // again if it is not 0), 0 without a `default-server`, and for a server `disabled` after it.
+    let mut health = if disabled { 0 } else { base.map_or(0, |d| d.rise.unwrap_or(2)) };
 
     // Every keyword HAProxy knows is either implemented here or listed, with what Alcyon
     // does about it, in `server_keywords.rs`. A keyword's argument is consumed with it.
@@ -380,7 +380,10 @@ pub(crate) fn parse_server(
             "rise" => {
                 let value = parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "rise")?;
                 rise = Some(value);
-                health = value;
+                // `srv_parse_check_rise`: only a counter that has started.
+                if health != 0 {
+                    health = value;
+                }
                 i += 1;
             }
             "send-proxy" => send_proxy = true,
@@ -641,7 +644,7 @@ pub(crate) fn parse_server(
             }
             "enabled" => {
                 disabled = false;
-                health = rise.unwrap_or(0);
+                health = rise.unwrap_or(2);
             }
             "track" => {
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
@@ -653,7 +656,12 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "init-state" => {
-                init_state = parse_init_state(tokens, i, who)?;
+                // `none` on the line leaves what `default-server` already set
+                // (`srv_set_init_state` does nothing for it).
+                init_state = match parse_init_state(tokens, i, who)? {
+                    crate::InitState::None => base.map(|d| d.init_state).unwrap_or_default(),
+                    state => state,
+                };
                 i += 1;
             }
             // `srv_parse_tcp_md5sig`: the key is kept only when the server line has an

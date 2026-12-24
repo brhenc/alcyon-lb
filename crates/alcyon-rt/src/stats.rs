@@ -1217,6 +1217,10 @@ pub(crate) fn write_server_row(
         r.set("throttle", t);
     }
     let (wretr, wredis, econ) = proxy.srv_set().retr(s_idx);
+    let maxqueue = proxy.srv_set().maxqueue_at(s_idx);
+    if maxqueue > 0 {
+        r.set("qlimit", maxqueue);
+    }
     r.set("econ", econ);
     r.set("wretr", wretr);
     r.set("wredis", wredis);

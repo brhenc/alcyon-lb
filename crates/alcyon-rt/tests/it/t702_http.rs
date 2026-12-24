@@ -165,3 +165,49 @@ fn content_length_is_read_as_haproxy_reads_it() {
         }
     }
 }
+
+/// A server whose first check has not ended starts with the health `HAProxy` gives it: the
+/// `rise` of a `default-server` before it, else 0 (`UP -2/2`, as measured); `init-state`
+/// inherited from `default-server` is not undone by `init-state none` on the line
+/// (`server/server_settings`).
+#[test]
+fn a_server_not_checked_yet_has_haproxys_health() {
+    // A server that accepts and never answers: no check ends.
+    let sink = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let be = sink.local_addr().expect("addr");
+    let held: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>> = std::sync::Arc::default();
+    let keep = held.clone();
+    thread::spawn(move || sink.incoming().for_each(|c| keep.lock().expect("lock").extend(c.ok())));
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-{}.sock", std::process::id()));
+    let _p = proxy(
+        "health",
+        &format!(
+            "global\n  stats socket {sock}\nlisten s\n  bind {fe}\nbackend be\n  option httpchk GET /\n  timeout check 1h\n  \
+             server bare {be} check rise 3\n  default-server check inter 100ms rise 4 fall 5 init-state fully-down\n  \
+             server none {be} init-state none\n  server inh {be}\n  server nr {be} init-state none rise 3\n  server up {be} init-state up\n  \
+             default-server init-state none\n  server back {be}\n  server again {be} disabled\n  server on {be} disabled enabled rise 6\n\
+             backend two\n  option httpchk GET /\n  timeout check 1h\n  default-server check fall 2\n  server dflt {be} maxqueue 11\n",
+            sock = sock.display()
+        ),
+        fe,
+    );
+    thread::sleep(Duration::from_millis(300));
+    let mut cli = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+    cli.write_all(b"show stat\n").expect("write");
+    let mut page = String::new();
+    cli.read_to_string(&mut page).expect("read");
+    let states: Vec<(&str, &str)> = page
+        .lines()
+        .filter(|l| (l.starts_with("be,") || l.starts_with("two,")) && !l.contains(",BACKEND,"))
+        .map(|l| (l.split(',').nth(1).unwrap_or(""), l.split(',').nth(17).unwrap_or("")))
+        .collect();
+    assert_eq!(
+        states,
+        [("bare", "UP -2/3"), ("none", "DOWN"), ("inh", "DOWN"), ("nr", "DOWN"), ("up", "UP 1/5"), ("back", "UP 1/5"), ("again", "MAINT"), ("on", "UP 1/5"), ("dflt", "UP 1/2")],
+        "{page}"
+    );
+    // `maxqueue` is the row's `qlimit`, empty without one.
+    let limits: Vec<&str> = page.lines().filter(|l| l.starts_with("two,dflt,") || l.starts_with("be,up,")).map(|l| l.split(',').nth(25).unwrap_or("?")).collect();
+    assert_eq!(limits, ["", "11"], "{page}");
+}
