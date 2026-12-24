@@ -135,8 +135,8 @@ fn wait_socket_opts(
 }
 
 /// The three socket options of the accepted UNIX-domain socket (the only socket that is both
-/// connected and `AF_UNIX`), read via `pidfd_getfd` as in [`proxy_socket_opts`].
-fn unix_proxy_socket_opts(child: &Child) -> Option<(usize, usize, usize)> {
+/// connected and bound to `path`: the child may have inherited others from this process), read via `pidfd_getfd` as in [`proxy_socket_opts`].
+fn unix_proxy_socket_opts(child: &Child, path: &std::path::Path) -> Option<(usize, usize, usize)> {
     let pidfd = rustix::process::pidfd_open(
         rustix::process::Pid::from_child(child),
         rustix::process::PidfdFlags::empty(),
@@ -171,8 +171,11 @@ fn unix_proxy_socket_opts(child: &Child) -> Option<(usize, usize, usize)> {
         let Some(addr) = rustix::net::getsockname(&dup).ok() else {
             continue;
         };
-        // Only UNIX-domain sockets: the server connection is TCP and must not match.
-        if !matches!(addr, rustix::net::SocketAddrAny::Unix(_)) {
+        // Only the bind's (bound under a temporary name that starts with it): the server connection is TCP and must not match.
+        let rustix::net::SocketAddrAny::Unix(addr) = addr else {
+            continue;
+        };
+        if !addr.path().is_some_and(|p| p.to_bytes().starts_with(path.as_os_str().as_encoded_bytes())) {
             continue;
         }
         return Some(get_sock_opts(&dup));
@@ -183,11 +186,11 @@ fn unix_proxy_socket_opts(child: &Child) -> Option<(usize, usize, usize)> {
 /// Poll for the accepted UNIX-domain socket to reach `expected` options for up to two seconds
 /// (the proxy applies `setsockopt` after `accept()`, so an early poll can observe the kernel
 /// defaults).
-fn wait_unix_socket_opts(child: &Child, expected: (usize, usize, usize)) -> (usize, usize, usize) {
+fn wait_unix_socket_opts(child: &Child, path: &std::path::Path, expected: (usize, usize, usize)) -> (usize, usize, usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut last = None;
     loop {
-        if let Some(opts) = unix_proxy_socket_opts(child) {
+        if let Some(opts) = unix_proxy_socket_opts(child, path) {
             if opts == expected {
                 return opts;
             }
@@ -493,7 +496,7 @@ fn unix_bind_applies_buffers_but_not_notsent_lowat() {
     let cli = UnixStream::connect(&unix).expect("connect unix");
     let expected = (100_000, 80_000, 0);
     assert_eq!(
-        wait_unix_socket_opts(&child, expected),
+        wait_unix_socket_opts(&child, &unix, expected),
         expected,
         "accepted unix socket: buffers set, TCP_NOTSENT_LOWAT not set (IPv4/IPv6 only)"
     );
