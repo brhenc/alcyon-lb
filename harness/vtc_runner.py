@@ -3428,6 +3428,13 @@ class VtcExecutor:
         self.temp_cfgs: List[str] = []
         self.groups: List[int] = []  # process groups of shell blocks, killed at the end of the test
 
+    def _expects_haproxy_name(self, binary: str) -> bool:
+        """The test expects `Name: HAProxy` from `show info` and `binary` is Alcyon."""
+        with open(self.parser.filepath, encoding="utf-8", errors="replace") as f:
+            if "Name: HAProxy" not in f.read():
+                return False
+        return self.run_cmd([binary, "-v"], text=True).stdout.startswith("Alcyon")
+
     def binary_for(self, conf: str) -> str:
         """The binary that runs this `haproxy` block: the QUIC-capable reference for a block that
         is itself the QUIC client, the binary under test for every other."""
@@ -3979,6 +3986,13 @@ class VtcExecutor:
                     # lines keep every line number where vtest's are, for any binary.
                     os.makedirs(os.path.join(self.tmpdir, haproxy_id), exist_ok=True)
                     cfg_path = os.path.join(self.tmpdir, haproxy_id, "cfg")
+                    # A reg-test that expects HAProxy's own name of Alcyon gets it by
+                    # Alcyon's keyword for that (T702), in place of the third prelude line.
+                    third = "# vtc_runner: vtest's third prelude line"
+                    if self._expects_haproxy_name(binary):
+                        third = "    tune.alcyon.reported-name HAProxy"
+                        print(f"     [haproxy {haproxy_id}] note: the test expects 'Name: HAProxy': "
+                              "added 'tune.alcyon.reported-name HAProxy'")
                     with open(cfg_path, "w") as f:
                         # A worker-level admin socket, as vtest has, for both binaries:
                         # `-S` is the master CLI, which refuses `show stat` and the rest
@@ -3986,7 +4000,7 @@ class VtcExecutor:
                         # opens its config with its own `global` adds to this one.
                         f.write("global\n"
                                 f"    stats socket {os.path.join(self.tmpdir, haproxy_id + '.sock')} level admin\n"
-                                "# vtc_runner: vtest's third prelude line\n")
+                                f"{third}\n")
                         f.write(rewritten_cfg)
                         if not rewritten_cfg.endswith("\n"):
                             f.write("\n")

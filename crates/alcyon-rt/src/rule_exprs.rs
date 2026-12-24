@@ -20,7 +20,7 @@
 
 use alcyon_config::{
     Config, AclCondition, AclRule, AclTerm, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
-    HttpResRule, Located, RetriesValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
+    HttpResRule, Located, RetriesValue, BwlimValue, TcpReqConnAction, TcpReqConnRule, TcpReqContentAction,
     TcpReqContentRule, TcpReqSessionAction, TcpReqSessionRule, TcpResAction, TcpResContentRule,
 };
 use std::cell::Cell;
@@ -503,6 +503,7 @@ fn http_req(a: &HttpReqAction) -> Exprs<'_> {
         HttpReqAction::SetDstPort { expr } => vec![("set-dst-port".into(), expr, false)],
         HttpReqAction::SetPriorityClass { expr } => vec![("set-priority-class".into(), expr, false)],
         HttpReqAction::SetPriorityOffset { expr } => vec![("set-priority-offset".into(), expr, false)],
+        HttpReqAction::SetBandwidthLimit { limit, period, .. } => bwlim_exprs(limit.as_ref(), period.as_ref()),
         HttpReqAction::SetRetries { value: RetriesValue::Expr(expr) } => {
             vec![("set-retries".into(), expr, false)]
         }
@@ -542,6 +543,7 @@ fn http_res(a: &HttpResAction) -> Exprs<'_> {
         HttpResAction::SetHeader { name, fmt } => res_set_var(name, fmt),
         HttpResAction::TrackSc { slot, expr, .. } => vec![track(*slot, expr)],
         HttpResAction::Capture { expr, .. } => vec![("capture".into(), expr, false)],
+        HttpResAction::SetBandwidthLimit { limit, period, .. } => bwlim_exprs(limit.as_ref(), period.as_ref()),
         HttpResAction::Pause { expr: Some(expr), .. } => vec![("pause".into(), expr, false)],
         HttpResAction::ScSetGpt0 { sc, expr } => vec![(format!("sc-set-gpt0({sc})"), expr, true)],
         HttpResAction::ScAddGpc { idx, sc, expr } => vec![(format!("sc-add-gpc({idx},{sc})"), expr, true)],
@@ -550,6 +552,11 @@ fn http_res(a: &HttpResAction) -> Exprs<'_> {
         HttpResAction::SetFcMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         _ => Vec::new(),
     }
+}
+
+/// The expressions of a `set-bandwidth-limit`.
+fn bwlim_exprs<'a>(limit: Option<&'a BwlimValue>, period: Option<&'a BwlimValue>) -> Exprs<'a> {
+    [("limit", limit), ("period", period)].into_iter().filter_map(|(k, v)| Some((format!("set-bandwidth-limit {k}"), v?.expr()?, false))).collect()
 }
 
 fn http_after_res(a: &HttpAfterResAction) -> Exprs<'_> {
@@ -610,6 +617,7 @@ fn tcp_content(a: &TcpReqContentAction) -> Exprs<'_> {
         TcpReqContentAction::SetMark { expr } => vec![("set-fc-mark".into(), expr, true)],
         TcpReqContentAction::SetPriorityClass { expr } => vec![("set-priority-class".into(), expr, false)],
         TcpReqContentAction::SetPriorityOffset { expr } => vec![("set-priority-offset".into(), expr, false)],
+        TcpReqContentAction::SetBandwidthLimit { limit, period, .. } => bwlim_exprs(limit.as_ref(), period.as_ref()),
         TcpReqContentAction::SetRetries { value: alcyon_config::RetriesValue::Expr(expr) } => {
             vec![("set-retries".into(), expr, false)]
         }

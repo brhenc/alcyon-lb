@@ -120,3 +120,43 @@ fn an_unbindable_quic_address_stops_the_start() {
 }
 }
 
+
+crate::h3_both_paths! {
+/// A ClientHello in two datagrams (curl's, with post-quantum key shares) that the worker reads
+/// in one go is answered at once (T710). The second datagram used to be dropped while the
+/// first waited to be accepted, so the client got an ACK, waited three round trips and sent
+/// it again. The process is stopped while curl sends both: they are in the socket together.
+/// HAProxy (3.5-dev11 with QUIC): connected 95 ms into a stop of 100 ms, 6 of 6.
+fn a_client_hello_in_two_datagrams_read_together_is_answered_at_once() {
+    require_curl_http3();
+    const STOP: std::time::Duration = std::time::Duration::from_millis(400);
+    let (mut child, _cfg, quic) = start();
+    let request = || {
+        Command::new("curl")
+            .args(["-s", "-o", "/dev/null", "-w", "%{http_code} %{time_appconnect}", "--http3-only", "-k", "--max-time", "5"])
+            .arg(format!("https://127.0.0.1:{}/", quic.port()))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("curl")
+    };
+    let signal = |s: &str| assert!(Command::new("kill").args([s, &child.id().to_string()]).status().expect("kill").success());
+    // The first answer: every worker runs.
+    assert!(request().wait_with_output().is_ok_and(|o| o.stdout.starts_with(b"200")));
+    // The fastest of three: a busy machine can delay one, a lost datagram delays each to
+    // three times the stop.
+    let fastest = (0..3)
+        .map(|_| {
+            signal("-STOP");
+            let curl = request();
+            std::thread::sleep(STOP);
+            signal("-CONT");
+            let out = String::from_utf8(curl.wait_with_output().expect("curl").stdout).expect("text");
+            let (code, connected) = out.split_once(' ').expect("two fields");
+            assert_eq!(code, "200", "{out}");
+            connected.parse::<f64>().expect("seconds")
+        })
+        .fold(f64::MAX, f64::min);
+    common::stop(&mut child);
+    assert!(fastest < 2.0 * STOP.as_secs_f64(), "connected {fastest} s after the first datagram, stopped for {STOP:?}");
+}
+}

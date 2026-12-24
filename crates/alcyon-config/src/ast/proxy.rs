@@ -784,6 +784,8 @@ pub struct BwlimFilter {
     pub default_limit: u32,
     /// Milliseconds.
     pub default_period_ms: u32,
+    /// `min-size`: the smallest piece forwarded while the limit holds the rest back, 0 for any.
+    pub min_size: u32,
 }
 
 /// A `listen` proxy section combining frontend and backend.
@@ -960,8 +962,6 @@ pub struct ListenSection {
     pub balance: BalanceAlgorithm,
     /// The options of a `balance uri` line (none after any other `balance`).
     pub balance_uri: UriHash,
-    /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
-    pub balance_set: bool,
     /// `option allbackups`: when every active server is down, balance across all usable
     /// backups instead of the first one.
     pub allbackups: bool,
@@ -1254,9 +1254,8 @@ impl Default for ListenSection {
             monitor_fail: Vec::new(),
             monitor_uri: None,
             default_backend: None,
-            balance: BalanceAlgorithm::RoundRobin,
+            balance: BalanceAlgorithm::default(),
             balance_uri: UriHash::default(),
-            balance_set: false,
             allbackups: false,
             stick_table: None,
             bwlim_filters: Vec::new(),
@@ -1641,8 +1640,6 @@ pub struct BackendSection {
     pub balance: BalanceAlgorithm,
     /// The options of a `balance uri` line (none after any other `balance`).
     pub balance_uri: UriHash,
-    /// A `balance` line (own or from `defaults`) was given: `show stat`'s `algo` is `unknown` without one.
-    pub balance_set: bool,
     /// `option allbackups`: when every active server is down, balance across all usable
     /// backups instead of the first one.
     pub allbackups: bool,
@@ -1811,9 +1808,8 @@ impl Default for BackendSection {
             id: None,
             guid: None,
             description: None,
-            balance: BalanceAlgorithm::RoundRobin,
+            balance: BalanceAlgorithm::default(),
             balance_uri: UriHash::default(),
-            balance_set: false,
             allbackups: false,
             cookie: None,
             persist_rules: Vec::new(),

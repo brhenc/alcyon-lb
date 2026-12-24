@@ -42,13 +42,16 @@ pub struct H2Layer {
     blocked: bool,
     /// The server's `http-hardening` profile (T691); its mask is read live.
     hardening: Option<u32>,
+    /// The session was told the end of the server's side of the tunnel: from then on a read
+    /// is for what our side still needs (the server's `WINDOW_UPDATE`s), or an idle connection's.
+    end_told: bool,
 }
 
 impl H2Layer {
     /// `inner` speaking h2 from now on, to a server of `http-hardening` profile `hardening`; `None` when the `h2c_srv` pool has no memory.
     #[must_use]
     pub fn new(inner: ServerXprt, hardening: Option<u32>) -> Option<Self> {
-        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false, hardening })
+        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false, hardening, end_told: false })
     }
 
     /// Frames still to write, or the transport's own bytes.
@@ -143,8 +146,32 @@ impl H2Layer {
         Ok(true)
     }
 
+    /// Our side of a tunnel is open ([`H2SrvCodec::in_tunnel`]).
+    #[must_use]
+    pub fn in_tunnel(&self) -> bool {
+        self.codec.in_tunnel()
+    }
+
+    /// Ends our side of a tunnel, as a FIN would ([`H2SrvCodec::end_tunnel`]).
+    pub fn end_tunnel(&mut self, fd: BorrowedFd<'_>) {
+        self.codec.end_tunnel();
+        // What the socket does not take now goes with the next write, or the read meets the error.
+        let _ = self.flush(fd);
+    }
+
+    /// Before a head: see [`H2SrvCodec::made_key`].
+    pub fn set_made_key(&mut self, made: bool) {
+        self.codec.made_key = made;
+    }
+
+    /// Before a read: see [`H2SrvCodec::early_data`].
+    pub fn set_early_data(&mut self, early: bool) {
+        self.codec.early_data = early;
+    }
+
     /// Takes the request head as the blocks of its HTX (X8), nothing read as text: `Done(1)`
-    /// when the codec wrote its HEADERS, `Closed` after an error (as [`Self::send`]). The
+    /// when the codec wrote its HEADERS, `Closed` after an error (as [`Self::send`]),
+    /// `WouldBlock` for an upgrade that waits for the server's SETTINGS. The
     /// body follows through [`Self::send`]. `chunked`: see [`H2SrvCodec::send_head`].
     ///
     /// # Errors
@@ -152,8 +179,15 @@ impl H2Layer {
     pub fn send_head(&mut self, fd: BorrowedFd<'_>, htx: alcyon_proto::htx::HtxSliceRef<'_>, chunked: bool) -> io::Result<Io> {
         // On a layer that failed before, the codec's own refusal (or a stream opened on a
         // connection about to close) changes nothing: the verdict is `Closed` either way.
-        if let Err(e) = self.codec.send_head(htx, chunked) {
-            self.fail(e);
+        self.end_told = false;
+        match self.codec.send_head(htx, chunked) {
+            Ok(()) => {}
+            Err(SrvH2Error::NeedsSettings) => {
+                self.blocked = true;
+                let _ = self.flush(fd)?;
+                return Ok(Io::WouldBlock);
+            }
+            Err(e) => self.fail(e),
         }
         let _ = self.flush(fd)?;
         Ok(if self.err.is_some() { Io::Closed } else { Io::Done(1) })
@@ -214,6 +248,10 @@ impl H2Layer {
             if self.err.is_some() {
                 let _ = self.flush(fd)?;
                 return Ok(Io::Closed);
+            }
+            if self.codec.tunnel_ended() && !self.end_told {
+                self.end_told = true;
+                return Ok(Io::Eof);
             }
             if self.eof || (self.codec.is_idle() && !self.codec.reusable()) {
                 return Ok(Io::Eof);

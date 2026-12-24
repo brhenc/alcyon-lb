@@ -34,7 +34,7 @@ fn collector_within(wait: Duration) -> (UdpSocket, u16) {
 
 fn start(cfg: &str) {
     let cfg = alcyon_config::parse_str(cfg).expect("parses");
-    alcyon_rt::logfwd::start(&cfg).expect("starts");
+    alcyon_rt::logfwd::start(&cfg, None).expect("starts");
 }
 
 /// Starts the sections `build` writes on ports chosen for them: `kinds` has a `u` (UDP) or
@@ -49,7 +49,7 @@ fn start_on(kinds: &str, build: impl Fn(&[u16]) -> String) -> Vec<u16> {
             .map(|_| common::reserve_port())
             .collect();
         let cfg = alcyon_config::parse_str(&build(&ports)).expect("parses");
-        match alcyon_rt::logfwd::start(&cfg) {
+        match alcyon_rt::logfwd::start(&cfg, None) {
             Ok(()) => return ports,
             Err(e) if e.to_string().contains("Address already in use") => {}
             Err(e) => panic!("starts: {e}"),
@@ -215,7 +215,7 @@ fn a_unix_stream_listener_takes_messages_and_has_its_mode() {
 #[test]
 fn a_log_line_naming_no_ring_stops_the_start() {
     let cfg = alcyon_config::parse_str("global\n  log ring@nowhere local0\n").expect("parses");
-    let err = alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string();
+    let err = alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string();
     assert!(err.contains("unknown ring named 'nowhere'"), "{err}");
 }
 
@@ -224,7 +224,7 @@ fn a_bind_that_cannot_be_made_stops_the_start() {
     let held = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = held.local_addr().expect("addr").port();
     let cfg = alcyon_config::parse_str(&format!("log-forward fwd_busy\n  bind 127.0.0.1:{port}\n")).expect("parses");
-    let err = alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string();
+    let err = alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string();
     assert!(err.contains("cannot bind"), "{err}");
 }
 
@@ -346,7 +346,7 @@ fn a_ring_forwards_over_tls_into_a_tls_listener() {
 #[test]
 fn a_tls_bind_with_no_certificate_stops_the_start() {
     let cfg = alcyon_config::parse_str(&format!("log-forward fwd_nocrt\n  bind 127.0.0.1:{} ssl\n", free_tcp())).expect("parses");
-    let err = alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string();
+    let err = alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string();
     assert!(err.contains("no 'crt'"), "{err}");
 }
 
@@ -466,7 +466,7 @@ fn every_section_that_has_log_lines_is_checked_for_the_rings_they_name() {
         ("log-forward lf\n  log ring@nowhere local0\n", "lf"),
     ] {
         let parsed = alcyon_config::parse_str(cfg).expect("parses");
-        let err = alcyon_rt::logfwd::start(&parsed).expect_err(cfg).to_string();
+        let err = alcyon_rt::logfwd::start(&parsed, None).expect_err(cfg).to_string();
         assert!(err.contains(&format!("section '{section}'")) && err.contains("'nowhere'"), "{err}");
     }
 }
@@ -475,15 +475,15 @@ fn every_section_that_has_log_lines_is_checked_for_the_rings_they_name() {
 fn listeners_that_cannot_start_say_why() {
     // A certificate that is not there.
     let cfg = alcyon_config::parse_str(&format!("log-forward fwd_nofile\n  bind 127.0.0.1:{} ssl crt /nonexistent.pem\n", free_tcp())).expect("parses");
-    let err = alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string();
+    let err = alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string();
     assert!(err.contains("ssl:"), "{err}");
     // A UDP port that is taken, and a socket path that cannot be made.
     let held = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let port = held.local_addr().expect("addr").port();
     let cfg = alcyon_config::parse_str(&format!("log-forward fwd_udp_busy\n  dgram-bind 127.0.0.1:{port}\n")).expect("parses");
-    assert!(alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string().contains("cannot bind"));
+    assert!(alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string().contains("cannot bind"));
     let cfg = alcyon_config::parse_str("log-forward fwd_unix_bad\n  bind unix@/nonexistent-dir/x.sock\n").expect("parses");
-    assert!(alcyon_rt::logfwd::start(&cfg).expect_err("refused").to_string().contains("cannot bind"));
+    assert!(alcyon_rt::logfwd::start(&cfg, None).expect_err("refused").to_string().contains("cannot bind"));
 }
 
 #[test]
@@ -522,7 +522,7 @@ fn starting_the_same_configuration_again_changes_nothing() {
     let (col, cp) = collector();
     let p = start_on("u", |p| section("fwd_twice", p[0], cp, "", "local0"))[0];
     let cfg = alcyon_config::parse_str(&section("fwd_twice", p, cp, "", "local0")).expect("parses");
-    alcyon_rt::logfwd::start(&cfg).expect("second");
+    alcyon_rt::logfwd::start(&cfg, None).expect("second");
     assert!(through(p, &col, b"<14>once").is_some());
     assert_eq!(recv(&col), None, "one listener, one copy");
 }

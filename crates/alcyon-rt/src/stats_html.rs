@@ -420,6 +420,14 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
                     // `stats show-version` names the build next to the title; the default hides it.
                     let version = if serving.show_version() { format!(" version {}", crate::version::VERSION) } else { String::new() };
                     let heading = format!("Statistics Report for pid {pid}{on_node}{desc}");
+                    // `stats refresh` in seconds, as the `Refresh` header has it, for the script:
+                    // empty without the line (the dashboard's own 2 s), 0 for none (T711).
+                    let refresh = serving.refresh.map_or(String::new(), |d| d.as_millis().div_ceil(1000).to_string());
+                    let refresh_label = match refresh.as_str() {
+                        "" => "2s".to_string(),
+                        "0" => "Off".to_string(),
+                        n => format!("{n}s"),
+                    };
 
                     // Calculate aggregated metrics
                     let total_act_conn: u32 = proxies.iter().map(|p| p.stats.iter().map(|s| s.act_conn.load(std::sync::atomic::Ordering::Relaxed)).sum::<u32>()).sum();
@@ -461,11 +469,11 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
     <div class="toolbar">
       <div class="toolbar-item">
         <span class="pulse" id="live-indicator"></span>
-        <span id="refresh-status">Auto-refresh: 2s</span>
+        <span id="refresh-status">Auto-refresh: {refresh_label}</span>
       </div>
       <div class="toolbar-item">
         <label for="refresh-select">Interval:</label>
-        <select id="refresh-select" class="select-refresh">
+        <select id="refresh-select" class="select-refresh" autocomplete="off" data-refresh="{refresh}">
           <option value="1000">1s</option>
           <option value="2000" selected>2s</option>
           <option value="5000">5s</option>
@@ -983,11 +991,34 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
 <script>
 (function() {
   var refreshTimer = null;
-  var intervalMs = 2000;
   var selectRefresh = document.getElementById('refresh-select');
   var btnManual = document.getElementById('btn-manual-refresh');
   var statusText = document.getElementById('refresh-status');
   var toastEl = document.getElementById('toast');
+
+  // With 'stats refresh' the server has the browser reload the page (its Refresh header),
+  // which would undo a choice made here: a choice goes to the page's ;norefresh address,
+  // which has no such header, and is kept for the tab.
+  var configured = selectRefresh ? selectRefresh.getAttribute('data-refresh') : '';
+  var noRefresh = window.location.href.indexOf(';norefresh') !== -1;
+  var reloads = configured !== '' && configured !== '0' && !noRefresh;
+  var intervalMs = initialInterval();
+
+  function initialInterval() {
+    if (reloads) return parseInt(configured, 10) * 1000;
+    var saved = null;
+    try { saved = window.sessionStorage.getItem('alcyon-stats-refresh'); } catch (e) {}
+    if (saved !== null && !isNaN(parseInt(saved, 10))) return parseInt(saved, 10);
+    return configured === '' && !noRefresh ? 2000 : 0;
+  }
+
+  function showInterval() {
+    if (!selectRefresh) return;
+    var value = String(intervalMs);
+    var known = Array.prototype.some.call(selectRefresh.options, function(o) { return o.value === value; });
+    if (!known) selectRefresh.add(new Option((intervalMs / 1000) + 's', value), 0);
+    selectRefresh.value = value;
+  }
 
   function showToast(msg) {
     if (!toastEl) return;
@@ -1005,11 +1036,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
   }
 
   function getApiUrl() {
-    var base = window.location.pathname;
-    if (base.endsWith('/')) {
-      return base + 'api/data';
-    }
-    return base + '/api/data';
+    return getBaseUrl().replace(/\/$/, '') + '/api/data';
   }
 
   function formatBytes(bytes) {
@@ -1097,7 +1124,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
   function startTimer() {
     if (refreshTimer) clearInterval(refreshTimer);
     if (intervalMs > 0) {
-      refreshTimer = setInterval(fetchStats, intervalMs);
+      refreshTimer = reloads ? null : setInterval(fetchStats, intervalMs);
       if (statusText) statusText.textContent = 'Auto-refresh: ' + (intervalMs / 1000) + 's';
     } else {
       refreshTimer = null;
@@ -1108,6 +1135,11 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
   if (selectRefresh) {
     selectRefresh.addEventListener('change', function(e) {
       intervalMs = parseInt(e.target.value, 10);
+      try { window.sessionStorage.setItem('alcyon-stats-refresh', String(intervalMs)); } catch (err) {}
+      if (reloads) {
+        window.location.assign(window.location.pathname + window.location.search + ';norefresh');
+        return;
+      }
       startTimer();
     });
   }
@@ -1192,6 +1224,7 @@ tr:hover td {{ background: rgba(255, 255, 255, 0.02); }}
     csvLink.href = cur.replace(/\/+$/, '') + ';csv';
   }
 
+  showInterval();
   startTimer();
 })();
 </script>

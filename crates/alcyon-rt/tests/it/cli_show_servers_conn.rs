@@ -42,6 +42,7 @@ frontend f
   bind 127.0.0.1:{fe}
   default_backend b
 backend b
+  balance roundrobin
   http-reuse always
   server s1 127.0.0.1:{q}
   server s2 127.0.0.1:{q} pool-max-conn 0

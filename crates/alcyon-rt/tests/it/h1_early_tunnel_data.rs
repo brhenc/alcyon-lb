@@ -105,6 +105,23 @@ fn exchange(p: &Proxy, parts: &[&str]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// All the client reads for `first`, and for `next` sent once `first` is answered in full.
+fn exchange_after_the_answer(p: &Proxy, first: &str, next: &str) -> String {
+    let mut c = TcpStream::connect(p.addr).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(8))).ok();
+    c.write_all(first.as_bytes()).expect("write");
+    let (mut out, mut tmp) = (Vec::new(), [0u8; 4096]);
+    while !out.ends_with(b"\r\n\r\ndenied") {
+        match c.read(&mut tmp) {
+            Ok(n @ 1..) => out.extend_from_slice(&tmp[..n]),
+            end => panic!("no whole answer ({end:?}): {}", String::from_utf8_lossy(&out)),
+        }
+    }
+    c.write_all(next.as_bytes()).expect("write");
+    let _ = c.read_to_end(&mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// One answer with `status`, which says it closes.
 fn one_answer(name: &str, out: &str, status: u16) {
     assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{name}: {out}");
@@ -163,13 +180,18 @@ fn a_request_behind_an_ordinary_one_is_answered() {
     let no_conn = "GET / HTTP/1.1\r\nhost: a\r\nupgrade: webtransport\r\n\r\n";
     let no_upgrade = "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\r\n";
     let h2c = "GET / HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: h2c\r\n\r\n";
-    let together = |r: &str| vec![format!("{r}{NEXT}")];
-    for parts in [together(no_conn), together(no_upgrade), together(h2c), vec![UPGRADE.into(), NEXT.into()], vec![CONNECT.into(), NEXT.into()]] {
+    let two_answers = |name: &str, exchange: &dyn Fn(&Proxy) -> String| {
         let (srv, seen) = server(Duration::ZERO, false);
         let p = proxy(srv, "");
-        let out = exchange(&p, &parts.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(out.matches("HTTP/1.1 403 ").count(), 2, "{parts:?}: {out}");
-        assert_eq!(seen.lock().unwrap().len(), 2, "{parts:?}");
+        let out = exchange(&p);
+        assert_eq!(out.matches("HTTP/1.1 403 ").count(), 2, "{name:?}: {out}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "{name:?}");
+    };
+    for first in [no_conn, no_upgrade, h2c] {
+        two_answers(first, &|p| exchange(p, &[&format!("{first}{NEXT}")]));
+    }
+    for first in [UPGRADE, CONNECT] {
+        two_answers(first, &|p| exchange_after_the_answer(p, first, NEXT));
     }
 }
 

@@ -413,23 +413,23 @@ empty authority	true	400	Ok	18 4 false None false 3 1 false true 1 4 26	[Some(Re
 empty authority	true	1024	Ok	18 4 false None false 3 1 false true 1 4 26	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", ""), "Eoh", "Eom"]
 empty authority	true	16384	Ok	18 4 false None false 3 1 false true 1 4 26	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", ""), "Eoh", "Eom"]
 default port	false	64	NoRoom
-default port	false	96	NoRoom
-default port	false	128	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	160	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	200	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	256	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	400	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	1024	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	false	16384	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
+default port	false	96	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	128	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	160	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	200	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	256	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	400	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	1024	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	false	16384	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
 default port	true	64	NoRoom
-default port	true	96	NoRoom
-default port	true	128	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	160	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	200	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	256	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	400	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	1024	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
-default port	true	16384	Ok	33 4 false None false 3 1 false true 1 19 41	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com:443"), "Eoh", "Eom"]
+default port	true	96	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	128	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	160	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	200	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	256	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	400	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	1024	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
+default port	true	16384	Ok	29 4 false None false 3 1 false true 1 15 37	[Some(RequestLineView { method: "GET", uri: "/", version: "HTTP/1.1" }), ("host", "example.com"), "Eoh", "Eom"]
 extended connect	false	64	NoRoom
 extended connect	false	96	NoRoom
 extended connect	false	128	NoRoom

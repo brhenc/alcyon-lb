@@ -31,7 +31,7 @@ pub(crate) fn parse_send_name_header(tokens: &[Token], kw: &Token) -> Result<Str
     Ok(name.to_string())
 }
 
-/// `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time>`:
+/// `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time> [min-size <size>]`:
 /// the per-stream bandwidth filter (C0383). Only the per-stream mode is taken; the
 /// shared mode (`key`/`table`) and every other filter type are refused by name.
 fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
@@ -62,6 +62,7 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
     let fail = |at: &Token, msg: String| ConfigError::new(at.line, at.col, msg);
     let mut default_limit = None;
     let mut default_period_ms = None;
+    let mut min_size = 0;
     let mut i = 3;
     while let Some(t) = tokens.get(i) {
         let Some(value) = tokens.get(i + 1) else {
@@ -83,6 +84,10 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
                 default_period_ms = Some(super::rules_http::parse_time_ms(&value.text).map_err(|m| {
                     fail(value, format!("'filter' : '{}' : <default-period> : {m}", kind.text))
                 })?);
+            }
+            "min-size" => {
+                min_size = super::rules_http::parse_size_u32(&value.text)
+                    .map_err(|m| fail(value, format!("'{}' : invalid value for option 'min-size' ({})", kind.text, m.trim_end_matches('.'))))?;
             }
             "key" | "table" | "limit" | "period" => {
                 return Err(fail(
@@ -107,7 +112,7 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
     let Some(default_limit) = default_limit.filter(|v| *v > 0) else {
         return Err(ConfigError::new(kw.line, kw.col, format!("'filter' : '{}' : <default-limit> option is missing", kind.text)));
     };
-    filters.push(BwlimFilter { direction, name: name.text.clone(), default_limit, default_period_ms });
+    filters.push(BwlimFilter { direction, name: name.text.clone(), default_limit, default_period_ms, min_size });
     Ok(())
 }
 
@@ -256,9 +261,8 @@ pub(crate) fn parse_listen_header(
         monitor_fail: Vec::new(),
         monitor_uri: defaults.and_then(|d| d.monitor_uri.clone()),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
-        balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
+        balance: defaults.and_then(|d| d.balance).unwrap_or_default(),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
-        balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         allbackups: defaults.is_some_and(|d| d.allbackups),
         stick_table: None,
         bwlim_filters: Vec::new(),
@@ -511,9 +515,8 @@ fn backend_from_parts(
         id: None,
         guid,
         description: None,
-        balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
+        balance: defaults.and_then(|d| d.balance).unwrap_or_default(),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
-        balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         allbackups: defaults.is_some_and(|d| d.allbackups),
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
@@ -752,10 +755,7 @@ pub(crate) fn parse_listen_directive(
         "log-steps" => parse_log_steps(&mut proxy.log_steps, tokens, kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),
-        "balance" => {
-            proxy.balance_set = true;
-            parse_balance(&mut proxy.balance, &mut proxy.balance_uri, tokens, kw)
-        }
+        "balance" => parse_balance(&mut proxy.balance, &mut proxy.balance_uri, tokens, kw),
         "http-reuse" => parse_http_reuse(&mut proxy.http_reuse, tokens, kw),
         "hash-type" => {
             let mut ht = proxy.hash_type.unwrap_or_default();
@@ -791,7 +791,15 @@ pub(crate) fn parse_listen_directive(
             parse_track_rule(&mut proxy.stick_rules, tokens, kw)
         }
         "tcp-request" => parse_listen_tcp_request(proxy, tokens, kw),
-        "http-request" => in_section(parse_http_req_rule(&mut proxy.http_req_rules, tokens, kw), "proxy", &proxy.name),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&proxy.http_req_rules) < proxy.http_req_rules.len(), !proxy.use_backends.is_empty(), !proxy.use_servers.is_empty());
+            in_section(parse_http_req_rule(&mut proxy.http_req_rules, tokens, kw), "proxy", &proxy.name)
+        }
+        "hash-balance-factor" => parse_hash_balance_factor(&mut proxy.hash_balance_factor, tokens, kw),
+        "redirect" => {
+            warn_misplaced(kw, false, !proxy.use_backends.is_empty(), !proxy.use_servers.is_empty());
+            parse_redirect_statement(&mut proxy.http_req_rules, tokens, kw, "proxy", &proxy.name)
+        }
         "http-response" => in_section(parse_http_res_rule(&mut proxy.http_res_rules, tokens, kw), "proxy", &proxy.name),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut proxy.http_after_res_rules, tokens, kw), "proxy", &proxy.name)
@@ -951,12 +959,19 @@ pub(crate) fn parse_frontend_directive(
             tokens[1].col,
             "'set-retries' only available in backend or listen section",
         )),
-        "http-request" => in_section(
-            parse_http_req_rule(&mut fe.http_req_rules, tokens, kw)
-                .and_then(|()| set_timeout_sides(&fe.http_req_rules, kw, &fe.name, true, false)),
-            "frontend",
-            &fe.name,
-        ),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&fe.http_req_rules) < fe.http_req_rules.len(), !fe.use_backends.is_empty(), false);
+            in_section(
+                parse_http_req_rule(&mut fe.http_req_rules, tokens, kw)
+                    .and_then(|()| set_timeout_sides(&fe.http_req_rules, kw, &fe.name, true, false)),
+                "frontend",
+                &fe.name,
+            )
+        }
+        "redirect" => {
+            warn_misplaced(kw, false, !fe.use_backends.is_empty(), false);
+            parse_redirect_statement(&mut fe.http_req_rules, tokens, kw, "frontend", &fe.name)
+        }
         "http-response" => in_section(
             parse_http_res_rule(&mut fe.http_res_rules, tokens, kw)
                 .and_then(|()| set_timeout_sides_res(&fe.http_res_rules, kw, &fe.name, true, false)),
@@ -1164,10 +1179,7 @@ pub(crate) fn parse_backend_directive(
             Ok(())
         }
         "use-server" => parse_use_server(&mut be.use_servers, tokens, kw),
-        "balance" => {
-            be.balance_set = true;
-            parse_balance(&mut be.balance, &mut be.balance_uri, tokens, kw)
-        }
+        "balance" => parse_balance(&mut be.balance, &mut be.balance_uri, tokens, kw),
         "http-reuse" => parse_http_reuse(&mut be.http_reuse, tokens, kw),
         "hash-type" => {
             let mut ht = be.hash_type.unwrap_or_default();
@@ -1251,12 +1263,19 @@ pub(crate) fn parse_backend_directive(
         }
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
-        "http-request" => in_section(
-            parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
-                .and_then(|()| set_timeout_sides(&be.http_req_rules, kw, &be.name, false, true)),
-            "backend",
-            &be.name,
-        ),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&be.http_req_rules) < be.http_req_rules.len(), false, !be.use_servers.is_empty());
+            in_section(
+                parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
+                    .and_then(|()| set_timeout_sides(&be.http_req_rules, kw, &be.name, false, true)),
+                "backend",
+                &be.name,
+            )
+        }
+        "redirect" => {
+            warn_misplaced(kw, false, false, !be.use_servers.is_empty());
+            parse_redirect_statement(&mut be.http_req_rules, tokens, kw, "backend", &be.name)
+        }
         "http-response" => in_section(
             parse_http_res_rule(&mut be.http_res_rules, tokens, kw)
                 .and_then(|()| set_timeout_sides_res(&be.http_res_rules, kw, &be.name, false, true)),

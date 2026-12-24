@@ -219,8 +219,8 @@ pub enum HttpReqAction {
     /// takes the filter's `default-limit` / `default-period` (period in ms).
     SetBandwidthLimit {
         name: String,
-        limit: Option<u32>,
-        period_ms: Option<u32>,
+        limit: Option<BwlimValue>,
+        period: Option<BwlimValue>,
     },
     /// `http-request redirect location|prefix|scheme <fmt> [options]`.
     Redirect(RedirectRule),
@@ -381,6 +381,25 @@ pub enum RetriesValue {
     Expr(String),
 }
 
+/// What `set-bandwidth-limit` takes as `limit` (bytes) or `period` (milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BwlimValue {
+    Fixed(u32),
+    /// A sample expression, evaluated when the rule runs.
+    Expr(String),
+}
+
+impl BwlimValue {
+    /// The expression, for one that has it.
+    #[must_use]
+    pub fn expr(&self) -> Option<&str> {
+        match self {
+            Self::Fixed(_) => None,
+            Self::Expr(e) => Some(e),
+        }
+    }
+}
+
 /// Rule pairing an HTTP-request action with an optional condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpReqRule {
@@ -468,8 +487,8 @@ pub enum HttpResAction {
     /// takes the filter's `default-limit` / `default-period` (period in ms).
     SetBandwidthLimit {
         name: String,
-        limit: Option<u32>,
-        period_ms: Option<u32>,
+        limit: Option<BwlimValue>,
+        period: Option<BwlimValue>,
     },
     /// `track-sc[0-2] <fetch> [table <name>] [if|unless <cond>]`, as the [`HttpReqAction`]
     /// variants of the same name, run when the response arrives.
@@ -529,7 +548,8 @@ pub enum RedirectKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectRule {
     pub kind: RedirectKind,
-    /// The log-format text of the location, prefix or scheme.
+    /// The log-format text of the location, prefix or scheme (a statement's has its `%`
+    /// doubled, as it is a plain string).
     pub target: String,
     pub code: u16,
     pub cookie: Option<RedirectCookie>,
@@ -541,6 +561,16 @@ pub struct RedirectRule {
     pub append_slash: bool,
     /// `ignore-empty`: an empty location skips the rule.
     pub ignore_empty: bool,
+    /// A `redirect` line of the section, not an `http-request redirect`: these are the last
+    /// rules of the section's list ([`redirects_at`]) and run once the others are done.
+    pub statement: bool,
+}
+
+/// Where the `redirect` statements of an `http-request` list start.
+#[must_use]
+pub fn redirects_at(rules: &[Located<HttpReqRule>]) -> usize {
+    let statement = |r: &&Located<HttpReqRule>| matches!(&r.action, HttpReqAction::Redirect(rd) if rd.statement);
+    rules.len() - rules.iter().rev().take_while(statement).count()
 }
 
 /// The cookie a redirect sets or clears: of `set-cookie` and `clear-cookie` the last one

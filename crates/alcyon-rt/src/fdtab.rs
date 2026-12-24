@@ -140,6 +140,12 @@ impl FdTab {
         }
     }
 
+    /// Makes room for descriptors up to `max_fd`, so that [`Self::slot`] does not allocate
+    /// for any of them. Without the memory, the table grows on use as before.
+    pub fn reserve(&mut self, max_fd: usize) {
+        let _ = self.entries.try_reserve_exact(max_fd.saturating_sub(self.entries.len()));
+    }
+
     #[must_use]
     pub const fn live(&self) -> usize {
         self.live
@@ -258,6 +264,19 @@ impl FdTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A table with room made for a descriptor takes it without moving (VV-37).
+    #[test]
+    fn a_reserved_table_does_not_grow() {
+        let mut tab = FdTab::with_capacity(4);
+        tab.insert(2, FdState::Mailbox, Interest::READ);
+        tab.reserve(1000);
+        let at = tab.entries.as_ptr();
+        assert!(tab.entries.capacity() >= 1000);
+        tab.insert(999, FdState::Mailbox, Interest::READ);
+        assert_eq!(tab.entries.as_ptr(), at);
+        assert_eq!(tab.state(2), FdState::Mailbox);
+    }
 
     #[test]
     fn insert_and_remove_track_liveness() {

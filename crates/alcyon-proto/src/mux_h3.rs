@@ -73,7 +73,7 @@ pub fn encode_settings() -> Vec<u8> {
 
 /// Appends [`encode_settings`]'s frame to `out`.
 pub fn encode_settings_into(out: &mut Vec<u8>) {
-    let pairs = [(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0), (SETTINGS_QPACK_BLOCKED_STREAMS, 0), (SETTINGS_MAX_FIELD_SECTION_SIZE, 65_536)];
+    let pairs = [(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0), (SETTINGS_QPACK_BLOCKED_STREAMS, 0), (SETTINGS_MAX_FIELD_SECTION_SIZE, crate::h1::max_header_block() as u64)];
     let mut payload = [0u8; 48];
     let mut n = 0;
     for (id, value) in pairs {
@@ -288,15 +288,20 @@ use crate::qpack::{decode_decoder_stream, decode_encoder_stream, decode_qpack_st
 use alcyon_alloc::{PoolBox, Poolable};
 use std::collections::VecDeque;
 
-/// `tune.bufsize` (16384) less 4: the largest frame other than DATA a stream takes
+/// `tune.bufsize` less 4: the largest frame other than DATA a stream takes
 /// (`qcm_stream_rx_bufsz()`); one announced longer is `H3_EXCESSIVE_LOAD` from its header
 /// (`h3.c:2050`).
-pub const MAX_FRAME: usize = 16380;
+fn max_frame() -> usize {
+    crate::h1::bufsize().saturating_sub(4)
+}
 /// The longest frame header: two 8-byte varints.
 const FRAME_HEADER_MAX: usize = 16;
-/// The raw bytes a stream holds before they are framed: one frame of [`MAX_FRAME`] and its
+/// The raw bytes a stream holds before they are framed: one frame of [`max_frame`] and its
 /// header. What the client sends beyond waits in quinn, under the stream's window.
-pub const RX_CAP: usize = MAX_FRAME + FRAME_HEADER_MAX;
+#[must_use]
+pub fn rx_cap() -> usize {
+    max_frame() + FRAME_HEADER_MAX
+}
 /// The DATA bytes a stream's HTX holds for its child: `htx_free_data_space` of an empty
 /// `tune.bufsize` buffer (its 40-byte header, one 8-byte block), as HAProxy's `app_buf` and
 /// h2's receive slot. A stream holding this many is not read until its child takes some.
@@ -375,7 +380,7 @@ pub enum H3Signal {
 pub struct H3StreamCtx {
     pub id: u64,
     pub state: H3StreamState,
-    /// Bytes read from quinn not yet framed (at most [`RX_CAP`]).
+    /// Bytes read from quinn not yet framed (at most [`rx_cap`]).
     pub rx: Vec<u8>,
     /// The decoded request after its head: `Eoh`, `Data`, `Trailer`s, `Eot`, `Eom`.
     pub rx_htx: Htx,
@@ -649,14 +654,14 @@ impl H3MuxContext {
     pub fn rx_room(&self, id: u64) -> usize {
         if is_uni(id) {
             return match self.uni.get(&id) {
-                Some(u) if !matches!(u.kind, Some(UniStreamKind::Unknown(_))) => RX_CAP.saturating_sub(u.rx.len()),
-                _ => RX_CAP,
+                Some(u) if !matches!(u.kind, Some(UniStreamKind::Unknown(_))) => rx_cap().saturating_sub(u.rx.len()),
+                _ => rx_cap(),
             };
         }
         match self.streams.get(&id) {
             Some(st) if st.rx_buffered >= RX_DATA_ROOM => 0,
-            Some(st) => RX_CAP.saturating_sub(st.rx.len()),
-            None => RX_CAP,
+            Some(st) => rx_cap().saturating_sub(st.rx.len()),
+            None => rx_cap(),
         }
     }
 
@@ -1060,7 +1065,7 @@ fn demux_frames(st: &mut H3StreamCtx, rx: &[u8], sh: &mut Shared) -> Result<(usi
             st.phase = ReqPhase::Data;
             continue;
         }
-        if len > MAX_FRAME as u64 {
+        if len > max_frame() as u64 {
             return Err(H3Error::ExcessiveLoad);
         }
         let len = len as usize;
@@ -1248,7 +1253,7 @@ fn control_frames(rx: &[u8], settings_recv: &mut bool, goaway_recv: &mut Option<
             _ if !*settings_recv => return Err(H3Error::MissingSettings),
             _ => {}
         }
-        if len > MAX_FRAME as u64 {
+        if len > max_frame() as u64 {
             return Err(H3Error::ExcessiveLoad);
         }
         let len = len as usize;

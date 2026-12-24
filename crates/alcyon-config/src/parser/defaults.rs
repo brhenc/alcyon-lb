@@ -88,7 +88,7 @@ pub(crate) fn parse_defaults_directive(
             parse_rate_limit(&mut defaults.rate_limit_sessions, inherited, true, "", tokens, kw)
         }
         "balance" => {
-            let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
+            let mut b = defaults.balance.unwrap_or_default();
             parse_balance(&mut b, &mut defaults.balance_uri, tokens, kw)?;
             defaults.balance = Some(b);
             Ok(())
@@ -193,6 +193,7 @@ pub(crate) fn parse_defaults_directive(
         }
         // `HAProxy` keeps no rule of an unnamed `defaults` section: the sections that follow
         // do not inherit them (`src/cfgparse-listen.c`).
+        "redirect" => Err(ConfigError::new(kw.line, kw.col, "'redirect' not allowed in 'defaults' section.")),
         kw_name @ ("http-request" | "http-response" | "http-after-response") if defaults.name.is_none() => {
             Err(ConfigError::new(kw.line, kw.col, format!("'{kw_name}' not allowed in anonymous 'defaults' section.")))
         }

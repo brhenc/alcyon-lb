@@ -102,6 +102,12 @@ pub fn maxsock_value() -> Option<u64> {
 /// [`settle_fd_ceiling`] ran.
 static FD_CEILING: AtomicU64 = AtomicU64::new(0);
 
+/// The ceiling [`past_maxsock`] enforces, 0 before [`settle_fd_ceiling`] ran.
+#[must_use]
+pub fn fd_ceiling() -> usize {
+    usize::try_from(FD_CEILING.load(Ordering::Relaxed)).unwrap_or(usize::MAX)
+}
+
 /// Whether `fd` is past the descriptors `maxsock` sized. `HAProxy` closes any socket whose
 /// descriptor is `>= global.maxsock`, whatever the soft limit on open files allows: an
 /// accepted one pauses the listener (`sock_accept_conn`), a server one fails its connect as

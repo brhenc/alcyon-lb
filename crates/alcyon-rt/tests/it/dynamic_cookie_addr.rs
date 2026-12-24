@@ -55,7 +55,11 @@ impl Drop for TestServer {
 }
 
 fn server(addr: SocketAddr, body: &'static str) -> TestServer {
-    let listener = TcpListener::bind(addr).expect("bind test server");
+    // The port is part of the cookie, so it cannot be another one: a test that was just handed
+    // it by the kernel gets the time to finish.
+    let listener = (0..200)
+        .find_map(|_| TcpListener::bind(addr).map_err(|_| thread::sleep(std::time::Duration::from_millis(50))).ok())
+        .expect("bind test server");
     listener.set_nonblocking(true).expect("nonblocking");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
@@ -125,7 +129,7 @@ impl Drop for Proxy {
 
 fn cfg(backend_body: &str, extra_global: &str) -> String {
     format!(
-        "global\n  thread-groups 1\n{extra_global}  stats socket {{sock}} level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind {{fe}}\n  default_backend b\nbackend b\n  {backend_body}\n"
+        "global\n  thread-groups 1\n{extra_global}  stats socket {{sock}} level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind {{fe}}\n  default_backend b\nbackend b\n  balance roundrobin\n  {backend_body}\n"
     )
 }
 

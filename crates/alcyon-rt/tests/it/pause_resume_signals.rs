@@ -348,6 +348,12 @@ fn an_abns_name_held_at_two_sigttins_is_refused_twice_then_resumed() {
         }
     }
     drop(hold);
+    // A program another test starts holds a copy of the socket between its fork and its exec.
+    let held = || std::fs::read_to_string("/proc/net/unix").is_ok_and(|t| t.contains(&name));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while held() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     run.signal(Signal::Ttin);
     all(&run, true);
     let deadline = Instant::now() + Duration::from_secs(2);

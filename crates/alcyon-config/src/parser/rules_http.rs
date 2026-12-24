@@ -7,7 +7,7 @@ use super::{
     parse_gpc_array_action, parse_sc_counter_action, parse_sc_counter_action_oracle, parse_u16,
     ConfigError, ErrorPageSource,
     AclCondition, HttpAfterResAction, HttpAfterResRule, HttpReqAction, HttpReqRule, HttpResAction,
-    HttpResRule, Located, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, Token,
+    HttpResRule, Located, LogLevel, RedirectCookie, RedirectKind, RedirectRule, RetriesValue, BwlimValue, Token,
 };
 
 /// The single sample expression at `tokens[2]` and the optional condition after it, as
@@ -600,13 +600,15 @@ pub(crate) fn parse_size_u32(text: &str) -> Result<u32, String> {
 /// `set-bandwidth-limit <name> [limit <size>] [period <time>]` (`list` is the rule list,
 /// `arg_at` where the name stands): the arguments come in either order, a repeated one
 /// replaces the one before, and each omitted one takes the filter's default at run time.
+/// A value that is no size (no time) is a sample expression, as `parse_bandwidth_limit`
+/// reads it; the load checks the expression with those of the other rules (`rule_exprs`).
 /// Gives the name, the two arguments and the index where the condition starts.
 pub(crate) fn parse_set_bandwidth_limit_args(
     list: &str,
     tokens: &[Token],
     act_token: &Token,
     arg_at: usize,
-) -> Result<(String, Option<u32>, Option<u32>, usize), ConfigError> {
+) -> Result<(String, Option<BwlimValue>, Option<BwlimValue>, usize), ConfigError> {
     let Some(name) = tokens.get(arg_at).filter(|t| t.text != "if" && t.text != "unless") else {
         return Err(ConfigError::new(
             act_token.line,
@@ -616,8 +618,9 @@ pub(crate) fn parse_set_bandwidth_limit_args(
     };
     let name = name.text.clone();
     let mut limit = None;
-    let mut period_ms = None;
+    let mut period = None;
     let mut i = arg_at + 1;
+    let is_expr = |t: &Token| t.text.starts_with(|c: char| c.is_ascii_alphabetic());
     while let Some(t) = tokens.get(i).filter(|t| t.text != "if" && t.text != "unless") {
         let Some(value) = tokens.get(i + 1) else {
             return Err(ConfigError::new(
@@ -627,15 +630,17 @@ pub(crate) fn parse_set_bandwidth_limit_args(
             ));
         };
         match t.text.as_str() {
+            "limit" if is_expr(value) => limit = Some(BwlimValue::Expr(value.text.clone())),
+            "period" if is_expr(value) => period = Some(BwlimValue::Expr(value.text.clone())),
             "limit" => {
-                limit = Some(parse_size_u32(&value.text).map_err(|_| ConfigError::new(
+                limit = Some(BwlimValue::Fixed(parse_size_u32(&value.text).map_err(|_| ConfigError::new(
                     value.line,
                     value.col,
                     format!("'limit': invalid size value or unknown fetch method '{}'.", value.text),
-                ))?);
+                ))?));
             }
             "period" => {
-                period_ms = Some(parse_time_ms(&value.text).map_err(|m| ConfigError::new(value.line, value.col, format!("'period': {m}")))?);
+                period = Some(BwlimValue::Fixed(parse_time_ms(&value.text).map_err(|m| ConfigError::new(value.line, value.col, format!("'period': {m}")))?));
             }
             other => {
                 return Err(ConfigError::new(
@@ -647,7 +652,7 @@ pub(crate) fn parse_set_bandwidth_limit_args(
         }
         i += 2;
     }
-    Ok((name, limit, period_ms, i))
+    Ok((name, limit, period, i))
 }
 
 /// `wait-for-body time <time> [ at-least <bytes> ] [ if|unless <cond> ]` for
@@ -755,8 +760,43 @@ pub(crate) fn parse_http_req_rule(
     if let (true, None, Some(cond)) = (access, no_warn, &rule.cond) {
         super::acl_scope::report_unreliable(kw.line, action, cond);
     }
-    rules.push(Located::at(kw.line, rule)?);
+    // The `redirect` statements stay the last ones.
+    rules.insert(crate::ast::redirects_at(rules), Located::at(kw.line, rule)?);
     Ok(())
+}
+
+/// `redirect location|prefix|scheme <string> ...` in a section (`proxy_parse_redirect`): a rule
+/// that runs after the section's `http-request` rules, wherever it stands among them.
+pub(crate) fn parse_redirect_statement(rules: &mut Vec<Located<HttpReqRule>>, tokens: &[Token], kw: &Token, kind: &str, name: &str) -> Result<(), ConfigError> {
+    // The arguments are those of `http-request redirect`, one word further on.
+    let line = [&tokens[..1], tokens].concat();
+    let (mut rule, cond) = parse_req_redirect(&line).map_err(|mut e| {
+        if !e.message.contains("no such ACL") {
+            let what = e.message.rsplit("rule : ").next().unwrap_or_default().to_string();
+            e.message = format!("error detected in {kind} '{name}' while parsing redirect rule : {what}");
+        }
+        e
+    })?;
+    rule.statement = true;
+    rule.target = rule.target.replace('%', "%%");
+    rules.push(Located::at(kw.line, HttpReqRule { action: HttpReqAction::Redirect(rule), cond })?);
+    Ok(())
+}
+
+/// Warns of a rule HAProxy runs before the ones above it (`warnif_misplaced_http_req`,
+/// `warnif_misplaced_redirect`): the first kind found is named.
+pub(crate) fn warn_misplaced(kw: &Token, redirects: bool, use_backend: bool, use_server: bool) {
+    let after = match (redirects && kw.text != "redirect", use_backend, use_server) {
+        (true, ..) => "redirect",
+        (_, true, _) => "use_backend",
+        (.., true) => "use-server",
+        _ => return,
+    };
+    super::warn::push(
+        kw.line,
+        crate::ast::global::WarnStyle::Spaced,
+        &format!("a '{}' rule placed after a '{after}' rule will still be processed before.", kw.text),
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1192,10 +1232,10 @@ fn parse_http_req_rule_at(
             cond,
         });
     } else if act_str == "set-bandwidth-limit" {
-        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-request", tokens, act_token, 2)?;
+        let (name, limit, period, next) = parse_set_bandwidth_limit_args("http-request", tokens, act_token, 2)?;
         let cond = expect_cond_at(tokens, next, act_token)?;
         return Ok(HttpReqRule {
-            action: HttpReqAction::SetBandwidthLimit { name, limit, period_ms },
+            action: HttpReqAction::SetBandwidthLimit { name, limit, period },
             cond,
         });
     } else if act_str == "redirect" {
@@ -1598,10 +1638,10 @@ fn parse_http_res_rule_at(
             cond,
         });
     } else if act_str == "set-bandwidth-limit" {
-        let (name, limit, period_ms, next) = parse_set_bandwidth_limit_args("http-response", tokens, act_token, 2)?;
+        let (name, limit, period, next) = parse_set_bandwidth_limit_args("http-response", tokens, act_token, 2)?;
         let cond = expect_cond_in("http-response", tokens, next, act_token)?;
         return Ok(HttpResRule {
-            action: HttpResAction::SetBandwidthLimit { name, limit, period_ms },
+            action: HttpResAction::SetBandwidthLimit { name, limit, period },
             cond,
         });
     } else if act_str == "capture" {
@@ -1968,6 +2008,7 @@ fn parse_req_redirect(tokens: &[Token]) -> Result<(RedirectRule, Option<AclCondi
         keep_query: false,
         append_slash: false,
         ignore_empty: false,
+        statement: false,
     };
     let mut have_kind = false;
     let mut i = 2;
@@ -2413,7 +2454,7 @@ fn parse_http_after_res_rule_at(
 /// `queue`, `tunnel`) needs a proxy with a backend, one of the client side a proxy with a
 /// frontend. Run on the rule `parse_http_req_rule` has just added to `rules`.
 pub(crate) fn set_timeout_sides(rules: &[Located<HttpReqRule>], kw: &Token, name: &str, has_fe: bool, has_be: bool) -> Result<(), ConfigError> {
-    let Some(HttpReqRule { action: HttpReqAction::SetTimeout { timeout_type, .. }, .. }) = rules.last().map(|r| &r.rule) else {
+    let Some(HttpReqRule { action: HttpReqAction::SetTimeout { timeout_type, .. }, .. }) = rules[..crate::ast::redirects_at(rules)].last().map(|r| &r.rule) else {
         return Ok(());
     };
     let missing = match timeout_type.as_str() {

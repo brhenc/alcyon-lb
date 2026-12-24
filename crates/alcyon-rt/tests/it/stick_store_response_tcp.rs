@@ -295,6 +295,52 @@ fn s6_listen_section_store_response() {
     assert_eq!(used, 1, "S6: expected 1 stored key, got {used}");
 }
 
+/// S6b: the key is in the table before the client has the response, whether the server
+/// closes with its answer (one pass reads both, and the stream ends in it) or stays open.
+#[test]
+fn s6b_the_key_is_stored_before_the_response_is_forwarded() {
+    for close in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let s1 = listener.local_addr().expect("addr");
+        let fe = common::reserve_addr();
+        let dir = std::env::temp_dir().join(format!("cct-s6b-{close}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("stats.sock");
+        let cfg = format!(
+            "global\n  nbthread 1\n  stats socket {sock} level admin\ndefaults\n  mode tcp\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+             listen l\n  bind {fe}\n  stick-table type string len 16 size 100\n  tcp-response inspect-delay 1s\n  tcp-response content accept if {{ res.len ge 4 }}\n  stick store-response res.payload(0,4)\n  server s1 {s1}\n",
+            sock = sock.display()
+        );
+        let proc = start(&cfg, &sock);
+        // `start` probed the listener: those connections reached the server too.
+        listener.set_nonblocking(true).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        while listener.accept().is_ok() {}
+        listener.set_nonblocking(false).unwrap();
+        for i in 0..20u32 {
+            let mut c = TcpStream::connect(fe).expect("connect");
+            c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+            c.write_all(b"init").expect("send");
+            let (mut s, _) = listener.accept().expect("accept");
+            s.read_exact(&mut [0u8; 4]).expect("the request");
+            s.write_all(format!("K{i:03}:s1").as_bytes()).expect("answer");
+            let held = if close {
+                drop(s);
+                None
+            } else {
+                Some(s)
+            };
+            let mut got = [0u8; 7];
+            c.read_exact(&mut got).expect("the response");
+            let used = show_table_used(&sock, "l");
+            assert_eq!(used, i + 1, "S6b: close={close}: {:?} is not in the table", String::from_utf8_lossy(&got));
+            drop((held, c));
+        }
+        drop(proc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A TCP server that accepts and closes without sending anything.
 fn tcp_server_close() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");

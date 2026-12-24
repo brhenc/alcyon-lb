@@ -226,6 +226,11 @@ impl FusedConn {
     }
 }
 
+/// The most Initial packets a connection waiting for [`FusedEndpoint::accept_deferred`] keeps
+/// after its first: a `ClientHello` with post-quantum key shares takes two datagrams. One past
+/// it counts as lost, and the client sends it again.
+const MAX_DEFERRED_MORE: usize = 7;
+
 /// Queued client Initial packet waiting for `FusedEndpoint::accept_deferred` (Q-5).
 struct DeferredInitial {
     remote: SocketAddr,
@@ -238,6 +243,8 @@ struct DeferredInitial {
     counted_half_open: bool,
     pn_offset: usize,
     packet: Vec<u8>,
+    /// The Initial packets that came after `packet`, as (`pn_offset`, packet) (T710).
+    more: Vec<(usize, Vec<u8>)>,
 }
 
 /// One slot in the direct CID slab.
@@ -1304,6 +1311,9 @@ impl FusedEndpoint {
             d.counted_half_open,
         );
         let _ = self.process_initial_packet(handle, now, d.pn_offset, &mut d.packet);
+        for (pn_offset, mut packet) in d.more {
+            let _ = self.process_initial_packet(handle, now, pn_offset, &mut packet);
+        }
         true
     }
 
@@ -1858,7 +1868,10 @@ impl QuicTransport for FusedEndpoint {
                                     );
                                     return Ok(DatagramOutcome::Accepted);
                                 }
-                                if self.deferred.iter().any(|d| d.pkt_dcid == dcid) {
+                                if let Some(d) = self.deferred.iter_mut().find(|d| d.pkt_dcid == dcid) {
+                                    if d.more.len() < MAX_DEFERRED_MORE {
+                                        d.more.push((pn_offset, self.rx_scratch[offset..pkt_end].to_vec()));
+                                    }
                                     any_accepted = true;
                                     offset = pkt_end;
                                     continue;
@@ -1907,6 +1920,7 @@ impl QuicTransport for FusedEndpoint {
                                         counted_half_open,
                                         pn_offset,
                                         packet: self.rx_scratch[offset..pkt_end].to_vec(),
+                                        more: Vec::new(),
                                     });
                                     any_accepted = true;
                                     offset = pkt_end;
@@ -3337,6 +3351,29 @@ mod tests {
         assert!(server2.has_deferred(), "pinned peer Initial must be accepted during soft stop");
         assert!(server2.accept_deferred(now));
         assert_eq!(server2.active_handles.len(), 1);
+    }
+
+    /// Later Initial packets of a connection that waits to be accepted wait with it, up to
+    /// [`MAX_DEFERRED_MORE`] (T710).
+    #[test]
+    fn t710_initials_of_a_deferred_connection_are_kept() {
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        server.defer_accepts();
+        let now = Instant::now();
+        let client: SocketAddr = "127.0.0.1:56011".parse().unwrap();
+        let (_ep, _h, mut conn) = make_client("127.0.0.1:4433".parse().unwrap(), now);
+        let mut buf = Vec::new();
+        let t = conn.poll_transmit(now, 1, &mut buf).expect("initial");
+        for _ in 0..MAX_DEFERRED_MORE + 3 {
+            let _ = server.handle_datagram(now, client, None, &buf[..t.size]);
+        }
+        assert_eq!(server.deferred.len(), 1);
+        assert_eq!(server.deferred[0].more.len(), MAX_DEFERRED_MORE);
+        assert!(server.accept_deferred(now));
+        assert!(!server.has_deferred());
+        // Each packet kept was read: its bytes count towards what may be sent back.
+        let received = server.slots.iter().find_map(|s| s.live.as_ref()).expect("connection").bytes_received;
+        assert_eq!(received, ((MAX_DEFERRED_MORE + 1) * t.size) as u64);
     }
 
     #[test]

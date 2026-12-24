@@ -173,8 +173,9 @@ fn access_log_prints_the_address() {
     let h = get(&mut c, "/");
     let (ip, port) = header(&h, "x-peer").split_once('|').map(|(i, p)| (i.to_string(), p.to_string())).unwrap();
     drop(c);
-    get(&mut connect(ok), "/deny");
+    // Before the next request: another thread may take that one, and log it first.
     assert_eq!(line(&collector), format!("LOG 200 bi={ip} bp={port} si=127.0.0.1"));
+    get(&mut connect(ok), "/deny");
     assert_eq!(line(&collector), "LOG 403 bi=- bp=- si=-");
     let mut c = connect(refused);
     c.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").unwrap();

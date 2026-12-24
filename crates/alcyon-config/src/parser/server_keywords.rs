@@ -77,11 +77,8 @@ const ROUTE: Unimplemented = Refuse("Alcyon does not implement it; requests woul
 pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // src/server.c
     not_for_default!("guid", Arg::Word, Ignore("a global identifier for the CLI and stats")),
-    kw!("ws", Arg::Word, Ignore("the protocol for WebSocket; Alcyon upgrades over HTTP/1.1")),
     not_for_default!("id", Arg::Word, Ignore("handled with the other server keywords in parse_server")),
     kw!("idle-ping", Arg::Delay, Ignore("idle connection pings")),
-    kw!("log-bufsize", Arg::Word, Ignore("log servers only")),
-    kw!("log-proto", Arg::Word, Ignore("log servers only")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),
     kw!("namespace", Arg::Word, ROUTE),
     // `HAProxy` takes it anywhere and reads it in a `peers` section only.
@@ -123,6 +120,31 @@ fn find(word: &str) -> Option<&'static ServerKeyword> {
 /// `'server s1' : ` or, on a `default-server` line, nothing, as `HAProxy` prefixes it.
 pub(crate) fn server_prefix(server: Option<&str>) -> String {
     server.map_or_else(String::new, |s| format!("'server {s}' : "))
+}
+
+/// `log-proto <legacy|octet-count>` (`srv_parse_log_proto`): whether it is `octet-count`.
+pub(crate) fn parse_log_proto(tokens: &[Token], i: usize, server: Option<&str>) -> Result<bool, ConfigError> {
+    let who = server_prefix(server);
+    let (kw, arg) = (&tokens[i], tokens.get(i + 1).map_or("", |t| t.text.as_str()));
+    match arg {
+        "legacy" => Ok(false),
+        "octet-count" => Ok(true),
+        _ => Err(ConfigError::new(kw.line, kw.col, format!("{who}'log-proto' expects one of 'legacy' or 'octet-count' but got '{arg}'."))),
+    }
+}
+
+/// `log-bufsize <size>` (`srv_parse_log_bufsize`): `atoi` of the size, which must be positive.
+/// Whether a buffer can be that small is seen when a log server gets one.
+pub(crate) fn parse_log_bufsize(tokens: &[Token], i: usize, server: Option<&str>) -> Result<u32, ConfigError> {
+    let who = server_prefix(server);
+    let kw = &tokens[i];
+    let Some(arg) = tokens.get(i + 1).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(kw.line, kw.col, format!("{who}'log-bufsize' expects an integer argument.")));
+    };
+    u32::try_from(atol(&arg.text))
+        .ok()
+        .filter(|&n| n > 0 && i32::try_from(n).is_ok())
+        .ok_or_else(|| ConfigError::new(kw.line, kw.col, format!("{who}log-bufsize has to be > 0..")))
 }
 
 /// The argument of `tokens[i]`, or `HAProxy`'s error for a missing one.

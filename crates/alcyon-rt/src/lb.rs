@@ -169,7 +169,7 @@ pub fn first_backup(proxy: &Proxy) -> Option<usize> {
 /// a handful of `eb32` operations, here pops and inserts on small sorted vectors whose
 /// capacity is reserved at the rebuild: no allocation either.
 #[derive(Debug, Default)]
-pub struct Fwrr(std::sync::Mutex<Option<Box<FwrrPair>>>, std::sync::atomic::AtomicU32);
+pub struct Fwrr(std::sync::Mutex<Option<Box<FwrrPair>>>, std::sync::atomic::AtomicU32, AtomicU64);
 
 /// `lbprm.fwrr.act` and `lbprm.fwrr.bck`: the active servers' trees and the backups' ones.
 /// The backups' are only built and synced under `option allbackups`; without it they stay
@@ -185,6 +185,21 @@ impl Fwrr {
     /// ([`round_robin`] compares this generation, not every server, per pick).
     pub fn changed(&self) {
         self.1.fetch_add(1, Ordering::Release);
+    }
+
+    /// The greatest weight among the servers (a warm-up only lowers one): found once per
+    /// change of a weight, whose generation it is kept with.
+    fn top_weight(&self, proxy: &Proxy) -> u32 {
+        // One past the generation, so that a fresh `Fwrr` has none.
+        let generation = self.1.load(Ordering::Acquire).wrapping_add(1);
+        let kept = self.2.load(Ordering::Relaxed);
+        if (kept >> 32) as u32 == generation {
+            return kept as u32;
+        }
+        let set = proxy.srv_set();
+        let top = (0..set.len()).filter_map(|i| set.weight_at(i)).max().unwrap_or(1).max(1);
+        self.2.store(u64::from(generation) << 32 | u64::from(top), Ordering::Relaxed);
+        top
     }
 }
 
@@ -492,36 +507,37 @@ pub fn first(proxy: &Proxy) -> Option<usize> {
     first_backup(proxy)
 }
 
-/// Fast, non-cryptographic PRNG state for `balance random`. Seeded once from process-local
-/// entropy (time + a stack address) and then advanced with xorshift64*; this avoids a syscall
-/// on every request the way a `getrandom()` call per draw would, matching HAProxy's own
-/// `statistical_prng()`, which is also a reseeded xorshift generator, not a syscall.
-static RANDOM_STATE: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// The state of this thread's non-cryptographic generator (`statistical_prng_state`), its
+    /// first value from process-local entropy: a draw is no system call, and writes nothing
+    /// another thread reads.
+    static RANDOM_STATE: std::cell::Cell<u64> = std::cell::Cell::new(initial_seed());
+}
 
+/// The clock and an address of this thread's own; odd, so never the zero state xorshift
+/// cannot leave.
 fn initial_seed() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        .unwrap_or(0);
-    let addr = std::ptr::addr_of!(RANDOM_STATE) as u64;
-    // Odd, so never the zero state xorshift cannot leave.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let addr = std::ptr::addr_of!(nanos) as u64;
     (nanos ^ addr.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15) | 1
 }
 
 pub(crate) fn next_random_u64() -> u64 {
-    let mut new_state = 0u64;
-    // Racing initializers on the very first call converge on some non-zero state either
-    // way; correctness of the load balancer does not depend on which writer wins.
-    let _ = RANDOM_STATE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-        let mut x = if x == 0 { initial_seed() } else { x };
+    RANDOM_STATE.with(|s| {
+        let mut x = s.get();
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        new_state = x;
-        Some(x)
-    });
-    new_state
+        s.set(x);
+        x
+    })
+}
+
+/// A random number in `0..range` (`statistical_prng_range`).
+#[allow(clippy::cast_possible_truncation)]
+fn random_below(range: u32) -> u32 {
+    ((next_random_u64() >> 32) * u64::from(range) >> 32) as u32
 }
 
 /// The usable servers of one class (`backup` false: the actives) and their weights
@@ -551,41 +567,76 @@ fn at(proxy: &Proxy, pos: u32, backup: bool) -> Option<usize> {
     at
 }
 
-/// Random draw over the weighted server set (`balance random`, `balance random(N)`).
-/// Draws `draws` candidates weighted by server weight and keeps the least loaded one
-/// (lowest `actconn / weight`), matching HAProxy's `get_server_rnd`. A server at `maxconn`
-/// is not a candidate, so the queue is never picked for a request it cannot serve.
+/// The most servers [`draw`] tries before it adds the weights up.
+const RANDOM_TRIES: u32 = 16;
+
+/// A usable server of one class, drawn by weight; never `not`, unless it is the only one.
+///
+/// A server drawn evenly is kept with the odds of its weight to the greatest one, which is
+/// exact and, where most servers are usable, costs the same for two servers and for thousands.
+/// When that finds none, the usable ones are added up and the draw is made over them.
+fn draw(proxy: &Proxy, backup: bool, not: Option<usize>) -> Option<usize> {
+    let set = proxy.srv_set();
+    if !backup {
+        let n = u32::try_from(set.len()).unwrap_or(u32::MAX);
+        let top = proxy.fwrr.top_weight(proxy);
+        for _ in 0..RANDOM_TRIES {
+            let idx = random_below(n) as usize;
+            if Some(idx) == not || set.backup_at(idx) || !is_selectable(proxy, idx) {
+                continue;
+            }
+            let w = set.effective_weight_at(idx).unwrap_or(1);
+            if w >= top || random_below(top) < w {
+                return Some(idx);
+            }
+        }
+    }
+    let others = || usable(proxy, backup).filter(|&(i, _)| Some(i) != not);
+    let total = others().fold(0u32, |t, (_, w)| t.saturating_add(w));
+    if total == 0 {
+        return not;
+    }
+    let mut pos = random_below(total);
+    let mut at = None;
+    for (idx, w) in others() {
+        at = Some(idx);
+        if pos < w {
+            break;
+        }
+        pos -= w;
+    }
+    at
+}
+
+/// Random draw over the weighted server set (`balance random`, `balance random(N)`, and with one
+/// draw a backend without a `balance` line), as `HAProxy`'s `get_server_rnd`: `draws` candidates,
+/// each other than the one kept so far; of two, the one with fewer streams for its weight is
+/// kept, at the same load the one with the lower rate. A server at `maxconn` is not a
+/// candidate, so the queue is never picked for a request another server can take.
 #[must_use]
 pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
-    let mut total_weight = usable(proxy, false).fold(0u32, |t, (_, w)| t.saturating_add(w));
+    // The only server, usable: nothing to draw.
+    if proxy.srv_set().len() == 1 && !proxy.srv_set().backup_at(0) && is_selectable(proxy, 0) {
+        return Some(0);
+    }
     // With `option allbackups`, no usable active server means the draw runs over the
     // backups instead of taking the first one alone (`lbprm.fbck`); without it the
-    // first usable backup alone takes it, as before.
-    let backup = total_weight == 0 && proxy.allbackups;
-    if backup {
-        total_weight = usable(proxy, true).fold(0u32, |t, (_, w)| t.saturating_add(w));
-    }
-    if total_weight == 0 {
-        return first_backup(proxy);
-    }
-    let draw_one = || at(proxy, (next_random_u64() % u64::from(total_weight)) as u32, backup);
-
-    let mut best = draw_one()?;
-    for _ in 1..draws.max(1) {
-        let candidate = draw_one().unwrap_or(best);
-        if candidate == best {
-            continue;
-        }
-        let best_weight = u64::from(proxy.srv_set().effective_weight_at(best).unwrap_or(1).max(1));
-        let cand_weight = u64::from(proxy.srv_set().effective_weight_at(candidate).unwrap_or(1).max(1));
-        let best_load = u64::from(proxy.srv_set().actconn_at(best));
-        let cand_load = u64::from(proxy.srv_set().actconn_at(candidate));
-        // Cross-multiplied comparison of (load / weight): keep whichever is less loaded
-        // relative to its own capacity.
-        if cand_load.saturating_mul(best_weight) > best_load.saturating_mul(cand_weight) {
-            // candidate is more loaded than best -- keep best.
-        } else {
-            best = candidate;
+    // first usable backup alone takes it.
+    let (mut best, backup) = match draw(proxy, false, None) {
+        Some(i) => (i, false),
+        None if proxy.allbackups => (draw(proxy, true, None)?, true),
+        None => return first_backup(proxy),
+    };
+    let set = proxy.srv_set();
+    let weight = |i| u64::from(set.effective_weight_at(i).unwrap_or(1).max(1));
+    let load = |i| u64::from(set.actconn_at(i));
+    let rate = |i| set.sess_rate_at(i).map_or(0, crate::engine::RateCtr::rate);
+    for _ in 1..draws {
+        let Some(next) = draw(proxy, backup, Some(best)).filter(|&i| i != best) else { break };
+        let (wb, wn) = (weight(best), weight(next));
+        let keep = (load(best) * wn).cmp(&(load(next) * wb)).then_with(|| (rate(best) * wn).cmp(&(rate(next) * wb)));
+        if keep != std::cmp::Ordering::Less {
+            best = next;
         }
     }
     Some(best)

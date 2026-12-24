@@ -258,21 +258,37 @@ fn head_gets_the_head_only_and_the_method_does_not_matter_otherwise() {
     assert!(p.starts_with("HTTP/1.1 200 OK\r\n") && p.contains("# TYPE haproxy_process_uptime_seconds gauge"), "{p}");
 }
 
-/// The memory numbers are `show info`'s: the same names in both, and the process memory
-/// families are served. A burst of held connections raises the pool and connection numbers,
-/// and they come back.
+fn read(body: &str, name: &str) -> f64 {
+    body.lines().find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' '))).unwrap_or_else(|| panic!("{name} in {body}")).parse().expect("number")
+}
+
+/// A burst of held connections raises the pool and connection numbers, and they come back.
+/// In a process of its own: the counts are the process's, and here other tests' engines share it.
 #[test]
-fn memory_and_connection_metrics_move_with_a_burst() {
-    let mut run = start();
-    let read = |body: &str, name: &str| -> f64 {
-        body.lines().find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(' '))).unwrap_or_else(|| panic!("{name} in {body}")).parse().expect("number")
+fn a_burst_moves_the_connection_and_pool_numbers() {
+    let fe = common::reserve_addr();
+    let cfg = CFG.replace("@FE@", &fe.to_string()).replace("@S1@", &common::reserve_port().to_string()).replace("@S2@", &common::reserve_port().to_string());
+    let path = std::env::temp_dir().join(format!("alcyon-promex-burst-{}.cfg", std::process::id()));
+    // One thread, as the pools are kept per thread.
+    std::fs::write(&path, format!("global\n  nbthread 1\n{}", cfg.replace("timeout client 5s", "timeout client 60s"))).expect("cfg");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_alcyon"))
+        .args(["-db", "-f"])
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    assert!(common::wait_listening(fe), "the proxy listens");
+    let get = |target: &str| -> String {
+        let mut s = TcpStream::connect(fe).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
     };
-    for fam in ["haproxy_process_max_memory_bytes", "haproxy_process_pool_allocated_bytes", "haproxy_process_pool_used_bytes", "haproxy_process_pool_failures_total", "haproxy_process_current_connections"] {
-        assert!(body_of(&run.get("/metrics")).contains(&format!("# TYPE {fam} ")), "{fam}");
-    }
-    let before = body_of(&run.get("/metrics"));
+    let before = body_of(&get("/metrics"));
     // 30 clients connect and send half a request: the sessions and their buffers are held.
-    let fe = run.fe;
     let held: Vec<TcpStream> = (0..30)
         .map(|_| {
             let mut s = TcpStream::connect(fe).expect("connect");
@@ -280,12 +296,12 @@ fn memory_and_connection_metrics_move_with_a_burst() {
             s
         })
         .collect();
-    // The engine takes the 30 connections as its thread gets to them: scrape until they show
+    // The proxy takes the 30 connections as it gets to them: scrape until they show
     // (up to 20 s), not after a fixed second.
     let deadline = Instant::now() + Duration::from_secs(20);
     let during = loop {
-        run.settle(Duration::from_millis(250));
-        let b = body_of(&run.get("/metrics"));
+        thread::sleep(Duration::from_millis(250));
+        let b = body_of(&get("/metrics"));
         if read(&b, "haproxy_process_current_connections") >= read(&before, "haproxy_process_current_connections") + 30.0 || Instant::now() > deadline {
             break b;
         }
@@ -295,8 +311,8 @@ fn memory_and_connection_metrics_move_with_a_burst() {
     drop(held);
     let deadline = Instant::now() + Duration::from_secs(20);
     let after = loop {
-        run.settle(Duration::from_millis(250));
-        let b = body_of(&run.get("/metrics"));
+        thread::sleep(Duration::from_millis(250));
+        let b = body_of(&get("/metrics"));
         if read(&b, "haproxy_process_current_connections") <= read(&before, "haproxy_process_current_connections") + 1.0 || Instant::now() > deadline {
             break b;
         }
@@ -305,6 +321,19 @@ fn memory_and_connection_metrics_move_with_a_burst() {
     // Q2 (S4): the burst's slots are kept, as `HAProxy` keeps its pools, and only `pool_gc` gives
     // them back; the use must not grow past the peak (a scrape or two may take a slot more).
     assert!(read(&after, "haproxy_process_pool_used_bytes") <= read(&during, "haproxy_process_pool_used_bytes") + 16384.0, "pool use grows after the burst: {} then {} then {}", read(&before, "haproxy_process_pool_used_bytes"), read(&during, "haproxy_process_pool_used_bytes"), read(&after, "haproxy_process_pool_used_bytes"));
+    common::stop(&mut child);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The memory numbers are `show info`'s: the same names in both, and the process memory
+/// families are served.
+#[test]
+fn the_memory_numbers_are_those_of_show_info() {
+    let mut run = start();
+    for fam in ["haproxy_process_max_memory_bytes", "haproxy_process_pool_allocated_bytes", "haproxy_process_pool_used_bytes", "haproxy_process_pool_failures_total", "haproxy_process_current_connections"] {
+        assert!(body_of(&run.get("/metrics")).contains(&format!("# TYPE {fam} ")), "{fam}");
+    }
+    let after = body_of(&run.get("/metrics"));
     // `show info` reads the same sources.
     let mut pairs = alcyon_rt::stats::InfoPairs::default();
     alcyon_rt::stats::process_info_pairs(&mut pairs, &run.engine.proxies);

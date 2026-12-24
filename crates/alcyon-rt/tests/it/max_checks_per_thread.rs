@@ -35,9 +35,9 @@ fn backend_lines(addrs: &[std::net::SocketAddr]) -> String {
     s
 }
 
-/// Listeners on their own ports (one per server). Each, on accept, records the arrival (server
-/// name, seconds since `t0`) and bumps the in-flight count; it then reads the request, sleeps
-/// `delay`, answers `HTTP/1.1 200 OK` and closes.
+/// Listeners on their own ports (one per server). Each reads the check request, records the
+/// arrival (server name, seconds since `t0`) and bumps the in-flight count; it then sleeps
+/// `delay`, answers `HTTP/1.1 200 OK` and closes. A connection without a request isn't counted.
 struct CheckListeners {
     addrs: Vec<std::net::SocketAddr>,
     arrivals: Arc<Mutex<Vec<(String, f64)>>> ,
@@ -67,6 +67,19 @@ fn spawn_listeners(count: u32, delay: Duration, t0: Instant) -> CheckListeners {
                     let mc = Arc::clone(&mc);
                     let arr = Arc::clone(&arr);
                     thread::spawn(move || {
+                        let mut buf: Vec<u8> = Vec::new();
+                        let mut b = [0u8; 1024];
+                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                        loop {
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                            match s.read(&mut b) {
+                                // No whole request: not a check (another test probing the port).
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&b[..n]),
+                            }
+                        }
                         let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                         loop {
                             let old = mc.load(Ordering::SeqCst);
@@ -81,19 +94,6 @@ fn spawn_listeners(count: u32, delay: Duration, t0: Instant) -> CheckListeners {
                         {
                             let mut a = arr.lock().unwrap();
                             a.push((server, now));
-                        }
-                        let mut buf: Vec<u8> = Vec::new();
-                        let mut b = [0u8; 1024];
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                        loop {
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                            match s.read(&mut b) {
-                                Ok(0) => break,
-                                Ok(n) => buf.extend_from_slice(&b[..n]),
-                                Err(_) => break,
-                            }
                         }
                         thread::sleep(delay);
                         // Before the answer: it ends the check, and the next one may be here

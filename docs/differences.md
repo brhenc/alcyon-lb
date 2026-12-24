@@ -173,7 +173,7 @@ without it. HAProxy accepts them (when built with the feature).
 | family | refused keywords |
 |---|---|
 | Lua | `lua-load`, `lua-load-per-thread`, `lua-prepend-path`, `tune.lua.*`, `http-request` / `http-response` actions `lua.<name>`, `tcp-request ... lua.<name>` ("lua actions require Lua support"), `lua.<name>` fetches and converters in `%[...]`, `use-service` as a section keyword and `tcp-request content use-service` (`http-request use-service prometheus-exporter` works, see below) |
-| SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period`, with `set-bandwidth-limit` in `http-request`, `http-response` and `tcp-request content`); the bwlim shared mode (`key` / `table` / `limit` / `period`) is refused. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
+| SPOE and filters | `filter compression`, and any `filter` line other than `filter spoe` in a frontend and `filter bwlim-in` / `filter bwlim-out` in per-stream mode (`default-limit` / `default-period` / `min-size`, with `set-bandwidth-limit`, its `limit` and `period` a value or a sample expression, in `http-request`, `http-response` and `tcp-request content`; the pace is HAProxy's, T701); the bwlim shared mode (`key` / `table` / `limit`), `filter-config bwlim-*` and `set-bandwidth-limit` in `tcp-response content` are refused. Two differences: several limits of one direction apply in the order their rules ran, not the filters' (each byte still passes all of them), and the statistics page is a reply of the proxy itself, which no limit holds. `filter spoe` is supported (C0388) for the `on-frontend-http-request` event only: SPOP connections (`mode spop` backends), `spoe-agent` / `spoe-message` / `spoe-group` config files, and AGENT-ACK `set-var` / `unset-var` writes as `<scope>.<var-prefix>.<name>`. `send-spoe-group` (C0389) is supported in `tcp-request content`, `http-request` and `http-response`: the group's messages go out over the engine's connection and ACK actions are applied as above, with the engine and group checked at load in the rule's own frontend, as HAProxy does (a backend or listen rule finds no engine, since only a frontend holds `filter spoe`). An engine id that two frontends define is refused for `send-spoe-group` (HAProxy keeps each rule on its own frontend's agent; Alcyon resolves the engine by name at run time). Other SPOE events (`on-client-session`, `on-switching-rules`, TCP/HTTP backend and response events), `send-spoe-group` in `tcp-response content`, `send-spoe`, and `filter spoe` in backend/listen sections are refused by name. When an agent's `timeout processing` is unset, HAProxy waits indefinitely; Alcyon bounds the wait to 30s so a dead agent cannot stall a worker thread. |
 | Compression | `compression algo/type/offload/...` |
 | Peers | in a `peers` section: `socks4`, `accept-netscaler-cip` and any address other than `<ip>:<port>` (see "`peers` sections" below); on a `stick-table`: `nopurge`, `recv-only`, `write-to`, `brates-factor` |
 | Cache | `cache` sections, `http-request cache-use`, `http-response cache-store` |
@@ -258,7 +258,6 @@ Different, and what to do instead:
 | `show info` `CumConns`, `CumReq` | count the CLI connection too | do not |
 | `log` to a unix datagram socket | works | works (`unix@/path`, `/path`, `unix@@abstract`); not compared with HAProxy, whose `sendmsg()` to a socket bound in the test failed with ENOENT |
 | a client that closes during the TLS handshake | session gone at once | counted in `scur` until its timeout (found, not fixed) |
-| `%fi`, `Connect from ... to` on a wildcard bind | the accepted socket's address | the listener's configured address |
 
 ## `%U` of an HTTP/2 upload whose END_STREAM comes alone (T682)
 
@@ -312,6 +311,13 @@ that ask HAProxy for its version need it: the Data Plane API adds a server at ru
 HAProxy 2.6 on, and takes Alcyon's own number for an older one. It then reloads for each change,
 or refuses the ones that have no reload to fall back to. It changes nothing else.
 
+## `tune.alcyon.reported-name <name>`: an Alcyon-only global keyword (T702)
+
+The `Name:` `show info` gives, in every format, instead of `Alcyon`. Off by default. One word of
+at most 64 bytes without control characters. For tools, and HAProxy reg-tests, that expect
+`Name: HAProxy`; `harness/vtc_runner.py` sets it for such a test and says so. It changes nothing
+else.
+
 ## Commands the Data Plane API and the ingress controller ask for (T685)
 
 - `acme status` is an empty table: Alcyon has no ACME client.
@@ -364,8 +370,7 @@ HAProxy: no body, the client's DATA held until the server answers, a tunnel afte
 the data dropped after any other. Measured on 3.6-dev1; what differs:
 
 - a `host` field that is not the `:authority` is refused (`RST_STREAM` PROTOCOL_ERROR), for a CONNECT
-  as for any request; HAProxy sends the server the authority in its place;
-- `%U` does not count tunnel data the client sent to a server that refused; HAProxy counts it.
+  as for any request; HAProxy sends the server the authority in its place.
 
 ## HTTP/2 to servers: one stream per connection (T540)
 
@@ -395,8 +400,27 @@ client session: 26 connections for 26 client sessions, T533 A.3 row 6). Measured
 - `%B` of an h2 response follows HAProxy's HTX count (no reason phrase; the `transfer-encoding:
   chunked` written for a response without a length counts 25 bytes less), measured equal for
   bodies of 2, 19, 1000 and 40000 bytes.
-- CONNECT to an h2 server: HAProxy tunnels it; Alcyon's codec refuses it, 502, no stream opened
-  (CONNECT and WebSocket to h2 servers: T548).
+
+## Tunnels to HTTP/2 servers (T548)
+
+A CONNECT goes to an h2 server as a CONNECT, a WebSocket or another `Upgrade` as an extended CONNECT
+(RFC 8441) once the server's SETTINGS allow it (502 `SH` if they do not), from HTTP/1.1 and HTTP/2
+clients, and each side ends on its own, as in HAProxy. Measured on 3.6-dev1; pinned in
+`crates/alcyon-rt/tests/it/h2_server_tunnels.rs`. What differs:
+
+- a server with `proto h1` and a TLS `alpn` that selects `h2` is spoken to in HTTP/2; HAProxy speaks
+  HTTP/1.1 to it all the same and answers 502;
+- `:scheme` is `https` for an HTTP/2 client's request whatever it sent, as for any request to an h2
+  server; HAProxy passes the client's;
+- `timeout tunnel` and a reset by the client close the server connection; HAProxy ends or resets the
+  stream. An HTTP/2 client is reset with CANCEL on that timeout; HAProxy ends the stream, then
+  resets it with NO_ERROR;
+- a 200 with END_STREAM to an upgrade opens a tunnel whose client side goes on; HAProxy ends it;
+- a 201 or 204 to an HTTP/2 client's extended CONNECT is relayed; HAProxy resets the stream
+  (INTERNAL_ERROR);
+- a `content-length` in the 200 that opens an upgrade is not in the client's 101; HAProxy keeps it;
+- `%B` of the 502 for an upgrade asked for in HTTP/1.0 is 0, not 65, and `%U` of a request answered
+  101 before its end counts the body bytes read by then.
 
 ## `tune.maxaccept`: the default is no limit (T295)
 
@@ -469,17 +493,14 @@ in HAProxy).
 | | HAProxy | Alcyon | what to do |
 |---|---|---|---|
 | `maxconnrate`, `maxsessrate`, `maxsslrate` (global) | accepted; the listeners stop when the per-second rate is reached | implemented (T349): see the `maxcomprate` section below |
-| `rate-limit sessions` (frontend) | accepted | **refused at load** (unknown keyword) | limit per source with a stick table (`sc_conn_rate`) until implemented (T349) |
-| `timeout client-fin` | accepted | **refused at load** | remove it; half-closed clients wait for `timeout client` (T349) |
-| Idle HTTP/2 connection after a request | GOAWAY after `timeout http-keep-alive` (else `http-request`, else `client`) | GOAWAY after `timeout client` only: an idle h2 connection lives longer (5.7 s vs 1.7 s with client 6s, http-request 4s, keep-alive 2s) | set `timeout client` close to the keep-alive you want for h2 until fixed (T349) |
+| `timeout client-fin`, `timeout server-fin` in `mode http` | accepted | **refused at load** (they work in `mode tcp`) | remove them; half-closed clients wait for `timeout client` (T349) |
 | `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | implemented (C0236): a fetch that may still change is a MISS until the delay expires; `req.proto_http` parses a complete buffered head in TCP mode | — |
 | A content `reject` after the inspect delay | FIN after the inspect delay | FIN at the inspect delay (C0236) | — |
-| h2 HEADERS without END_HEADERS at `timeout http-request` | GOAWAY, then close | close without GOAWAY | none needed |
-| After a `wait-for-body` 408 | keeps the connection | closes it | none needed |
-| Stalled HTTP/1 upload | 400 at 2x `timeout client` | 400 at 1x `timeout client` (stricter) (VV-9) | none needed |
+| Upload that stalls behind a server's whole response (HTTP/1) | logged `cL--` at `timeout client`, the connection closed at the end of a second one | logged the same, closed at the end of the first (VV-9) | none needed |
+| A client's FIN while the server has not answered | `timeout server` goes on from where it was | it starts again (the end comes up to the time already waited later) | none needed |
+| HTTP/1 text, a part of the preface's length, on a `proto h2` bind | no answer, closed at the end of the timeout | closed at once (VV-5) | none needed |
 | TLS handshake that stalls | `timeout client` only | also `timeout http-request` (stricter) | none needed |
 | `timeout client-hs` on a QUIC bind | applies to the QUIC handshake (`quic_conn.c`) | not implemented (out of scope): QUIC handshakes are not timed by `timeout client-hs` | none needed |
-| h2 connection that never sends a request | GOAWAY at `timeout http-request` | close at `timeout http-request` without GOAWAY | none needed |
 
 ## Request-head violations that dev11 refuses and its `http-hardening` can accept
 
@@ -1151,7 +1172,7 @@ rather than parsing and silently dropping it:
   `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`, `no-tls-tickets`,
   `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`, `renegotiate`,
   `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`, `source`,
-  `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
+  `strict-maxconn`, `tls-tickets`, `usesrc`.
 * **Non-dynamic server options** (not in HAProxy's `add server help`, e.g. `socks4`, `resolvers`,
   `enabled`, `tcp-md5sig`, `init-addr`, `resolve-*`, `namespace`, `non-stick`, `redir`, `cc`,
   `tcp-ut`, `log-*`, `max-reuse`, `stick`, `no-check*`, `no-ssl`, `sni-auto`, `ssl-reuse`,
@@ -1498,16 +1519,22 @@ row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot
 Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
 columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
 
-## `option allbackups` is implemented for `balance roundrobin` only (ALLBKRR)
+## `balance random`: a full server is not drawn (T704)
+
+A backend without a `balance` line draws one server at random by weight, as HAProxy since 3.3;
+`balance random` draws two different ones and takes the less loaded. When the server drawn is at its
+`maxconn`, HAProxy queues the request although another server may be free; Alcyon draws only among
+the servers with a free slot, and queues when there is none.
+
+## `option allbackups` is refused with `balance source` and `balance uri` (ALLBKRR)
 
 With `option allbackups` (in the backend, or inherited from `defaults`), HAProxy balances over
 all usable backups when no active server is usable, using the backend's algorithm and the
-backups' weights. Alcyon does this for `balance roundrobin` (a second weighted round-robin
-state for the backups, and `be_conn_free`, `nbsrv` and the weights counting every usable
-backup). For any other `balance` algorithm the configuration is refused at load with
-"'option allbackups' on proxy '<name>' is only implemented for 'balance roundrobin' in
-Alcyon", because the option would be accepted and traffic would still go to the first backup
-only. Later cases lift the refusal one algorithm at a time.
+backups' weights. Alcyon does this for `roundrobin`, `static-rr`, `leastconn`, `first` and
+`random` (which is also what a backend without a `balance` line uses). With `source` or `uri` the
+configuration is refused at load with "'option allbackups' on proxy '<name>' is only implemented
+for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon", because the
+option would be accepted and traffic would still go to the first backup only.
 
 ## JWE decryption (`jwt_decrypt_secret`, `jwt_decrypt_jwk`, `jwt_decrypt_cert`): no RSA, no P-521 (C0351-C0353)
 

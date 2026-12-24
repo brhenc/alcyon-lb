@@ -316,6 +316,7 @@ fn start_adopted(core: &mut StreamCore, mut h2_child: Option<&mut H2Child>, rx: 
 /// head holds, which the server's `Sec-WebSocket-Accept` is not checked against (it is ours).
 fn head_ws<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>, key_written: bool) -> Option<crate::websocket::ReqWs> {
     let (mut ws, _) = crate::websocket::ReqWs::of(headers, false);
+    ws.websocket = true;
     if key_written {
         ws.sent_key = Some(ws.key);
         ws.key = [0; 24];
@@ -374,6 +375,7 @@ fn start_txn(core: &mut StreamCore, conn: ConnRef<'_>, h2_child: Option<&mut H2C
     // HEAD is its head alone (HEADERS with END_STREAM). Unset, the body of every local reply
     // went out as DATA after it, which a client takes for a protocol error (T580).
     txn.client_head = core.req_method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
+    txn.mux_drains = h2_child.is_some();
     // Framed by the client's length, read again after the rules (T442): one a rule removed
     // goes as `content-length: 0` with no body. A body sent chunked has its
     // `transfer-encoding` on output only, which no rule sees.
@@ -530,6 +532,9 @@ pub fn pump_request_body(h2: &mut H2MuxContext, active: &mut H2ActiveStream, req
         return (false, 0);
     };
     let mut changed = false;
+    // A tunnel's data is acknowledged as it is taken, however little, as `HAProxy` does: its
+    // sender may wait for that (T548).
+    let grant = if stream.tunnel { 1 } else { 16384 };
     let body = &mut active.body;
     let (before, was_done) = (body.trailer_bytes, body.done);
     let taken = body.consumed;
@@ -547,7 +552,7 @@ pub fn pump_request_body(h2: &mut H2MuxContext, active: &mut H2ActiveStream, req
     // The client may send as much again as has moved on towards the server: a backed-up
     // server stops the grants, and so the client.
     let pending = body.consumed - body.credited;
-    if pending >= 16384 && !body.done {
+    if pending >= grant && !body.done {
         body.credited += pending;
         h2.send_window_update(active.id, pending as u32);
         changed = true;
@@ -628,14 +633,9 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
-    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
-        if h + e > cap {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         mux.send_interim(id, &rep.readable()[..h]);
         rep.consume(h + e);
-        cap -= h + e;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -643,9 +643,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         // An interim response (`100`, `103`) is a HEADERS frame without the end of the
         // stream; the final response follows (T520). One that is no head the mux can send
         // is dropped.
-        if win > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let Some((h, _)) = find_eoh(data) else { return false };
         mux.send_interim(id, &data[..h]);
         txn.response_sent(data, win);
@@ -654,11 +651,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     }
     if let MsgState::Head { body, .. } = txn.rsp {
         let Some((h, e)) = find_eoh(data) else { return false };
-        // A `filter bwlim-out` cap that does not cover the whole head holds it:
-        // a HEADERS frame goes out whole or not at all.
-        if h + e > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => mux.send_head_fields(id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -668,7 +660,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
             txn.rsp.consume(data, h + e);
             rep.consume(h + e);
             if !end_stream {
-                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head, cap - (h + e));
+                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head, cap.saturating_sub(h + e));
             }
         }
         return false;
@@ -745,23 +737,15 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
-    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
-        if h + e > cap {
-            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         h2.send_interim(stream_id, &rep.readable()[..h]);
         rep.consume(h + e);
-        cap -= h + e;
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
     if txn.rsp_interim {
         // An interim response (`100`, `103`) is a HEADERS frame without END_STREAM; the
         // final response follows (T520). One the mux cannot send is dropped.
-        if win > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let Some((h, _)) = find_eoh(data) else { return false };
         h2.send_interim(stream_id, &data[..h]);
         txn.response_sent(data, win);
@@ -772,11 +756,6 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // The head goes out as HEADERS once all of it is here; the body follows as
         // DATA, as much as the client's windows take at a time.
         let Some((h, e)) = find_eoh(data) else { return false };
-        // A `filter bwlim-out` cap that does not cover the whole head holds it:
-        // a HEADERS frame goes out whole or not at all.
-        if h + e > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => h2.send_head_fields(stream_id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -789,7 +768,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
             // its own, a poller round later, it is a second write, and a second small
             // segment Nagle holds until the client's delayed ACK, ~40 ms a request (T186).
             if !end_stream {
-                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head, cap - (h + e));
+                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head, cap.saturating_sub(h + e));
             }
         }
         return false;
@@ -838,6 +817,12 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
             state = MsgState::Done;
         }
     }
+    // A `HEAD` whose server was asked something else: the body is read to its end and
+    // dropped, the client gets none of it.
+    if txn.client_head {
+        out.clear();
+        trailers = &data[..0];
+    }
     let end = state.is_done();
     if txn.rsp_htx != txn::HTX_NONE && !txn.local {
         // The payload, and the chunked body's end (see `htx_head_size`); not a reply
@@ -846,7 +831,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         txn.rsp_htx += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
-    let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
+    let late = if end && trailers.len() <= 2 && !txn.client_head { late_trailers.take() } else { None };
     let trailers = late.as_deref().filter(|l| l.len() > 2).map_or(trailers, Vec::as_slice);
     if trailers.len() > 2 {
         if !out.is_empty() {
@@ -916,14 +901,10 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
         if let Some(srv) = core.srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
-        if core.queue.leave() {
-            core.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
-            core.strm.log.term = Some(*b"CQ");
-        } else if txn.local {
+        if txn.local {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
-            core.strm.log.status = Some(400);
-            core.strm.log.term = Some(*b"CH");
+            log_left_waiting(core);
         } else {
             core.strm.log.term = Some(*b"CD");
         }
@@ -939,19 +920,37 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     true
 }
 
-/// The HTTP/2 client's connection ended under a stream's transaction: a request all sent
-/// and a response not all delivered is aborted (`CH--` with a 400 waiting for the response
-/// head, `CD--` during the body), its server connection reset; so is one whose response is
-/// all delivered and whose request the client had not ended (`open`; `CL--`, T682). `true`
-/// when it was; the caller then closes the session.
+/// The client left a request no response came for: `400 ... CH--` once a server was connected
+/// to, `400 ... CR--` while the request was held for its body, and before a server took it
+/// `-1 ... CQ--` from the queue, `-1 ... CC--` otherwise (3.6-dev1, T704).
+fn log_left_waiting(core: &mut StreamCore) {
+    let held = core.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some());
+    let queued = core.queue.leave();
+    let log = &mut core.strm.log;
+    if queued {
+        log.queue.get_or_insert_with(crate::txnlog::loop_now);
+    }
+    let (status, term) = match (log.connect.is_some(), held, queued) {
+        (true, ..) => (Some(400), *b"CH"),
+        (_, true, _) => (Some(400), *b"CR"),
+        (.., true) => (None, *b"CQ"),
+        _ => (None, *b"CC"),
+    };
+    (log.status, log.term) = (status, Some(term));
+}
+
+/// The HTTP/2 client's connection ended under a stream's transaction: one whose response is not
+/// all delivered is aborted (`CH--` with a 400 waiting for the response head, `CD--` during the
+/// body), its server connection reset; so is one whose response is all delivered and whose
+/// request the client had not ended (`open`; `CL--`, T682). `true` when it was; the caller then
+/// closes the session.
 pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
-    // A request still coming with no whole response is cut short by the caller; a reply of
-    // the proxy's own, or one already ending, has nothing to abort.
+    // A reply of the proxy's own, or one already ending, has nothing to abort.
     let Some(txn) = core
         .strm
         .txn
         .as_ref()
-        .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel) && if t.rsp.is_done() { open } else { t.req.is_done() })
+        .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel) && (open || !t.rsp.is_done()))
     else {
         return false;
     };
@@ -962,8 +961,7 @@ pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
     if answered {
         core.strm.log.term.get_or_insert(*b"CL");
     } else if waiting {
-        core.strm.log.status = Some(400);
-        core.strm.log.term = Some(*b"CH");
+        log_left_waiting(core);
     } else {
         core.strm.log.term = Some(*b"CD");
     }

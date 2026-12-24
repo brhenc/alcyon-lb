@@ -195,6 +195,7 @@ pub(crate) fn check_term(name: &str, at: &Token) -> Result<(), ConfigError> {
                 s.proxy,
                 w(0)
             ),
+            "redirect" => format!("error detected in {} '{}' while parsing redirect rule : error in condition: {no}.", s.kind, s.proxy),
             "http-request" | "http-response" | "http-after-response" => {
                 format!("error detected while parsing an '{} {}' condition : {no}.", w(0), w(1))
             }

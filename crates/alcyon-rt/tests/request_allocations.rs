@@ -1643,7 +1643,7 @@ fn cookie_row(cookie_line: &str, req_cookie: Option<&[u8]>, origin_extra: &'stat
     let o2 = start_cookie_origin(l2, Arc::clone(&running), b"s2", origin_extra);
     let cfg = format!(
         "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
-         frontend f\n  bind {addr}\n  default_backend b\nbackend b\n{cookie_line}\
+         frontend f\n  bind {addr}\n  default_backend b\nbackend b\n  balance roundrobin\n{cookie_line}\
          server s1 {a1} cookie s1\n  server s2 {a2} cookie s2\n"
     );
     let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");

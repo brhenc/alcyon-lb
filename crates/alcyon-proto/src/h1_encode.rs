@@ -194,7 +194,7 @@ const fn is_lws(c: u8) -> bool {
 
 /// `http_parse_cont_len_header`: the canonical value's range in `v` and the length, `None`
 /// for a value that is not a list of the same number (or not `prev` when `prev` is set).
-fn parse_content_length(v: &[u8], prev: Option<u64>) -> Option<(std::ops::Range<usize>, u64)> {
+pub(crate) fn parse_content_length(v: &[u8], prev: Option<u64>) -> Option<(std::ops::Range<usize>, u64)> {
     let (mut at, e) = (0, v.len());
     let mut check = prev;
     loop {

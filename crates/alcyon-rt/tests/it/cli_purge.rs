@@ -37,6 +37,7 @@ frontend fe
   bind {fe}
   default_backend be1
 backend be1
+  balance roundrobin
   server s1 127.0.0.1:{s1}
   server s2 127.0.0.1:10
 backend be_unref

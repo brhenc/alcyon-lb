@@ -1148,6 +1148,9 @@ fn main() {
     if let Some(v) = config.global.as_ref().and_then(|g| g.reported_version.as_deref()) {
         alcyon_rt::stats::set_reported_version(v);
     }
+    if let Some(n) = config.global.as_ref().and_then(|g| g.reported_name.as_deref()) {
+        alcyon_rt::stats::set_reported_name(n);
+    }
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
     alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
@@ -1522,6 +1525,8 @@ fn main() {
         // Under `-m` a later worker is probed for what the first one cost, setup included: a
         // Rust allocation that fails in its setup aborts the process (T557, VV-29).
         let worker_stack = std::env::var("RUST_MIN_STACK").ok().and_then(|s| s.parse().ok()).unwrap_or(2 * 1024 * 1024);
+        let budget = opts.memory_limit_mb.map_or(0, |m| usize::try_from(m.saturating_mul(1 << 20)).unwrap_or(usize::MAX));
+        let reserve_blocks = alcyon_alloc::reserve::blocks_for(budget, nbthread);
         let data_before = if worker_id == 0 { alcyon_alloc::headroom::data_bytes_under_limit() } else { None };
         let fits = match worker_cost {
             Some(cost) => alcyon_alloc::headroom::fits(alcyon_alloc::headroom::worker_need(cost).max(worker_stack + alcyon_alloc::headroom::THREAD_EXTRA)),
@@ -1588,6 +1593,14 @@ fn main() {
                 drop(engine);
                 return;
             }
+            // `-m`: part of what is left is this worker's for the allocations that cannot fail
+            // (VV-37); after every worker's start, whose own probes need the room.
+            // A budget is split over the workers, the descriptors are the process's: each
+            // worker's table has room for all of them, and never grows while serving.
+            if budget != 0 {
+                engine.reserve_fds(alcyon_rt::globalconn::fd_ceiling());
+            }
+            alcyon_alloc::reserve::arm(reserve_blocks);
             if let Err(err) = engine.run_loop() {
                 alcyon_rt::stderr_line!("Engine error (worker {}): {}", worker_id, err);
                 process::exit(1);
