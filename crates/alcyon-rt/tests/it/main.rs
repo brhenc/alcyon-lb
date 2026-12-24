@@ -592,6 +592,7 @@ mod response_fetch_in_request;
 mod response_head_validation;
 mod response_te;
 mod response_rule_actions;
+mod response_rule_request_acl;
 mod response_rule_byte_paths;
 mod response_status_short;
 mod retry_on;

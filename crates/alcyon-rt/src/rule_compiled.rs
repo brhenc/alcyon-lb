@@ -28,6 +28,13 @@ enum Term {
     Expr(Box<Expr>),
 }
 
+/// Whether `fetch` reads the request's head, which a response rule has not got. The request's
+/// timers need it too in `HAProxy`'s tables, and so are warned about, but answer all the same:
+/// they read the stream.
+fn reads_gone_request(fetch: &str) -> bool {
+    !fetch.starts_with("req.timer.") && crate::rule_exprs::request_part(fetch, false).is_some()
+}
+
 /// A rule's condition, its terms resolved against the proxy's ACLs.
 #[derive(Debug, Clone)]
 pub struct Cond {
@@ -70,6 +77,34 @@ impl Cond {
 }
 
 impl Cond {
+    /// The condition as a response rule evaluates it: an expression that reads the request's
+    /// head finds nothing there (`smp_prefetch_htx`, `src/http_fetch.c`, has no request to read
+    /// in the response direction), so its term is false, and one line of an ACL with several is
+    /// left out of it. Decided at load: the request path asks nothing.
+    fn in_response(self, acls: &Acls) -> Self {
+        let blind = |term: Term| {
+            let expr = match &term {
+                Term::Const(_) => return term,
+                Term::Acl(r) => match acls.at(*r) {
+                    Some(e) => e,
+                    None => return term,
+                },
+                Term::Expr(e) => e,
+            };
+            let mut left = std::iter::once(expr).chain(&expr.alternates).filter(|e| !reads_gone_request(&e.fetch_name));
+            if left.clone().count() == 1 + expr.alternates.len() {
+                return term;
+            }
+            left.next().map_or(Term::Const(false), |first| {
+                let mut seen = first.clone();
+                seen.alternates = left.cloned().collect();
+                Term::Expr(Box::new(seen))
+            })
+        };
+        let suites = self.suites.into_iter().map(|s| s.into_iter().map(|(n, t)| (n, blind(t))).collect()).collect();
+        Self { suites, ..self }
+    }
+
     /// Whether a term reads the HTTP request.
     fn reads_http_head(&self, acls: &Acls) -> bool {
         self.suites.iter().flatten().any(|(_, term)| {
@@ -512,6 +547,12 @@ impl Rule {
         }
     }
 
+    /// The rule with its condition as a response rule evaluates it ([`Cond::in_response`]).
+    fn in_response(mut self, acls: &Acls) -> Self {
+        self.cond = self.cond.map(|c| c.in_response(acls));
+        self
+    }
+
     /// The slot of the proxy whose table a `track-sc` rule names, `own` when it names none or
     /// one that is not there. The proxies are searched once; later one comparison confirms that
     /// the slot still has the name (a deleted backend leaves it).
@@ -686,6 +727,7 @@ pub fn http_res(rules: &[alcyon_config::Located<alcyon_config::HttpResRule>], ac
             }
             _ => Rule::new(r.cond.as_ref(), acls, None, None),
         })
+        .map(|rule| rule.in_response(acls))
         .collect()
 }
 
@@ -720,6 +762,7 @@ pub fn http_after_res(rules: &[alcyon_config::Located<alcyon_config::HttpAfterRe
             // from the AST at run time.
             HttpAfterResAction::SetVarsFromMap { .. } => Rule::new(r.cond.as_ref(), acls, None, None),
         })
+        .map(|rule| rule.in_response(acls))
         .collect()
 }
 
@@ -924,6 +967,7 @@ pub fn tcp_res_content(rules: &[alcyon_config::Located<alcyon_config::TcpResCont
             | TcpResAction::SetMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
             _ => Rule::new(r.cond.as_ref(), acls, None, None),
         })
+        .map(|rule| rule.in_response(acls))
         .collect()
 }
 
