@@ -202,7 +202,10 @@ impl<'a> FrameIter<'a> {
         Ok(slice)
     }
 
-    #[allow(clippy::too_many_lines)]
+    // `path::is_probing` calls it too, for a packet from another address: without this that rare caller
+    // takes it out of line for `process_frames` (T687).
+    #[allow(clippy::too_many_lines, clippy::inline_always)]
+    #[inline(always)]
     fn parse_next(&mut self) -> Result<Frame<'a>, WireError> {
         let frame_type = self.take_varint()?;
         match frame_type {
@@ -380,7 +383,6 @@ impl<'a> FrameIter<'a> {
 impl<'a> Iterator for FrameIter<'a> {
     type Item = Result<Frame<'a>, WireError>;
 
-    // Once per frame of each packet: out of line it is 200 instructions a request more (T687).
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.pos >= self.buf.len() {
