@@ -17,7 +17,7 @@ use crate::http_hardening::{
     HTTP_HRD_REJ_USCORE_TLR_NAM,
 };
 use std::io;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 /// Current parser phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,6 +429,37 @@ pub fn max_headers() -> u16 {
 /// Set the `tune.http.maxhdr` value, once when the engine loads its configuration.
 pub fn set_max_headers(v: u16) {
     MAX_HTTP_HDR.store(v, Ordering::Release);
+}
+
+/// `tune.bufsize` and `tune.bufsize - tune.maxrewrite`, set as [`MAX_HTTP_HDR`] is.
+static BUFSIZE: AtomicUsize = AtomicUsize::new(16384);
+static MAX_HEAD: AtomicUsize = AtomicUsize::new(16384 - 1024);
+
+/// Set `tune.bufsize` and `tune.maxrewrite`, once when the engine loads its configuration.
+pub fn set_head_room(bufsize: usize, maxrewrite: usize) {
+    BUFSIZE.store(bufsize, Ordering::Release);
+    MAX_HEAD.store(bufsize.saturating_sub(maxrewrite), Ordering::Release);
+}
+
+/// `tune.bufsize`.
+#[must_use]
+pub fn bufsize() -> usize {
+    BUFSIZE.load(Ordering::Acquire)
+}
+
+/// Bytes of decoded names and values an HTTP/2 or HTTP/3 request head may carry: `tune.bufsize`
+/// less `tune.maxrewrite`, the room `HAProxy`'s request buffer gives a head (T242, T626).
+#[must_use]
+pub fn max_head() -> usize {
+    MAX_HEAD.load(Ordering::Acquire)
+}
+
+/// The most an HPACK block may grow to over HEADERS and CONTINUATION frames before its
+/// connection fails: 64 KiB, more when a buffer holds more. What the decoded head may weigh is
+/// checked after.
+#[must_use]
+pub fn max_header_block() -> usize {
+    bufsize().max(65_536)
 }
 
 /// A `Connection` line holding only `close` and `keep-alive` tokens, or none (an empty

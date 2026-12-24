@@ -1642,10 +1642,6 @@ pub fn check_response_fields<'a>(fields: impl IntoIterator<Item = (&'a [u8], &'a
     Ok(())
 }
 
-/// Bytes of decoded names and values a request head may carry: `tune.bufsize` (16384) less
-/// `tune.maxrewrite` (1024), the room `HAProxy`'s request buffer gives a head (T242).
-const MAX_HEAD_BYTES: usize = 16384 - 1024;
-
 /// The header-field limit a request may carry once converted (the `host` made from
 /// `:authority` counted) is [`crate::h1::max_headers`]: `tune.http.maxhdr` (101) less one.
 /// Measured: `host` + 99 pass, + 100 are refused.
@@ -1811,7 +1807,7 @@ fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadE
     if regular + usize::from(made_host.is_some()) > max_headers {
         return Err(HeadError::Refused("too many header fields"));
     }
-    if bytes > MAX_HEAD_BYTES {
+    if bytes > crate::h1::max_head() {
         return Err(HeadError::Refused("head too large"));
     }
     if !length_ok {

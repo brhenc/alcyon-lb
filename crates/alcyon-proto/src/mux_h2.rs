@@ -2007,7 +2007,7 @@ impl MuxH2 {
                 }
                 ctx.continuation_count = ctx.continuation_count.saturating_add(1);
                 if ctx.continuation_count > 100
-                    || ctx.continuation_buf.len() + header_block.len() > 65536
+                    || ctx.continuation_buf.len() + header_block.len() > crate::h1::max_header_block()
                 {
                     ctx.send_goaway(
                         stream_id,
