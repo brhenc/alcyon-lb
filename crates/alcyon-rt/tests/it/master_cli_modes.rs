@@ -348,3 +348,19 @@ fn t685_a_payload_has_a_prompt_of_its_own() {
     assert!(out.contains("\n\nmaster> "), "{out:?}");
     assert!(eof);
 }
+
+/// T685: a client that leaves in the middle of a payload takes only its own session along.
+#[test]
+fn t685_a_client_that_leaves_inside_a_payload_is_forgotten() {
+    let m = Master::start("");
+    for sent in ["@1 set ssl cert /x/a.pem <<\n", "@1 set ssl cert /x/a.pem <<\nhalf a line"] {
+        let mut s = UnixStream::connect(&m.sock).expect("connect");
+        s.write_all(sent.as_bytes()).expect("write");
+        s.shutdown(std::net::Shutdown::Write).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).expect("the session ends");
+        assert!(!out.contains("/x/a.pem"), "the command was run: {out:?}");
+    }
+    assert_eq!(exchange(&m.sock, &["show cli level\n"]).0, "admin\n\n");
+}

@@ -45,10 +45,11 @@ pub(super) struct BindCert {
 
 impl BindCert {
     pub(super) fn new(path: Arc<str>, creds: Arc<Credentials>, default: bool, line: Option<Line>) -> Self {
-        let names = match (&line, &*creds.identity) {
-            (Some(l), _) if !l.filters.is_empty() => Arc::clone(&l.filters),
-            (_, Identity::X509(id)) => crate::config::cert_names(std::slice::from_ref(&id.end_entity)).into(),
-            _ => Arc::new([]),
+        // A raw public key, which no file here holds, has no names.
+        let leaf = if let Identity::X509(id) = &*creds.identity { std::slice::from_ref(&id.end_entity) } else { &[] };
+        let names = match &line {
+            Some(l) if !l.filters.is_empty() => Arc::clone(&l.filters),
+            _ => crate::config::cert_names(leaf).into(),
         };
         let sig = sig_of(&creds);
         Self { path, names, creds, sig, default, line }

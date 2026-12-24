@@ -771,7 +771,7 @@ def main() -> int:
         if missed:
             print("covercheck: changed lines NO selected test executes")
         for f, ls in sorted(missed.items()):
-            shown = ", ".join(str(x) for x in ls[:12]) + (" ..." if len(ls) > 12 else "")
+            shown = ", ".join(str(x) for x in ls[:40]) + (" ..." if len(ls) > 40 else "")
             print(f"   {f}: {shown}")
         n = sum(len(v) for v in missed.values())
         print(f"covercheck: candidates: {n} lines; a line run only by a test outside the "
@@ -784,7 +784,7 @@ def main() -> int:
         return 0
     print("covercheck: changed lines NO test executes")
     for f, ls in sorted(missed.items()):
-        shown = ", ".join(str(x) for x in ls[:12]) + (" ..." if len(ls) > 12 else "")
+        shown = ", ".join(str(x) for x in ls[:40]) + (" ..." if len(ls) > 40 else "")
         print(f"   {f}: {shown}")
     return 1
 

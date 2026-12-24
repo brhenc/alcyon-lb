@@ -263,6 +263,12 @@ fn t685_a_commit_that_fails_changes_nothing() {
         "Committing {d}/a.pem\nunable to load SSL private key into SSL Context '{d}/a.pem': passed a null parameter.\nFailed!\n\n"
     );
     assert_eq!(p.cli("abort ssl cert {d}/a.pem"), "No ongoing transaction!\n\n");
+    // A key nobody can read is none.
+    assert_eq!(p.set("{d}/a.pem", &format!("{}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", two.pem)), created);
+    assert_eq!(
+        p.cli("commit ssl cert {d}/a.pem"),
+        "Committing {d}/a.pem\nunable to load SSL private key into SSL Context '{d}/a.pem': passed a null parameter.\nFailed!\n\n"
+    );
     // Another certificate's key: the transaction stays.
     assert_eq!(p.set("{d}/a.pem", &format!("{}{}", two.pem, one.key)), created);
     assert_eq!(
@@ -414,4 +420,26 @@ fn t685_no_handshake_fails_while_certificates_are_replaced() {
         let seen = clients.into_iter().map(|c| c.join().expect("client")).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         assert!(seen.0 > 0 && seen.1 > 0, "{seen:?}");
     });
+}
+
+/// A key nobody can read is refused at the start; `issuers-chain-path` completes a certificate
+/// that is committed as it does one that is loaded.
+#[test]
+fn t685_an_unreadable_key_is_refused_and_a_commit_gets_its_chain() {
+    let issuer = Cert::new("issuer.test", &[]);
+    let one = Cert::new("one.test", &[]);
+    let dir = Proxy::dir();
+    std::fs::create_dir(dir.join("issuers")).unwrap();
+    std::fs::write(dir.join("issuers/i.pem"), &issuer.pem).unwrap();
+    std::fs::write(dir.join("a.pem"), one.full()).unwrap();
+    let a = common::reserve_addr();
+    let p = Proxy::start(dir, "  issuers-chain-path {d}/issuers\n", &format!("frontend f1\n  bind {a} ssl crt {{d}}/a.pem\n{OK}"), a);
+    let two = Cert::new("two.test", &[]);
+    p.renew("{d}/a.pem", &two.full());
+    assert_eq!(served(a, "two.test", &[("one", &one), ("two", &two)]), Some("two"));
+
+    std::fs::write(p.dir.join("a.pem"), format!("{}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", one.pem)).unwrap();
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let out = common::alcyon_command(&bin).arg("-c").arg("-f").arg(p.dir.join("c.cfg")).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
 }

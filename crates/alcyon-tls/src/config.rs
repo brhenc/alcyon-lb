@@ -186,9 +186,7 @@ pub enum CommitCert {
     OtherTransaction(std::path::PathBuf),
     /// The key is not the certificate's. The transaction stays.
     Mismatch,
-    /// A bind needs a key and the payload had none. The transaction is gone.
-    NoKey,
-    /// A bind could not be built with it: no bind changed. The transaction is gone.
+    /// Why no bind changed: the payload had no key a bind can use, or a bind could not be built. The transaction is gone.
     Failed(String),
 }
 
@@ -198,7 +196,7 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
     // In this order everywhere: a provider swap registers files too.
     let _change = crate::tcp::change();
     let mut reg = cert_files();
-    match &reg.transaction {
+    let unreadable = match &reg.transaction {
         None => return CommitCert::NoTransaction,
         Some((other, _)) if other != path => return CommitCert::OtherTransaction(other.clone()),
         Some((_, p)) => {
@@ -206,8 +204,9 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
             if unfit == Some(crate::tcp::Unfit::Mismatch) {
                 return CommitCert::Mismatch;
             }
+            matches!(unfit, Some(crate::tcp::Unfit::Key(_)))
         }
-    }
+    };
     let Some((_, mut pending)) = reg.transaction.take() else {
         return CommitCert::NoTransaction;
     };
@@ -217,16 +216,16 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
     };
     let dots = crate::tcp::uses(path);
     let done = match &pending.key {
-        Some(key) => crate::tcp::commit(path, &pending.certs, key).map_err(CommitCert::Failed),
-        None if dots > 0 => Err(CommitCert::NoKey),
-        None => Ok(()),
+        Some(key) if !unreadable => crate::tcp::commit(path, &pending.certs, key).map_err(|e| format!("unable to load SSL certificate from file '{}': {e}", path.display())),
+        _ if dots > 0 => Err(format!("unable to load SSL private key into SSL Context '{}': passed a null parameter", path.display())),
+        _ => Ok(()),
     };
     if done.is_ok() {
         reg.files.insert(path.to_path_buf(), CertFile { certs: pending.certs.clone(), chain_path });
     }
     // The signing keys are made; the bytes they were made from go.
     pending.drop_zeroed();
-    done.err().unwrap_or(CommitCert::Committed { dots })
+    done.err().map_or(CommitCert::Committed { dots }, CommitCert::Failed)
 }
 
 /// The answer of an `abort ssl cert`.
@@ -972,7 +971,8 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     if let Some(lists) = bind.crt_lists.as_deref() {
         let mut seen = std::collections::BTreeSet::new();
         for (pos, file) in &lists.files {
-            let _ = write!(k, "|crt-list {pos}:");
+            // Its name too: `add ssl crt-list` edits one list, not every list that reads the same.
+            let _ = write!(k, "|crt-list {pos}:{file}:");
             // The text itself: it says what the names are.
             let text = std::fs::read(file).ok()?;
             k.push_str(&String::from_utf8_lossy(&text));
@@ -1055,9 +1055,8 @@ impl Loader<'_> {
         let entries = std::fs::read_dir(path).map_err(|e| format!("Failed to read directory {path}: {e}"))?;
         // By name (`scandir` with `alphasort` in `crtlist_load_cert_dir`): the first one is the
         // bind's default certificate.
-        let mut files = entries
-            .map(|e| e.map(|e| e.file_name()).map_err(|e| format!("Failed to read directory entry in {path}: {e}")))
-            .collect::<Result<Vec<_>, String>>()?;
+        let files = entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>();
+        let mut files = files.map_err(|e| format!("Failed to read directory entry in {path}: {e}"))?;
         files.sort_unstable();
         let mut found = Vec::new();
         for file in files {

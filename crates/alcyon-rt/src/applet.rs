@@ -3530,12 +3530,7 @@ impl CliApplet {
         };
         match table.get_entry(&key) {
             Ok(Some(_)) => {
-                // Only `operator` or higher may see an entry.
-                if self.level < CliLevel::Operator {
-                    self.finish_err("Permission denied");
-                    return;
-                }
-                // One entry: the dump streams it with the `key` filter.
+                // `CliLevel::required_for` has asked for `operator`. One entry: the dump streams it with the `key` filter.
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
@@ -4234,12 +4229,7 @@ impl CliApplet {
             CommitCert::Committed { dots } => {
                 self.finish_raw(&format!("Committing {path}{}\nSuccess!", ".".repeat(dots)));
             }
-            CommitCert::NoKey => self.finish_raw(&format!(
-                "Committing {path}\nunable to load SSL private key into SSL Context '{path}': passed a null parameter.\nFailed!"
-            )),
-            CommitCert::Failed(e) => {
-                self.finish_raw(&format!("Committing {path}\nunable to load SSL certificate from file '{path}': {e}.\nFailed!"));
-            }
+            CommitCert::Failed(why) => self.finish_raw(&format!("Committing {path}\n{why}.\nFailed!")),
             CommitCert::NoTransaction => {
                 self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
             }
@@ -5264,7 +5254,7 @@ impl CliApplet {
                     Err(msg) => self.finish_err(msg),
                 }
             }
-            _ => self.finish_err("No such target or invalid maxconn."),
+            _ => self.unknown_command(&format!("set maxconn {rest}")),
         }
     }
 
@@ -5731,7 +5721,7 @@ impl CliApplet {
             Some("addr") => {
                 // No address, so no family to keep (`srv_update_addr_port`, measured).
                 if ctx.proxies[p_idx].server_rmaint(s_idx) {
-                    self.finish_err("Update for the current server address family is only supported through configuration file.");
+                    self.finish_warning("Update for the current server address family is only supported through configuration file.");
                     return;
                 }
                 let Some(&ip_s) = parts.get(2) else {

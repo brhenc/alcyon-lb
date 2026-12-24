@@ -62,3 +62,13 @@ fn a_missing_server_certificate_names_its_line() {
     let prefix = if std::env::var_os("T281_ORACLE").is_some() { "" } else { "config : " };
     has(&a, &format!("{prefix}{text}"));
 }
+
+#[test]
+fn a_missing_peers_certificate_names_its_line() {
+    let a = alerts("peers", "global\n  localpeer x\npeers p\n  bind 127.0.0.1:1 ssl crt /nonexistent.pem\n  server x\n");
+    has(
+        &a,
+        "config : parsing [cfg:9] : 'bind 127.0.0.1:1' in section 'peers' : unable to stat SSL certificate from file \
+         '/nonexistent.pem' : No such file or directory.",
+    );
+}
