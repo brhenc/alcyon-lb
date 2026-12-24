@@ -451,7 +451,7 @@ fn src_after_a_move() {
     let syslog = UdpSocket::bind("127.0.0.1:0").expect("syslog");
     syslog.set_read_timeout(Some(T)).expect("timeout");
     let to = syslog.local_addr().expect("addr");
-    let s = Server::start(1, "", &format!("  log {to} local0\n  log-format \"from=%ci:%cp\"\n"));
+    let s = Server::start(1, "", &format!("  log {to} local0\n  log-format \"path=%HP from=%ci:%cp\"\n"));
     let logged = || loop {
         let mut buf = [0u8; 2048];
         let n = syslog.recv(&mut buf).expect("a log line");
