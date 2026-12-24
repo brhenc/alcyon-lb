@@ -21,6 +21,7 @@ use crate::check::{ServerCheckState, ServerStatus};
 use crate::engine::SessionArena;
 use crate::fdtab::Interest;
 use crate::mailbox::{Gather, Mailboxes, Msg, QuicSnap, SessFilter, SessSnap};
+use alcyon_tls::ca_store::{self, Abort, Commit, Del, Kind, Set};
 use alcyon_sched::task::TaskRef;
 use alcyon_sched::Tick;
 use std::fmt::Write as FmtWrite;
@@ -526,7 +527,7 @@ impl CliLevel {
         for p in [
             "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
             "show backend", "show default-server", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
-            "set severity-output", "set timeout", "user", "echo", "get weight", "show ssl cert", "show ssl crl-file", "show quic",
+            "set severity-output", "set timeout", "user", "echo", "get weight", "show ssl cert", "show quic",
             // `set anon global-key` is not listed here, so it stays admin-only.
             "show anon", "set anon on", "set anon off", "debug dev hash",
             // Checked by its handler: without `expert-mode on`, which only an admin can
@@ -539,7 +540,7 @@ impl CliLevel {
         }
         for p in [
             "show env", "get var", "show sess", "show activity", "show fd", "show startup-logs",
-            "show errors", "operator", "set table", "clear table",
+            "show errors", "operator", "set table", "clear table", "show ssl ca-file", "show ssl crl-file",
         ] {
             if is(p) {
                 return Self::Operator;
@@ -577,6 +578,26 @@ impl SeverityOutput {
 
 /// `stats maxconn` when unset (`HAProxy`: 10, measured).
 pub const DEFAULT_CLI_MAXCONN: usize = 10;
+
+/// The verb and the kind of a command that changes the CA or CRL files. There is no `add` for
+/// CRL files.
+fn ssl_store_command(cmd: &str) -> Option<(&str, Kind)> {
+    let mut words = cmd.split_ascii_whitespace();
+    let verb = words.next().filter(|v| matches!(*v, "new" | "set" | "add" | "commit" | "abort" | "del"))?;
+    match (words.next()?, words.next()?) {
+        ("ssl", "ca-file") => Some((verb, Kind::Ca)),
+        ("ssl", "crl-file") if verb != "add" => Some((verb, Kind::Crl)),
+        _ => None,
+    }
+}
+
+/// The keyword of a kind of file, and what the answers call it.
+const fn ssl_store_names(kind: Kind) -> (&'static str, &'static str) {
+    match kind {
+        Kind::Ca => ("ca-file", "CA"),
+        Kind::Crl => ("crl-file", "CRL"),
+    }
+}
 
 /// `HAProxy`'s CLI idle timeout when `stats timeout` is not set (`cli_fe->timeout.client`,
 /// src/cli.c).
@@ -702,6 +723,8 @@ enum PayloadKind {
     SetCert,
     /// The line of an `add ssl crt-list`, run by `handle_ssl_crtlist_add`.
     AddCrtList,
+    /// A `set` or `add` of a CA or CRL file, run by `handle_ssl_store_set`.
+    SslStore,
 }
 
 /// An `add map <id> <<[pattern]` waiting for its payload: the command with the marker
@@ -993,6 +1016,7 @@ impl CliApplet {
                     match pl.kind {
                         PayloadKind::Patref => self.run_patref(&pl.cmd, Some(&pl.body)),
                         PayloadKind::SetCert => self.handle_set_ssl_cert(&pl.cmd, &pl.body),
+                        PayloadKind::SslStore => self.handle_ssl_store_set(&pl.cmd, Some(&pl.body)),
                         PayloadKind::AddCrtList => self.handle_ssl_crtlist_add(&pl.cmd, Some(&pl.body)),
                     }
                 } else {
@@ -1147,7 +1171,9 @@ impl CliApplet {
             // The expert check comes before the level check (src/cli.c:907), whatever the level.
             self.finish_err("This command is restricted to expert mode only.");
         } else if self.level < CliLevel::required_for(cmd) {
-            self.finish_err("Permission denied");
+            // `cli_parse_show_cafile` and its CRL twin fail without a word of their own.
+            let shows = ["show ssl ca-file", "show ssl crl-file"].iter().any(|c| cmd.starts_with(c));
+            self.finish_err(if shows { "Can't allocate memory!" } else { "Permission denied" });
         } else if cmd == "user" || cmd == "operator" {
             // The levels only go down.
             self.level = self.level.min(if cmd == "user" { CliLevel::User } else { CliLevel::Operator });
@@ -1461,12 +1487,11 @@ impl CliApplet {
         } else if cmd == "show http-hardening" || cmd.starts_with("show http-hardening ") {
             self.handle_show_http_hardening(cmd["show http-hardening".len()..].trim());
         } else if cmd == "show ssl ca-file" || cmd.starts_with("show ssl ca-file ") {
-            // `show ssl ca-file` lists the CA files (bind and server) loaded at config load;
-            // `show ssl ca-file <file>[:<index>]` shows one. The details come from the
-            // in-memory certificates loaded at load time, not a re-read of the disk.
-            self.handle_show_ssl_cafile(cmd["show ssl ca-file".len()..].trim());
+            // The details come from the process's memory (`alcyon_tls::ca_store`), not from the
+            // disk.
+            self.handle_show_ssl_cafile(cli_words(cmd).get(3).map_or("", |w| w.as_ref()));
         } else if cmd == "show ssl crl-file" || cmd.starts_with("show ssl crl-file ") {
-            self.handle_show_ssl_crlfile(cmd["show ssl crl-file".len()..].trim());
+            self.handle_show_ssl_crlfile(cli_words(cmd).get(3).map_or("", |w| w.as_ref()));
         } else if cmd == "acme status" {
             // Alcyon has no ACME client (the parser refuses its sections), so no certificate is
             // ever listed.
@@ -1643,6 +1668,14 @@ impl CliApplet {
                 self.payload = Some(Payload { cmd, head: 0, body: String::new(), end, kind: PayloadKind::AddCrtList });
             } else {
                 self.handle_ssl_crtlist_add(cmd, None);
+            }
+        } else if let Some((verb, kind)) = ssl_store_command(cmd) {
+            match (verb, payload_marker(cmd)) {
+                ("set" | "add", Some((cmd, end))) => {
+                    self.payload = Some(Payload { cmd, head: 0, body: String::new(), end, kind: PayloadKind::SslStore });
+                }
+                ("set" | "add", None) => self.handle_ssl_store_set(cmd, None),
+                _ => self.handle_ssl_store(verb, kind, cli_words(cmd).get(3).map(|w| w.as_ref())),
             }
         } else if cmd == "del ssl crt-list" || cmd.starts_with("del ssl crt-list ") {
             self.handle_ssl_crtlist_del(cmd);
@@ -2490,6 +2523,16 @@ impl CliApplet {
                 return;
             }
         };
+        // Only files that the process has (`srv_parse_ca_file` and `srv_parse_crl_file`).
+        if let Some(ssl) = server.ssl.as_deref() {
+            use alcyon_tls::ca_store::{usable, Kind};
+            for (word, file, kind) in [("ca-file", &ssl.ca_file, Kind::Ca), ("crl-file", &ssl.crl_file, Kind::Crl)] {
+                if let Some(file) = file.as_deref().filter(|f| !usable(f, kind)) {
+                    self.finish_err(&format!("'{word}' : unable to load {file}."));
+                    return;
+                }
+            }
+        }
         let verify_none = crate::engine::ssl_server_verify_none();
         if let Some(e) = extras.no_ca.first() {
             let msg = if verify_none && e.explicit {
@@ -4387,27 +4430,114 @@ impl CliApplet {
         }
     }
 
-    /// `show ssl ca-file` lists the CA files a `bind` or `server` loaded (`# filename` plus one
-    /// line each, sorted by path, `@system-ca` last); `show ssl ca-file <file>[:<index>]` prints
-    /// one or more of its certificates. The data comes from the in-memory registry
-    /// (`alcyon_tls::config::ca_file_*`), populated at load time, so nothing is re-read from disk.
+    /// `new`, `commit`, `abort` and `del` of a CA or CRL file (`cli_parse_new_cafile`,
+    /// `cli_parse_commit_cafile`, ... and their CRL twins in `src/ssl_ckch.c`).
+    fn handle_ssl_store(&mut self, verb: &str, kind: Kind, path: Option<&str>) {
+        let (word, name) = ssl_store_names(kind);
+        let Some(path) = path else {
+            self.finish_err(&match verb {
+                "del" => format!("'del ssl {word}' expects a {name} file name"),
+                // One function for both kinds, with one text.
+                "commit" => "'commit ssl ca-file' expects a filename".to_string(),
+                _ => format!("'{verb} ssl {word}' expects a filename"),
+            });
+            return;
+        };
+        match verb {
+            "new" if ca_store::create(path, kind) => self.finish_notice(&format!("New {name} file created '{path}'!")),
+            "new" => self.finish_err(&format!("{name} file '{path}' already exists!")),
+            "commit" => match ca_store::commit(path, kind) {
+                // `cli_io_handler_commit_cafile_crlfile` writes its progress without a severity.
+                Commit::Done(dots) => self.finish_raw(&format!("Committing {path}{}\nSuccess!", ".".repeat(dots))),
+                Commit::Failed(why) => self.finish_raw(&format!("Committing {path}\n{why}\nFailed!")),
+                Commit::NoTransaction => self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!")),
+                Commit::Other(other) => self.finish_err(&format!(
+                    "The ongoing transaction is about '{}' but you are trying to set '{path}'\nCan't commit {path}!",
+                    other.display()
+                )),
+            },
+            "abort" => match ca_store::abort(path, kind) {
+                Abort::Done => self.finish_notice(&format!("Transaction aborted for certificate '{path}'!")),
+                Abort::NoTransaction => self.finish_err("No ongoing transaction!"),
+                Abort::Other(other) => self.finish_err(&format!(
+                    "The ongoing transaction is about '{}' but you are trying to abort a transaction for '{path}'",
+                    other.display()
+                )),
+            },
+            _ => {
+                let why = match ca_store::delete(path, kind) {
+                    Del::Done => return self.finish_notice(&format!("{name} file '{path}' deleted!")),
+                    Del::Transaction => format!("ongoing transaction for the {name} file '{path}'"),
+                    Del::NotFound => format!("{name} file '{path}' doesn't exist!"),
+                    Del::CaFile => "'del ssl crl-file' does not work on CA files!".to_string(),
+                    Del::InUse => format!("{name} file '{path}' in use, can't be deleted!"),
+                };
+                self.finish_err(&format!("Can't remove the {name} file: {why}"));
+            }
+        }
+    }
+
+    /// `set` or `add` of a CA or CRL file, whose payload is held until its `commit`
+    /// (`cli_parse_set_cafile`, `cli_parse_set_crlfile`).
+    fn handle_ssl_store_set(&mut self, cmd: &str, payload: Option<&str>) {
+        let words = cli_words(cmd);
+        let (append, kind) = (words[0] == "add", if words[2] == "crl-file" { Kind::Crl } else { Kind::Ca });
+        let (word, name) = ssl_store_names(kind);
+        let (Some(path), Some(payload)) = (words.get(3), payload) else {
+            self.finish_err(&format!("'set ssl {word}' expects a filename and {name}s as a payload"));
+            return;
+        };
+        let why = match ca_store::set(path, kind, payload, append) {
+            Set::Created => return self.finish_notice(&format!("transaction created for {name} {path}!")),
+            Set::Updated => return self.finish_notice(&format!("transaction updated for {name} {path}!")),
+            Set::NotReferenced => format!("Can't replace a {name} file which is not referenced by the configuration!"),
+            Set::Other(other) => format!("The ongoing transaction is about '{}' but you are trying to set '{path}'", other.display()),
+            Set::Invalid => "Invalid payload".to_string(),
+        };
+        self.finish_err(&format!("{why}\nCan't update {path}!"));
+    }
+
+    /// The names a `show ssl ca-file` or `show ssl crl-file` starts with: the transaction, then
+    /// the files, each written by `line`.
+    fn ssl_store_list(kind: Kind, line: impl Fn(&std::path::Path, usize) -> String) -> String {
+        let mut out = String::new();
+        if let Some((path, content)) = ca_store::transaction(kind) {
+            out.push_str(&format!("# transaction\n*{}", line(&path, content.certs.len())));
+        }
+        out.push_str("# filename\n");
+        out.extend(ca_store::names(kind).iter().map(|(path, certs)| line(path, *certs)));
+        out
+    }
+
+    /// The file a `show` names, or with a `*` the transaction on it: its content and its status.
+    fn ssl_store_shown(file: &str, kind: Kind) -> Option<(std::sync::Arc<ca_store::CaFile>, &'static str)> {
+        if let Some(path) = file.strip_prefix('*') {
+            let (_, content) = ca_store::transaction(kind).filter(|(p, _)| p == std::path::Path::new(path))?;
+            return Some((content, "Uncommitted"));
+        }
+        let (content, used) = ca_store::file(std::path::Path::new(file), kind)?;
+        let status = match (used, *content == ca_store::CaFile::default()) {
+            (true, _) => "Used",
+            (false, true) => "Empty",
+            (false, false) => "Unused",
+        };
+        Some((content, status))
+    }
+
+    /// `show ssl ca-file` lists the CA files of the process, and `show ssl ca-file
+    /// <file>[:<index>]` prints the certificates of one (`cli_io_handler_show_cafile`,
+    /// `cli_io_handler_show_cafile_detail`).
     ///
     /// The header (`Filename:`/`Status:`) is only sent once a certificate is displayed: the
     /// reference handler appends it to a buffer and only flushes it after the first certificate
     /// (`applet_putchk`), so an empty store or an index past the end yields an empty answer.
     fn handle_show_ssl_cafile(&mut self, target: &str) {
         if target.is_empty() {
-            // The list: a `# filename` header, then one line per loaded CA file, sorted by
-            // path, with `@system-ca` last. The oracle loads the system store from the default
+            // `@system-ca` comes last. The oracle loads the system store from the default
             // certificate directory, which in this environment has no certificates, so it is
             // always reported as 0.
-            let mut out = String::from("# filename\n");
-            for name in alcyon_tls::config::ca_file_names() {
-                let count = alcyon_tls::config::ca_file_certs(&name).map(|c| c.len()).unwrap_or(0);
-                out.push_str(&format!("{} - {} certificate(s)\n", name.display(), count));
-            }
-            out.push_str("@system-ca - 0 certificate(s)\n");
-            self.finish_raw(&out.trim_end_matches('\n'));
+            let list = Self::ssl_store_list(Kind::Ca, |path, certs| format!("{} - {certs} certificate(s)\n", path.display()));
+            self.finish_raw(&(list + "@system-ca - 0 certificate(s)"));
             return;
         }
 
@@ -4417,7 +4547,7 @@ impl CliApplet {
             Some((f, idx)) => match idx.parse::<usize>() {
                 Ok(v) if v > 0 => (f, Some(v)),
                 _ => {
-                    self.finish_err(&format!("wrong CA index after colons in '{}'!", target));
+                    self.finish_err(&format!("wrong CA index after colons in '{target}'!"));
                     return;
                 }
             },
@@ -4429,55 +4559,27 @@ impl CliApplet {
             self.finish_raw("");
             return;
         }
-
-        let path = std::path::Path::new(file);
-        let Some(certs) = alcyon_tls::config::ca_file_certs(path) else {
+        let Some((content, status)) = Self::ssl_store_shown(file, Kind::Ca) else {
             self.finish_err("Can't display the CA file : Not found!");
             return;
         };
-
-        // Select the requested certificate (1-based, in display order) or all of them. Each is
-        // numbered with its global 1-based position, as the reference handler does (`i+1`).
-        let start = index.map(|i| i - 1).unwrap_or(0);
-        let count = index.map(|_| 1).unwrap_or(certs.len());
-        if start >= certs.len() {
-            self.finish_raw("");
-            return;
-        }
         let mut out = String::new();
-        out.push_str(&format!("Filename: {}\n", path.display()));
-        out.push_str(&format!(
-            "Status: {}\n",
-            if alcyon_tls::config::ca_file_used_by_bind(path) {
-                "Used"
-            } else {
-                "Unused"
+        for (n, cert) in (1..).zip(&content.certs).filter(|(n, _)| index.is_none_or(|i| i == *n)) {
+            if out.is_empty() {
+                out = format!("Filename: {file}\nStatus: {status}\n");
             }
-        ));
-        let mut shown = 0;
-        for (i, cert) in certs.iter().enumerate().skip(start) {
-            if shown == count {
-                break;
-            }
-            let number = i + 1;
-            out.push(' ');
-            out.push('\n');
-            out.push_str(&format!("Certificate #{}:\n", number));
-            out.push_str(&Self::cert_detail_lines(cert.as_ref()));
-            shown += 1;
+            out.push_str(&format!(" \nCertificate #{n}:\n{}", Self::cert_detail_lines(cert.as_ref())));
         }
-        self.finish_raw(&out.trim_end_matches('\n'));
+        self.finish_raw(out.trim_end_matches('\n'));
     }
 
-    /// `show ssl crl-file` lists the CRL files a `bind` or `server` loaded; `show ssl crl-file
-    /// <file>[:<index>]` prints its lists, or one of them (`show_crl_detail`). There are no
-    /// transactions on them, so a name with a `*` is never found.
+    /// `show ssl crl-file` lists the CRL files of the process, and `show ssl crl-file
+    /// <file>[:<index>]` prints the lists of one (`show_crl_detail`).
     fn handle_show_ssl_crlfile(&mut self, target: &str) {
         use alcyon_tls::x509;
         use std::fmt::Write as _;
         if target.is_empty() {
-            let names = alcyon_tls::config::crl_file_names();
-            self.finish_raw(&names.iter().fold(String::from("# filename\n"), |out, n| out + &n.display().to_string() + "\n"));
+            self.finish_raw(&Self::ssl_store_list(Kind::Crl, |path, _| format!("{}\n", path.display())));
             return;
         }
         let (file, index) = match target.split_once(':') {
@@ -4487,13 +4589,12 @@ impl CliApplet {
             },
             None => (target, None),
         };
-        let file = file.strip_prefix('\\').unwrap_or(file);
-        let Some((lists, used)) = alcyon_tls::config::crl_file_lists(std::path::Path::new(file)) else {
+        let Some((content, status)) = Self::ssl_store_shown(file, Kind::Crl) else {
             return self.finish_err("Can't display the CRL file : Not found!");
         };
-        let mut out = format!("Filename: {file}\nStatus: {}\n", if used { "Used" } else { "Unused" });
+        let mut out = format!("Filename: {file}\nStatus: {status}\n");
         let date = |t| x509::asn1_time_text(t).unwrap_or_else(|| "Bad time value".into());
-        for (n, der) in (1..).zip(&lists).filter(|(n, _)| index.is_none_or(|i| i == *n)) {
+        for (n, der) in (1..).zip(&content.crls).filter(|(n, _)| index.is_none_or(|i| i == *n)) {
             let _ = writeln!(out, " \nCertificate Revocation List #{n}:");
             let Some(crl) = x509::Crl::parse(der.as_ref()) else { continue };
             let issuer = x509::dn_oneline(crl.issuer).unwrap_or_default();

@@ -7,6 +7,7 @@
 //! A list is one for the process, whatever binds use it. It is read when the first of them is
 //! built; from then on `add` and `del` change it and every bind that has it.
 
+use crate::ca_store::{self, Kind};
 use super::renew::{self, BindCert};
 use super::BindTls;
 use alcyon_config::parser::crt_list::CrtListOptions;
@@ -235,11 +236,11 @@ fn add_entry(name: &str, crt: Option<&str>, payload: Option<&str>) -> Result<Add
         None => Parsed { crt: crt.unwrap_or_default().to_string(), options: None, filters: Vec::new() },
     };
     // Only what the process has read already (`from_cli` in `src/cfgparse-ssl.c`).
-    if let Some(file) = options.as_ref().and_then(|o| {
-        let known = |f: &&String| f.starts_with('@') || crate::config::ca_file_certs(Path::new(f)).is_some();
-        [&o.ca_file, &o.ca_verify_file].into_iter().flatten().find(|f| !known(f)).or(o.crl_file.as_ref().filter(|f| !crate::config::crl_file_known(Path::new(f))))
+    if let Some(why) = options.as_ref().and_then(|o| {
+        let files = [("ca-file", &o.ca_file, Kind::Ca), ("ca-verify-file", &o.ca_verify_file, Kind::Ca), ("crl-file", &o.crl_file, Kind::Crl)];
+        files.into_iter().find_map(|(word, f, kind)| f.as_ref().filter(|f| !ca_store::usable(f, kind)).map(|f| format!("'{word}' : unable to load {f}")))
     }) {
-        return Err(format!("parsing [CLI:1]: unable to load {file}"));
+        return Err(why);
     }
     let crt = under(&list.base, &crt);
     loaded(&crt)?;

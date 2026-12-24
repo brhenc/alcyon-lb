@@ -3035,6 +3035,13 @@ impl ServerSetMut<'_> {
             *ck = None;
         }
         self.0.srv.server_dyn_cookies.set(slot, None);
+        // Its TLS keeps the CA and CRL files it names in use.
+        if let Some(tls) = self.0.srv.server_tls.get_mut(slot) {
+            *tls = None;
+        }
+        if let Some(tls) = self.0.srv.server_check_tls.get_mut(slot) {
+            *tls = None;
+        }
         self.0.ids.srv.server_guids.retain(|(i, _)| *i != slot32);
         if let Some(entry) = self.0.ids.srv.server_hash_keys.get_mut(slot) {
             *entry = alcyon_config::ast::HashKey::Id;

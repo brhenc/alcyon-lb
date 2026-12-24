@@ -135,6 +135,7 @@ mod buffer_wait;
 mod builtin_error_wire;
 mod tls_tx_idle;
 mod bufsize_h2_alpn;
+mod ca_commit_live;
 mod canonical_haproxy_35_e2e;
 mod capture_cookie;
 mod capture_converters;

@@ -295,6 +295,24 @@ go on. What differs:
   verify, Alcyon serves the first of the line.
 - A crypto provider swap (`set ssl crypto-provider`) keeps what was committed.
 
+## Replacing CA files and CRLs at runtime (`ssl ca-file`, `ssl crl-file`, T655 C2)
+
+`new`, `set`, `add` (CA files only), `commit`, `abort`, `del` and `show` work as in HAProxy, with its
+answers. A commit reaches every bind, `crt-list` line, server, server added at run time and health
+check that names the file; open connections go on. As in HAProxy, a CA file that only `server`
+lines name can be deleted, a CRL file that a line names cannot. What differs:
+
+- **A commit that cannot work fails and changes nothing**: a CA file without a certificate, or a CRL
+  file without a list, that a verifying line needs, and a list webpki does not read (X.509 v1).
+  HAProxy commits the first two and then refuses every peer; it takes v1 lists.
+- **Sessions end with the commit.** A client whose certificate a new CRL revokes gets a full
+  handshake and is refused. HAProxy resumes its session until that expires. On a bind with
+  `tls-ticket-keys` a ticket is good only for the same CA and CRL content, in other processes too.
+- Servers with `ca-file` and without `crt` get the new files as well. HAProxy leaves them on the old
+  ones. (Neither shows a dot for them.)
+- Certificates in a `crl-file` and lists in a `ca-file` are not used for verification.
+- `@system-ca` is listed and cannot be changed.
+
 ## An IP address as the SNI to a server is not sent (T538)
 
 In `mode http` the automatic SNI of an `ssl` server is the Host header without its port
@@ -678,8 +696,8 @@ handshakes completed on each provider since start, front and back, QUIC included
 
 `set ssl crypto-provider ring|ring-alcyon` (CLI, admin level) changes the provider at run time, for
 the handshakes that start after it. Every TLS configuration (each `bind ... ssl`, each `server ...
-ssl` and its checks) is built again on the new provider, reading its certificate, CA and CRL files
-again; only once all of them are built is the new provider published, so a file that no longer
+ssl` and its checks) is built again on the new provider, with the CA and CRL files as the process has
+them (a content committed on the CLI is kept); only once all of them are built is the new provider published, so a file that no longer
 loads leaves everything as it was and the answer says `Crypto provider unchanged ('ring'): <the
 error>`. A connection already open keeps the session and the provider it started with, and so does
 the server connection of its session. A configuration keeps both builds once it has them: swapping
@@ -1137,6 +1155,13 @@ apply:
 * **X.509 v1 CRLs:** HAProxy (OpenSSL) accepts v1 CRLs, while `rustls-webpki`
   (`OwnedCertRevocationList::from_der`) requires RFC 5280 v2 CRLs (`UnsupportedCrlVersion`).
   Issue v2 CRLs (e.g. with `crlnumber` enabled in OpenSSL).
+* **A CRL for every issuer up to the configured CA:** with an intermediate CA in `ca-file`, HAProxy
+  also wants the list of the root that issued the intermediate and refuses the client without it;
+  Alcyon stops at the CA it was given.
+* **Resumed sessions with `crt-ignore-err` / `ca-ignore-err`:** HAProxy does not resume the session
+  of a certificate that did not verify. Alcyon resumes it and verifies the certificate again, so
+  `ssl_c_verify`, `ssl_c_err` and `ssl_c_ca_err` are those of a full handshake. A bind with either
+  keyword takes no early data (`allow-0rtt` loads and has no effect there).
 * **Built-in intermediate distrust list:** `rustls-webpki` 0.104 (`PathBuilder`) rejects any
   chain through the intermediates on its built-in distrust list (eMudhra
   `EM{DV,EV,OV}TLSCAG3{B,C}`), even when the chain ends at a configured CA. HAProxy (OpenSSL) has

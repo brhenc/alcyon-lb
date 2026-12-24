@@ -20,13 +20,15 @@ pub mod crtlist;
 mod renew;
 
 pub use renew::uses;
-pub(crate) use renew::{change, commit, credentials, forget, Unfit};
+pub use renew::change;
+pub(crate) use renew::{commit, credentials, forget, Unfit};
 use alcyon_config::parser::crt_list::CrtListOptions;
 use renew::{BindCert, Later};
 
+use crate::ca_store::{self, Kind};
 use crate::client_verify::{BindClientVerifier, BindClientVerifyOpts};
 use crate::config::{
-    cert_covers_name, key_mismatch, load_crl_file, load_server_ca, register_ca_file, shared_key,
+    cert_covers_name, key_mismatch, load_crl_file, load_server_ca, shared_key,
     spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, PlanCert,
     SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
@@ -42,6 +44,7 @@ use rustls24::pki_types::ServerName;
 use rustls24::server::danger::ClientVerifier;
 use rustls24::server::{ClientHello, ServerCredentialResolver, ServerSessionKey, StoresServerSessions};
 use rustls24::{ClientConfig, ServerConfig};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -141,16 +144,27 @@ impl TicketProducer for Hint {
 /// every bind naming the file; nothing per connection.
 #[derive(Debug)]
 struct FileRingTicketer {
+    /// Of a bind that verifies its clients: what with. It is sealed in front of the session,
+    /// because the keys outlive a commit of the CA and CRL files and other binds have them too
+    /// (`ssl_set_session_id_context`).
+    verified_with: Option<[u8; 32]>,
     producer: crate::ticket_keys::RingTicketProducer,
 }
 
 impl rustls24::crypto::TicketProducer for FileRingTicketer {
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        self.producer.encrypt(plain)
+        match self.verified_with {
+            Some(with) => self.producer.encrypt(&[&with, plain].concat()),
+            None => self.producer.encrypt(plain),
+        }
     }
 
     fn decrypt(&self, cipher: &[u8]) -> Option<Vec<u8>> {
-        self.producer.decrypt(cipher)
+        let plain = self.producer.decrypt(cipher)?;
+        match self.verified_with {
+            Some(with) => plain.strip_prefix(&with).map(<[u8]>::to_vec),
+            None => Some(plain),
+        }
     }
 
     fn lifetime(&self) -> Duration {
@@ -413,6 +427,41 @@ impl provider::Rebuild for BindTls {
         let built = built.caught_up(&self.now(), source).map_err(|e| format!("bind {} ssl: {e}", source.addr))?;
         Ok(Some(Box::new(move || Later::put(&self, built))))
     }
+
+    fn renew(self: Arc<Self>, file: &Path) -> Result<Option<provider::Publish>, String> {
+        let Some(source) = self.source.clone().filter(|_| self.uses(file).is_some_and(|n| n > 0)) else {
+            return Ok(None);
+        };
+        // On a provider it is not built on yet, a swap will find the file's content of now.
+        let built = TlsCryptoProvider::ALL
+            .into_iter()
+            .filter_map(|p| self.on(p))
+            .map(|b| b.verifying_anew(&source, file).map_err(|e| format!("bind {} ssl: {e}", source.addr)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Box::new(move || built.into_iter().for_each(|b| Later::put(&self, b)))))
+    }
+
+    fn uses(&self, file: &Path) -> Option<usize> {
+        let source = self.source.as_deref()?;
+        let now = self.later.get(provider::active()).or_else(|| self.later.get(self.provider));
+        let now = now.as_deref().unwrap_or(self);
+        // Each certificate is one of HAProxy's instances, with the options of its line.
+        let of_cert = |c: &BindCert| match c.line.as_ref().and_then(|l| l.options.as_ref()) {
+            Some(o) => names(&o.over(source).ok()?, file),
+            None => names(source, file),
+        };
+        let certs = now.certs.iter().filter_map(of_cert).reduce(|a, b| a + b);
+        // The line names it, whether or not a certificate goes by the line's own settings.
+        certs.or_else(|| names(source, file).map(|_| 0)).map(|n| n * self.lines())
+    }
+}
+
+/// Whether the settings of `bind` name the CA or CRL file `file`, and then if they verify with
+/// it (1) or not (0).
+fn names(bind: &BindConfig, file: &Path) -> Option<usize> {
+    let is_it = |f: Option<&str>| f.is_some_and(|f| Path::new(f) == file);
+    let named = is_it(bind.ca_file()) || is_it(bind.ca_verify_file()) || is_it(bind.crl_file());
+    named.then(|| usize::from(bind.verify() != BindVerify::None))
 }
 
 /// Builds the TCP configuration of a `bind ... ssl` line on the [`provider::active`] provider.
@@ -605,8 +654,17 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         .collect::<Result<Vec<_>, String>>()?;
     let resolver = Arc::new(renew::resolver(&certs, plan.strict_sni));
     let prov = provider_with_ciphers(kind, tls12, tls13, plan)?;
+    let system = |p: &&Path| p.as_os_str() != "@system-ca";
+    let files = [(&plan.ca_file, Kind::Ca), (&plan.ca_verify_file, Kind::Ca), (&plan.crl_file, Kind::Crl)].map(|(f, k)| (f.as_deref().filter(system), k));
     let (builder_with_auth, client_verifier) = match plan.verify {
-        BindVerify::None => (ServerConfig::builder(prov).with_no_client_auth(), None),
+        BindVerify::None => {
+            // Read all the same: the CLI has them, and a line of a `crt-list` may verify with
+            // them. The parser refused those that cannot be read.
+            for (path, kind) in files {
+                let _ = path.map(|p| ca_store::load(p, kind));
+            }
+            (ServerConfig::builder(prov).with_no_client_auth(), None)
+        }
         BindVerify::Optional | BindVerify::Required => {
             if plan.ca_file.is_none() && plan.ca_verify_file.is_none() {
                 return Err("verify is enabled but no CA file specified".to_string());
@@ -620,19 +678,15 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
                     hint_subjects = ca_roots.subjects();
                 }
                 roots.roots.extend(ca_roots.roots);
-                // Record the CA file for `show ssl ca-file`: a bind uses it, so the oracle
-                // reports it `Used`.
-                register_ca_file(ca_path.to_path_buf(), true);
             }
             if let Some(cv_path) = plan.ca_verify_file.as_deref() {
                 let cv_roots = load_server_ca(cv_path)
                     .map_err(|_| format!("'ca-verify-file' : unable to load {}", cv_path.display()))?;
                 roots.roots.extend(cv_roots.roots);
-                register_ca_file(cv_path.to_path_buf(), true);
             }
             let mut crls = Vec::new();
             if let Some(crl_path) = plan.crl_file.as_deref() {
-                let ders = load_crl_file(crl_path, true)
+                let ders = load_crl_file(crl_path)
                     .map_err(|_| format!("'crl-file' : unable to load {}", crl_path.display()))?;
                 for der in ders {
                     let parsed = webpki::OwnedCertRevocationList::from_der(der.as_ref()).map_err(|e| {
@@ -678,11 +732,15 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
     // every ticket and leave none decryptable (`tune.ssl.lifetime 1`).
     // `allow-0rtt`: no stateless ticket either. rustls takes early data only with a session of
     // the storage above, which it removes at the first use: that is the replay protection.
-    if let Some(limit) = plan.early_data {
+    // Not where a certificate that does not verify is let through: a request in early data would
+    // be judged before `ssl_c_verify` is known. HAProxy resumes no such session.
+    let judged = client_verifier.as_ref().is_some_and(|v| v.ignores());
+    if let Some(limit) = plan.early_data.filter(|_| !judged) {
         config.max_early_data_size = limit;
     } else if plan.tls_tickets {
         if let Some(ring) = plan.ticket_keys.as_ref() {
             config.ticketer = Some(Arc::new(FileRingTicketer {
+                verified_with: (plan.verify != BindVerify::None).then(|| ca_store::fingerprint(&files)),
                 // tune.ssl.lifetime: the hint, and the age past which a ticket is refused.
                 producer: crate::ticket_keys::RingTicketProducer::new(std::sync::Arc::clone(ring), plan.session_lifetime),
             }));
@@ -781,7 +839,7 @@ impl ServerVerifier {
         let roots = load_server_ca(ca_path)?;
         let mut builder = rustls24::client::WebPkiServerVerifier::builder(Arc::new(roots), provider);
         if let Some(crl_path) = options.crl_file.as_deref() {
-            builder = builder.with_crls(load_crl_file(crl_path, false)?);
+            builder = builder.with_crls(load_crl_file(crl_path)?);
         }
         let inner = builder.build().map_err(|e| format!("unable to set up certificate verification: {e}"))?;
         Ok(Arc::new(Self { inner }))
@@ -873,13 +931,12 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     let verifier: Arc<dyn rustls24::client::danger::ServerVerifier> = if options.verify_required {
         ServerVerifier::from_options(options, &provider)?
     } else {
+        // Read all the same, for `show ssl ca-file`: the oracle lists them then as well.
+        for (path, kind) in [(&options.ca_file, Kind::Ca), (&options.crl_file, Kind::Crl)] {
+            let _ = path.as_deref().filter(|p| p.as_os_str() != "@system-ca").map(|p| ca_store::load(p, kind));
+        }
         Arc::new(NoServerAuth { provider: Arc::clone(&provider) })
     };
-    // Record the CA file for `show ssl ca-file`, with `verify none` too (the oracle lists it then
-    // as well): only a server uses it, so the oracle reports it `Unused` (review, C0217).
-    if let Some(ca_path) = options.ca_file.as_deref() {
-        register_ca_file(ca_path.to_path_buf(), false);
-    }
     let builder = ClientConfig::builder(provider).dangerous().with_custom_certificate_verifier(verifier);
     let mut config = if let Some(ref crt_path) = options.client_crt {
         let extra_files = options.ssl_load_extra_files.unwrap_or_default();
@@ -894,6 +951,21 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
     config.alpn_protocols = options.alpn.iter().map(|p| p.clone().into()).collect();
     if options.no_reuse {
         config.resumption = rustls24::client::Resumption::disabled();
+    }
+    Ok(Arc::new(config))
+}
+
+/// `config` of a `verify required` server line, verifying with what the `ca-file` and the
+/// `crl-file` of `options` hold now. No session from before is resumed.
+///
+/// # Errors
+/// As [`ServerVerifier::from_options`].
+pub fn renew_backend_client_config(config: &ClientConfig, options: &BackendTlsOptions) -> Result<Arc<ClientConfig>, String> {
+    let mut config = config.clone();
+    let verifier = ServerVerifier::from_options(options, config.provider())?;
+    config.dangerous().set_certificate_verifier(verifier);
+    if !options.no_reuse {
+        config.resumption = rustls24::client::Resumption::default();
     }
     Ok(Arc::new(config))
 }
