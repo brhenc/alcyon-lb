@@ -143,9 +143,13 @@ fn count_origin(body: &str) -> (u16, Arc<AtomicUsize>) {
     let h = std::thread::spawn(move || {
         for conn in l.incoming() {
             let Ok(mut conn) = conn else { continue };
-            c.fetch_add(1, Ordering::Relaxed);
             let mut buf = [0u8; 1024];
-            let _ = conn.read(&mut buf);
+            let n = conn.read(&mut buf).unwrap_or(0);
+            // Requests are counted, not connections: another test may probe this port,
+            // left over from a listener of its own.
+            if buf[..n].starts_with(b"GET ") {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = conn.write_all(b.as_bytes());
             let _ = conn.flush();
         }
