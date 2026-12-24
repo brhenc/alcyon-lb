@@ -11971,21 +11971,17 @@ fn eval_tcp_req_content_rules(
     let req_bytes = sess.core.req.readable();
     // An HTTP/2 or HTTP/3 head in its HTX alone is content (X4).
     let has_content = !req_bytes.is_empty() || sess.req_head_pending;
-    // A kept-alive connection closed by the client with no next request has no stream to
-    // inspect: HAProxy runs nothing for it.
-    if sess.facts.mode == Mode::Http
-        && !sess.local.is_first_req
-        && !sess.has_htx
-        && !has_content
-        && matches!(sess.cli_state, ScState::ShutR | ScState::Closed)
-    {
-        return ContentEvalResult::Done;
-    }
     let expired = sess.local.inspect_exp.is_expired(now);
     let client_closed = sess.cli_state == ScState::ShutR || sess.cli_state == ScState::Closed;
     let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed;
 
-    if !has_content && (can_wait || (sess.facts.mode == Mode::Http && !client_closed)) {
+    // In HTTP mode `HAProxy` creates the stream, and so runs these rules, once the mux has a
+    // whole, valid head (`h1_process_demux`): a connection closed, timed out or refused (400)
+    // before that has none run, and `inspect-delay` ending lets none run early.
+    if sess.facts.mode == Mode::Http && !sess.has_htx && !sess.req_head_pending {
+        return if client_closed { ContentEvalResult::Done } else { ContentEvalResult::Waiting };
+    }
+    if !has_content && can_wait {
         return ContentEvalResult::Waiting;
     }
 
