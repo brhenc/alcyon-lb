@@ -461,6 +461,23 @@ mod tests {
         assert_eq!(c.ec_formats, 30..30, "the offset is set even with no room");
     }
 
+    /// QUIC's `CRYPTO` bytes: handshake messages with no record around them, cut anywhere.
+    #[test]
+    fn messages_without_records() {
+        let m = unhex(HELLO1);
+        let mut t = HelloTap::new(96).unwrap();
+        t.feed_messages(&m[..50]);
+        assert!(t.capture().is_none());
+        t.feed_messages(&m[50..]);
+        assert_eq!(hex(t.capture().unwrap().ciphersuite()), "13011303");
+        // A length no handshake message has: the tap keeps what it has and reads no more.
+        t.feed_messages(&[1, 1, 0, 0]);
+        assert!(t.done && t.hs.is_empty());
+        t.feed_messages(&m);
+        assert!(t.hs.is_empty());
+        assert_eq!(hex(t.into_capture().unwrap().ciphersuite()), "13011303");
+    }
+
     #[test]
     fn grease_rows() {
         let g = |v: &str| hex(&exclude_tls_grease(&unhex(v), 16384));

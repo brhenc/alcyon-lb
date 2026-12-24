@@ -710,3 +710,34 @@ fn a_held_request_ends_with_timeout_client() {
     }
     assert_eq!(o.count(), 1, "the request ran after its timeout");
 }
+
+/// The variable that moves a bind to quinn, which reads no early data, stops a configuration
+/// that asks for it: the keyword would do nothing.
+#[test]
+fn the_quinn_variable_does_not_drop_the_keyword() {
+    if oracle().is_some() {
+        return;
+    }
+    let o = Origin::start();
+    let (quic, tcp) = (common::reserve_addr(), common::reserve_addr());
+    let mut cfg = NamedTempFile::new().unwrap();
+    cfg.write_all(config(quic, tcp, &o, "nbthread 1", "allow-0rtt", "").as_bytes()).unwrap();
+    let mut child = Command::new(proxy_bin())
+        .env("ALCYON_QUIC_TRANSPORT", "quinn")
+        .arg("-f")
+        .arg(cfg.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.try_wait().unwrap();
+    common::stop(&mut child);
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert!(status.is_some_and(|s| !s.success()), "{status:?} {err}");
+    assert!(err.contains("'allow-0rtt' needs the 'fused' QUIC transport"), "{err}");
+}

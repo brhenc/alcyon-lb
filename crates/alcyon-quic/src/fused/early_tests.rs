@@ -358,5 +358,9 @@ fn a_lost_token_is_sent_again() {
     exchange(now, &mut s, &mut c);
     assert!(!c.conn.is_handshaking());
     assert!(s.early.is_none() && s.slots[0].live.as_ref().unwrap().early.is_none());
-    assert!(s.tls_facts(s.slots[0].live.as_ref().unwrap().handle).is_none());
+    // The TLS session's facts are there with or without the keyword, once.
+    let h = s.slots[0].live.as_ref().unwrap().handle;
+    let facts = s.tls_facts(h).unwrap();
+    assert!(!facts.early_rcvd && !facts.early_pending);
+    assert!(s.tls_facts(h).is_none());
 }
