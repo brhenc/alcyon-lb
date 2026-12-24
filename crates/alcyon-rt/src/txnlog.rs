@@ -18,6 +18,38 @@ use crate::proxy::{Ending, Which};
 /// The process-wide stream counter, `%rt` (`global.req_count`).
 static STREAM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// The applet that answered a stream (`s->target` when it is an `applet`, not a `server`),
+/// 1 byte so `StreamLog` / `SessionEntry` stay at their exact size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AppletTarget {
+    #[default]
+    None = 0,
+    /// Built-in HTTP stats page (`<STATS>` in `%s`, `src/log.c`).
+    Stats = 1,
+    /// Built-in Prometheus exporter (`<PROMEX>` in `%s`, `service-prometheus.c`).
+    Promex = 2,
+}
+
+impl AppletTarget {
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_some(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// The `%s` name `HAProxy` logs for this applet (`s->target->name`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn log_name(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Stats => Some("<STATS>"),
+            Self::Promex => Some("<PROMEX>"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct StreamLog {
     /// `accept_ts`: the stream's start.
@@ -86,8 +118,8 @@ pub struct StreamLog {
     pub status: Option<u16>,
     /// A retry was balanced anew (`SF_REDISP`): `%rc` is written with a `+` in front.
     pub redispatched: bool,
-    /// The stream was answered by an applet (the stats page): `when(toapplet)`.
-    pub applet: bool,
+    /// The stream was answered by an applet (`<STATS>`, `<PROMEX>`): `when(toapplet)` and `%s`.
+    pub applet: AppletTarget,
     /// How many requests were in the queue, this one among them, when it joined it
     /// (`%bq` or `%sq`); 0 for one that never queued. `queue_is_srv` distinguishes
     /// the server queue (`%sq` / `bc_srv_queue`) from the backend queue (`%bq` / `bc_be_queue`).
@@ -279,7 +311,7 @@ impl StreamLog {
             term: None,
             status: None,
             redispatched: false,
-            applet: false,
+            applet: AppletTarget::None,
             asap_done: false,
             srv_status: 0,
             srv_http10: false,
@@ -354,7 +386,7 @@ impl StreamLog {
         *term = None;
         *status = None;
         *redispatched = false;
-        *applet = false;
+        *applet = AppletTarget::None;
         *be_queue = 0;
         *queue_is_srv = false;
         *asap_done = false;
@@ -445,7 +477,7 @@ impl StreamLog {
         *term = None;
         *status = None;
         *redispatched = false;
-        *applet = false;
+        *applet = AppletTarget::None;
         *be_queue = 0;
         *queue_is_srv = false;
         *asap_done = false;
@@ -554,7 +586,7 @@ mod tests {
         set_capture(&mut l.res_captures[0], b"y");
         l.unique_id = Some("id".into());
         (l.last_rule, l.prio_class, l.prio_offset) = (4, 5, 6);
-        (l.term, l.status, l.redispatched, l.applet, l.be_queue, l.asap_done, l.srv_status) = (Some(*b"PR"), Some(400), true, true, 7, true, 200);
+        (l.term, l.status, l.redispatched, l.applet, l.be_queue, l.asap_done, l.srv_status) = (Some(*b"PR"), Some(400), true, AppletTarget::Stats, 7, true, 200);
         let _ = l.date();
         let id = l.uniq_id;
         l.reset(10, 20);

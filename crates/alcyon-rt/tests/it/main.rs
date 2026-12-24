@@ -698,6 +698,7 @@ mod stats_admin_sessions;
 mod stats_auth;
 mod stats_csv_schema;
 mod stats_global_keywords;
+mod stats_log;
 mod stats_calculate_max_counters;
 mod stats_refresh;
 mod resolvers;
