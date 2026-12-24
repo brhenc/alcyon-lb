@@ -80,5 +80,5 @@ Policy: a panic while a stream is processed ends that stream with a log line and
 
 ## Open findings
 
-VV-27, VV-30, VV-31 and VV-37 are medium; VV-27, VV-30 and VV-31 concern HTTP/3 only. Low: VV-5,
-VV-9, VV-28, VV-34, GT-2, MY-5, MY-6, MY-8, RV-16.
+Low: GT-2, a test that now and then fails under load (`fd_hygiene`). The ledger is
+`data/findings.csv`.
