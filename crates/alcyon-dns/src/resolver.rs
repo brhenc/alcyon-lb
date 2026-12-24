@@ -541,7 +541,11 @@ fn validate(buf: &[u8], f: &InFlight, max_payload: usize, allow_truncated_srv: b
         return (Verdict::Invalid, f.query_type);
     }
     let word = |i: usize| u16::from_be_bytes([buf[i], buf[i + 1]]);
-    // The rcode is read before anything else, as HAProxy does.
+    // Without the QR bit it is a query, not a response (HAProxy 3.6).
+    if word(2) & 0x8000 == 0 {
+        return (Verdict::Invalid, f.query_type);
+    }
+    // Then the rcode, before anything else, as HAProxy does.
     match word(2) & 0x000f {
         0 => {}
         3 => return (Verdict::Error(Received::Nx, DnsError::NxDomain), f.query_type),

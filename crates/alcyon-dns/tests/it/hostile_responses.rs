@@ -140,6 +140,20 @@ fn a_question_less_reply_is_invalid() {
     assert!(r.poll_result().is_none());
 }
 
+// T696, HAProxy 3.6 (`resolv_validate_dns_response`): a message without the QR bit is a query, not
+// a response, whatever it carries, and that is looked at before its rcode.
+#[test]
+fn a_message_without_the_response_bit_is_invalid() {
+    for rcode in [ResponseCode::NoError, ResponseCode::NXDomain, ResponseCode::Refused] {
+        let t0 = Instant::now();
+        let (mut r, id) = in_flight("a1.test", t0);
+        let mut buf = response(id, "a1.test", RecordType::A, rcode, vec![a_rec("a1.test", Ipv4Addr::new(6, 6, 6, 6), 60)]);
+        buf[2] &= 0x7f;
+        assert_eq!(r.handle_response(t0, ns1(), Protocol::Udp, &buf), Received::Invalid, "{rcode}");
+        assert!(r.poll_result().is_none());
+    }
+}
+
 // resolv_read_name returns 0 for the root name and the record is `invalid_resp`
 // (resolvers.c:1227): an answer whose owner is "." is not an answer for the name asked.
 #[test]
