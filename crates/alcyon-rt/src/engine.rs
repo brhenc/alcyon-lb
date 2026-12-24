@@ -8702,7 +8702,7 @@ impl Engine {
     link_declaration_order(&mut proxies);
     let first = proxies.len();
     proxies.extend(section_tables(config, first));
-    crate::logfwd::start(config)?;
+    crate::logfwd::start(config, None)?;
     let _ = resolve_log_targets(config, &mut proxies, None).targets;
     crate::peers::start(config, &proxies)?;
     Ok(Proxies::with_next_dyn_id(proxies, ids.next_dyn_id))
@@ -8978,7 +8978,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             proxy_idx += 1;
         }
 
-        crate::logfwd::start(config)?;
+        crate::logfwd::start(config, Some(&proxies.arc()))?;
         // The sockets are this worker's; the proxies' indices into them were resolved once,
         // by `build_shared_state`, and interning gives the same order here.
         let resolved_log_targets = resolve_log_targets(config, &mut [], Some(proxies.arc()));

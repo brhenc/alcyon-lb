@@ -240,18 +240,24 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
 /// # Errors
 /// An unknown ring named by a `log` line, an address that cannot be bound, or an `ssl`
 /// listener whose certificate cannot be loaded: the same things `HAProxy` refuses to start on.
-pub fn start(config: &Config) -> io::Result<()> {
+///
+/// A section that logs to a `mode log` backend waits for the call that has the proxies: they
+/// hold its servers.
+pub fn start(config: &Config, table: Option<&Arc<crate::table::Table>>) -> io::Result<()> {
     for ring in &config.rings {
         crate::ring::start(ring)?;
     }
     check_ring_targets(config)?;
     check_debug_sinks(config)?;
     for section in &config.log_forwards {
+        if table.is_none() && section_logs(config, section).any(|l| l.target.backend_name().is_some()) {
+            continue;
+        }
         let key = format!("{section:?}");
         if !started().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key) {
             continue;
         }
-        start_section(config, section)?;
+        start_section(config, section, table)?;
     }
     Ok(())
 }
@@ -351,15 +357,16 @@ fn serve_tcp(name: &str, listener: TcpListener, fwd: Arc<Forwarder>, tls: Option
     })
 }
 
-fn start_section(config: &Config, section: &LogForwardSection) -> io::Result<()> {
+/// The `log` lines of a `log-forward` section, the global ones among them with `log global`.
+fn section_logs<'a>(config: &'a Config, section: &'a LogForwardSection) -> impl Iterator<Item = &'a alcyon_config::LogConfig> {
+    let global = config.global.as_ref().filter(|_| section.log_global);
+    section.logs.iter().chain(global.into_iter().flat_map(|g| &g.logs))
+}
+
+fn start_section(config: &Config, section: &LogForwardSection, table: Option<&Arc<crate::table::Table>>) -> io::Result<()> {
     // A `log-forward` section forwards syslog; it is not a proxy, so its targets carry no
     // `log-profile`.
-    let mut targets: Vec<SyslogTarget> = section.logs.iter().map(|c| SyslogTarget::new(c, None)).collect();
-    if section.log_global {
-        if let Some(g) = &config.global {
-            targets.extend(g.logs.iter().map(|c| SyslogTarget::new(c, None)));
-        }
-    }
+    let targets: Vec<SyslogTarget> = section_logs(config, section).map(|c| SyslogTarget::new_with_table(c, None, table.cloned())).collect();
     let fwd = Arc::new(Forwarder {
         cursors: targets.iter().map(|_| AtomicU64::new(0)).collect(),
         targets,

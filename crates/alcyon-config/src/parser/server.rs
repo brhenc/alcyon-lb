@@ -219,20 +219,6 @@ pub(crate) fn parse_server(
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
-    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use --
-    // except in a `mode log` backend, whose whole job is to be a syslog collector.
-    // HAProxy reports this as a check that names its own place (one alert, its `[file:line]` in
-    // the text) followed by the `Fatal errors found in configuration.` summary line. The parser
-    // stops at the first such server, so the summary is emitted exactly once.
-    if is_udp && mode != Mode::Log {
-        return Err(ConfigError::alerts(vec![
-            (kw.line, format!(
-                "{{at}} : unsupported transport for server address in '{}' backend.",
-                mode.name()
-            )),
-            (0, "Fatal errors found in configuration.".to_string()),
-        ]));
-    }
     // A family that contradicts an IP literal (`tcp4@` with an IPv6 address) is refused at parse
     // time, with the same text the resolution step produces for an unresolvable host.
     if let (Some(fam), None) = (family, fqdn.as_ref()) {
@@ -328,6 +314,7 @@ pub(crate) fn parse_server(
     // stores the value only for servers that have one; a `default-server`'s `tcp-ut` is accepted
     // and dropped, and nothing inherits it.
     let mut tcp_ut = None;
+    let mut log = crate::ast::server::LogServer { dgram: is_udp, octet_count: false, bufsize: base.map_or(0, |d| d.log_bufsize), line: 0 };
     let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
     // `hash-key` (HAProxy's `def` flag is 1): inherited from the `default-server` unless the
@@ -540,6 +527,14 @@ pub(crate) fn parse_server(
                 // `srv_parse_pool_conn_name`: the sample expression is stored as text and
                 // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
                 pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
+            "log-proto" => {
+                log.octet_count = server_keywords::parse_log_proto(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
+                i += 1;
+            }
+            "log-bufsize" => {
+                log.bufsize = server_keywords::parse_log_bufsize(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
                 i += 1;
             }
             "http-hardening" => {
@@ -773,6 +768,10 @@ pub(crate) fn parse_server(
     }
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
+    }
+    if log != crate::ast::server::LogServer::default() || extras.unix.last().is_some_and(|(i, _)| *i == index) {
+        log.line = u32::try_from(kw.line).unwrap_or(u32::MAX);
+        extras.log.push((index, log));
     }
     if port_ofst != 0 {
         extras.port_ofst.push((index, port_ofst));
@@ -1884,6 +1883,15 @@ fn parse_default_server_settings(
                 cfg.http_hardening = parse_server_http_hardening(tokens, i, None)?;
                 i += 1;
             }
+            // Read, and not inherited (`srv_settings_cpy` leaves it out).
+            "log-proto" => {
+                let _ = server_keywords::parse_log_proto(tokens, i, None)?;
+                i += 1;
+            }
+            "log-bufsize" => {
+                cfg.log_bufsize = server_keywords::parse_log_bufsize(tokens, i, None)?;
+                i += 1;
+            }
             "tcp-ut" => {
                 // `default-server` has no address, so `srv_parse_tcp_ut` validates the
                 // value but stores nothing (HAProxy stores it only when the server has
@@ -2723,6 +2731,7 @@ fn setting_not_dynamic(d: &DefaultServerConfig) -> Option<&'static str> {
         (d.slowstart.is_some_and(|v| v > 0), "slowstart"),
         (d.non_stick, "non-stick"),
         (d.cc.is_some(), "cc"),
+        (d.log_bufsize > 0, "log-bufsize"),
         (d.redir.is_some(), "redir"),
         (d.pool_conn_name.is_some(), "pool-conn-name"),
         (d.http_hardening.is_some(), "http-hardening"),

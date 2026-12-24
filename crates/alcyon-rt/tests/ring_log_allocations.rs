@@ -75,7 +75,7 @@ fn allocations_of_one_request(log: &str, ring: &str) -> usize {
          backend be\n  mode http\n  timeout connect 5s\n  timeout server 5s\n  server s1 {sa}\n"
     ))
     .expect("parses");
-    alcyon_rt::logfwd::start(&cfg).expect("starts");
+    alcyon_rt::logfwd::start(&cfg, None).expect("starts");
     let mut e = Engine::new(&cfg, 64).expect("Engine::new");
     drive(fa, &mut e);
     let before = alcyon_alloc::alloc_counters();

@@ -210,6 +210,9 @@ struct ServerCells {
     /// one allocates nothing here (no per-connection `setsockopt`). Like `md5sig`, lives in
     /// the `Arc`'d cells, not in [`ServerArrays`].
     tcp_ut: Option<Box<[Option<u32>]>>,
+    /// How a `mode log` backend reaches each server ([`SrvSet::log_server_at`]), for those that
+    /// say more than their address.
+    log: Box<[(u32, alcyon_config::ast::server::LogServer)]>,
     /// Each server's `http-hardening` profile index, in `base` order: the profile whose mask
     /// applies to its responses (rows 15/16), resolved per response from the live registry.
     /// Built once at load and read plain; absent when no server of the backend has one, so a
@@ -783,6 +786,7 @@ impl ServerArrays {
                 md5sig,
                 cc,
                 tcp_ut,
+                log: extras.log.clone().into_boxed_slice(),
                 http_hardening,
                 redir,
                 marked,
@@ -2566,6 +2570,13 @@ impl<'a> ServerSet<'a> {
             .as_ref()
             .and_then(|v| v.get(i))
             .and_then(Option::as_deref)
+    }
+
+    /// How a `mode log` backend reaches slot `i`'s server.
+    #[must_use]
+    pub fn log_server_at(&self, i: usize) -> alcyon_config::ast::server::LogServer {
+        let log = &self.0.srv.cells.log;
+        log.iter().find(|(s, _)| *s as usize == i).map(|(_, l)| *l).unwrap_or_default()
     }
 
     /// Slot `i`'s server's `tcp-ut`, in ms, set on the outgoing socket before `connect`;

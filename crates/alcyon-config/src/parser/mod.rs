@@ -3108,6 +3108,8 @@ pub(crate) fn validate_config(
         return Err(ConfigError::alerts(check_port_alerts));
     }
     validate_tracking(listens, backends)?;
+    listens.iter().try_for_each(|l| check_server_transport(l.mode, &l.server_extras))?;
+    backends.iter().try_for_each(|b| check_server_transport(b.mode, &b.server_extras))?;
     validate_guids(listens, frontends, backends, proxy_order, guid_lines)?;
     stick::validate_stick_rules(listens, frontends, backends, tables)?;
     // `log backend@<name>`: the target must name a `mode log` backend (`src/log.c`,
@@ -3144,6 +3146,52 @@ pub(crate) fn validate_config(
     }
     if !log_alerts.is_empty() {
         return Err(ConfigError::alerts(log_alerts));
+    }
+    backends.iter().filter(|b| b.mode == Mode::Log && !b.disabled).try_for_each(check_log_backend)
+}
+
+/// A `udp@` server is for `mode log` backends only, and those have no UNIX ones
+/// (`_srv_check_proxy_mode`). The mode is the section's last one, wherever its line is.
+fn check_server_transport(mode: Mode, extras: &crate::ast::server::ServerExtras) -> Result<(), ConfigError> {
+    for (idx, log) in &extras.log {
+        let text = if mode == Mode::Log {
+            if !extras.unix.iter().any(|(i, _)| i == idx) {
+                continue;
+            }
+            "{at} : log server address family not supported for log backend server.".to_string()
+        } else if log.dgram {
+            format!("{{at}} : unsupported transport for server address in '{}' backend.", mode.name())
+        } else {
+            continue;
+        };
+        return Err(ConfigError::alerts(vec![(log.line as usize, text), (0, "Fatal errors found in configuration.".to_string())]));
+    }
+    Ok(())
+}
+
+/// What a `mode log` backend cannot have (`postcheck_log_backend`): another way to balance than
+/// `HAProxy`'s for logs, a buffer too small to exist, and servers of both kinds.
+fn check_log_backend(be: &BackendSection) -> Result<(), ConfigError> {
+    use crate::ast::BalanceAlgorithm as B;
+    let refuse = |text: String| {
+        let failed = format!("log backend '{}': failed to initialize: {text}.", be.name);
+        Err(ConfigError::alerts(vec![(0, failed), (0, "Fatal errors found in configuration.".to_string())]))
+    };
+    if !matches!(be.balance, B::RoundRobin | B::Random(_)) {
+        return Err(ConfigError::alerts(vec![
+            (0, format!("in backend '{}': \"balance\" only supports 'roundrobin', 'random', 'sticky' and 'log-hash'.", be.name)),
+            (0, "Fatal errors found in configuration.".to_string()),
+        ]));
+    }
+    let first = be.server_extras.log_server(0).dgram;
+    for (i, srv) in be.servers.iter().enumerate() {
+        let log = be.server_extras.log_server(i);
+        if !log.dgram && log.room().is_none() {
+            return refuse(format!("error when creating sink from '{}' log server", srv.id));
+        }
+        if log.dgram != first {
+            return refuse(format!("cannot mix server types within a log backend, '{}' srv's network type differs from previous server", srv.id));
+        }
     }
     Ok(())
 }

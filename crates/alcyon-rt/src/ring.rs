@@ -102,6 +102,11 @@ impl Ring {
         });
     }
 
+    /// Writes one event whose line is already built (a `mode log` backend's server).
+    pub fn write_line(&self, line: &[u8]) {
+        self.push(&[], line);
+    }
+
     fn push(&self, head: &[u8], text: &[u8]) {
         let len = head.len() + text.len();
         let need = len + RECORD_OVERHEAD;
@@ -312,10 +317,66 @@ pub fn start(section: &RingSection) -> io::Result<()> {
         let (ring, server) = (Arc::clone(&ring), server.clone());
         let (connect, write) = (section.timeout_connect, section.timeout_server);
         let name = format!("ring-{}", section.name);
-        let spawned = std::thread::Builder::new().name(name.clone()).spawn(move || forward(&ring, &server, connect, write));
+        let octet_count = server.octet_count;
+        let open = move || self::connect(&server, connect, write);
+        let spawned = std::thread::Builder::new().name(name.clone()).spawn(move || forward(&ring, octet_count, open));
         spawned.map(|_| ()).unwrap_or_else(|e| crate::stderr_line!("[alcyon] {name}: cannot start the forwarder: {e}"));
     }
     Ok(())
+}
+
+/// The buffer of server `idx` of the `mode log` backend at `slot` of `table`, named
+/// `<backend>/<server>` as `HAProxy`'s (`sink_new_from_srv`), and the thread that streams it to
+/// the server. Every worker asks for it; the first one makes it.
+///
+/// The thread reads the server's address each time it connects, so one changed on the CLI or
+/// by DNS is used from the next connection on.
+pub(crate) fn log_server(table: &Arc<crate::table::Table>, slot: usize, idx: usize) -> Option<Arc<Ring>> {
+    let px = table.get(slot)?;
+    let srv = px.srv_set();
+    let log = srv.log_server_at(idx);
+    let name = format!("{}/{}", px.name, srv.name_at(idx)?);
+    // The thread keeps the table, so no other one is ever at its address.
+    let key = format!("{:p} {name}", Arc::as_ptr(table));
+    let ring = {
+        let mut reg = registry().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, r)) = reg.iter().find(|(k, _)| *k == key) {
+            return Some(Arc::clone(r));
+        }
+        let ring = Arc::new(Ring {
+            description: format!("created from log backend declared into '{}'", px.name),
+            name: name.clone(),
+            format: RingFormat::Raw,
+            maxlen: usize::MAX,
+            size: log.room()?,
+            store: Mutex::new(Store { data: VecDeque::with_capacity(log.room()?), base: 0, file_pos: 0 }),
+            news: Condvar::new(),
+            backing: None,
+        });
+        reg.retain(|(_, r)| r.name != name);
+        reg.push((key, Arc::clone(&ring)));
+        ring
+    };
+    // A timeout nobody set: five seconds to connect, as a `ring` section, and none to write.
+    let ms = |t: u32, unset: Duration| if t == 0 || t >= u32::MAX / 2 { unset } else { Duration::from_millis(t.into()) };
+    let connect = ms(px.timeouts.connect, Duration::from_secs(5));
+    let write = ms(px.timeouts.server, Duration::from_secs(86_400));
+    let (from, table) = (Arc::clone(&ring), Arc::clone(table));
+    let spawned = std::thread::Builder::new()
+        .name(format!("log-{name}"))
+        .spawn(move || forward(&from, log.octet_count, || open_log_server(&table[slot], idx, connect, write)));
+    spawned.map(|_| ()).unwrap_or_else(|e| crate::stderr_line!("[alcyon] {name}: cannot start the forwarder: {e}"));
+    Some(ring)
+}
+
+/// Connects to server `idx` of `px`, over TLS when its line says `ssl`.
+fn open_log_server(px: &crate::engine::Proxy, idx: usize, connect: Duration, write: Duration) -> io::Result<Out> {
+    let srv = px.srv_set();
+    let addr = srv.addr_at(idx);
+    let (sock, _) = open(&RingServerAddr::Tcp(addr), connect, write)?;
+    let Some(tls) = srv.tls_at(idx) else { return Ok(Box::new(sock)) };
+    let (ctx, provider) = tls.session(None, addr.ip());
+    Ok(Box::new(alcyon_tls::blocking::BlockingTls::over(ctx, provider, sock)?))
 }
 
 /// Validates that every ring's backing file can be opened, as `HAProxy` does at parse time.
@@ -348,10 +409,10 @@ type Out = Box<dyn Write + Send>;
 trait Stream: io::Read + Write + Send {}
 impl<T: io::Read + Write + Send> Stream for T {}
 
-fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Duration) -> io::Result<Out> {
+/// Connects to `addr`: the stream, and the name a TLS handshake over it asks for.
+fn open(addr: &RingServerAddr, connect_timeout: Duration, write_timeout: Duration) -> io::Result<(Box<dyn Stream>, String)> {
     let write_timeout = Some(write_timeout.max(Duration::from_millis(1)));
-    // The stream, and the name a TLS handshake over it asks for.
-    let (sock, sni): (Box<dyn Stream>, String) = match &server.addr {
+    Ok(match addr {
         RingServerAddr::Tcp(addr) => {
             let s = TcpStream::connect_timeout(addr, connect_timeout.max(Duration::from_millis(1)))?;
             s.set_write_timeout(write_timeout)?;
@@ -363,7 +424,11 @@ fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Durati
             s.set_write_timeout(write_timeout)?;
             (Box::new(s), "localhost".to_string())
         }
-    };
+    })
+}
+
+fn connect(server: &RingServer, connect_timeout: Duration, write_timeout: Duration) -> io::Result<Out> {
+    let (sock, sni) = open(&server.addr, connect_timeout, write_timeout)?;
     if !server.ssl {
         return Ok(Box::new(sock));
     }
@@ -403,14 +468,14 @@ fn client_tls<S: io::Read + Write + Send + 'static>(
     alcyon_tls::blocking::BlockingTls::connect(&cfg, kind, name, sock)
 }
 
-/// The forwarder of one `server` line: connects, then writes every event the ring holds and
+/// The forwarder of one `server` line: connects (`open`), then writes every event the ring holds and
 /// every one it receives, one per line (or length-prefixed with `log-proto octet-count`).
 /// A broken connection is retried; the event that was in flight is sent again.
-fn forward(ring: &Ring, server: &RingServer, connect_timeout: Duration, write_timeout: Duration) {
+fn forward(ring: &Ring, octet_count: bool, open: impl Fn() -> io::Result<Out>) {
     let mut pos = 0u64;
     let mut pending: Option<Vec<u8>> = None;
     loop {
-        let mut out = match connect(server, connect_timeout, write_timeout) {
+        let mut out = match open() {
             Ok(o) => o,
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(250));
@@ -423,7 +488,7 @@ fn forward(ring: &Ring, server: &RingServer, connect_timeout: Duration, write_ti
                 None => ring.wait_next(&mut pos),
             };
             let mut frame = Vec::with_capacity(rec.len() + 8);
-            if server.octet_count {
+            if octet_count {
                 frame.extend_from_slice(format!("{} ", rec.len()).as_bytes());
                 frame.extend_from_slice(&rec);
             } else {

@@ -33,7 +33,7 @@ fn out_of_fds_a_log_forward_bind_takes_its_client_once_one_is_free() {
         collect.local_addr().expect("collector addr").port()
     ))
     .expect("parses");
-    alcyon_rt::logfwd::start(&cfg).expect("starts");
+    alcyon_rt::logfwd::start(&cfg, None).expect("starts");
 
     // The client sockets exist before the descriptors run out; connecting takes none.
     let t = socket(AddressFamily::INET, SocketType::STREAM, None).expect("tcp socket");

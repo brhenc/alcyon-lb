@@ -169,6 +169,10 @@ pub struct DefaultServerConfig {
     /// so `srv_parse_tcp_ut` stores nothing), and has no field here.
     pub cc: Option<String>,
     pub cookie: Option<String>,
+    /// `log-bufsize <size>`: the buffer of the servers of a `mode log` backend
+    /// ([`LogServer::bufsize`]); 0 without one. (A `default-server`'s `log-proto` is not
+    /// inherited, as in `HAProxy`.)
+    pub log_bufsize: u32,
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
     pub redir: Option<String>,
@@ -700,9 +704,47 @@ pub struct ServerExtras {
     /// most servers have none: kept here, not in `Server`, whose size is bounded in
     /// `struct_sizes.rs`.
     pub healthcheck: Vec<(u32, Box<str>)>,
+    /// What a `mode log` backend needs to know of each server that says more than its address;
+    /// sparse, see [`Self::log_server`].
+    pub log: Vec<(u32, LogServer)>,
+}
+
+/// How a `mode log` backend reaches a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogServer {
+    /// `udp@`: a datagram for each message. Otherwise the messages go through a buffer to one
+    /// connection, as a `ring` section's do.
+    pub dgram: bool,
+    /// `log-proto octet-count`: each message is sent as `<len> <message>` (RFC 6587) instead of
+    /// ending with a line feed.
+    pub octet_count: bool,
+    /// `log-bufsize <size>`: the size of that buffer; 0 for `HAProxy`'s `BUFSIZE`.
+    pub bufsize: u32,
+    /// The line of its `server` line, for what is refused once the whole section is read.
+    pub line: u32,
+}
+
+impl LogServer {
+    /// `BUFSIZE`: the buffer of a server without `log-bufsize`.
+    const DEFAULT_BUFSIZE: usize = 16384;
+    /// `sizeof(struct ring_storage)`: what the header of the buffer takes of its size.
+    const HEADER: usize = 192;
+
+    /// The bytes the buffer holds, or `None` when the size does not leave it two (`ring_new`).
+    #[must_use]
+    pub fn room(self) -> Option<usize> {
+        let size = if self.bufsize == 0 { Self::DEFAULT_BUFSIZE } else { self.bufsize as usize };
+        size.checked_sub(Self::HEADER).filter(|&n| n >= 2)
+    }
 }
 
 impl ServerExtras {
+    /// How a `mode log` backend reaches server `idx`.
+    #[must_use]
+    pub fn log_server(&self, idx: usize) -> LogServer {
+        self.log.iter().find(|(i, _)| *i as usize == idx).map(|(_, l)| *l).unwrap_or_default()
+    }
+
     /// The `maxqueue` on server `idx` after `default-server` inheritance: 0 (unlimited,
     /// `HAProxy`'s default) when no positive one was written for it.
     #[must_use]
@@ -892,6 +934,7 @@ impl Server {
         let at = |i: u32| i as usize == index;
         let name = extras.names.iter().find(|n| at(n.index));
         DefaultServerConfig {
+            log_bufsize: extras.log_server(index).bufsize,
             check: self.check,
             inter: self.inter,
             fastinter: pool.and_then(|p| (p.fastinter_ms > 0).then(|| Duration::from_millis(p.fastinter_ms as u64))),
