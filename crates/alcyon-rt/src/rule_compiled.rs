@@ -418,6 +418,8 @@ pub struct CompiledPersistRule {
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     pub http_req: Vec<Rule>,
+    /// Where the `redirect` statements start in `http_req` (`alcyon_config::redirects_at`).
+    pub redirects_at: usize,
     pub http_res: Vec<Rule>,
     pub http_after_res: Vec<Rule>,
     /// The `tcp-request connection|session|content` and `tcp-response content` rules, in the

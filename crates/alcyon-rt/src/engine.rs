@@ -7384,6 +7384,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
     let acls = compile_acls(&listen.name, &listen.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
+        redirects_at: alcyon_config::redirects_at(&http_req_rules),
         http_res: crate::rule_compiled::http_res(&listen.http_res_rules, &acls),
         http_after_res: crate::rule_compiled::http_after_res(&listen.http_after_res_rules, &acls),
         tcp_req_conn: crate::rule_compiled::tcp_req_conn(&listen.tcp_req_conn_rules, &acls),
@@ -7643,6 +7644,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     let acls = compile_acls(&fe.name, &fe.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
+        redirects_at: alcyon_config::redirects_at(&http_req_rules),
         http_res: crate::rule_compiled::http_res(&fe.http_res_rules, &acls),
         http_after_res: crate::rule_compiled::http_after_res(&fe.http_after_res_rules, &acls),
         tcp_req_conn: crate::rule_compiled::tcp_req_conn(&fe.tcp_req_conn_rules, &acls),
@@ -7832,6 +7834,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
     let acls = compile_acls(&be.name, &be.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
+        redirects_at: alcyon_config::redirects_at(&http_req_rules),
         http_res: crate::rule_compiled::http_res(&be.http_res_rules, &acls),
         http_after_res: crate::rule_compiled::http_after_res(&be.http_after_res_rules, &acls),
         tcp_req_conn: crate::rule_compiled::tcp_req_conn(&[], &acls),
@@ -21007,7 +21010,7 @@ impl EngineDispatcher<'_> {
                         | alcyon_config::HttpReqAction::Deny { .. }
                         | alcyon_config::HttpReqAction::Allow
                         | alcyon_config::HttpReqAction::Auth { .. }
-                        | alcyon_config::HttpReqAction::Redirect { .. }
+                        | alcyon_config::HttpReqAction::Redirect(alcyon_config::RedirectRule { statement: false, .. })
                         | alcyon_config::HttpReqAction::Tarpit { .. }
                         | alcyon_config::HttpReqAction::Reject
                         | alcyon_config::HttpReqAction::SilentDrop
@@ -21931,7 +21934,7 @@ impl EngineDispatcher<'_> {
 
         // Execute frontend rules
         if !resume_be && !proxies[proxy_idx].http_req_rules.is_empty() {
-            let fe_rules = &proxies[proxy_idx].http_req_rules;
+            let fe_rules = &proxies[proxy_idx].http_req_rules[..proxies[proxy_idx].rules.redirects_at];
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
             let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
@@ -22025,6 +22028,16 @@ impl EngineDispatcher<'_> {
                     }
                 }
                 return Self::handle_stats_request(entry, proxies, checks, pid, now, proxy_idx, step_emit);
+            }
+        }
+
+        // The `redirect` statements, once the request is through all of the above.
+        let redirects_at = proxies[proxy_idx].rules.redirects_at;
+        if !resume_be && redirects_at < proxies[proxy_idx].http_req_rules.len() {
+            let fe = &proxies[proxy_idx];
+            if let Ok(RuleFlow::Replied) = eval_http_rules(&fe.http_req_rules, &fe.rules.http_req, &fe.acls, entry, fe.retries, Some(&fe.name), None, proxy_idx, false, redirects_at) {
+                entry.sess.core.strm.log.term.get_or_insert(*b"LR");
+                return None;
             }
         }
 
@@ -22145,7 +22158,7 @@ impl EngineDispatcher<'_> {
 
         // If be_idx != proxy_idx, execute backend rules
         if be_idx != proxy_idx && !proxies[be_idx].http_req_rules.is_empty() {
-            let be_rules = &proxies[be_idx].http_req_rules;
+            let be_rules = &proxies[be_idx].http_req_rules[..proxies[be_idx].rules.redirects_at];
             let be_acls = &proxies[be_idx].acls;
             let start = resume.filter(|w| w.backend).map_or(0, |w| w.rule);
             match eval_http_rules(be_rules, &proxies[be_idx].rules.http_req, be_acls, entry, proxies[be_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[be_idx].name), be_idx, true, start) {
@@ -22230,6 +22243,17 @@ impl EngineDispatcher<'_> {
             // backend's own rules do.
             entry.sess.flags.set(sess_flags::BE_REJECTED);
             return Self::handle_stats_request(entry, proxies, checks, pid, now, be_idx, step_emit);
+        }
+
+        // The backend's `redirect` statements, as the frontend's above.
+        let redirects_at = proxies[be_idx].rules.redirects_at;
+        if be_idx != proxy_idx && redirects_at < proxies[be_idx].http_req_rules.len() {
+            let be = &proxies[be_idx];
+            if let Ok(RuleFlow::Replied) = eval_http_rules(&be.http_req_rules, &be.rules.http_req, &be.acls, entry, be.retries, Some(&proxies[proxy_idx].name), Some(&be.name), be_idx, true, redirects_at) {
+                entry.sess.flags.set(sess_flags::BE_REJECTED);
+                entry.sess.strm.log.term.get_or_insert(*b"LR");
+                return None;
+            }
         }
 
         // Apply forwardfor & originalto header injection. As in HAProxy

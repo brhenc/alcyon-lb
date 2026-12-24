@@ -791,7 +791,15 @@ pub(crate) fn parse_listen_directive(
             parse_track_rule(&mut proxy.stick_rules, tokens, kw)
         }
         "tcp-request" => parse_listen_tcp_request(proxy, tokens, kw),
-        "http-request" => in_section(parse_http_req_rule(&mut proxy.http_req_rules, tokens, kw), "proxy", &proxy.name),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&proxy.http_req_rules) < proxy.http_req_rules.len(), !proxy.use_backends.is_empty(), !proxy.use_servers.is_empty());
+            in_section(parse_http_req_rule(&mut proxy.http_req_rules, tokens, kw), "proxy", &proxy.name)
+        }
+        "hash-balance-factor" => parse_hash_balance_factor(&mut proxy.hash_balance_factor, tokens, kw),
+        "redirect" => {
+            warn_misplaced(kw, false, !proxy.use_backends.is_empty(), !proxy.use_servers.is_empty());
+            parse_redirect_statement(&mut proxy.http_req_rules, tokens, kw, "proxy", &proxy.name)
+        }
         "http-response" => in_section(parse_http_res_rule(&mut proxy.http_res_rules, tokens, kw), "proxy", &proxy.name),
         "http-after-response" => {
             in_section(parse_http_after_res_rule(&mut proxy.http_after_res_rules, tokens, kw), "proxy", &proxy.name)
@@ -951,12 +959,19 @@ pub(crate) fn parse_frontend_directive(
             tokens[1].col,
             "'set-retries' only available in backend or listen section",
         )),
-        "http-request" => in_section(
-            parse_http_req_rule(&mut fe.http_req_rules, tokens, kw)
-                .and_then(|()| set_timeout_sides(&fe.http_req_rules, kw, &fe.name, true, false)),
-            "frontend",
-            &fe.name,
-        ),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&fe.http_req_rules) < fe.http_req_rules.len(), !fe.use_backends.is_empty(), false);
+            in_section(
+                parse_http_req_rule(&mut fe.http_req_rules, tokens, kw)
+                    .and_then(|()| set_timeout_sides(&fe.http_req_rules, kw, &fe.name, true, false)),
+                "frontend",
+                &fe.name,
+            )
+        }
+        "redirect" => {
+            warn_misplaced(kw, false, !fe.use_backends.is_empty(), false);
+            parse_redirect_statement(&mut fe.http_req_rules, tokens, kw, "frontend", &fe.name)
+        }
         "http-response" => in_section(
             parse_http_res_rule(&mut fe.http_res_rules, tokens, kw)
                 .and_then(|()| set_timeout_sides_res(&fe.http_res_rules, kw, &fe.name, true, false)),
@@ -1248,12 +1263,19 @@ pub(crate) fn parse_backend_directive(
         }
         "server-template" => parse_server_template(&mut be.servers, &mut be.server_extras, be.default_server.as_deref(), &be.named_default_servers, others.0, others.1, &be.name, be.mode, tokens, kw),
         "tcp-request" => parse_backend_tcp_request(be, tokens, kw),
-        "http-request" => in_section(
-            parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
-                .and_then(|()| set_timeout_sides(&be.http_req_rules, kw, &be.name, false, true)),
-            "backend",
-            &be.name,
-        ),
+        "http-request" => {
+            warn_misplaced(kw, crate::redirects_at(&be.http_req_rules) < be.http_req_rules.len(), false, !be.use_servers.is_empty());
+            in_section(
+                parse_http_req_rule(&mut be.http_req_rules, tokens, kw)
+                    .and_then(|()| set_timeout_sides(&be.http_req_rules, kw, &be.name, false, true)),
+                "backend",
+                &be.name,
+            )
+        }
+        "redirect" => {
+            warn_misplaced(kw, false, false, !be.use_servers.is_empty());
+            parse_redirect_statement(&mut be.http_req_rules, tokens, kw, "backend", &be.name)
+        }
         "http-response" => in_section(
             parse_http_res_rule(&mut be.http_res_rules, tokens, kw)
                 .and_then(|()| set_timeout_sides_res(&be.http_res_rules, kw, &be.name, false, true)),

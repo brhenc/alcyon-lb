@@ -205,6 +205,8 @@ fn format_words(tokens: &[Token]) -> Vec<usize> {
         // `tcp-check send-lf <fmt>` / `send-binary-lf <fmt>`: the action is the second
         // word and the log-format the argument right after it.
         Some("tcp-check") if matches!(word(1), Some("send-lf" | "send-binary-lf")) => 1,
+        // Its target is a plain string, a `set-cookie-fmt` is not.
+        Some("redirect") => 0,
         _ => return Vec::new(),
     };
     let Some(action) = word(a) else { return Vec::new() };
@@ -215,7 +217,7 @@ fn format_words(tokens: &[Token]) -> Vec<usize> {
         "set-header" | "add-header" | "early-hint" | "replace-path" | "replace-pathq" | "replace-uri" => found.push(a + 2),
         "set-path" | "set-pathq" | "set-query" | "set-uri" | "set-method" => found.push(a + 1),
         "replace-header" | "replace-value" => found.push(a + 3),
-        "redirect" => {
+        "redirect" if a > 0 => {
             if let Some(i) = tokens.iter().position(|t| matches!(t.text.as_str(), "location" | "prefix" | "scheme")) {
                 found.push(i + 1);
             }

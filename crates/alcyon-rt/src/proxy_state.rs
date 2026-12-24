@@ -872,6 +872,9 @@ fn rule_refusal(r: &alcyon_config::SampleRef, why: String) -> String {
     };
     let what = r.proxy.as_deref().map_or_else(|| format!("{kind} section"), |n| format!("{kind} '{n}'"));
     let stop = if why.ends_with('.') { "" } else { "." };
+    if r.directive == "redirect" {
+        return format!("error detected in {what} while parsing redirect rule : {why}{stop}");
+    }
     format!("error detected in {what} while parsing '{} {}' rule : {why}{stop}", r.directive, r.action)
 }
 

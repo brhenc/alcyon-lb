@@ -548,7 +548,8 @@ pub enum RedirectKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectRule {
     pub kind: RedirectKind,
-    /// The log-format text of the location, prefix or scheme.
+    /// The log-format text of the location, prefix or scheme (a statement's has its `%`
+    /// doubled, as it is a plain string).
     pub target: String,
     pub code: u16,
     pub cookie: Option<RedirectCookie>,
@@ -560,6 +561,16 @@ pub struct RedirectRule {
     pub append_slash: bool,
     /// `ignore-empty`: an empty location skips the rule.
     pub ignore_empty: bool,
+    /// A `redirect` line of the section, not an `http-request redirect`: these are the last
+    /// rules of the section's list ([`redirects_at`]) and run once the others are done.
+    pub statement: bool,
+}
+
+/// Where the `redirect` statements of an `http-request` list start.
+#[must_use]
+pub fn redirects_at(rules: &[Located<HttpReqRule>]) -> usize {
+    let statement = |r: &&Located<HttpReqRule>| matches!(&r.action, HttpReqAction::Redirect(rd) if rd.statement);
+    rules.len() - rules.iter().rev().take_while(statement).count()
 }
 
 /// The cookie a redirect sets or clears: of `set-cookie` and `clear-cookie` the last one

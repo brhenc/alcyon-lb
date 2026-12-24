@@ -451,6 +451,7 @@ mod http_replace_uri_family;
 mod http_request_after_switch;
 mod http_request_redirect;
 mod redirect_prefix_slash;
+mod redirect_statement;
 mod http_response_redirect_ignore_empty;
 mod http_reuse_modes;
 mod http_rule_keywords;
