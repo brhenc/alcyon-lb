@@ -129,6 +129,11 @@ fn contains_icase(hay: &[u8], lowered: &[u8]) -> bool {
     lowered.is_empty() || hay.windows(lowered.len()).any(|w| w.eq_ignore_ascii_case(lowered))
 }
 
+/// Where `pat_match_dir` cuts words.
+pub(crate) const DIR_DELIMITERS: &[u8] = b"/?";
+/// Where `pat_match_dom` cuts words.
+pub(crate) const DOM_DELIMITERS: &[u8] = b"/?.:";
+
 /// `match_word` (`src/pattern.c`): `pattern`, stripped of delimiters at both ends, must be
 /// a whole word of `smp`, a word being what lies between two delimiters.
 pub(crate) fn match_word(smp: &[u8], pattern: &[u8], delimiters: &[u8], icase: bool) -> bool {
@@ -238,7 +243,7 @@ impl Matcher {
             "len" => Ok(Matcher::Len(IntRange::parse(pattern)?)),
             "dir" | "dom" => Ok(Matcher::Word {
                 pattern: text_to_bytes(pattern).into_owned(),
-                delimiters: if method == "dir" { b"/?" } else { b"/?.:" },
+                delimiters: if method == "dir" { DIR_DELIMITERS } else { DOM_DELIMITERS },
                 case_insensitive,
             }),
             "ip" => (|| {

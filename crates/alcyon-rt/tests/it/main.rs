@@ -337,6 +337,7 @@ mod h2_buffering;
 mod h2_early_response_rst;
 mod h2_fe_max_rst_at_once;
 mod t702_h2;
+mod t702_http;
 mod h2_tune_36;
 mod fs_bs_aborted;
 mod fs_debug_str;

@@ -295,13 +295,13 @@ impl PatTable {
     /// Borrowed `dir` lookup on raw bytes.
     #[must_use]
     pub fn lookup_dir(&self, input: &[u8]) -> Option<&Entry> {
-        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), b"/", false))
+        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), crate::matcher::DIR_DELIMITERS, false))
     }
 
     /// Borrowed `dom` lookup on raw bytes.
     #[must_use]
     pub fn lookup_dom(&self, input: &[u8]) -> Option<&Entry> {
-        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), b".", false))
+        self.walk(|e| crate::matcher::match_word(input, e.key.as_bytes(), crate::matcher::DOM_DELIMITERS, false))
     }
 
     /// Borrowed `int` lookup on a parsed integer.
