@@ -363,6 +363,8 @@ pub struct ServerSsl {
     pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
+    /// `no-ssl` was written and no later `ssl` undid it: `srv_use_ssl` is -1, not 0.
+    pub no_ssl: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`
     /// unless the check has its own `port`.
     pub check_ssl: Option<bool>,

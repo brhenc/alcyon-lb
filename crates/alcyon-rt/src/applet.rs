@@ -1429,7 +1429,8 @@ impl CliApplet {
                         s_idx,
                         p.srv_counters_if_init(s_idx).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
                     );
-                    let use_ssl = u8::from(srv.has_tls());
+                    // -1: `no-ssl` was written (`srv_parse_no_ssl`).
+                    let use_ssl = if p.server_no_ssl(s_idx) { -1 } else { i8::from(srv.has_tls()) };
 
                     let puid = p.server_puid(s_idx);
                     let bk_forced = u8::from(p.ids.forced_id);

@@ -308,3 +308,37 @@ fn a_tcp_proxy_takes_no_h2_server() {
         assert!(out.contains(said), "{backend}: {out}");
     }
 }
+
+/// `srv_use_ssl` of `show servers state` is -1 where `no-ssl` was written and no later `ssl`
+/// undid it, on the line or in `default-server` (`server/cli_set_ssl`).
+#[test]
+fn srv_use_ssl_tells_no_ssl_from_nothing_said() {
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-nossl-{}.sock", std::process::id()));
+    let _p = proxy(
+        "nossl",
+        &format!(
+            "global\n  stats socket {sock} level admin\n  ssl-server-verify none\nlisten h\n  bind {fe}\nbackend b\n  server bare 127.0.0.1:9\n  \
+             server no 127.0.0.1:9 no-ssl\n  server again 127.0.0.1:9 no-ssl ssl\n  default-server ssl\n  server undone 127.0.0.1:9 no-ssl\n  \
+             server tls 127.0.0.1:9\n  default-server no-ssl\n  server inherited 127.0.0.1:9\n",
+            sock = sock.display()
+        ),
+        fe,
+    );
+    let cli = |command: &str| {
+        let mut c = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+        c.write_all(format!("{command}\n").as_bytes()).expect("write");
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("read");
+        out
+    };
+    let state = cli("show servers state b");
+    let got: Vec<(&str, &str)> = state
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(' ').collect();
+            (f.len() > 20 && f[1] == "b").then(|| (f[3], f[20]))
+        })
+        .collect();
+    assert_eq!(got, [("bare", "0"), ("no", "-1"), ("again", "1"), ("undone", "-1"), ("tls", "1"), ("inherited", "-1")], "{state}");
+}

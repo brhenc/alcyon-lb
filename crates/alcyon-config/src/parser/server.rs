@@ -1262,10 +1262,12 @@ fn parse_server_ssl_keyword(
     let last = match kw.text.as_str() {
         "ssl" => {
             ssl.ssl = true;
+            ssl.no_ssl = false;
             i
         }
         "no-ssl" => {
             ssl.ssl = false;
+            ssl.no_ssl = true;
             i
         }
         "verify" => {
