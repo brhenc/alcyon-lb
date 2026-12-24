@@ -215,6 +215,23 @@ fn trailers_with_a_pseudo_header_are_a_message_error() {
     assert!(m.stream(0).is_none(), "an undispatched stream in error is let go");
 }
 
+/// T691: a field `http-hardening` deletes does not hide that a pseudo-header came after it.
+#[test]
+fn a_late_pseudo_header_after_a_deleted_field_is_a_message_error() {
+    use alcyon_proto::http_hardening::HTTP_HRD_DEL_USCORE_HDR_NAM;
+    let late = [(":method", "GET"), (":scheme", "https"), (":authority", "localhost"), ("x_y", "1"), (":path", "/plain")];
+    let mut m = mux();
+    m.hardening = HTTP_HRD_DEL_USCORE_HDR_NAM;
+    m.recv(0, &headers(&late), true, 0).expect("stream error only");
+    assert_eq!(stream_error(&signals(&mut m), 0), Some(0x10e));
+    assert!(m.next_dispatch().is_none());
+    // In order, the field goes and the request is served.
+    m.recv(4, &headers(&[late[0], late[1], late[2], late[4], late[3]]), true, 0).expect("request");
+    assert_eq!(m.next_dispatch(), Some(4));
+    let head = m.stream(4).expect("stream").request_htx().expect("head");
+    assert_eq!(head.header_blocks_where(|n| n == b"x_y").count(), 0);
+}
+
 #[test]
 fn connect_is_rejected_on_its_stream_and_the_connection_goes_on() {
     // Oracle: [RESET 4 0x10b], connection stays open (design section 8).
