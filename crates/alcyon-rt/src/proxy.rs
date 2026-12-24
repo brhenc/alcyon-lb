@@ -3804,6 +3804,7 @@ impl TcpSession {
     /// the client's FIN ends what the server is sent, the server's end is the client's FIN, and
     /// the other direction goes on. Measured on `HAProxy` 3.6-dev1 for h1 and h2 servers (T548).
     /// `true` for a tunnel neither side cut: it is over when both have ended.
+    #[cold]
     pub fn tunnel_half_closes(&mut self) -> bool {
         if self.is_h2() || !self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
             return false;
@@ -3834,8 +3835,9 @@ impl TcpSession {
 
     /// A finished tunnel's stream on an h2 server's connection is closed on both sides: the
     /// connection can carry another request.
+    #[cold]
     pub fn keep_tunnel_server(&mut self) {
-        if self.srv_state == ScState::Closed && self.ending.is_none() && self.srv_xprt.is_h2() && self.srv_xprt.reusable() && !self.srv_xprt.wants_write() {
+        if self.strm.txn.as_ref().is_some_and(txn::HttpTxn::finished) && self.srv_state == ScState::Closed && self.ending.is_none() && self.srv_xprt.is_h2() && self.srv_xprt.reusable() && !self.srv_xprt.wants_write() {
             self.srv_state = ScState::Established;
             if let Some(t) = self.strm.txn.as_mut() {
                 t.req = txn::MsgState::Done;

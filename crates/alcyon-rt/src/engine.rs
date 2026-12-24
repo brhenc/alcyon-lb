@@ -16340,8 +16340,8 @@ impl EngineDispatcher<'_> {
         let snapshot = |entry: &SessionEntry| {
             // (An h2 layer refuses an upgrade with no event to come, T548. A connection that failed
             // before is retried after the passes, not answered in one.)
-            let h2 = entry.sess.srv_xprt.is_h2() && entry.sess.srv_xprt.is_ready();
-            (entry.sess.req.len(), entry.sess.rep.len(), entry.sess.strm.txn.as_ref().map(|t| (t.req, t.rsp)), h2.then_some(entry.sess.srv_state))
+            let refused = entry.sess.srv_state == ScState::Closed && entry.sess.srv_xprt.is_h2() && entry.sess.srv_xprt.is_ready();
+            (entry.sess.req.len(), entry.sess.rep.len(), entry.sess.strm.txn.as_ref().map(|t| (t.req, t.rsp)), refused)
         };
         for _ in 0..4 {
             let top = snapshot(entry);
@@ -16403,7 +16403,8 @@ impl EngineDispatcher<'_> {
             return admin;
         }
         let abortonclose = proxies.get(entry.route.proxy_idx).is_none_or(|p| p.abortonclose);
-        let half_closed = entry.sess.tunnel_half_closes();
+        let tunnel = entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel);
+        let half_closed = tunnel && entry.sess.tunnel_half_closes();
         let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
             return admin;
         };
@@ -16434,7 +16435,7 @@ impl EngineDispatcher<'_> {
 
         let drained = !entry.sess.has_pending_output();
         // An h2 server's connection outlives the tunnel, once its stream is closed (T548).
-        if entry.sess.strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel && t.finished()) {
+        if tunnel {
             entry.sess.keep_tunnel_server();
         }
         let Some(txn) = entry.sess.strm.txn.as_ref() else {
@@ -18637,18 +18638,16 @@ impl EngineDispatcher<'_> {
                     // The websocket handshake against what the request asked for (T281):
                     // nothing to read in a head with no `Upgrade` field but a `101`.
                     let req_ws = entry.sess.req_ws().unwrap_or_default();
-                    // (An HTTP/2 client sent no key and is owed no accept for the one made for it.)
-                    let made_key = req_ws.sent_key.is_some() && entry.sess.srv_xprt.is_h2();
-                    // A `101` cannot come before the request's end (T548).
-                    let early_101 = status == 101 && entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req.is_done());
                     let verdict = match &index {
-                        _ if early_101 => crate::websocket::Verdict::Refuse,
-                        _ if made_key => crate::websocket::Verdict::Keep,
                         Some(ix) if status != 101 && !ix.upgrade => crate::websocket::Verdict::Keep,
+                        // A `101` cannot come before the request's end (T548).
+                        _ if status == 101 && entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req.is_done()) => crate::websocket::Verdict::Refuse,
+                        // An HTTP/2 client sent no key and is owed no accept for the one made for it.
+                        _ if status == 101 && req_ws.sent_key.is_some() && entry.sess.srv_xprt.is_h2() => crate::websocket::Verdict::Keep,
                         _ => crate::websocket::check_response(&entry.sess.rep.readable()[..total_hdr_len], status, &req_ws, accept),
                     };
                     #[cfg(debug_assertions)]
-                    if index.is_some() && !made_key && !early_101 {
+                    if index.is_some() && status != 101 {
                         debug_assert_eq!(verdict, crate::websocket::check_response_uncounted(&entry.sess.rep.readable()[..total_hdr_len], status, &req_ws, accept));
                     }
                     if !matches!(verdict, crate::websocket::Verdict::Keep) {
@@ -18862,13 +18861,15 @@ impl EngineDispatcher<'_> {
             && !matches!(framing, crate::txn::Framing::UntilClose | crate::txn::Framing::Tunnel);
         if framing != crate::txn::Framing::Tunnel {
             let early = entry.sess.core.req.len();
-            txn.refuse_early_data(early > 0);
-            // An h2 server's stream is reset behind the refusal (T548).
-            if txn.drop_refused(early) && entry.sess.core.srv_xprt.is_h2() {
-                entry.sess.core.strm.log.term.get_or_insert(*b"SD");
-            }
-            if txn.tunnel_attempt && txn.req.is_done() {
-                entry.sess.core.req.clear();
+            if txn.tunnel_attempt && early > 0 {
+                txn.refuse_early_data(true);
+                // An h2 server's stream is reset behind the refusal (T548).
+                if txn.drop_refused(early) {
+                    if entry.sess.core.srv_xprt.is_h2() {
+                        entry.sess.core.strm.log.term.get_or_insert(*b"SD");
+                    }
+                    entry.sess.core.req.clear();
+                }
             }
         }
         if framing == crate::txn::Framing::UntilClose {
