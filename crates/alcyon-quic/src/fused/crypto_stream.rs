@@ -355,13 +355,10 @@ impl FusedTls {
     }
 
     /// The keys of the client's 0-RTT packets, once its `ClientHello` is read and only if its
-    /// early data was accepted.
+    /// early data was accepted. Asked once, before the client's `Finished` can be in.
     pub(super) fn zero_rtt_keys(&self) -> Option<rq::DirectionalKeys> {
-        match &self.state {
-            HsState::Hs(n) => n.zero_rtt_keys(),
-            HsState::Done(c) => c.zero_rtt_keys(),
-            HsState::Failed => None,
-        }
+        let HsState::Hs(n) = &self.state else { return None };
+        n.zero_rtt_keys()
     }
 
     /// The session as the `ssl_fc*` fetches read it. Given once after the handshake: nothing of
