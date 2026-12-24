@@ -6,8 +6,10 @@
 use crate::common;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 fn binary() -> String {
@@ -78,4 +80,88 @@ fn map_dom_and_map_dir_use_haproxys_delimiters() {
         assert!(got.contains(&format!("\r\ndom: {dom}\r\n")) && got.contains(&format!("\r\ndir: {dir}\r\n")), "{value}: {got}");
     }
     let _ = std::fs::remove_file(map);
+}
+
+/// A server that answers each connection with the response its request's path names, after
+/// sending what it got down the channel.
+fn scripted(answers: Vec<Vec<u8>>) -> (SocketAddr, mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = l.local_addr().expect("addr");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let (tx, answers) = (tx.clone(), answers.clone());
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n @ 1..) = s.read(&mut b) else { return };
+                    got.extend_from_slice(&b[..n]);
+                }
+                let got = String::from_utf8_lossy(&got).into_owned();
+                let n: usize = got.split_whitespace().nth(1).and_then(|p| p.get(1..)).and_then(|p| p.parse().ok()).unwrap_or(0);
+                let _ = tx.send(got);
+                let _ = s.write_all(&answers[n]);
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// The `Content-Length` lines of a head, their names in lower case.
+fn lengths(head: &str) -> Vec<String> {
+    head.split("\r\n\r\n").next().unwrap_or_default().lines().map(str::to_ascii_lowercase).filter(|l| l.starts_with("content-length:")).collect()
+}
+
+/// A `Content-Length` is a list of numerically equal values, in one line or several, sent on
+/// as one (`http_parse_cont_len_header`, `http-rules/h1or2_to_h1c`); anything else, a byte
+/// that is not a space or a tab included, is a 400 from a client and a 502 from a server.
+#[test]
+fn content_length_is_read_as_haproxy_reads_it() {
+    let taken: [(&[&str], &str); 8] = [
+        (&["000, 00"], "0"),
+        (&["0,0"], "0"),
+        (&["00"], "0"),
+        (&["5, 05"], "5"),
+        (&["5", "005"], "5"),
+        (&["005, 5", "5"], "5"),
+        (&["5\t,\t5"], "5"),
+        (&["5 ,5"], "5"),
+    ];
+    let refused: [&[&str]; 13] = [
+        &["0, 1"],
+        &["0,"],
+        &[",0"],
+        &["0,,0"],
+        &["+0"],
+        &["-0"],
+        &["0 0"],
+        &["5", "5,6"],
+        &["18446744073709551616"],
+        &["\x0b5"],
+        &["\x0c5"],
+        &["5\x0c"],
+        &["5\x0c, 5"],
+    ];
+    let lines = |v: &[&str]| v.iter().map(|x| format!("Content-Length: {x}\r\n")).collect::<String>();
+    let all: Vec<&[&str]> = taken.iter().map(|t| t.0).chain(refused).collect();
+    let answers = all.iter().map(|v| format!("HTTP/1.1 200 OK\r\n{}Connection: close\r\n\r\nhello", lines(v)).into_bytes()).collect();
+    let (srv, seen) = scripted(answers);
+    let fe = common::reserve_addr();
+    let _p = proxy("clen", &format!("listen f\n  bind {fe}\n  server s1 {srv}\n"), fe);
+    for (i, v) in all.iter().enumerate() {
+        let want = taken.get(i).map(|t| format!("content-length: {}", t.1));
+        let response = exchange(fe, format!("GET /{i} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes());
+        let _ = seen.try_recv();
+        match &want {
+            Some(w) => assert_eq!(lengths(&response), [w.clone()], "response {v:?}: {response}"),
+            None => assert!(response.starts_with("HTTP/1.1 502 "), "response {v:?}: {response}"),
+        }
+        let response = exchange(fe, format!("POST /{i} HTTP/1.1\r\nHost: a\r\n{}Connection: close\r\n\r\nhello", lines(v)).as_bytes());
+        match &want {
+            Some(w) => assert_eq!(lengths(&seen.recv_timeout(Duration::from_secs(2)).expect("forwarded")), [w.clone()], "request {v:?}"),
+            None => assert!(response.starts_with("HTTP/1.1 400 ") && seen.try_recv().is_err(), "request {v:?}: {response}"),
+        }
+    }
 }
