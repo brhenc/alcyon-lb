@@ -12717,23 +12717,10 @@ fn eval_tcp_req_content_rules(
                     sess.core.flags.clear(sess_flags::REDISPATCHED);
                 }
             }
-            alcyon_config::TcpReqContentAction::SetBandwidthLimit { name, limit, period_ms } => {
-                // Disjoint field writes: `ctx` borrows `sess.core.req`, so a whole-`&mut
-                // sess` `set_bandwidth_limit` call cannot be made here.
-                if let Some(f) = proxy.ids.bwlim_filters.iter().find(|f| &f.name == name) {
-                    let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
-                    // Field-disjoint from the `core.req` borrow above: write `rare` directly.
-                    let pair = sess
-                        .core
-                        .rare
-                        .get_or_insert_with(|| Box::new(crate::proxy::RareStream::default()))
-                        .bwlim
-                        .get_or_insert_with(crate::proxy::BwlimPair::new);
-                    match f.direction {
-                        alcyon_config::BwlimDirection::In => pair.in_ = Some(b),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                        alcyon_config::BwlimDirection::Out => pair.out = Some(b),
-                    }
-                }
+            alcyon_config::TcpReqContentAction::SetBandwidthLimit { name, limit, period } => {
+                // (`ctx` borrows `sess.core.req`: only `rare` is written.)
+                let (limit, period) = bwlim_args((limit.as_ref(), period.as_ref()), (rc.expr.as_ref(), rc.expr2.as_deref()), registry, &ctx.as_ctx());
+                set_bandwidth_limit(&mut sess.core.rare, &proxy.ids.bwlim_filters, name, limit, period);
             }
             alcyon_config::TcpReqContentAction::SendSpoeGroup { engine, group } => {
                 // The group's messages go out now, before any later rule
@@ -14797,20 +14784,12 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     ch.stream.body.drop_trailers = cs.core.drop_req_trailers;
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body(h2, &mut ch.stream, &mut cs.core.req);
     let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
-    // `filter bwlim-out` (C0383): the bucket's allowance for this pass caps what
-    // `forward_response` takes from `rep`; a throttle arms the client's wake and
-    // leaves the rest for the next pass. (`process_cli_io` spends nothing for an
-    // H2 stream, so this is the one accounting.) Computed before the transaction
-    // borrow, which `bwlim_as_mut` would conflict with.
-    let rep_len = cs.core.rep.len();
-    let (cap, throttled) = match cs.core.bwlim_as_mut() {
-        Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
-            let l = p.out.as_mut().unwrap();
-            let allowed = l.allow(now, rep_len);
-            p.cli_exp = if allowed < rep_len { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };
-            (allowed, allowed < rep_len)
-        }
-        _ => (usize::MAX, false),
+    // `filter bwlim-out`: what of `rep` its limits let go now, the head free of them.
+    let cap = if cs.core.rare.is_some() {
+        cs.core.bwlim_stamp(now);
+        cs.core.bwlim_window(true, Mode::Http, cs.core.rep.len())
+    } else {
+        usize::MAX
     };
     // A stream's entry has its transaction until it is freed.
     let Some(t) = cs.core.strm.txn.as_mut() else { return moved };
@@ -14836,11 +14815,14 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
         moved = true;
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
+    if cs.core.rare.is_some() {
+        let left = cap.saturating_sub(before.0 - cs.core.rep.len());
+        cs.core.bwlim_sent(true, Mode::Http, left);
+    }
     // Progress on the stream re-arms its own client timer, as `HAProxy`'s stream channels
-    // see the bytes the mux takes and gives (T300). A `filter bwlim-out` throttle
-    // re-arms it too: the wake is the bucket's, and the stream's pass wakes the owner.
+    // see the bytes the mux takes and gives (T300).
     // The stream is `mode http`, whose fin timeouts are refused, so none here.
-    if (moved || throttled) && matches!(os.cli_state, ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW) {
+    if moved && matches!(os.cli_state, ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW) {
         cs.arm_client(now);
     }
     // A body the rules left without framing is dropped as it comes (T442).
@@ -14903,18 +14885,12 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     ch.stream.body.drop_trailers = cs.core.drop_req_trailers;
     let (mut moved, trailers) = crate::h2_bridge::pump_request_body_mux(mux, &mut ch.stream, &mut cs.core.req);
     let srv_gone = matches!(cs.core.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
-    // `filter bwlim-out` (C0383): as in `h2_bridge_moves`, the bucket's allowance
-    // caps what `forward_response_mux` takes from `rep` this pass. Computed
-    // before the transaction borrow, which `bwlim_as_mut` would conflict with.
-    let rep_len = cs.core.rep.len();
-    let (cap, throttled) = match cs.core.bwlim_as_mut() {
-        Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            let l = p.out.as_mut().unwrap();  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            let allowed = l.allow(now, rep_len);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            p.cli_exp = if allowed < rep_len { now.add(l.wait_ms(now)) } else { Tick::ETERNITY };  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            (allowed, allowed < rep_len)  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
-        _ => (usize::MAX, false),
+    // `filter bwlim-out`: what of `rep` its limits let go now, the head free of them.
+    let cap = if cs.core.rare.is_some() {
+        cs.core.bwlim_stamp(now);
+        cs.core.bwlim_window(true, Mode::Http, cs.core.rep.len())
+    } else {
+        usize::MAX
     };
     let Some(t) = cs.core.strm.txn.as_mut() else { return moved };
     // What the trailers add to `%U` (and to the request as sent, `req.bytes_out`).
@@ -14927,9 +14903,12 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
         moved = true;
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
-    // `mode http`: no fin timeout (see the stream-start arm above). A throttle
-    // re-arms the timer too, for the bucket's wake.
-    if moved || throttled {
+    if cs.core.rare.is_some() {
+        let left = cap.saturating_sub(before.0 - cs.core.rep.len());
+        cs.core.bwlim_sent(true, Mode::Http, left);
+    }
+    // `mode http`: no fin timeout (see the stream-start arm above).
+    if moved {
         cs.arm_client(now);
     }
     cs.drain_request();
@@ -17114,6 +17093,10 @@ impl EngineDispatcher<'_> {
             if h2_bridge_moves(o, c, now) {
                 self.wake_now.push(link.task);
             }
+            if c.sess.core.rare.is_some() {
+                // What `filter bwlim-out` holds now wakes the stream, which wakes the owner.
+                self.timer_updates.push((link.task, c.sess.next_expiry()));
+            }
             if window(o) < before {
                 sent_last = Some(i);
             }
@@ -17186,6 +17169,9 @@ impl EngineDispatcher<'_> {
                 moved = true;
                 held |= !c.sess.rep.is_empty();
                 self.wake_now.push(link.task);
+            }
+            if c.sess.core.rare.is_some() {
+                self.timer_updates.push((link.task, c.sess.next_expiry()));
             }
         }
         let Some(e) = self.sessions.get_mut(owner_idx) else { return Outcome::Done };
@@ -19525,7 +19511,7 @@ impl EngineDispatcher<'_> {
                 let no_tracked = crate::proxy::TrackedSc::default();
                 let tracked_sc = &no_tracked;
                 let sc = Some(ScCtx { proxies, tracked: &mut entry.sess.core.tracked_sc, stick: &stick, px_idx: px });
-                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>, bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>| {
+                let run = |vars: &mut VarStore, tset: &mut Option<Box<crate::proxy::TimeoutsSet>>, t: &mut Timeouts, log: Option<&mut dyn FnMut()>, sc: Option<ScCtx>, bwlim: Option<(&[alcyon_config::BwlimFilter], &mut alcyon_alloc::ColdBox<crate::proxy::RareStream>)>| {
                     run_res_rules(
                         rules,
                         &proxies[px].acls,
@@ -19550,9 +19536,9 @@ impl EngineDispatcher<'_> {
                     // stream held at this rule.
                     let log_level = entry.sess.core.strm.log.log_level;
                     let mut log = || points.push(DoLogPoint::here(alcyon_config::ast::logging::LogProfileStepKind::HttpRes, res_uses_log_level, log_level));
-                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, Some(&mut log), sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare, now)))
+                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, Some(&mut log), sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare)))
                 } else {
-                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, None, sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare, now)))
+                    run(&mut entry.sess.core.strm.vars, &mut entry.sess.core.strm.timeouts_set, &mut entry.sess.local.timeouts, None, sc, Some((&proxies[px].ids.bwlim_filters, &mut entry.sess.core.rare)))
                 };
                 match flow {
                     Err(stop) => {
@@ -21366,8 +21352,9 @@ impl EngineDispatcher<'_> {
                             }
                         }
                     }
-                    alcyon_config::HttpReqAction::SetBandwidthLimit { name, limit, period_ms } => {
-                        entry.sess.set_bandwidth_limit(&proxies[proxy_idx].ids.bwlim_filters, name, *limit, *period_ms, now);
+                    alcyon_config::HttpReqAction::SetBandwidthLimit { name, limit, period } => {
+                        let (limit, period) = bwlim_args((limit.as_ref(), period.as_ref()), (rc.expr.as_ref(), rc.expr2.as_deref()), registry, &make_ctx!(&entry.sess));
+                        set_bandwidth_limit(&mut entry.sess.core.rare, &proxies[proxy_idx].ids.bwlim_filters, name, limit, period);
                     }
                     alcyon_config::HttpReqAction::SetDst { expr: _ } => {
                         let val = rc.expr.as_ref().and_then(|e| e.eval_sample(registry, &make_ctx!(&entry.sess))).map(|smp| sample_to_string(&smp)).unwrap_or_default();
@@ -25373,9 +25360,9 @@ enum ResRule<'a> {
     SetLogLevel(i8),
     /// `set-nice <n>`: the caller sets the session task's nice when the list is done.
     SetNice(i16),
-    /// `set-bandwidth-limit <name> [limit] [period]`: the caller arms the stream's limiter
-    /// once the list is done, as for `set-nice`.
-    SetBandwidthLimit(&'a str, Option<u32>, Option<u32>),
+    /// `set-bandwidth-limit <name> [limit] [period]`: the limit and the period as
+    /// written, and those that are expressions.
+    SetBandwidthLimit(&'a str, BwlimPair<&'a alcyon_config::BwlimValue>, BwlimPair<&'a alcyon_sample::Expr>),
     /// `set-timeout <type> <time|expr>`: the type's name, the value's text, the value as an
     /// expression (`rc.expr`); `run_res_rules_in` applies it to the stream's timeouts when
     /// it fires (`stream_set_timeout`).
@@ -25440,7 +25427,7 @@ impl<'a> ResOp<'a> {
             alcyon_config::HttpResAction::Pause { time_ms, .. } => return ResRule::Pause(*time_ms, rc.expr.as_ref()),
             alcyon_config::HttpResAction::SetLogLevel(l) => return ResRule::SetLogLevel(*l),
             alcyon_config::HttpResAction::SetNice(n) => return ResRule::SetNice(*n),
-            alcyon_config::HttpResAction::SetBandwidthLimit { name, limit, period_ms } => return ResRule::SetBandwidthLimit(name, *limit, *period_ms),
+            alcyon_config::HttpResAction::SetBandwidthLimit { name, limit, period } => return ResRule::SetBandwidthLimit(name, (limit.as_ref(), period.as_ref()), (rc.expr.as_ref(), rc.expr2.as_deref())),
             alcyon_config::HttpResAction::SetFcTos { expr } | alcyon_config::HttpResAction::SetTos { expr } => {
                 return ResRule::SetFcTos(expr, rc.expr.as_ref())
             }
@@ -26195,13 +26182,36 @@ fn run_res_rules<'a, 'c>(
     sc: Option<ScCtx<'_>>,
     do_log: Option<&mut dyn FnMut()>,
     timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
-    bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>,
+    bwlim: Option<(&[alcyon_config::BwlimFilter], &mut alcyon_alloc::ColdBox<crate::proxy::RareStream>)>,
 ) -> Result<Option<usize>, ResStop> {
     // In place, not a copy of the context per rule (S7).
     let prev = ctx.acls.replace(acls);
     let flow = run_res_rules_in(rules, acls, head, &ctx.as_ctx(), rh, caps, registry, proxies, tracked, vars, wait, sc, do_log, timeouts, bwlim);
     ctx.acls = prev;
     flow
+}
+
+/// The limit and the period of a `set-bandwidth-limit`, those it gives.
+type BwlimPair<T> = (Option<T>, Option<T>);
+
+/// Their values: an expression that gives no integer above 0 (nor one that fits) gives none, and
+/// the filter's default holds (`bwlim_set_limit`).
+fn bwlim_args(given: BwlimPair<&alcyon_config::BwlimValue>, exprs: BwlimPair<&alcyon_sample::Expr>, registry: &Registry, ctx: &SampleContext) -> BwlimPair<u32> {
+    let value = |v: Option<&alcyon_config::BwlimValue>, e: Option<&alcyon_sample::Expr>| match v {
+        Some(alcyon_config::BwlimValue::Fixed(n)) => Some(*n),
+        _ => match alcyon_sample::cast::cast(e?.eval_sample(registry, ctx)?, alcyon_sample::SampleType::Sint) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(alcyon_sample::Sample::Sint(n @ 1..)) => Some(n as u32),
+            _ => None,
+        },
+    };
+    (value(given.0, exprs.0), value(given.1, exprs.1))
+}
+
+/// A `set-bandwidth-limit` rule fired, `filters` being those of its proxy. Without memory for its state the rule is
+/// ignored, as `HAProxy` ignores one that fails.
+fn set_bandwidth_limit(rare: &mut alcyon_alloc::ColdBox<crate::proxy::RareStream>, filters: &[alcyon_config::BwlimFilter], name: &str, limit: Option<u32>, period_ms: Option<u32>) {
+    if let Some(r) = rare.get_or_init(&crate::proxy::RARE_STREAM_POOL) { r.bwlim.arm(filters, name, limit, period_ms); }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -26220,7 +26230,7 @@ fn run_res_rules_in<'a>(
     mut sc: Option<ScCtx<'_>>,
     mut do_log: Option<&mut dyn FnMut()>,
     mut timeouts: Option<(&mut Option<Box<crate::proxy::TimeoutsSet>>, &mut Timeouts)>,
-    mut bwlim: Option<(&[alcyon_config::BwlimFilter], &mut Option<Box<crate::proxy::RareStream>>, Tick)>,
+    mut bwlim: Option<(&[alcyon_config::BwlimFilter], &mut alcyon_alloc::ColdBox<crate::proxy::RareStream>)>,
 ) -> Result<Option<usize>, ResStop> {
     let (status, status_msg) = head;
     STRICT_MODE.set(true);
@@ -26276,21 +26286,10 @@ fn run_res_rules_in<'a>(
                 PENDING_NICE.set(Some(n));
                 continue;
             }
-            ResRule::SetBandwidthLimit(name, limit, period_ms) => {
-                // Arm the stream's limiter as the rule fires: `bwlim` borrows only
-                // `core.rare`, disjoint from the response head the rules rewrite.
-                if let Some((filters, rare, now)) = bwlim.as_mut() {
-                    if let Some(f) = filters.iter().find(|f| f.name == name) {
-                        let b = crate::proxy::Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), *now);
-                        let pair = rare
-                            .get_or_insert_with(|| Box::new(crate::proxy::RareStream::default()))
-                            .bwlim
-                            .get_or_insert_with(crate::proxy::BwlimPair::new);
-                        match f.direction {
-                            alcyon_config::BwlimDirection::In => pair.in_ = Some(b),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                            alcyon_config::BwlimDirection::Out => pair.out = Some(b),
-                        }
-                    }
+            ResRule::SetBandwidthLimit(name, given, exprs) => {
+                if let Some((filters, rare)) = bwlim.as_mut() {
+                    let (limit, period) = bwlim_args(given, exprs, registry, ctx);
+                    set_bandwidth_limit(rare, filters, name, limit, period);
                 }
                 continue;
             }

@@ -628,14 +628,9 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
-    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
-        if h + e > cap {  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         mux.send_interim(id, &rep.readable()[..h]);
         rep.consume(h + e);
-        cap -= h + e;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
@@ -643,9 +638,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
         // An interim response (`100`, `103`) is a HEADERS frame without the end of the
         // stream; the final response follows (T520). One that is no head the mux can send
         // is dropped.
-        if win > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let Some((h, _)) = find_eoh(data) else { return false };
         mux.send_interim(id, &data[..h]);
         txn.response_sent(data, win);
@@ -654,11 +646,6 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
     }
     if let MsgState::Head { body, .. } = txn.rsp {
         let Some((h, e)) = find_eoh(data) else { return false };
-        // A `filter bwlim-out` cap that does not cover the whole head holds it:
-        // a HEADERS frame goes out whole or not at all.
-        if h + e > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => mux.send_head_fields(id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -668,7 +655,7 @@ pub fn forward_response_mux<M: HtxMux>(mux: &mut M, stream_id: u32, txn: &mut Ht
             txn.rsp.consume(data, h + e);
             rep.consume(h + e);
             if !end_stream {
-                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head, cap - (h + e));
+                return forward_response_mux(mux, stream_id, txn, rep, srv_gone, scratch, late_trailers, rsp_head, cap.saturating_sub(h + e));
             }
         }
         return false;
@@ -745,23 +732,15 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
     if txn.rsp == MsgState::Waiting || txn.rsp.is_done() {
         return false;
     }
-    let mut cap = cap;
     while let Some((h, e)) = queued_hint(txn, rep.readable()) {
-        if h + e > cap {
-            break;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         h2.send_interim(stream_id, &rep.readable()[..h]);
         rep.consume(h + e);
-        cap -= h + e;
     }
     let data = rep.readable();
     let win = txn.rsp.window(data);
     if txn.rsp_interim {
         // An interim response (`100`, `103`) is a HEADERS frame without END_STREAM; the
         // final response follows (T520). One the mux cannot send is dropped.
-        if win > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let Some((h, _)) = find_eoh(data) else { return false };
         h2.send_interim(stream_id, &data[..h]);
         txn.response_sent(data, win);
@@ -772,11 +751,6 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         // The head goes out as HEADERS once all of it is here; the body follows as
         // DATA, as much as the client's windows take at a time.
         let Some((h, e)) = find_eoh(data) else { return false };
-        // A `filter bwlim-out` cap that does not cover the whole head holds it:
-        // a HEADERS frame goes out whole or not at all.
-        if h + e > cap {
-            return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
         let end_stream = matches!(body, txn::Framing::None | txn::Framing::Length(0));
         let sent = match rsp_head.take().filter(|ix| ix.len as usize == h + e) {
             Some(ix) => h2.send_head_fields(stream_id, ix.status, indexed_fields(&data[..h + e], &ix), end_stream),
@@ -789,7 +763,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
             // its own, a poller round later, it is a second write, and a second small
             // segment Nagle holds until the client's delayed ACK, ~40 ms a request (T186).
             if !end_stream {
-                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head, cap - (h + e));
+                return forward_response(h2, stream_id, txn, rep, srv_gone, late_trailers, rsp_head, cap.saturating_sub(h + e));
             }
         }
         return false;

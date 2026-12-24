@@ -1054,6 +1054,7 @@ pub fn register_pools() {
     PENDCONN.register();
     TRACKED_SC_POOL.register();
     RSP_HEAD_POOL.register();
+    RARE_STREAM_POOL.register();
 }
 
 /// The request's method or URI as the session keeps it between requests (T436): one `String`
@@ -1670,85 +1671,6 @@ pub const NOLINGER_CLI: u8 = 4;
 /// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
 pub const NOLINGER_SRV: u8 = 8;
 
-/// A per-stream bandwidth limiter (`filter bwlim-in|bwlim-out`, C0383): a token bucket
-/// holding `limit` bytes per `period_ms`, refilled at that rate. A `set-bandwidth-limit`
-/// arms one on the stream, with the rule's values or the filter's defaults; a limit or
-/// period of 0 disables it. One is held per direction, only once a rule fires, so a
-/// stream that never sees the action pays nothing on the forward path.
-#[derive(Clone, Copy)]
-pub struct Bwlim {
-    pub limit: u32,
-    pub period_ms: u32,
-    /// Milli-bytes available, capped at `limit * 1000`.
-    tokens: u64,
-    /// Last accrual.
-    last: Tick,
-}
-
-impl Bwlim {
-    pub fn new(limit: u32, period_ms: u32, now: Tick) -> Self {
-        Bwlim { limit, period_ms, tokens: u64::from(limit) * 1000, last: now }
-    }
-
-    #[must_use]
-    pub fn unlimited(&self) -> bool {
-        self.limit == 0 || self.period_ms == 0
-    }
-
-    /// Accrues to `now` and returns how many of `n` bytes may go now, spending them.
-    pub fn allow(&mut self, now: Tick, n: usize) -> usize {
-        if self.unlimited() {
-            return n;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
-        let elapsed = now.0.wrapping_sub(self.last.0) as u64;
-        if elapsed > 0 {
-            let gained = elapsed.saturating_mul(u64::from(self.limit) * 1000) / u64::from(self.period_ms);
-            self.tokens = self.tokens.saturating_add(gained).min(u64::from(self.limit) * 1000);
-            self.last = now;
-        }
-        let take = (n as u64).min(self.tokens / 1000);
-        self.tokens -= take * 1000;
-        take as usize
-    }
-
-    /// Milliseconds until at least one byte may go, when `allow` spent nothing.
-    #[must_use]
-    pub fn wait_ms(&self, now: Tick) -> u32 {
-        if self.unlimited() {
-            return 0;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
-        let elapsed = now.0.wrapping_sub(self.last.0) as u64;
-        let gained = elapsed.saturating_mul(u64::from(self.limit) * 1000) / u64::from(self.period_ms);
-        if gained >= 1000 {
-            return 0;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        }
-        let missing = 1000 - gained;
-        // ms for `missing` milli-bytes at limit*1000 per period_ms, rounded up.
-        u32::try_from(missing.saturating_mul(u64::from(self.period_ms)) / (u64::from(self.limit) * 1000) + 1).unwrap_or(u32::MAX)
-    }
-}
-
-/// Both directions' limiters on one stream, behind one pointer in [`StreamCore`]
-/// (C0383): a stream that never sees `set-bandwidth-limit` holds only the `None`.
-pub struct BwlimPair {
-    pub in_: Option<Bwlim>,
-    pub out: Option<Bwlim>,
-    /// When a throttled forward may go again, per side (set by the forward path, cleared
-    /// when it lets bytes through); merged into the side's deadline by `arm_client`/
-    /// `arm_server`.
-    pub cli_exp: Tick,
-    pub srv_exp: Tick,
-    /// The time of the pass, stamped by [`StreamCore::bwlim_stamp`]: only a stream with a
-    /// limiter needs it where bytes are forwarded.
-    now: Tick,
-}
-
-impl BwlimPair {
-    pub(crate) fn new() -> Self {
-        BwlimPair { in_: None, out: None, cli_exp: Tick::ETERNITY, srv_exp: Tick::ETERNITY, now: Tick::ETERNITY }
-    }
-}
-
 /// Rare per-stream state, behind one pointer in [`StreamCore`] (C0383 feedback): a
 /// websocket upgrade request or a bandwidth limiter, held together so `StreamCore`
 /// stays at its 1040-byte bound. `None` until either is used; the forward path
@@ -1758,9 +1680,27 @@ pub struct RareStream {
     /// What the request in flight asked for of a websocket upgrade, for its response
     /// (`crate::websocket`); `None` for one that asked for no upgrade.
     pub req_ws: Option<crate::websocket::ReqWs>,
-    /// `filter bwlim-in` / `bwlim-out` armed by a `set-bandwidth-limit` rule (C0383).
-    pub bwlim: Option<BwlimPair>,
+    /// The limits `set-bandwidth-limit` rules set on the stream (C0383, T701).
+    pub bwlim: crate::bwlim::Bwlims,
 }
+
+impl alcyon_alloc::Poolable for Box<RareStream> {
+    fn footprint(&self) -> usize {
+        std::mem::size_of::<RareStream>() + self.bwlim.footprint()
+    }
+    fn reset(&mut self, _wipe: bool) {
+        self.req_ws = None;
+        self.bwlim.clear();
+    }
+    fn try_new() -> Option<Self> {
+        Some(Box::default())
+    }
+}
+
+alcyon_alloc::declare_pool!(
+    /// Pooled [`RareStream`] boxes: websocket upgrades and bandwidth limits.
+    pub static RARE_STREAM_POOL: Pool<Box<RareStream>> = alcyon_alloc::PoolSpec::new("rare_stream");
+);
 
 /// Per-request / per-stream state factored out of [`TcpSession`] (E3-4).
 ///
@@ -1796,7 +1736,7 @@ pub struct StreamCore {
     pub req_head_deferred: Option<bool>,
     /// Rare per-stream state (websocket upgrade, bandwidth limiter), behind one
     /// pointer: `None` until a rule or head needs it.
-    pub rare: Option<Box<RareStream>>,
+    pub rare: alcyon_alloc::ColdBox<RareStream>,
     pub cli_state: ScState,
     pub srv_state: ScState,
     /// Client to server.
@@ -2196,85 +2136,85 @@ macro_rules! conn_ref_of {
     };
 }
 
+/// Records what a request asked for of a websocket upgrade; the rare state is taken only when
+/// there is one.
+fn store_req_ws(rare: &mut alcyon_alloc::ColdBox<RareStream>, ws: Option<crate::websocket::ReqWs>) {
+    let r = if ws.is_some() { rare.get_or_init(&RARE_STREAM_POOL) } else { rare.as_mut() };
+    if let Some(r) = r { r.req_ws = ws; }
+}
+
 impl StreamCore {
-    /// The rare-state box, allocated on first use.
-    pub fn rare_mut(&mut self) -> &mut RareStream {
-        self.rare.get_or_insert_with(|| Box::new(RareStream::default()))
-    }
-
-    /// The bandwidth limiter pair, allocating the rare box and the pair on first use.
-    pub fn bwlim_mut(&mut self) -> &mut BwlimPair {
-        self.rare_mut().bwlim.get_or_insert_with(BwlimPair::new)
-    }
-
-    /// The bandwidth limiter pair, if a `set-bandwidth-limit` rule armed one.
-    pub fn bwlim_as_ref(&self) -> Option<&BwlimPair> {
-        self.rare.as_ref().and_then(|r| r.bwlim.as_ref())
-    }
-
-    /// The bandwidth limiter pair, if a `set-bandwidth-limit` rule armed one.
-    pub fn bwlim_as_mut(&mut self) -> Option<&mut BwlimPair> {
-        self.rare.as_mut().and_then(|r| r.bwlim.as_mut())
-    }
-
-    /// The limiters' time for the forwarding of this pass.
+    /// The limits' time for the forwarding of this pass.
     #[cold]
     #[inline(never)]
-    fn bwlim_stamp(&mut self, now: Tick) {
-        if let Some(p) = self.bwlim_as_mut() {
-            p.now = now;
-        }
+    pub(crate) fn bwlim_stamp(&mut self, now: Tick) {
+        if let Some(r) = self.rare.as_mut() { r.bwlim.stamp(now); }
     }
 
-    /// `filter bwlim-out` (C0383): what of `window` the bucket lets go to the client now; a
-    /// throttle arms the client-side wake and leaves the rest in `rep` for the next pass.
-    #[cold]
-    #[inline(never)]
-    fn bwlim_out_window(&mut self, window: usize) -> usize {
-        match self.bwlim_as_mut() {
-            Some(p) if p.out.as_ref().is_some_and(|l| !l.unlimited()) => {
-                let l = p.out.as_mut().unwrap();
-                let allowed = l.allow(p.now, window);
-                p.cli_exp = if allowed < window { p.now.add(l.wait_ms(p.now)) } else { Tick::ETERNITY };
-                allowed
-            }
-            _ => window,
+    /// The message whose bytes the limits of a direction count, at its start: the request
+    /// (`bwlim-in`) or the response (`bwlim-out`), all of it in TCP mode. `None` when nothing
+    /// limits them: no rule did, or the reply is the proxy's own, which `HAProxy` sends past
+    /// the filters (`http_forward_proxy_resp`).
+    fn bwlim_msg(&self, out: bool, mode: Mode) -> Option<txn::MsgState> {
+        if self.rare.as_ref()?.bwlim.is_empty() {
+            return None;
         }
+        if mode != Mode::Http {
+            return Some(txn::MsgState::Tunnel);
+        }
+        let t = self.strm.txn.as_ref().filter(|t| !t.local)?;
+        Some(if out { t.rsp } else { t.req })
     }
 
-    /// `filter bwlim-in` (C0383): what of `window` the bucket lets go to the server now; a
-    /// throttle arms the server-side wake and leaves the rest in `req` for the next pass.
+    /// What of the first `window` bytes of `rep` (`out`) or `req` the stream's limits let go
+    /// now (`bwlim_http_payload`, `bwlim_tcp_payload`): the rest stays for a pass its deadline
+    /// brings ([`Self::bwlim_wake`]).
     #[cold]
     #[inline(never)]
-    fn bwlim_in_window(&mut self, window: usize) -> usize {
-        match self.bwlim_as_mut() {
-            Some(p) if p.in_.as_ref().is_some_and(|l| !l.unlimited()) => {
-                let l = p.in_.as_mut().unwrap();  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                let allowed = l.allow(p.now, window);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                p.srv_exp = if allowed < window { p.now.add(l.wait_ms(p.now)) } else { Tick::ETERNITY };  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                allowed  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            }
-            _ => window,
-        }
+    pub(crate) fn bwlim_window(&mut self, out: bool, mode: Mode, window: usize) -> usize {
+        let Some(msg) = self.bwlim_msg(out, mode) else { return window };
+        let data = if out { self.rep.readable() } else { self.req.readable() };
+        self.rare.as_mut().map_or(window, |r| r.bwlim.window(out, msg, &data[..window]))
     }
 
-    /// The client's timer, no later than when its throttled side may go again. The last call
-    /// of `arm_client`, so the common pass saves no register for it.
+    /// Of the bytes [`Self::bwlim_window`] let go, `left` are still in the buffer.
     #[cold]
     #[inline(never)]
-    fn bwlim_wake_client(&self, local: &mut StreamLocal) {
-        if let Some(b) = self.bwlim_as_ref() {
-            local.cli_exp = local.cli_exp.earliest(b.cli_exp);
-        }
+    pub(crate) fn bwlim_sent(&mut self, out: bool, mode: Mode, left: usize) {
+        let Some(msg) = self.bwlim_msg(out, mode) else { return };
+        let data = if out { self.rep.readable() } else { self.req.readable() };
+        if let Some(r) = self.rare.as_mut() { r.bwlim.sent(out, msg, &data[..left]); }
     }
 
-    /// The server's, as [`Self::bwlim_wake_client`].
+    /// Writes what [`Self::bwlim_window`] let go, the rest being held, to a socket without TLS:
+    /// as more follows, the small pieces a low rate makes leave in whole segments (`HAProxy`
+    /// sets `CO_SFL_MSG_MORE` on them). `None` when nothing is held, or with TLS.
     #[cold]
     #[inline(never)]
-    fn bwlim_wake_server(&mut self) {
-        if let Some(e) = self.bwlim_as_ref().map(|b| b.srv_exp) {
-            self.srv_exp = self.srv_exp.earliest(e);
+    fn bwlim_send(&self, out: bool, cli: Option<BorrowedFd<'_>>, window: usize) -> Option<io::Result<Io>> {
+        if window == 0 || !self.rare.as_ref()?.bwlim.holds_some(out) {
+            return None;
         }
+        if out {
+            return cli.map(|fd| raw::send_more(fd, &self.rep.readable()[..window]));
+        }
+        let plain = matches!(self.srv_xprt, ServerXprt::Plain);
+        self.srv.as_ref().filter(|_| plain).map(|fd| raw::send_more(fd.as_fd(), &self.req.readable()[..window]))
+    }
+
+    /// Whether the limits of a direction hold all there is to send: nothing for the poller or a
+    /// timeout to wait for, only [`Self::bwlim_wake`].
+    #[cold]
+    #[inline(never)]
+    fn bwlim_held(&self, out: bool) -> bool {
+        self.rare.as_ref().is_some_and(|r| r.bwlim.held(out))
+    }
+
+    /// When bytes the limits hold may go.
+    #[cold]
+    #[inline(never)]
+    fn bwlim_wake(&self) -> Tick {
+        self.rare.as_ref().map_or(Tick::ETERNITY, |r| r.bwlim.wake())
     }
 
     /// What the request in flight asked for of a websocket upgrade; `None` when no
@@ -2286,14 +2226,7 @@ impl StreamCore {
     /// Record what the request asked for of a websocket upgrade, allocating the
     /// rare box only when there is one.
     pub fn set_req_ws(&mut self, ws: Option<crate::websocket::ReqWs>) {
-        match ws {
-            Some(ws) => self.rare_mut().req_ws = Some(ws),
-            None => {
-                if let Some(rare) = self.rare.as_mut() {
-                    rare.req_ws = None;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                }
-            }
-        }
+        store_req_ws(&mut self.rare, ws);
     }
 
     /// Moves what fits of a pending local reply (`PendingOut::Raw`) into `rep` and drops the reply once all of it is in `rep` and `rep` has gone
@@ -2496,6 +2429,7 @@ alcyon_alloc::declare_pool!(
 impl Drop for TcpSession {
     fn drop(&mut self) {
         self.res_inspect.reset(&RES_INSPECT_POOL);
+        self.core.rare.reset(&RARE_STREAM_POOL);
     }
 }
 
@@ -2556,9 +2490,6 @@ impl StreamCore {
         // have, its connection none while streams are attached (T300).
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        if self.rare.is_some() {
-            self.bwlim_wake_client(local);
-        }
     }
 
     /// [`Self::arm_client`] for a half-closed client, off the common pass.
@@ -2583,9 +2514,6 @@ impl StreamCore {
         }
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.server);
         self.srv_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
-        if self.rare.is_some() {
-            self.bwlim_wake_server();
-        }
     }
 
     /// [`Self::arm_server`] for a half-closed server, off the common pass.
@@ -2706,12 +2634,6 @@ impl StreamCore {
     #[inline]
     fn expire_server(&mut self, facts: &ConnFacts, now: Tick) -> bool {
         if self.srv_exp.is_expired(now) {
-            if self.bwlim_as_ref().is_some_and(|b| b.srv_exp.is_set() && b.srv_exp.is_expired(now) && !self.srv_exp.is_before(b.srv_exp)) {
-                // A `filter bwlim-in` wakeup, not `timeout server`: disarm and let the
-                // advance pass send what the bucket now allows and re-arm.
-                self.srv_exp = Tick::ETERNITY;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                return false;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            }
             if self.srv_timer_live(facts) {
                 self.srv_state = ScState::Error;
                 self.ending.get_or_insert(Ending::Timeout(Which::Server));
@@ -3630,7 +3552,7 @@ impl TcpSession {
         *htx_blocks = 0;
         *htx_head = 0;
         *req_head_deferred = None;
-        *rare = None;
+        rare.reset(&RARE_STREAM_POOL);
         *cli_state = ScState::Ready;
         *srv_state = ScState::Init;
         *req = Buf::unallocated(crate::buf::BufClass::Standard);
@@ -3847,7 +3769,7 @@ impl TcpSession {
                 htx_blocks: 0,
                 htx_head: 0,
                 req_head_deferred: None,
-                rare: None,
+                rare: alcyon_alloc::ColdBox::none(),
                 cli_state,
                 srv_state: ScState::Init,
                 req: Buf::unallocated(crate::buf::BufClass::Standard),
@@ -4192,18 +4114,6 @@ impl TcpSession {
         self.conn_retries = n;
         self.max_retries = n;
         self.flags.clear(sess_flags::REDISPATCHED);
-    }
-
-    /// `set-bandwidth-limit <name> [limit] [period]` (C0383): arms the stream's limiter
-    /// for the filter `name` declares, each of `limit`/`period_ms` omitted taking the
-    /// filter's defaults. A name no filter declares (the load refuses it) arms nothing.
-    pub fn set_bandwidth_limit(&mut self, filters: &[alcyon_config::BwlimFilter], name: &str, limit: Option<u32>, period_ms: Option<u32>, now: Tick) {
-        let Some(f) = filters.iter().find(|f| f.name == name) else { return };
-        let b = Bwlim::new(limit.unwrap_or(f.default_limit), period_ms.unwrap_or(f.default_period_ms), now);
-        match f.direction {
-            alcyon_config::BwlimDirection::In => self.core.bwlim_mut().in_ = Some(b),  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-            alcyon_config::BwlimDirection::Out => self.core.bwlim_mut().out = Some(b),
-        }
     }
 
     /// A retry on the server's answer (`do_l7_retry`): one retry is spent, the server
@@ -4747,6 +4657,9 @@ impl TcpSession {
         // The stream becomes the next request's in place (O1a): its transaction, log,
         // captures, `txn.`/`req.`/`res.` variables, stick keys and set timeouts go.
         self.core.strm.reset(self.bytes_in, self.bytes_out, &mut self.local.timeouts);
+        if let Some(r) = self.core.rare.as_mut() {
+            r.bwlim.clear();
+        }
         self.req_method.reset();
         self.req_body_htx.set(None);
         self.req_uri.reset();
@@ -5120,14 +5033,7 @@ impl TcpSession {
         let key_written = written.as_ref().is_some_and(|k| slice.add_header("sec-websocket-key", k).is_ok());
         let key_size = written.as_ref().filter(|_| key_written).map_or(0, |k| "sec-websocket-key".len() + k.len()) as u64;
         // Field-disjoint from the `htx_buf` borrow above: write `rare` directly.
-        match (ws != crate::websocket::ReqWs::default()).then_some(ws) {
-            Some(ws) => self.core.rare.get_or_insert_with(|| Box::new(RareStream::default())).req_ws = Some(ws),
-            None => {
-                if let Some(rare) = self.core.rare.as_mut() {
-                    rare.req_ws = None;  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-                }
-            }
-        }
+        store_req_ws(&mut self.core.rare, (ws != crate::websocket::ReqWs::default()).then_some(ws));
         self.core.htx_tail = slice.tail_addr();
         self.core.htx_blocks = slice.num_blocks();
         self.core.htx_buf.note_htx(self.core.htx_tail, self.core.htx_blocks * alcyon_proto::htx::HTX_DESC_SIZE);
@@ -6126,11 +6032,20 @@ impl TcpSession {
         // be completed, so `HAProxy` sends nothing (measured on the oracle). An abandoned body
         // therefore contributes no send window, which the `window > 0` test below honors.
         let window = if self.req_body_abandoned() { 0 } else { self.rep_window() };
-        // `filter bwlim-out`. An H2/H3 stream's response is framed by the mux bridge instead,
-        // which spends the bucket itself: spending here too would take the allowance twice.
-        let window = if self.core.rare.is_some() && !self.is_h2() { self.core.bwlim_out_window(window) } else { window };
+        // `filter bwlim-out`. An H2/H3 stream's response is limited where the mux bridge frames it.
+        let window = if self.core.rare.is_some() && !self.is_h2() { self.core.bwlim_window(true, self.facts.mode, window) } else { window };
         if !self.is_h2() && self.cli_state.can_write() && window > 0 && !self.res_inspect_pending() {
-            match self.cli.send(&mut self.cli_xprt, &self.core.rep.readable()[..window])? {
+            let limited = if self.core.rare.is_some() {
+                let plain = self.cli.fd().filter(|_| matches!(self.cli_xprt, ClientXprt::Plain));
+                self.core.bwlim_send(true, plain, window)
+            } else {
+                None
+            };
+            let r = match limited {
+                Some(r) => r?,
+                None => self.cli.send(&mut self.cli_xprt, &self.core.rep.readable()[..window])?,
+            };
+            match r {
                 Io::Done(n) if n > 0 => {
                     if self.facts.mode == Mode::Http {
                         if let Some(t) = self.core.strm.txn.as_mut() {
@@ -6138,6 +6053,9 @@ impl TcpSession {
                         }
                     }
                     self.rep.consume(n);
+                    if self.core.rare.is_some() {
+                        self.core.bwlim_sent(true, self.facts.mode, window - n);
+                    }
                     self.bytes_out += n as u64;
                     changed = true;
                 }
@@ -6334,11 +6252,14 @@ impl TcpSession {
     /// `Ok(true)` when the request buffer or the server state moved.
     fn send_req_to_server(&mut self, window: usize) -> io::Result<bool> {
         // `filter bwlim-in`.
-        let window = if self.core.rare.is_some() { self.core.bwlim_in_window(window) } else { window };
+        let window = if self.core.rare.is_some() { self.core.bwlim_window(false, self.facts.mode, window) } else { window };
         let mut changed = false;
         let mut head_gone = false;
         if self.srv_state.can_write() && ((window > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()) {
-            let r = {
+            let limited = if self.core.rare.is_some() { self.core.bwlim_send(false, None, window) } else { None };
+            let r = if let Some(r) = limited {
+                r?
+            } else {
                 let sfd = self.core.srv.as_ref().map(AsFd::as_fd).ok_or(io::ErrorKind::NotConnected)?;
                 match self.core.srv_xprt.send(sfd, &self.core.req.readable()[..window]) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
@@ -6354,6 +6275,9 @@ impl TcpSession {
                         }
                     }
                     self.req.consume(n);
+                    if self.core.rare.is_some() {
+                        self.core.bwlim_sent(false, self.facts.mode, window - n);
+                    }
                     if head_gone {
                         self.release_forwarded_head();
                         self.drain_request();
@@ -6725,15 +6649,14 @@ impl TcpSession {
     /// need to `TICK_ETERNITY`: left armed and expired, it is the session's next expiry
     /// and wakes it at once, every pass. Progress, or a new server connection, re-arms it.
     pub fn check_timeouts(&mut self, now: Tick) -> bool {
+        if self.core.rare.is_some() {
+            self.bwlim_timers(now);
+        }
         if self.core.expire_connect(now) {
             return true;
         }
         if self.local.cli_exp.is_expired(now) {
-            if self.core.bwlim_as_ref().is_some_and(|b| b.cli_exp.is_set() && b.cli_exp.is_expired(now) && !self.local.cli_exp.is_before(b.cli_exp)) {
-                // A `filter bwlim-out` wakeup, not `timeout client`: disarm and let the
-                // advance pass send what the bucket now allows and re-arm.
-                self.local.cli_exp = Tick::ETERNITY;
-            } else if self.cli_timer_live() {
+            if self.cli_timer_live() {
                 // An HTTP/2 connection that is idle gets a GOAWAY (`NO_ERROR`, the last
                 // stream it opened) at the end of `timeout client`, and the same again,
                 // with the close, at the end of the next one (measured on HAProxy 3.5,
@@ -6781,6 +6704,32 @@ impl TcpSession {
             return true;
         }
         self.core.expire_server(&self.facts, now)
+    }
+
+    /// Bytes the stream's limits hold are no one's silence: a client's or a server's timeout
+    /// that ends meanwhile starts again. The server owes its answer to a request that is all
+    /// here, held or not, and in TCP mode whatever is held of the client's (measured on
+    /// `HAProxy` 3.6, T701).
+    #[cold]
+    #[inline(never)]
+    fn bwlim_timers(&mut self, now: Tick) {
+        let (up, down) = (self.core.bwlim_held(false), self.core.bwlim_held(true));
+        if (up || down) && self.local.cli_exp.is_expired(now) {
+            self.arm_client(now);
+        }
+        let more = || {
+            let mut req = self.core.bwlim_msg(false, self.facts.mode).filter(|_| self.facts.mode == Mode::Http);
+            req.as_mut().is_some_and(|m| {
+                m.advance(self.req.readable());
+                !m.is_done()
+            })
+        };
+        if self.srv_exp.is_expired(now) && (down || up && more()) {
+            self.arm_server(now);
+        }
+        if let Some(r) = self.core.rare.as_mut() {
+            r.bwlim.expire(now);
+        }
     }
 
     /// `timeout http-request` is over: if the head is still not complete, that is the
@@ -6843,6 +6792,9 @@ impl TcpSession {
         if let Some(wait) = self.strm.txn.as_ref().and_then(|t| t.body_wait) {
             exp = exp.earliest(wait.deadline);
         }
+        if self.core.rare.is_some() {
+            exp = exp.earliest(self.core.bwlim_wake());
+        }
         // So is a response, held for its body: `504`.
         if let Some(wait) = self.strm.txn.as_ref().and_then(|t| t.rsp_wait) {
             exp = exp.earliest(wait.deadline);
@@ -6880,7 +6832,7 @@ impl TcpSession {
         // is read: polling a writable socket for it would spin.
         // That is read by the write, also of an answer after which no request is (`fail_request`).
         let finished_due = has_pending && self.cli_xprt.early_pending();
-        let writable = has_pending && !finished_due;
+        let writable = has_pending && !finished_due && !(self.core.rare.is_some() && self.core.bwlim_held(true));
         // `cli_xprt.wants_write()` is the TLS term. A handshake is mostly the server
         // talking, and the condition below it -- "we have a response queued" -- is false
         // throughout one, so without this the connection is never polled for writability
@@ -6915,7 +6867,9 @@ impl TcpSession {
                 } else {
                     Want {
                         read: self.srv_state.can_read() && !self.rep.is_full() && self.reads_server(),
-                        write: self.srv_state.can_write() && ((self.req_window() > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()),
+                        write: self.srv_state.can_write()
+                            && ((self.req_window() > 0 && !self.srv_xprt.send_blocked() && !(self.core.rare.is_some() && self.core.bwlim_held(false)))
+                                || self.srv_xprt.wants_write()),
                     }
                 }
             }

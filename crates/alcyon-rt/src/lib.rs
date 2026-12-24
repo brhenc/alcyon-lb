@@ -30,6 +30,7 @@ pub mod applet;
 pub mod http_hardening;
 pub mod cli_unknown;
 pub mod buf;
+pub mod bwlim;
 pub mod buf_wait;
 pub mod prealloc;
 pub mod agent_check;
