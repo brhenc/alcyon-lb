@@ -156,10 +156,7 @@ impl Names {
     /// The `from <defaults>` of a section's line, `rest` being what follows its name.
     fn from(&mut self, new: &str, name: &str, rest: &[Token], kw: &Token) -> Result<(), ConfigError> {
         let [from, parent] = rest else { return Ok(()) };
-        if from.text != "from" {
-            return Ok(());
-        }
-        let Some(def) = self.defaults.get_mut(&parent.text) else { return Ok(()) };
+        let Some(def) = self.defaults.get_mut(&parent.text).filter(|_| from.text == "from") else { return Ok(()) };
         if let Some(first) = def.replaced {
             return Err(ConfigError::new(
                 kw.line,

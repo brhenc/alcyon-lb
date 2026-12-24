@@ -114,6 +114,8 @@ fn a_defaults_section_that_was_named_is_not_replaced() {
     let ambiguous = "[ALERT] config : parsing [0.cfg:16] : ambiguous defaults section name 'n' referenced by backend 'b' exists at least at 0.cfg:11 and 0.cfg:6.";
     assert_eq!(check(&[&format!("{HEAD}{DEF}{DEF}backend b from n\n")]), (false, vec![ambiguous.to_string()]));
     assert_eq!(check(&[&format!("{HEAD}{DEF}backend b\n{DEF}")]), (true, Vec::new()));
+    // Any other word than `from` is not looked at.
+    assert_eq!(check(&[&format!("{HEAD}{DEF}defaults m of n\n{DEF}")]), (true, Vec::new()));
     for user in ["backend b from n\n", "defaults m from n\n", "defaults from n\n"] {
         assert_eq!(
             check(&[&format!("{HEAD}{DEF}{user}{DEF}")]),
