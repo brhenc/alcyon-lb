@@ -13276,6 +13276,13 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         // then the response is forwarded.
         ContentEvalResult::Done => {
             stick_store_response_tcp(entry, proxies);
+            // Stored now, as `process_store_rules` does before the response goes on: the
+            // stream may end in this very pass, when the server closed with its answer, and
+            // the client's next connection must find the key.
+            if !entry.sess.strm.stick_stores.is_empty() {
+                let stores = std::mem::take(&mut entry.sess.strm.stick_stores);
+                commit_stick_stores(stores.into_iter(), proxies, entry.route.srv_backend_idx, entry.route.target_server_idx);
+            }
             advance_entry(entry, proxies, now);
             if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
                 apply_fin_timeouts(entry, proxies, now);
@@ -24154,7 +24161,7 @@ fn apply_normalize_uri(
 /// server that answered. Only the first rule per table is applied; a rule whose table is
 /// already stored in this phase is skipped, and the request phase's stores are not
 /// consulted (they coexist, `process_store_rules`, src/stream.c). The keys are queued in
-/// `sess.strm.stick_stores` and committed by the caller once the stream is logged.
+/// `sess.strm.stick_stores`, and the caller commits them before the response is forwarded.
 fn stick_store_response_tcp(entry: &mut SessionEntry, proxies: &crate::table::Table) {
     let be_idx = entry.route.srv_backend_idx;
     let be = &proxies[be_idx];
