@@ -134,6 +134,7 @@ pub use http_hardening::{
     HTTP_HARDENING_OPTIONS,
     HttpHardeningOption,
     option_by_name,
+    option_hint,
     option_by_number,
 };
 pub use parser::{

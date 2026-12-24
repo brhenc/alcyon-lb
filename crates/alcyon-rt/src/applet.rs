@@ -5257,7 +5257,20 @@ impl CliApplet {
             self.finish_err("Unknown http-hardening profile.");
             return;
         };
+        // The option is judged before `on`/`off`, as HAProxy does.
         let opt = parts[1];
+        let bits = match opt {
+            "all" => Some(alcyon_proto::HTTP_HRD_ALL),
+            "all-reject" => Some(alcyon_proto::HTTP_HRD_ALL_REJECT),
+            "all-delete" => Some(alcyon_proto::HTTP_HRD_ALL_DELETE),
+            _ => alcyon_proto::option_by_name(opt)
+                .or_else(|| alcyon_proto::option_by_number(opt.parse().unwrap_or(0)))
+                .map(|o| o.bit),
+        };
+        let Some(bits) = bits else {
+            self.finish_err(&format!("Unknown http-hardening option.{}", alcyon_proto::option_hint(opt)));
+            return;
+        };
         let on = match parts[2] {
             "on" => true,
             "off" => false,
@@ -5268,27 +5281,7 @@ impl CliApplet {
         };
         let idx = idx as u32;
         let old_mask = crate::http_hardening::mask_at(idx);
-        let new_mask = match opt {
-            "all" => {
-                if on { old_mask | alcyon_proto::HTTP_HRD_ALL } else { old_mask & !alcyon_proto::HTTP_HRD_ALL }
-            }
-            "all-reject" => {
-                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_REJECT } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_REJECT }
-            }
-            "all-delete" => {
-                if on { old_mask | alcyon_proto::HTTP_HRD_ALL_DELETE } else { old_mask & !alcyon_proto::HTTP_HRD_ALL_DELETE }
-            }
-            _ => {
-                let bit = alcyon_proto::option_by_name(opt)
-                    .map(|o| o.bit)
-                    .or_else(|| alcyon_proto::option_by_number(opt.parse().unwrap_or(0)).map(|o| o.bit));
-                let Some(bit) = bit else {
-                    self.finish_err("Unknown http-hardening option.");
-                    return;
-                };
-                if on { old_mask | bit } else { old_mask & !bit }
-            }
-        };
+        let new_mask = if on { old_mask | bits } else { old_mask & !bits };
         if new_mask != old_mask {
             crate::http_hardening::set_mask(idx, new_mask);
         }
