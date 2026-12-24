@@ -35,6 +35,7 @@ struct Alcyon {
     fb: SocketAddr,
     fw: SocketAddr,
     logs: Arc<Mutex<Vec<String>>>,
+    holding: Arc<Mutex<HashSet<String>>>,
     released: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -46,12 +47,13 @@ impl Drop for Alcyon {
 }
 
 /// A server that answers every request; `/hold/N` waits until `N` is released.
-fn server(released: Arc<Mutex<HashSet<String>>>) -> SocketAddr {
+fn server(holding: Arc<Mutex<HashSet<String>>>, released: Arc<Mutex<HashSet<String>>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").expect("server");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { continue };
+            let holding = holding.clone();
             let released = released.clone();
             thread::spawn(move || {
                 let mut got = Vec::new();
@@ -66,6 +68,7 @@ fn server(released: Arc<Mutex<HashSet<String>>>) -> SocketAddr {
                         got.drain(..i + 4);
                         let path = head.split(' ').nth(1).unwrap_or("").to_string();
                         if path.starts_with("/hold/") {
+                            holding.lock().unwrap().insert(path.clone());
                             let end = Instant::now() + Duration::from_secs(15);
                             while !released.lock().unwrap().contains(&path) && Instant::now() < end {
                                 thread::sleep(Duration::from_millis(5));
@@ -86,8 +89,9 @@ fn start() -> Alcyon {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let sock = PathBuf::from(format!("/tmp/alcyon-cc-{}-{n}.sock", std::process::id()));
+    let holding = Arc::new(Mutex::new(HashSet::new()));
     let released = Arc::new(Mutex::new(HashSet::new()));
-    let srv = server(released.clone());
+    let srv = server(holding.clone(), released.clone());
     // A reserved port nothing listens on; an ephemeral one released by `bind(0)` can be handed
     // to another test's socket (or to Alcyon's own outgoing connection) under load.
     let dead = common::reserve_addr();
@@ -117,10 +121,11 @@ fn start() -> Alcyon {
         sock = sock.display()
     );
     let path = std::env::temp_dir().join(format!("alcyon-cc-{}-{n}.cfg", std::process::id()));
-    std::fs::write(&path, cfg).expect("write cfg");
+    std::fs::write(&path, &cfg).expect("write cfg");
     let child = Command::new(std::env::var("CC_BIN").unwrap_or(env!("CARGO_BIN_EXE_alcyon").into())).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
-    let alcyon = Alcyon { child, sock, fa, fb, fw, logs, released };
-    assert!(common::wait_listening(fa), "alcyon never listened");
+    let alcyon = Alcyon { child, sock, fa, fb, fw, logs, holding, released };
+    // Check `/proc/net/{tcp,unix}` without opening a probe connection that `%ac`/`%fc` could count.
+    assert!(common::wait_config(&cfg), "alcyon never listened");
     let _ = std::fs::remove_file(&path);
     alcyon
 }
@@ -254,16 +259,30 @@ fn log_counts_are_the_processs_the_frontends_and_the_other_streams() {
     };
     // Three held on x (fa), two held on y (fb), one idle keep-alive connection on fa.
     let mut held: Vec<TcpStream> = vec![hold(alcyon.fa, 0), hold(alcyon.fa, 1), hold(alcyon.fa, 2), hold(alcyon.fb, 3), hold(alcyon.fb, 4)];
-    thread::sleep(Duration::from_millis(300)); // all five are on their servers
+    let wait_scur = |px: &str, sv: &str, want: &str| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if col(&stats(&alcyon.sock), px, sv, "scur") == want {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{px}/{sv} scur never reached {want} (got {})", col(&stats(&alcyon.sock), px, sv, "scur"));
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while alcyon.holding.lock().unwrap().len() < 5 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(alcyon.holding.lock().unwrap().len(), 5, "all five held requests must reach the server");
     let mut idle = connect(alcyon.fa);
     send(&mut idle, "/idle", false);
     answer(&mut idle);
-    thread::sleep(Duration::from_millis(300));
+    let _ = log_lines(&alcyon, 1);
     let mut q = connect(alcyon.fa);
     send(&mut q, "/q", true);
     answer(&mut q);
     drop(q);
-    thread::sleep(Duration::from_millis(100));
+    wait_scur("fa", "FRONTEND", "4");
     let mut q2 = connect(alcyon.fb);
     send(&mut q2, "/q2", true);
     answer(&mut q2);
@@ -273,6 +292,7 @@ fn log_counts_are_the_processs_the_frontends_and_the_other_streams() {
     assert_eq!(got, ["6/4/3/3/0 /idle", "7/5/3/3/0 /q", "7/3/2/2/0 /q2"]);
     // Release one at a time, each client closing after its answer.
     let expect = ["6/4/2/2/0 /hold/0", "5/3/1/1/0 /hold/1", "4/2/0/0/0 /hold/2", "3/2/1/1/0 /hold/3", "2/1/0/0/0 /hold/4"];
+    let after_close = [("fa", "3"), ("fa", "2"), ("fa", "1"), ("fb", "1"), ("fb", "0")];
     let mut seen = got.len();
     for (i, c) in held.iter_mut().enumerate() {
         alcyon.released.lock().unwrap().insert(format!("/hold/{i}"));
@@ -281,6 +301,6 @@ fn log_counts_are_the_processs_the_frontends_and_the_other_streams() {
         seen = all.len();
         assert_eq!(all[seen - 1], expect[i], "release {i}");
         c.shutdown(std::net::Shutdown::Both).unwrap();
-        thread::sleep(Duration::from_millis(200));
+        wait_scur(after_close[i].0, "FRONTEND", after_close[i].1);
     }
 }

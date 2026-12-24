@@ -137,14 +137,11 @@ fn start() -> (Proxy, EchoBackend) {
     let dir = std::env::temp_dir();
     let id = format!("alcyon_dst_conn_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let cfg = dir.join(format!("{id}.cfg"));
-    std::fs::write(
-        &cfg,
-        format!(
-            "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:{fe1} name b1\n  bind 127.0.0.1:{fe2} name b2\n  http-response set-header x-dstconn \"%[dst_conn]\"\n  http-request  set-header x-req-dstconn \"%[dst_conn]\"\n  default_backend be\nbackend be\n  server s1 127.0.0.1:{be_port}\n",
-            be_port = be.port,
-        ),
-    )
-    .expect("write config");
+    let cfg_text = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\nfrontend fe\n  bind 127.0.0.1:{fe1} name b1\n  bind 127.0.0.1:{fe2} name b2\n  http-response set-header x-dstconn \"%[dst_conn]\"\n  http-request  set-header x-req-dstconn \"%[dst_conn]\"\n  default_backend be\nbackend be\n  server s1 127.0.0.1:{be_port}\n",
+        be_port = be.port,
+    );
+    std::fs::write(&cfg, &cfg_text).expect("write config");
     let child = Command::new(bin())
         .arg("-f")
         .arg(&cfg)
@@ -153,8 +150,8 @@ fn start() -> (Proxy, EchoBackend) {
         .spawn()
         .expect("spawn proxy");
     let p = Proxy { child, fe1, fe2, cfg };
-    assert!(common::wait_listening(SocketAddr::from(([127, 0, 0, 1], fe1))), "fe1 never listened");
-    assert!(common::wait_listening(SocketAddr::from(([127, 0, 0, 1], fe2))), "fe2 never listened");
+    // Check `/proc/net/tcp` without opening a probe connection that `dst_conn` would count.
+    assert!(common::wait_config(&cfg_text), "fe1/fe2 never listened");
     (p, be)
 }
 
@@ -247,8 +244,17 @@ fn v4_close_decrements() {
     let r1 = c1.get();
     assert_eq!(header(&r1, "x-dstconn").as_deref(), Some("1"), "the first connection: {r1:?}\n{:?}", p.fail_msg("assertion failed"));
     drop(c1);
-    thread::sleep(Duration::from_millis(300));
-    let mut c2 = Conn::connect(p.fe1);
-    let r2 = c2.get();
+    // Poll until the proxy has processed `c1`'s FIN rather than assuming a fixed sleep.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut r2 = String::new();
+    while std::time::Instant::now() < deadline {
+        let mut c2 = Conn::connect(p.fe1);
+        r2 = c2.get();
+        if header(&r2, "x-dstconn").as_deref() == Some("1") {
+            break;
+        }
+        drop(c2);
+        thread::sleep(Duration::from_millis(25));
+    }
     assert_eq!(header(&r2, "x-dstconn").as_deref(), Some("1"), "the new connection: {r2:?}\n{:?}", p.fail_msg("assertion failed"));
 }
