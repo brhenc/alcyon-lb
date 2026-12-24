@@ -226,6 +226,9 @@ struct SrvIdle {
     safe: usize,
     max_used: u32,
     est_need: u32,
+    /// This worker's connections parked on a session ([`Held::Idle`], [`Held::Safe`]), as last
+    /// published ([`IdlePool::publish_held`]), for `idle_per_thr`.
+    parked: i32,
     /// When the purge next looks at this server: armed when a connection goes idle while
     /// none was scheduled, re-armed while connections remain (`idle_conn_srv`).
     purge_at: Option<Instant>,
@@ -435,13 +438,14 @@ impl WorkerPool {
     }
 
     /// Closes server `srv`'s oldest idle connection, safe or not (`idle_conn_list`'s head).
-    fn close_oldest(&mut self, srv: (usize, usize)) -> bool {
-        let Some(s) = self.srv_mut(srv) else { return false };
-        let Some(p) = s.conns.pop_front() else { return false };
+    /// Whether it was a safe one; `None` when there is none.
+    fn close_oldest(&mut self, srv: (usize, usize)) -> Option<bool> {
+        let s = self.srv_mut(srv)?;
+        let p = s.conns.pop_front()?;
         s.safe -= usize::from(p.safe);
         self.conns -= 1;
         p.conn.close();
-        true
+        Some(p.safe)
     }
 
     /// `srv_cleanup_idle_conns`, for every server whose purge is due at `now`: half the
@@ -546,14 +550,127 @@ pub struct IdlePools {
 /// purge last looked at it, and the connections it is estimated to need.
 #[derive(Debug, Default)]
 pub(crate) struct SrvIdleCount {
-    pub(crate) idle: AtomicUsize,
+    /// The connections in the lists (`srv->curr_idle_conns`) in the low half, how many of them
+    /// are safe (`srv->curr_safe_nb`) in the high one ([`idle_unit`]): one write for both, and a
+    /// reader never sees one without the other.
+    idle: std::sync::atomic::AtomicU64,
+    /// The same of those parked on a session ([`Held`]), which are in no list.
+    parked: std::sync::atomic::AtomicU64,
+    /// Those a session keeps for itself ([`Held::Own`], `srv->curr_sess_idle_conns`).
+    own: std::sync::atomic::AtomicU32,
     pub(crate) peak: std::sync::atomic::AtomicU32,
     /// `srv->est_need_conns`: raised with the connections in use, moved halfway to the
     /// peak by every worker's purge of the server.
     pub(crate) est_need: std::sync::atomic::AtomicU32,
 }
 
+/// One idle connection in [`SrvIdleCount::idle`].
+const fn idle_unit(safe: bool) -> u64 {
+    if safe { 1 | 1 << 32 } else { 1 }
+}
+
+/// `n` idle connections, `safe` of them safe, in [`SrvIdleCount::idle`].
+fn idle_units(n: usize, safe: usize) -> u64 {
+    n as u64 | (safe as u64) << 32
+}
+
+/// The connections in `v` ([`idle_units`]) and how many are safe. One worker may count a
+/// connection out just before another has counted it in: that reads as 0, not as 4 billion.
+const fn idle_counts(v: u64) -> (u32, u32) {
+    let all = v as u32 as i32;
+    let safe = (v.wrapping_sub(all as i64 as u64) >> 32) as u32 as i32;
+    (if all < 0 { 0 } else { all as u32 }, if safe < 0 { 0 } else { safe as u32 })
+}
+
+/// What a server connection between two requests counts as while a session holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Parked ([`SRV_PARK_MS`]), after one request: `HAProxy` has it in its idle list.
+    Idle,
+    /// Parked, after two requests or more: in its safe list.
+    Safe,
+    /// Kept for the session's own next request ([`sess_flags::SRV_KEPT`]): `CO_FL_SESS_IDLE`.
+    Own,
+}
+
+impl Held {
+    /// What the connection of `s` counts as, `None` when it is in use or there is none.
+    #[inline]
+    fn of<S: StreamSlot>(s: &S) -> Option<Self> {
+        if s.core().flags.has(sess_flags::SRV_KEPT) {
+            Some(Self::Own)
+        } else if s.core().srv_park_exp.is_set() {
+            Some(Self::parked(s))
+        } else {
+            None
+        }
+    }
+
+    /// What the parked connection of `s` counts as.
+    #[inline]
+    fn parked<S: StreamSlot>(s: &S) -> Self {
+        if s.route().srv_served >= 2 || s.core().srv_xprt.is_h2() { Self::Safe } else { Self::Idle }
+    }
+}
+
+/// How many connections to `srv` the sessions of a worker hold more, or fewer, than published:
+/// by [`Held`].
+#[derive(Clone, Copy, Debug)]
+struct HeldDelta {
+    /// The proxy's index and the server's, in one word to compare ([`HeldDelta::key`]).
+    srv: u64,
+    n: [i32; 3],
+}
+
+impl HeldDelta {
+    /// Of no server.
+    const NONE: Self = Self { srv: u64::MAX, n: [0; 3] };
+
+    #[inline]
+    const fn key(srv: (usize, usize)) -> u64 {
+        (srv.0 as u64) << 32 | srv.1 as u64
+    }
+}
+
+/// A server's connections as `show stat` and `show servers conn` print them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SrvConns {
+    /// `idle_conn_cur` and `safe_conn_cur`: idle, for any request to take, after one request
+    /// and after two or more.
+    pub idle: u32,
+    pub safe: u32,
+    /// `priv_idle_cur`: idle, for the session that holds them only.
+    pub own: u32,
+    /// `used_conn_cur`: in use.
+    pub used: u32,
+    /// The most in use at once since the last purge, and the estimated need (`need_conn_est`).
+    pub used_max: u32,
+    pub need: u32,
+}
+
+impl SrvConns {
+    /// `srv_icur`: the idle connections of both lists.
+    #[must_use]
+    pub const fn icur(&self) -> u32 {
+        self.idle + self.safe
+    }
+
+    /// Server `s` of `p` before any pool is looked at: its connections in use. As in `HAProxy`,
+    /// those of a TCP backend and under `http-reuse never`, which no other stream can ever
+    /// take, are not among them (measured: 0 with three requests in flight).
+    pub(crate) fn in_use(p: &Proxy, s: usize) -> Self {
+        let pooled = p.mode == Mode::Http && p.http_reuse != alcyon_config::HttpReuse::Never;
+        let used = if pooled { p.srv_set().actconn_at(s) } else { 0 };
+        Self { used, used_max: used, need: used, ..Self::default() }
+    }
+}
+
 impl SrvIdleCount {
+    /// The idle connections in the lists.
+    fn idle(&self) -> usize {
+        idle_counts(self.idle.load(Ordering::Relaxed)).0 as usize
+    }
+
     pub(crate) fn reset(&self) {
         self.idle.store(0, Ordering::Relaxed);
         self.peak.store(0, Ordering::Relaxed);
@@ -630,32 +747,51 @@ impl IdlePools {
         (idle, peak)
     }
 
-    /// Read-only [`IdlePools::srv_need`]: the same three values, without raising the
-    /// server's peak and estimate (the dump must not move the counters it prints).
-    pub fn srv_need_read(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
-        self.with_count(proxies, srv, |n| {
-            (n.idle.load(Ordering::Relaxed), n.peak.load(Ordering::Relaxed).max(used), n.est_need.load(Ordering::Relaxed).max(used))
-        })
+    /// The connections of server `srv`, for the statistics: moves no counter, makes none, and
+    /// takes no worker's lock.
+    pub(crate) fn srv_conns(&self, proxies: &crate::table::Table, srv: (usize, usize)) -> SrvConns {
+        let mut r = SrvConns::in_use(&proxies[srv.0], srv.1);
+        let mut read = |n: &SrvIdleCount| {
+            let (listed, parked) = (idle_counts(n.idle.load(Ordering::Relaxed)), idle_counts(n.parked.load(Ordering::Relaxed)));
+            r.safe = listed.1 + parked.1;
+            r.idle = (listed.0 + parked.0).saturating_sub(r.safe);
+            r.own = n.own.load(Ordering::Relaxed);
+            r.used_max = r.used_max.max(n.peak.load(Ordering::Relaxed));
+            r.need = r.need.max(n.est_need.load(Ordering::Relaxed));
+        };
+        if let Some(n) = self.dense.get().and_then(|(ix, counts)| counts.get(ix.at(srv)?)) {
+            read(n);
+        } else if let Some(n) = proxies[srv.0].srv_set().added_idle_count(srv.1) {
+            read(n);
+        } else if let Some(n) = self.srv_idle.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&srv) {
+            // Past `DENSE_MAX` servers.
+            read(n);
+        }
+        r
     }
 
     /// [`IdlePools::srv_seen`], with the server's estimated need, also raised to `used`
     /// (`srv_use_conn`).
     pub fn srv_need(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), used: u32) -> (usize, u32, u32) {
         self.with_count(proxies, srv, |n| {
-            let peak = n.peak.fetch_max(used, Ordering::Relaxed).max(used);
-            let est = n.est_need.fetch_max(used, Ordering::Relaxed).max(used);
-            (n.idle.load(Ordering::Relaxed), peak, est)
+            // Most often neither rises: then this is no write to what the other workers read.
+            let raise = |a: &AtomicU32| match a.load(Ordering::Relaxed) {
+                v if v >= used => v,
+                _ => a.fetch_max(used, Ordering::Relaxed).max(used),
+            };
+            (n.idle(), raise(&n.peak), raise(&n.est_need))
         })
     }
 
-    /// Counts `added` connections into server `srv`'s idle ones and `removed` out.
-    fn count_idle(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), added: usize, removed: usize) {
+    /// Counts `added` connections into server `srv`'s idle ones and `removed` out
+    /// ([`idle_unit`]).
+    fn count_idle(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), added: u64, removed: u64) {
         if added == removed {
             return;
         }
         self.with_count(proxies, srv, |n| {
             n.idle.fetch_add(added, Ordering::Relaxed);
-            let _ = n.idle.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(removed)));
+            n.idle.fetch_sub(removed, Ordering::Relaxed);
         });
     }
 
@@ -664,23 +800,14 @@ impl IdlePools {
     pub fn per_thread_idle(&self, srv: (usize, usize)) -> Vec<usize> {
         self.slots.iter().map(|slot| {
             let pool = Self::lock(slot);
-            pool.srv_ref(srv).map_or(0, |s| s.conns.len())
-        }).collect()
-    }
-
-    /// Per-worker safe idle connection counts for server `srv` (`safe_nb`): the connections
-    /// that carried two or more requests, summed over the workers.
-    pub fn per_thread_safe(&self, srv: (usize, usize)) -> Vec<usize> {
-        self.slots.iter().map(|slot| {
-            let pool = Self::lock(slot);
-            pool.srv_ref(srv).map_or(0, |s| s.safe)
+            pool.srv_ref(srv).map_or(0, |s| s.conns.len().saturating_add_signed(s.parked as isize))
         }).collect()
     }
 
     /// Worker `wid`'s handle.
     #[must_use]
     pub fn worker(self: &Arc<Self>, wid: usize) -> IdlePool {
-        IdlePool { pools: Arc::clone(self), wid: wid % self.slots.len(), next_purge: None, sized: false }
+        IdlePool { pools: Arc::clone(self), wid: wid % self.slots.len(), next_purge: None, sized: false, held: [HeldDelta::NONE; HELD_MAX], held_n: 0 }
     }
 
     fn lock(slot: &IdleSlot) -> std::sync::MutexGuard<'_, WorkerPool> {
@@ -766,9 +893,84 @@ pub struct IdlePool {
     /// [`IdlePool::ensure_sized`] has run: done when the first connection goes idle, so that a
     /// worker that never keeps one holds no table.
     sized: bool,
+    /// The connections this worker's sessions took to hold or let go since the last
+    /// [`IdlePool::publish_held`], in the first `held_n`: no request writes what another
+    /// thread reads for them.
+    held: [HeldDelta; HELD_MAX],
+    held_n: usize,
 }
 
+/// Servers whose held connections a worker counts between two publishes; one more publishes.
+const HELD_MAX: usize = 8;
+
 impl IdlePool {
+    /// A session of this worker holds a connection to `srv` between two requests (`by` 1), or
+    /// does no longer (-1).
+    #[inline]
+    fn count_held(&mut self, proxies: &crate::table::Table, srv: (usize, usize), held: Held, by: i32) {
+        // The first is nearly always the one: this is on the path of each keep-alive request.
+        if self.held[0].srv == HeldDelta::key(srv) {
+            self.held[0].n[held as usize] += by;
+        } else {
+            self.count_held_other(proxies, srv, held, by);
+        }
+    }
+
+    /// [`IdlePool::count_held`] for a server that is not the first noted since the publish.
+    #[inline(never)]
+    fn count_held_other(&mut self, proxies: &crate::table::Table, srv: (usize, usize), held: Held, by: i32) {
+        let key = HeldDelta::key(srv);
+        if let Some(d) = self.held[..self.held_n].iter_mut().find(|d| d.srv == key) {
+            d.n[held as usize] += by;
+            return;
+        }
+        if self.held_n == HELD_MAX {
+            self.publish_held(proxies);
+        }
+        // The server's place in this worker's lists is made now, with the first request, and not
+        // by a later publish: requests after the first allocate nothing.
+        self.ensure_sized(proxies);
+        let _ = IdlePools::lock(self.slot()).srv_entry(srv);
+        let mut n = [0; 3];
+        n[held as usize] = by;
+        self.held[self.held_n] = HeldDelta { srv: key, n };
+        self.held_n += 1;
+    }
+
+    /// The connection of `s`, if it holds one between two requests, is no longer held: called
+    /// before what says so is cleared.
+    #[inline]
+    fn unhold<S: StreamSlot>(&mut self, proxies: &crate::table::Table, s: &S) {
+        if let (Some(held), Some(i)) = (Held::of(s), s.route().target_server_idx) {
+            self.count_held(proxies, (s.route().srv_backend_idx, i), held, -1);
+        }
+    }
+
+    /// Adds what [`IdlePool::count_held`] noted to the servers' counts: at most every
+    /// [`ARENA_PUBLISH_EVERY`], before this worker answers a command, and before it says
+    /// that it uses a server no more.
+    fn publish_held(&mut self, proxies: &crate::table::Table) {
+        let n = std::mem::take(&mut self.held_n);
+        let held = std::mem::replace(&mut self.held, [HeldDelta::NONE; HELD_MAX]);
+        if held[..n].iter().all(|d| d.n == [0; 3]) {
+            return;
+        }
+        let mut pool = IdlePools::lock(self.slot());
+        for d in held[..n].iter().filter(|d| d.n != [0; 3]) {
+            let srv = ((d.srv >> 32) as usize, (d.srv & 0xffff_ffff) as usize);
+            let [idle, safe, own] = d.n;
+            // (No memory for the lists: `idle_per_thr` alone misses these.)
+            if let Some(s) = pool.srv_mut(srv) {
+                s.parked += idle + safe;
+            }
+            self.pools.with_count(Some(proxies), srv, |c| {
+                // Wrapping: a worker lets go only what it held, so no sum is ever below 0.
+                c.parked.fetch_add((i64::from(idle + safe) + (i64::from(safe) << 32)) as u64, Ordering::Relaxed);
+                c.own.fetch_add(own as u32, Ordering::Relaxed);
+            });
+        }
+    }
+
     /// Whether a panic unwound through a change of the idle connection lists of any worker
     /// (T447).
     fn poisoned(&self) -> bool {
@@ -861,7 +1063,7 @@ impl IdlePool {
         self.next_purge = pool.next_purge();
         drop(pool);
         if r.is_ok() {
-            self.pools.count_idle(proxies, srv, 1, 0);
+            self.pools.count_idle(proxies, srv, idle_unit(is_safe), 0);
         }
         r.map_err(|(conn, _)| conn)
     }
@@ -879,11 +1081,10 @@ impl IdlePool {
         let own = &pools.slots[self.wid];
         if own.conns.load(Ordering::Relaxed) != 0 {
             let mut pool = IdlePools::lock(own);
-            let before = pool.conns;
             let found = pool.take(key, first_req, mode);
             own.conns.store(pool.conns, Ordering::Relaxed);
             self.next_purge = pool.next_purge();
-            pools.count_idle(proxies, key.srv, 0, before - pool.conns);
+            pools.count_idle(proxies, key.srv, 0, found.as_ref().map_or(0, |f| idle_unit(f.1)));
             if let Some((conn, safe)) = found {
                 return Some((conn, safe, true));
             }
@@ -906,10 +1107,9 @@ impl IdlePool {
             // in 72 waiting).
             // No worker holds its own slot while it locks another's: no lock order to break.
             let mut pool = IdlePools::lock(slot);
-            let before = pool.conns;
             let found = pool.take(key, first_req, mode);
             slot.conns.store(pool.conns, Ordering::Relaxed);
-            let removed = before - pool.conns;
+            let removed = found.as_ref().map_or(0, |f| idle_unit(f.1));
             // `fd_takeover`: out of the owner's epoll set while its lock is held, so that
             // the owner, which finds its idle connections' events under that lock, never
             // sees this one again. One that cannot be taken out is closed, not used.
@@ -956,13 +1156,14 @@ impl IdlePool {
             return true;
         }
         let Some(p) = s.conns.remove(pos) else { return false };
+        let gone = idle_unit(p.safe);
         s.safe -= usize::from(p.safe);
         pool.conns -= 1;
         slot.conns.store(pool.conns, Ordering::Relaxed);
         self.next_purge = pool.next_purge();
         drop(pool);
         p.conn.close();
-        self.pools.count_idle(proxies, srv, 0, 1);
+        self.pools.count_idle(proxies, srv, 0, gone);
         false
     }
 
@@ -975,7 +1176,7 @@ impl IdlePool {
     /// another worker. Not while the server keeps fewer than its `pool-low-conn` (`low`)
     /// and the process holds fewer fds than `pool_low_count`: a new connection is cheap then.
     fn may_steal(&self, proxies: Option<&crate::table::Table>, srv: (usize, usize), low: u32) -> bool {
-        let idle = self.pools.with_count(proxies, srv, |n| n.idle.load(Ordering::Relaxed));
+        let idle = self.pools.with_count(proxies, srv, |n| n.idle());
         !(idle < usize::try_from(low).unwrap_or(usize::MAX) && self.pools.fds_used() < self.pools.pool_low)
     }
 
@@ -1004,8 +1205,8 @@ impl IdlePool {
                 self.next_purge = pool.next_purge();
             }
             drop(pool);
-            if closed {
-                pools.count_idle(proxies, srv, 0, 1);
+            if let Some(safe) = closed {
+                pools.count_idle(proxies, srv, 0, idle_unit(safe));
                 return;
             }
             if i != self.wid && !pools.shared {
@@ -1034,7 +1235,7 @@ impl IdlePool {
         pool.purge_with(now, |srv, s| {
             let own = s.conns.len();
             let (all, max_used, est) = pools.with_count(proxies, srv, |c| {
-                (c.idle.load(Ordering::Relaxed), c.peak.load(Ordering::Relaxed), c.est_need.load(Ordering::Relaxed))
+                (c.idle(), c.peak.load(Ordering::Relaxed), c.est_need.load(Ordering::Relaxed))
             });
             let all = all.max(own);
             if all == 0 {
@@ -1051,7 +1252,8 @@ impl IdlePool {
             let n = to_kill.map_or(0, |k| (k.saturating_mul(own) / all).saturating_add(1).min(own));
             // Counted here, as the counts above are: no list of what was closed, whose memory
             // could fail (T465).
-            pools.count_idle(proxies, srv, 0, n);
+            let safe = s.conns.iter().take(n).filter(|p| p.safe).count();
+            pools.count_idle(proxies, srv, 0, idle_units(n, safe));
             n
         });
         slot.conns.store(pool.conns, Ordering::Relaxed);
@@ -1155,7 +1357,7 @@ mod shared_pool_tests {
                 let mut pool = IdlePools::lock(&pools.slots[wid]);
                 assert!(pool.keep(k.clone(), conn, false, CFG, 1, t0).is_ok());
                 pools.slots[wid].conns.store(pool.conns, Ordering::Relaxed);
-                pools.count_idle(None, k.srv, 1, 0);
+                pools.count_idle(None, k.srv, idle_unit(true), 0);
             }
             pools.worker(0).close_one_over_high(None, key().srv);
             peer.set_nonblocking(true).expect("nonblocking");
@@ -1174,6 +1376,48 @@ mod shared_pool_tests {
         assert!(!w.may_steal(None, key().srv, 2));
         let w = IdlePools::with_counts(1, true, 0, usize::MAX).worker(0);
         assert!(w.may_steal(None, key().srv, 2));
+    }
+
+    #[test]
+    fn a_count_out_before_its_count_in_reads_as_none() {
+        assert_eq!(idle_counts(idle_units(3, 2)), (3, 2));
+        for safe in [false, true] {
+            assert_eq!(idle_counts(0u64.wrapping_sub(idle_unit(safe))), (0, 0), "safe {safe}");
+        }
+        assert_eq!(idle_counts(idle_units(2, 0).wrapping_sub(idle_unit(true))), (1, 0));
+    }
+
+    /// What the sessions hold is added to the server's counts at a publish, by kind, also when
+    /// a pass sees more servers than a worker notes.
+    #[test]
+    fn held_connections_are_published_by_kind() {
+        let cfg = "defaults\n mode http\nfrontend f\n bind 127.0.0.1:1\n default_backend b\nbackend b\n".to_string()
+            + &(0..=HELD_MAX).map(|i| format!(" server s{i} 127.0.0.1:1\n")).collect::<String>();
+        // With a count a server, and hashed, as past `DENSE_MAX` servers.
+        for hashed in [false, true] {
+            let table = crate::table::Table::new(Engine::build_shared_state(&alcyon_config::parse_str(&cfg).expect("parse")).expect("build_shared_state").into_vec());
+            let b = (0..table.len()).find(|&i| table[i].name == *"b").expect("the backend");
+            let pools = IdlePools::with(2, true);
+            table.share_idle_pools(&pools);
+            let mut w = pools.worker(1);
+            w.sized = hashed;
+            w.count_held(&table, (b, 0), Held::Idle, 1);
+            w.count_held(&table, (b, 0), Held::Safe, 1);
+            w.count_held(&table, (b, 0), Held::Own, 1);
+            assert_eq!(table.srv_conns(b, 0), SrvConns::default(), "not before the publish");
+            for i in 1..=HELD_MAX {
+                w.count_held(&table, (b, i), Held::Own, 1);
+            }
+            assert_eq!(table.srv_conns(b, 0), SrvConns { idle: 1, safe: 1, own: 1, ..SrvConns::default() }, "the list was full");
+            assert_eq!(pools.per_thread_idle((b, 0)), [0, 2]);
+            for kind in [Held::Idle, Held::Safe, Held::Own] {
+                w.count_held(&table, (b, 0), kind, -1);
+            }
+            w.publish_held(&table);
+            assert_eq!(table.srv_conns(b, 0), SrvConns::default());
+            assert_eq!(table.srv_conns(b, HELD_MAX).own, 1);
+            assert_eq!(pools.per_thread_idle((b, 0)), [0, 0]);
+        }
     }
 
     /// The purge of a server restarts its peak of connections in use from the connections in
@@ -1255,7 +1499,7 @@ mod shared_pool_tests {
         assert!(!w.idle_event(None, fds[0]), "no longer in the lists");
         assert_eq!(w.total(), 1);
         for srv in [(0, 0), (0, 1), (0, 2)] {
-            assert_eq!(pools.with_count(None, srv, |n| n.idle.load(Ordering::Relaxed)), usize::from(srv.1 == 2));
+            assert_eq!(pools.with_count(None, srv, |n| n.idle()), usize::from(srv.1 == 2));
         }
     }
 
@@ -1297,7 +1541,7 @@ mod shared_pool_tests {
         assert!(!w.idle_event(None, fd3));
         assert!(w.keep(None, key(), c2, false, CFG, 1, t0).is_ok(), "the dead one is not weighed");
         assert_eq!(w.total(), 1);
-        assert_eq!(pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed)), 1);
+        assert_eq!(pools.with_count(None, (0, 0), |n| n.idle()), 1);
     }
 
     /// Another worker's dead idle connections do not make the lists refuse either (T301
@@ -1333,7 +1577,7 @@ mod shared_pool_tests {
             assert!(w0.is_empty(), "worker 0's dead one is dropped");
             let (c2, _p2) = alive();
             assert!(w1.keep(None, key(), c2, false, cfg, 1, t0).is_ok(), "worker 0's is dead");
-            assert_eq!(pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed)), 1 + usize::from(own_live));
+            assert_eq!(pools.with_count(None, (0, 0), |n| n.idle()), 1 + usize::from(own_live));
         }
     }
 
@@ -9040,6 +9284,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     pub fn share_idle_pools(&mut self, pools: &Arc<IdlePools>, wid: usize) {
         self.idle_backend_pool = pools.worker(wid);
         self.idle_backend_pool.attach_poller(self.poller.shared_epfd());
+        self.proxies.share_idle_pools(pools);
     }
 
     /// Makes this engine worker `wid` of `boxes`, the mailboxes every worker shares: `show
@@ -9199,15 +9444,19 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // `srv_in_use` sees idle connections only because they were still there; a
         // connection this closed is gone for every worker).
         if let Some(srv) = srv {
+            // What its sessions let go before is counted before the answer: the server's counts
+            // are zeroed when its place goes to another.
+            self.idle_backend_pool.publish_held(&self.proxies);
             let slot = self.idle_backend_pool.slot();
             let mut pool = IdlePools::lock(slot);
-            let mut closed = 0;
+            let (mut closed, mut closed_safe) = (0, 0);
             if let Some(si) = pool.srv_mut((be, srv)) {
                 si.purge_at = None;
                 si.max_used = 0;
                 si.est_need = 0;
                 for p in si.conns.drain(..) {
                     si.safe -= usize::from(p.safe);
+                    closed_safe += usize::from(p.safe);
                     p.conn.close();
                     closed += 1;
                 }
@@ -9219,7 +9468,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             drop(pool);
             self.idle_backend_pool.next_purge = next;
             if closed != 0 {
-                self.idle_backend_pool.pools.count_idle(Some(&self.proxies), (be, srv), 0, closed);
+                self.idle_backend_pool.pools.count_idle(Some(&self.proxies), (be, srv), 0, idle_units(closed, closed_safe));
             }
         }
         let (streams, queued) = match srv {
@@ -9957,6 +10206,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         self.applets.publish();
         self.scheduler.tasks.publish();
         self.lb_snap.publish();
+        self.idle_backend_pool.publish_held(&self.proxies);
     }
 
     pub fn step(&mut self, now: Tick) -> io::Result<usize> {
@@ -14199,6 +14449,9 @@ fn release_server<S: StreamSlot>(
     // A parked or kept connection has already left the server's count of connections in use.
     // (`srv_uncounted` reads only stream state, so it is inlined here.)
     let parked = s.core().flags.has(sess_flags::SRV_KEPT) || s.core().srv_park_exp.is_set();
+    if parked {
+        idle_pool.unhold(proxies, s);
+    }
     // The pool key is a connection-level value (`sess_addr`), reached through the session
     // entry: `TcpSession::pool_conn_key` is its accessor (it reads only the owner's
     // `sess_addr`, so it is computed once here, before the release decision). `map_or`
@@ -14258,6 +14511,10 @@ fn release_server<S: StreamSlot>(
             // 1 connection for 5 clients one after the other; T540).
             let safe = s.route().srv_served >= 2 || xprt.is_h2();
             idle_pool.ensure_sized(proxies);
+            if parked {
+                // From the session to the lists: not counted in both until the next publish.
+                idle_pool.publish_held(proxies);
+            }
             if let Err(conn) = idle_pool.keep(Some(proxies), key, IdleConn { fd: srv_fd, xprt, src: s.core().bc_src, req_count: s.route().bs_id }, safe, cfg, used, crate::txnlog::loop_now()) {
                 // Closing its only descriptor takes it out of the epoll set.
                 fdtab.remove(sfd);
@@ -15250,8 +15507,11 @@ fn cleanup_done<S: StreamSlot>(
     proxies: &crate::table::Table,
     fdtab: &mut FdTab,
     poller: &mut Poller,
+    idle_pool: &mut IdlePool,
     listeners: &mut [Listener],
 ) {
+    // A session that ends with a connection between two requests takes it along.
+    idle_pool.unhold(proxies, entry);
     if let (Some(srv_fd), Some(sfd)) = (entry.core().srv.as_ref(), entry.route().srv_raw_fd) {
         let _ = poller.delete(srv_fd.as_fd());
         fdtab.remove(sfd);
@@ -16594,7 +16854,13 @@ impl EngineDispatcher<'_> {
                 let max = s.route().target_server_idx.and_then(|i| proxies.get(s.route().srv_backend_idx).map(|p| p.ids.server_pool(i).max_reuse));
                 max.is_none_or(|m| m < 0 || i64::from(n) <= i64::from(m))
             });
-        if reusable {
+        // A request the proxy answered itself never took the connection attached to the
+        // session (`bc_idle`, set at the previous transaction's end and cleared where a request
+        // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
+        // lists, for the next request (T491).
+        let untouched = txn.local && s.core().bc_idle() && s.core().srv.is_some();
+        // (Nor did it carry the request: what it counts as, [`Held`], stays.)
+        if reusable && !untouched {
             s.route_mut().srv_served = (s.route().srv_served + 1).min(2);
         }
         let close = if s.is_h2() {
@@ -16622,23 +16888,20 @@ impl EngineDispatcher<'_> {
         // header (it names this client's addresses), which the pool does not key by.
         // So is an h2 server connection under `safe` (`MX_FL_HOL_RISK` -> `session_add_conn`,
         // `backend.c`: measured, 26 server connections for 26 client sessions, T533).
+        let be = proxies.get(s.route().srv_backend_idx);
         let private = s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
             || s.prefer_last_401()
-            || proxies.get(s.route().srv_backend_idx).is_some_and(|p| {
+            || be.is_some_and(|p| {
                 p.http_reuse == alcyon_config::HttpReuse::Never || (p.http_reuse == alcyon_config::HttpReuse::Safe && s.core().srv_xprt.is_h2())
             });
-        // A request the proxy answered itself never took the connection attached to the
-        // session (`bc_idle`, set at the previous transaction's end and cleared where a request
-        // connects or takes it back): HAProxy leaves it where it is, parked or in the idle
-        // lists, for the next request (T491).
-        let untouched = txn.local && s.core().bc_idle() && s.core().srv.is_some();
         // The connection carried this request: the next one that takes it (or the next
         // request on this session) sees the count incremented.
         s.route_mut().bs_id = s.route().bs_id.saturating_add(1);
         if !untouched && !reusable {
             release_server(s, proxies, fdtab, poller, idle_pool, false);
         } else if !untouched && s.core().req.is_empty() && !private {
-            let keeps = s.route().target_server_idx.is_some_and(|i| proxies.get(s.route().srv_backend_idx).is_some_and(|p| p.ids.server_pool(i).keeps_any()));
+            // (The backend and its server are looked up once for all of this: T667.)
+            let keeps = s.route().target_server_idx.zip(be).filter(|(i, p)| p.ids.server_pool(*i).keeps_any());
             // An HTTP/3 request relayed over a socket pair is its session's only one: there is
             // no next request to keep the connection for, and parked it is no other stream's
             // (T523: 150 server connections for a burst of 200 where HAProxy opened 115).
@@ -16646,18 +16909,20 @@ impl EngineDispatcher<'_> {
             // `pool-conn-name` partitions the idle pool by the request's evaluated sample
             // (`be_calculate_conn_hash`, `connect_server`): a parked connection would be
             // reused for a request with a different key, so it is not parked here.
-            let no_pool_conn_name = s.route().target_server_idx.is_none_or(|i| proxies.get(s.route().srv_backend_idx).is_none_or(|p| p.srv_set().pool_conn_name_at(i).is_none()));
-            if keeps && idle_pool.total() == 0 && s.core().srv.is_some() && !relayed && no_pool_conn_name {
+            let parks = keeps.map(|(i, p)| (i, p.srv_set())).filter(|(i, set)| set.pool_conn_name_at(*i).is_none());
+            if let Some((i, set)) = parks.filter(|_| idle_pool.total() == 0 && s.core().srv.is_some() && !relayed) {
                 s.core_mut().srv_park_exp = now.add(SRV_PARK_MS);
                 // Idle, it is not one of the server's connections in use (`scur`, and
                 // what the lists' rule weighs); the peak in use is noted first, as the
                 // lists would have (`srv_add_to_idle_list` raising `max_used_conns`).
-                // (`keeps` above holds only with a server, so there is one.)
-                let i = s.route().target_server_idx.unwrap_or_default();
-                let used = proxies.get(s.route().srv_backend_idx).and_then(|p| p.srv_set().actconn_cell(i)).map_or(0, |a| a.load(Ordering::Relaxed));
+                let in_use = set.actconn_cell(i);
+                let used = in_use.map_or(0, |a| a.load(Ordering::Relaxed));
                 idle_pool.ensure_sized(proxies);
                 idle_pool.note_used(Some(proxies), (s.route().srv_backend_idx, i), used);
-                server_actconn_add(s, proxies, false);
+                if let Some(a) = in_use.filter(|_| !s.actconn_reclaimed()) {
+                    a.fetch_sub(1, Ordering::Relaxed);
+                }
+                idle_pool.count_held(proxies, (s.route().srv_backend_idx, i), Held::parked(s), 1);
             } else {
                 release_server(s, proxies, fdtab, poller, idle_pool, true);
             }
@@ -16671,6 +16936,9 @@ impl EngineDispatcher<'_> {
         if !untouched && s.core().srv.is_some() && !s.srv_uncounted() {
             s.core_mut().flags.set(sess_flags::SRV_KEPT);
             server_actconn_add(s, proxies, false);
+            if let Some(i) = s.route().target_server_idx {
+                idle_pool.count_held(proxies, (s.route().srv_backend_idx, i), Held::Own, 1);
+            }
         }
         // A stream of an HTTP/2 connection ends with its transaction: its entry is freed, and
         // a server connection it kept here goes to its owner for the next stream, with what
@@ -17705,6 +17973,7 @@ impl EngineDispatcher<'_> {
             self.proxies,
             self.fdtab,
             self.poller,
+            self.idle_backend_pool,
             self.listeners,
         );
         crate::proxy::give_relay_role(&mut entry.sess);
@@ -17728,7 +17997,7 @@ impl EngineDispatcher<'_> {
         let env = ReleaseEnv { proxies: &mut *self.proxies, fdtab: &mut *self.fdtab, poller: &mut *self.poller, idle_pool: &mut *self.idle_backend_pool, wake_now: &mut self.wake_now };
         Self::h2_child_released(env, e, Some(&mut *o), now, true);
         e.sess.close_notify_both();
-        cleanup_done(e, self.proxies, self.fdtab, self.poller, self.listeners);
+        cleanup_done(e, self.proxies, self.fdtab, self.poller, self.idle_backend_pool, self.listeners);
         crate::proxy::give_relay_role(&mut e.sess);
         // A connection left with no stream keeps one session for its next, not one per
         // stream of a burst it served (a cache, AGENTS §8): the others go now.
@@ -22078,6 +22347,10 @@ impl EngineDispatcher<'_> {
                 // (`srv_kept`) or parked, so it is always uncounted here. No test reached the
                 // old arm for a counted one (probe, 2026-11-17, the whole `it` suite).
                 debug_assert!(entry.sess.srv_uncounted(), "a reused connection that holds its own slot");
+                if let Some(i) = entry.route.target_server_idx {
+                    let held = if entry.sess.flags.has(sess_flags::SRV_KEPT) { Held::Own } else { Held::parked(entry) };
+                    idle_pool.count_held(proxies, (entry.route.srv_backend_idx, i), held, -1);
+                }
                 entry.sess.srv_park_exp = Tick::ETERNITY;
                 entry.sess.flags.clear(sess_flags::SRV_KEPT);
                 if !counted {
@@ -27386,7 +27659,7 @@ mod idle_poll_tests {
     }
 
     fn idle_count(p: &IdlePool) -> usize {
-        p.pools.with_count(None, (0, 0), |n| n.idle.load(Ordering::Relaxed))
+        p.pools.with_count(None, (0, 0), |n| n.idle())
     }
 
     /// A keep-alive client whose requests take a connection from the server's lists and
