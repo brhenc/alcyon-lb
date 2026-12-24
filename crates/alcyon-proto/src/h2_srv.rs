@@ -740,10 +740,8 @@ impl H2SrvCodec {
                 }
             };
             // The bytes a Latin-1 value stands for; borrowed unless one is escaped.
-            let value = match std::str::from_utf8(value) {
-                Ok(text) if latin1 => alcyon_regex::bytetext::text_to_bytes(text),
-                _ => std::borrow::Cow::Borrowed(value),
-            };
+            let text = if latin1 { std::str::from_utf8(value).ok() } else { None };
+            let value = text.map_or(std::borrow::Cow::Borrowed(value), alcyon_regex::bytetext::text_to_bytes);
             let value = &*value;
             // The names looked for below, by their length: most fields are none of them.
             if !matches!(name.len(), 2 | 4 | 7 | 10 | 14 | 16 | 17) {
