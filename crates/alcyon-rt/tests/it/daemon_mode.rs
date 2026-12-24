@@ -225,3 +225,19 @@ fn a_fork_that_fails_is_reported() {
     assert!(err.contains("Cannot fork") || err.contains("Failed to daemonize"), "{err}");
     assert!(!lab.serves());
 }
+
+/// The process that is to stay has no descriptor left for the terminal it lets go of. (What the
+/// launcher tells it with is Alcyon's own, so this one is not run on HAProxy.)
+#[test]
+fn a_child_that_cannot_detach_is_reported() {
+    let out = Command::new("bash")
+        .args(["-c", "ulimit -n 4; exec \"$0\" -D -f /dev/null"])
+        .arg(env!("CARGO_BIN_EXE_alcyon"))
+        .env("ALCYON_DAEMON_CHILD", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Failed to daemonize: "), "{err}");
+}
