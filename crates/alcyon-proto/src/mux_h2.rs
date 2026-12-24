@@ -1818,7 +1818,8 @@ impl MuxH2 {
                 .values()
                 .filter(|s| matches!(s.state, H2StreamState::Open | H2StreamState::HalfClosedRemote | H2StreamState::HalfClosedLocal))
                 .count();
-            if active >= ctx.max_concurrent_streams as usize {
+            // Memory short (VV-37): refused before the stream costs any; a client may send it again.
+            if active >= ctx.max_concurrent_streams as usize || (ctx.is_server && alcyon_alloc::reserve::is_low()) {
                 ctx.send_rst_stream(stream_id, H2Error::RefusedStream);
                 return;
             }

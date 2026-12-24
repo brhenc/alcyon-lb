@@ -5203,6 +5203,11 @@ impl TcpSession {
                 // (`405`, `PR--`, `<BADREQ>`): the engine answers with the 405 page.
                 self.strm.log.first_byte_now();
                 self.fail_request(405);
+            } else if alcyon_alloc::reserve::is_low() {
+                // Memory is short (VV-37): the connection closes before it costs any.
+                self.req.clear();
+                self.ending = Some(Ending::Error);
+                self.cli_state = ScState::Closed;
             } else {
                 let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
                 // The global H2 tunables are fixed at load and shared through the engine's

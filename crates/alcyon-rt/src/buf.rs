@@ -277,6 +277,10 @@ pub fn preallocate_large_buffers() {
 /// `n` zeroed bytes, or `None` when the allocator has none (S5: the caller fails its stream; a
 /// `vec!` would abort the process).
 pub(crate) fn try_zeroed(n: usize) -> Option<Box<[u8]>> {
+    // The reserve is for what cannot fail, and a buffer can (VV-37).
+    if alcyon_alloc::reserve::is_low() {
+        return None;
+    }
     let mut v = Vec::new();
     v.try_reserve_exact(n).ok()?;
     v.resize(n, 0);

@@ -366,6 +366,19 @@ pub(crate) fn drain_for_refusal() -> bool {
     Q.try_with(|q| free_all(q) != 0).unwrap_or(false)
 }
 
+/// The system refused `size` bytes to [`AlcyonAllocator`]: gives back the quarantine and, for
+/// what it can help, the reserve (VV-37). Returns whether to ask again.
+#[cold]
+#[inline(never)]
+fn make_room(size: usize) -> bool {
+    let drained = drain_for_refusal();
+    // Bigger blocks (an arena that grows, a table) are asked for fallibly by their callers.
+    (size <= RESERVE_MAX_BLOCK && crate::reserve::release()) || drained
+}
+
+/// The largest block the reserve is given back for.
+const RESERVE_MAX_BLOCK: usize = 64 * 1024;
+
 /// Whether `tune.alcyon.zero-on-free` was ever switched on: the engine threads then pass idle
 /// at least every poll bound, to free their quarantine.
 #[must_use]
@@ -586,7 +599,7 @@ unsafe impl GlobalAlloc for AlcyonAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's.
         let p = unsafe { System.alloc(layout) };
-        if p.is_null() && drain_for_refusal() {
+        if p.is_null() && make_room(layout.size()) {
             // SAFETY: the caller's.
             return unsafe { System.alloc(layout) };
         }
@@ -597,7 +610,7 @@ unsafe impl GlobalAlloc for AlcyonAllocator {
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller's.
         let p = unsafe { System.alloc_zeroed(layout) };
-        if p.is_null() && drain_for_refusal() {
+        if p.is_null() && make_room(layout.size()) {
             // SAFETY: the caller's.
             return unsafe { System.alloc_zeroed(layout) };
         }
@@ -618,7 +631,7 @@ unsafe impl GlobalAlloc for AlcyonAllocator {
         }
         // SAFETY: the caller's.
         let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if p.is_null() && drain_for_refusal() {
+        if p.is_null() && make_room(new_size) {
             // SAFETY: the caller's.
             return unsafe { System.realloc(ptr, layout, new_size) };
         }

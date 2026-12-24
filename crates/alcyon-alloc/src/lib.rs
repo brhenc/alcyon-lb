@@ -13,6 +13,7 @@
 
 pub mod arena;
 pub mod headroom;
+pub mod reserve;
 pub use arena::{Arena, ArenaStats};
 pub mod pool;
 pub mod zero_on_free;

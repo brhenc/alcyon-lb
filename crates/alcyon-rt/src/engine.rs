@@ -9739,7 +9739,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             for conn_id in ql.take_handshaken() {
                 // `global maxconn` is reached: HAProxy's listener does not accept it, and it
                 // is in no counter.
-                if !crate::globalconn::try_acquire() {
+                if alcyon_alloc::reserve::is_low() || !crate::globalconn::try_acquire() {
                     ql.refuse(conn_id);
                     continue;
                 }
@@ -10414,6 +10414,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 self.h2_spawn_scratch = Vec::new();
             }
         }
+        // An allocation was refused (VV-37): the caches go back, then the reserve is taken
+        // again if there is room, and until it is nothing new is taken on.
+        if alcyon_alloc::reserve::is_low() && !alcyon_alloc::reserve::recover() {
+            crate::pool_gc::drain_thread_caches();
+        }
         // The pools' per-pass work stays (a load and two compares: the settings copy, and the
         // `show pools` counts at most every 10 ms, as every pass of a busy thread saw them);
         // the idle purge, the buffer trim and the stick-table expiry are the housekeeping
@@ -11032,6 +11037,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         while left > 0 && self.listeners[l_idx].try_take() {
             left -= 1;
+            // Memory is short (VV-37): the connection waits in the backlog, as when `accept`
+            // itself finds none.
+            if alcyon_alloc::reserve::is_low() {
+                self.listeners[l_idx].release();
+                self.pause_listeners_for_accept_error();
+                return;
+            }
             if !crate::globalconn::try_acquire() {
                 self.listeners[l_idx].release();
                 break;
@@ -11445,6 +11457,12 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             l.listen()?;
         }
         Ok(())
+    }
+
+    /// Makes room in the descriptor table for every descriptor below `max_fd`
+    /// ([`FdTab::reserve`]).
+    pub fn reserve_fds(&mut self, max_fd: usize) {
+        self.fdtab.reserve(max_fd);
     }
 
     /// Runs the engine loop until `is_running` is set to false.
