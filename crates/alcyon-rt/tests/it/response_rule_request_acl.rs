@@ -42,8 +42,8 @@ const REQUEST: &str = "Host: h\r\nCookie: c=v\r\nAuthorization: Basic YTpi\r\nCo
 
 /// Conditions that hold: what of the request outlives its head, a negated miss, and an ACL of
 /// several lines one of which reads the response.
-const HOLDING: [&str; 6] =
-    ["{ method GET }", "{ req.ver 1.1 }", "!{ path_beg /a }", "!is_a", "a_or_ok", "{ status 200 }"];
+const HOLDING: [&str; 7] =
+    ["{ method GET }", "{ req.ver 1.1 }", "!{ path_beg /a }", "!is_a", "a_or_ok", "{ status 200 }", "TRUE"];
 
 /// Conditions on a named ACL that only reads the request.
 const NAMED: [&str; 2] = ["is_a", "a_or_b"];

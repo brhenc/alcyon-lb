@@ -43,6 +43,17 @@ pub struct Cond {
     suites: Vec<Vec<(bool, Term)>>,
 }
 
+impl Term {
+    /// The expression behind the term, if it is not a constant.
+    fn expr<'a>(&'a self, acls: &'a Acls) -> Option<&'a Expr> {
+        match self {
+            Term::Const(_) => None,
+            Term::Acl(r) => acls.at(*r),
+            Term::Expr(e) => Some(e),
+        }
+    }
+}
+
 impl Cond {
     /// `cond` with its names looked up in `acls` now, as `eval_condition` looks them up per
     /// request: `always_true`, `always_false`, then the ACL of that name, then the name as an
@@ -83,14 +94,7 @@ impl Cond {
     /// left out of it. Decided at load: the request path asks nothing.
     fn in_response(self, acls: &Acls) -> Self {
         let blind = |term: Term| {
-            let expr = match &term {
-                Term::Const(_) => return term,
-                Term::Acl(r) => match acls.at(*r) {
-                    Some(e) => e,
-                    None => return term,
-                },
-                Term::Expr(e) => e,
-            };
+            let Some(expr) = term.expr(acls) else { return term };
             let mut left = std::iter::once(expr).chain(&expr.alternates).filter(|e| !reads_gone_request(&e.fetch_name));
             if left.clone().count() == 1 + expr.alternates.len() {
                 return term;
@@ -108,12 +112,7 @@ impl Cond {
     /// Whether a term reads the HTTP request.
     fn reads_http_head(&self, acls: &Acls) -> bool {
         self.suites.iter().flatten().any(|(_, term)| {
-            let expr = match term {
-                Term::Const(_) => None,
-                Term::Acl(r) => acls.at(*r),
-                Term::Expr(e) => Some(&**e),
-            };
-            expr.is_some_and(|e| std::iter::once(e).chain(&e.alternates).any(crate::proxy::reads_http_head))
+            term.expr(acls).is_some_and(|e| std::iter::once(e).chain(&e.alternates).any(crate::proxy::reads_http_head))
         })
     }
 
