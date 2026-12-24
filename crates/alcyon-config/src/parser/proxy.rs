@@ -379,6 +379,7 @@ pub(crate) fn parse_frontend_header(
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
         h1_adjust: defaults.map_or(0, |d| d.h1_adjust & (crate::ast::H1_ADJ_CLIENT | crate::ast::H1_DROP_RES_TRAILERS)),
+        abortonclose: defaults.and_then(|d| d.abortonclose),
         nolinger: defaults.and_then(|d| d.nolinger),
         http_pretend_keepalive: defaults.and_then(|d| d.http_pretend_keepalive),
         log_opts: defaults.map_or(0, |d| d.log_opts),
@@ -2170,9 +2171,7 @@ pub(crate) fn parse_option_frontend(
         return Ok(());
     }
     if tokens[1].text == "abortonclose" {
-        // A frontend's own `abortonclose` decides only whether a TLS handshake goes on once
-        // the client has shut its side (`ssl_sock_to_buf`); Alcyon does not look (T227).
-        crate::stderr_line!("[alcyon] warning: 'option abortonclose' in a frontend is not implemented and is ignored.");
+        fe.abortonclose = Some(true);
         return Ok(());
     }
     if matches!(tokens[1].text.as_str(), "http-server-close" | "http-keep-alive" | "httpclose") {
@@ -2350,6 +2349,7 @@ pub(crate) fn parse_no_frontend(fe: &mut FrontendSection, tokens: &[Token], kw: 
         Some("http-buffer-request") => fe.buffer_request = false,
         Some("http-use-proxy-header") => fe.use_proxy_header = false,
         Some("nolinger") => fe.nolinger = Some(false),
+        Some("abortonclose") => fe.abortonclose = Some(false),
         Some("idle-close-on-response") => fe.idle_close_on_response = Some(false),
         Some("http-server-close") if fe.http_mode == HttpMode::ServerClose => fe.http_mode = HttpMode::KeepAlive,
         Some("httpclose") if fe.http_mode == HttpMode::Close => fe.http_mode = HttpMode::KeepAlive,

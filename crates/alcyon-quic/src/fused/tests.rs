@@ -658,6 +658,8 @@ fn frame_padding_and_ping_roundtrip() {
     roundtrip_single(&Frame::Padding { len: 1 }, Some(&[0x00]), false);
     roundtrip_single(&Frame::Padding { len: 7 }, Some(&[0x00; 7]), false);
     roundtrip_single(&Frame::Ping, Some(&[0x01]), true);
+    roundtrip_single(&Frame::PathChallenge(*b"8 bytes."), Some(b"\x1a8 bytes."), true);
+    roundtrip_single(&Frame::PathResponse(*b"8 bytes."), Some(b"\x1b8 bytes."), true);
 }
 
 #[test]

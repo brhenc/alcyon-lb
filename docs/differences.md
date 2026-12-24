@@ -591,6 +591,34 @@ delay an acknowledgement. A value out of range is refused at parse time. It only
 hostile client can ignore it, so it is not ACK-flood protection by itself. Off, nothing is sent,
 as HAProxy 3.5-dev10, which does not send ACK_FREQUENCY; HAProxy refuses all three keywords as unknown.
 
+## An HTTP/3 client may change its address; `tune.alcyon.quic-migration on|off` (T687)
+
+HAProxy 3.5-dev11 announces `disable_active_migration` and drops, without a word, every datagram of a
+connection that comes from another address: after a NAT rebinding or a change of network the client waits
+for its idle timeout. Alcyon follows the client (RFC 9000 section 9): the new address is asked to prove
+itself (PATH_CHALLENGE), gets at most three times what it sent until then, and the connection returns to
+the old address if it does not. This is the fused transport, the default one. With
+`tune.alcyon.quic-transport quinn` only the setting was added; there `off` also drops what comes from
+another address, and moving clients were not tested.
+
+- **`tune.alcyon.quic-migration on`** (the default). `off` announces `disable_active_migration` and
+  gives the client no spare connection IDs. A client that changes address all the same, as one behind a
+  NAT does without knowing, is still followed.
+- **`src`, `src_port` and the log** have the new address for the requests that begin after the move. A
+  request that runs keeps the address it began with. Requests that arrive before the new address has
+  proved itself wait for that, about a round trip, so that no rule sees an address that may be forged.
+- **Rules.** `http-request` rules and ACLs on `src` see the new address with the next request. When the IP
+  address changes, not only the port, the `tcp-request connection` and `tcp-request session` rules are
+  evaluated again, and a client they reject is closed with `H3_NO_ERROR`: moving is no way past them.
+  What they track is tracked for the new address from then on (`conn_cnt` counts it, `conn_cur` moves),
+  also for a request that is still running.
+- **Several threads.** The kernel gives a new address to any thread. That one passes the datagrams on
+  to the connection's own thread, for as long as the client stays at that address.
+- **Reload.** A client that does not move stays with the old process until its connection ends. One that
+  moves then reaches the new process, which does not know the connection and answers nothing: no reset. The
+  connection ends at the client's idle timeout, or when the old process stops, and the client connects
+  again. This is so with and without `-x`.
+
 ## QUIC peers that ignore ACK_FREQUENCY: `alcyon_fc_quic_ack_*`, `show quic alcyon-acks`, `QuicAck*` (T569)
 
 Alcyon extensions; HAProxy 3.5-dev10 has no equivalent (it sends no ACK_FREQUENCY, and neither its

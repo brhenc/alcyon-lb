@@ -148,6 +148,10 @@ pub enum Frame<'a> {
     },
     /// `RETIRE_CONNECTION_ID` (`0x19`).
     RetireConnectionId(u64),
+    /// `PATH_CHALLENGE` (`0x1a`).
+    PathChallenge([u8; 8]),
+    /// `PATH_RESPONSE` (`0x1b`).
+    PathResponse([u8; 8]),
     /// `CONNECTION_CLOSE` (`0x1c` / `0x1d`).
     ConnectionClose(ConnectionCloseFrame<'a>),
     /// `HANDSHAKE_DONE` (`0x1e`).
@@ -184,7 +188,17 @@ impl<'a> FrameIter<'a> {
         self.buf.get(self.pos..).unwrap_or(&[])
     }
 
+    #[inline]
     fn take_varint(&mut self) -> Result<u64, WireError> {
+        // One byte is what most are, several to a packet.
+        if let Some(&b) = self.buf.get(self.pos).filter(|b| **b < 0x40) {
+            self.pos += 1;
+            return Ok(u64::from(b));
+        }
+        self.take_long_varint()
+    }
+
+    fn take_long_varint(&mut self) -> Result<u64, WireError> {
         let rest = self.buf.get(self.pos..).ok_or(WireError::Truncated)?;
         let (v, n) = varint::decode(rest)?;
         self.pos += n;
@@ -292,6 +306,11 @@ impl<'a> FrameIter<'a> {
                 Ok(Frame::NewConnectionId { sequence, retire_prior_to, cid, reset_token })
             }
             0x19 => Ok(Frame::RetireConnectionId(self.take_varint()?)),
+            0x1a | 0x1b => {
+                let mut data = [0u8; 8];
+                data.copy_from_slice(self.take_bytes(8)?);
+                Ok(if frame_type == 0x1a { Frame::PathChallenge(data) } else { Frame::PathResponse(data) })
+            }
             0x1c | 0x1d => {
                 let error_code = self.take_varint()?;
                 let trigger_frame_type = if frame_type == 0x1c {
@@ -405,7 +424,16 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    #[inline]
     fn put_varint(&mut self, v: u64) -> Result<(), WireError> {
+        // As `FrameIter::take_varint`.
+        match u8::try_from(v) {
+            Ok(b) if b < 0x40 => self.put_u8(b),
+            _ => self.put_long_varint(v),
+        }
+    }
+
+    fn put_long_varint(&mut self, v: u64) -> Result<(), WireError> {
         let rest = self.out.get_mut(self.pos..).ok_or(WireError::BufferTooShort)?;
         let n = varint::encode(v, rest)?;
         self.pos += n;
@@ -544,6 +572,14 @@ pub fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, WireErro
         Frame::RetireConnectionId(seq) => {
             w.put_u8(0x19)?;
             w.put_varint(seq)?;
+        }
+        Frame::PathChallenge(data) => {
+            w.put_u8(0x1a)?;
+            w.put_bytes(&data)?;
+        }
+        Frame::PathResponse(data) => {
+            w.put_u8(0x1b)?;
+            w.put_bytes(&data)?;
         }
         Frame::ConnectionClose(cc) => {
             w.put_u8(if cc.frame_type.is_some() { 0x1c } else { 0x1d })?;

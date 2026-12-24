@@ -63,6 +63,9 @@ pub struct QuicConfig {
     /// acknowledge only every `threshold + 1` ack-eliciting packets, or after `max_delay`
     /// (default off: HAProxy sends no ACK_FREQUENCY, so the A/B stays fair).
     pub ack_frequency: Option<(u32, Duration)>,
+    /// Clients may move a connection to another address on purpose (T687, fused transport).
+    /// One whose address a NAT changed is followed either way.
+    pub migration: bool,
     /// Anti-amplification factor limit for unvalidated peer paths (default: 3, per RFC 9000 §8.1).
     pub anti_amplification_factor: u64,
     /// `tune.ssl.capture-buffer-size` (0: nothing is kept of a `ClientHello`), and whether
@@ -93,6 +96,7 @@ impl Default for QuicConfig {
             require_retry: false,
             retry_threshold: 100,
             ack_frequency: None,
+            migration: true,
             anti_amplification_factor: 3,
             hello_capture: (0, false),
         }
@@ -235,6 +239,7 @@ impl QuicConfig {
         let token_key = crate::crypto::TokenKey::new().map_err(QuicError::Tls)?;
         let mut server_config = quinn_proto::ServerConfig::new(Arc::new(quic_crypto), Arc::new(token_key));
         server_config.transport_config(Arc::new(self.build_transport_config()));
+        server_config.migration(self.migration);
         // `QUIC_RETRY_DURATION_SEC`: a Retry token is good for 10 s (quinn-proto's default 15).
         server_config.retry_token_lifetime(RETRY_TOKEN_LIFETIME);
 

@@ -488,6 +488,9 @@ pub struct GlobalSection {
     /// `tune.alcyon.quic-transport quinn|fused` (Alcyon-only, Q-2/Q-6): which QUIC transport drives
     /// frontend listeners; `None` is `Fused` (or `Quinn` when `tune.alcyon.h3-path relay`).
     pub quic_transport: Option<QuicTransportMode>,
+    /// `tune.alcyon.quic-migration on|off` (Alcyon-only, T687): whether a client may move an HTTP/3
+    /// connection to another address of its own accord; `None` is on.
+    pub quic_migration: Option<bool>,
     /// `tune.quic.listen off`: `quic4@`/`quic6@` binds get no UDP socket. T525.
     pub quic_listen: Option<bool>,
     /// `alcyon.debug.panic <request|response> <path-prefix>`: a test-only fault (T447), accepted
@@ -1095,6 +1098,7 @@ impl Default for GlobalSection {
             buffers_reserve: Default::default(),
             memory_prealloc: Default::default(),
             quic_transport: Default::default(),
+            quic_migration: Default::default(),
             busy_polling: Default::default(),
             maxpollevents: Default::default(),
             max_events_at_once: Default::default(),

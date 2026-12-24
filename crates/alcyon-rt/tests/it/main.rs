@@ -872,6 +872,7 @@ mod track_sc_values;
 mod cov1221_func;
 mod tune_stick_counters;
 mod quic_fused_h3;
+mod quic_migration;
 mod maxsslconn;
 mod config_errors_1221;
 mod spoe_types_1221;

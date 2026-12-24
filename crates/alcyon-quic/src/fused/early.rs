@@ -193,11 +193,12 @@ fn frames_allowed(payload: &[u8]) -> bool {
             | Frame::StreamDataBlocked { .. }
             | Frame::StreamsBlocked { .. }
             | Frame::NewConnectionId { .. }
+            | Frame::PathChallenge(_)
             | Frame::ConnectionClose(_)
             | Frame::ImmediateAck
             | Frame::AckFrequency { .. },
         ) => true,
-        Ok(Frame::Ack(_) | Frame::Crypto { .. } | Frame::HandshakeDone | Frame::RetireConnectionId(_)) => false,
+        Ok(Frame::Ack(_) | Frame::Crypto { .. } | Frame::HandshakeDone | Frame::RetireConnectionId(_) | Frame::PathResponse(_)) => false,
         // What the parser does not know closes the connection the same way (`process_frames`).
         Err(_) => false,
     })
@@ -215,7 +216,7 @@ impl FusedEndpoint {
     #[cold]
     #[inline(never)]
     pub(super) fn on_zero_rtt(&mut self, now: Instant, dcid: ConnectionId, pn_offset: usize, at: usize, end: usize) -> bool {
-        let handle = self.decode_scid(dcid.as_bytes()).or_else(|| self.initial_dcids.get(&dcid).copied());
+        let handle = self.find_cid(dcid.as_bytes()).or_else(|| self.initial_dcids.get(&dcid).copied());
         let decided = match handle.and_then(|h| self.conn_ref(h)) {
             Some(c) => c.early.is_some() || c.handshake_complete || c.closing.is_some(),
             None => !self.accepting && !self.serving_pinned,
@@ -296,7 +297,7 @@ impl FusedEndpoint {
         // The packets that came before.
         let mut i = 0;
         while let Some(dcid) = self.early.as_ref().and_then(|e| e.held.get(i)).map(|h| h.dcid) {
-            if self.decode_scid(dcid.as_bytes()).or_else(|| self.initial_dcids.get(&dcid).copied()) != Some(handle) {
+            if self.find_cid(dcid.as_bytes()).or_else(|| self.initial_dcids.get(&dcid).copied()) != Some(handle) {
                 i += 1;
                 continue;
             }

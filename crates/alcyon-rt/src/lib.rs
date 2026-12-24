@@ -72,6 +72,7 @@ pub mod txnlog;
 pub mod stream;
 pub mod websocket;
 pub mod quic_listener;
+pub mod quic_steer;
 pub mod h2_bridge;
 pub mod h3_relay;
 pub mod raw;

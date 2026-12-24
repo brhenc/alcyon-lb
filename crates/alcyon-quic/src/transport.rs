@@ -91,6 +91,14 @@ pub enum TransportEvent {
         /// end of the handshake.
         serve: bool,
     },
+    /// The client's address changed and is known to be its own, or the change came to
+    /// nothing (T687).
+    PathSettled {
+        /// The connection.
+        conn: ConnHandle,
+        /// The address now in use.
+        remote: SocketAddr,
+    },
     /// A new stream was opened by the remote peer.
     StreamOpened {
         /// The connection.
@@ -168,6 +176,8 @@ pub enum DatagramOutcome {
     StatelessResponse,
     /// Datagram was ignored (e.g. corrupt or invalid).
     Ignored,
+    /// The connection ID is one the endpoint of this worker issued (T687): it goes there.
+    Elsewhere(u16),
 }
 
 /// Pure sans-IO QUIC transport seam.
