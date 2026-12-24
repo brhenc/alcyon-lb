@@ -5751,11 +5751,11 @@ impl Registry {
         None
     }
 
-    /// T330: the big-endian value of the `n` bytes at `ofs` in `b`. The reference reads them whatever the
-    /// option's declared length; past the end of the input it would read out of bounds, here it
-    /// gives 0.
-    fn tcp_read_be(b: &[u8], ofs: usize, n: usize) -> i64 {
-        b.get(ofs..ofs + n).map_or(0, |d| d.iter().fold(0i64, |v, &x| v << 8 | i64::from(x)))
+    /// The first `n` bytes of the value of the option at `ofs` in `b`, big-endian; 0 when its length
+    /// is not `len`, the one its kind has (HAProxy 3.6, T696: it read past a shorter one).
+    fn tcp_opt_value(b: &[u8], ofs: usize, len: u8, n: usize) -> i64 {
+        let value = b.get(ofs + 2..ofs + 2 + n).filter(|_| b[ofs + 1] == len);
+        value.map_or(0, |v| v.iter().fold(0i64, |v, &x| v << 8 | i64::from(x)))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -7637,7 +7637,7 @@ impl Registry {
                 Sample::Bin(b) => {
                     let mut vlan = 0u16;
                     let mut idx = 12usize;
-                    while idx + 2 < b.len() {
+                    while idx + 2 <= b.len() {
                         if b.get(idx..idx + 2)? != [0x81, 0x00] {
                             return (vlan != 0).then_some(Sample::Sint(i64::from(vlan)));
                         }
@@ -7743,7 +7743,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 2).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 2));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 2).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 4, 2));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -7783,7 +7783,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 8).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 4));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 8).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 10, 4));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -7797,7 +7797,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 3).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 1));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 3).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 3, 1));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -11101,7 +11101,7 @@ fn word_b<'a>(smp: Smp<'a>, args: &[String]) -> Option<Smp<'a>> {
 /// 802.1Q tag, or None when the frame ends first (the loop in `net_helper.c`'s `sample_conv_eth_*`).
 fn eth_hdr_len(b: &[u8]) -> Option<usize> {
     let mut idx = 12usize;
-    while idx + 2 < b.len() {
+    while idx + 2 <= b.len() {
         if b.get(idx..idx + 2)? != [0x81, 0x00] {
             return Some(idx + 2);
         }
