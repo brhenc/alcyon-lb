@@ -23,6 +23,10 @@ use alcyon_quic::{
 
 /// Batch size for datagram I/O.
 const BATCH_SIZE: usize = 32;
+/// Datagrams the first `recvmmsg` of a pass asks for, unless the last pass had that many
+/// (T672): the message headers are filled for every datagram asked for, and a pass with one
+/// request or one ACK in it paid for `BATCH_SIZE` of them.
+const FIRST_READ: usize = 4;
 /// Datagrams the receive ring holds (T560): about what `HAProxy`'s 256 KiB datagram ring per
 /// thread (`QUIC_RX_BUFSZ`) holds of 1200-byte Initials.
 const RX_RING: usize = 6 * BATCH_SIZE;
@@ -359,6 +363,9 @@ pub struct QuicListener {
     rx_meta: Vec<RxMeta>,
     rx_head: usize,
     rx_len: usize,
+    /// The last pass read `FIRST_READ` datagrams or more: the next one asks for `BATCH_SIZE`
+    /// at once, so a loaded socket costs no second system call.
+    rx_burst: bool,
     send_raw_bufs: Vec<Vec<u8>>,
     tx_heads: Vec<TxHead>,
     /// Each connection's state, in the slot of its handle's index (Q1, design
@@ -658,6 +665,7 @@ impl QuicListener {
             rx_meta: vec![RxMeta::default(); RX_RING],
             rx_head: 0,
             rx_len: 0,
+            rx_burst: false,
             send_raw_bufs,
             tx_heads: Vec::with_capacity(BATCH_SIZE),
             conns: Vec::new(),
@@ -1137,25 +1145,35 @@ impl QuicListener {
             self.rx_head = 0;
         }
         let mut got = 0;
+        let mut ask = if self.rx_burst { BATCH_SIZE } else { FIRST_READ };
         while self.rx_len < RX_RING {
             let tail = (self.rx_head + self.rx_len) % RX_RING;
-            let room = (RX_RING - self.rx_len).min(RX_RING - tail).min(BATCH_SIZE);
-            // On the stack, not a `Vec` per call (T512: one allocation a pass).
-            let mut lent = self.recv_raw_bufs[tail..tail + room].iter_mut().zip(self.recv_cmsg_bufs[tail..tail + room].iter_mut());
-            let mut dgram_bufs: [DgramBuf; BATCH_SIZE] = std::array::from_fn(|_| {
-                lent.next().map_or_else(|| DgramBuf::new(&mut [], &mut []), |(buf, cmsg_buf)| DgramBuf::new(buf.as_mut_slice(), cmsg_buf.as_mut_slice()))
-            });
-            let n = self.socket.recv_batch(&mut dgram_bufs[..room])?;
-            for (meta, d) in self.rx_meta[tail..tail + n].iter_mut().zip(&dgram_bufs) {
-                *meta = RxMeta { len: d.len, src: d.src_addr, dst: d.dst_addr, truncated: d.truncated };
-            }
+            let room = (RX_RING - self.rx_len).min(RX_RING - tail).min(ask);
+            let n = if room <= FIRST_READ { self.read_into_ring::<FIRST_READ>(tail, room)? } else { self.read_into_ring::<BATCH_SIZE>(tail, room)? };
             self.rx_len += n;
             got += n;
             if n < room {
                 break;
             }
+            ask = BATCH_SIZE;
         }
+        self.rx_burst = got >= FIRST_READ;
         Ok(got)
+    }
+
+    /// One `recvmmsg` of at most `room` (`N` at most) datagrams into the ring's buffers from
+    /// `tail` on: how many came.
+    fn read_into_ring<const N: usize>(&mut self, tail: usize, room: usize) -> io::Result<usize> {
+        // On the stack, not a `Vec` per call (T512: one allocation a pass).
+        let mut lent = self.recv_raw_bufs[tail..tail + room].iter_mut().zip(self.recv_cmsg_bufs[tail..tail + room].iter_mut());
+        let mut dgram_bufs: [DgramBuf; N] = std::array::from_fn(|_| {
+            lent.next().map_or_else(|| DgramBuf::new(&mut [], &mut []), |(buf, cmsg_buf)| DgramBuf::new(buf.as_mut_slice(), cmsg_buf.as_mut_slice()))
+        });
+        let n = self.socket.recv_batch(&mut dgram_bufs[..room])?;
+        for (meta, d) in self.rx_meta[tail..tail + n].iter_mut().zip(&dgram_bufs) {
+            *meta = RxMeta { len: d.len, src: d.src_addr, dst: d.dst_addr, truncated: d.truncated };
+        }
+        Ok(n)
     }
 
     /// Whether datagrams read from the socket wait in the receive ring: the loop must not
@@ -2049,6 +2067,32 @@ pub struct QuicConnection {
 mod fused_backend_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// T672: the first read of a pass asks for `FIRST_READ` datagrams and goes on with
+    /// `BATCH_SIZE` when that many came, so a burst still arrives whole, in order, in one pass;
+    /// the pass after a burst asks for `BATCH_SIZE` at once, the one after a short read does not.
+    #[test]
+    fn a_short_first_read_still_takes_a_burst_whole() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n")).expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let mut ql = QuicListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), &bind, None).expect("bind");
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
+        let (to, from) = (ql.addr(), client.local_addr().expect("addr"));
+        for (count, burst_after) in [(1, false), (FIRST_READ - 1, false), (FIRST_READ, true), (3, false), (FIRST_READ + 1, true), (BATCH_SIZE + FIRST_READ + 7, true), (2, false), (0, false)] {
+            for i in 0..count {
+                client.send_to(&[u8::try_from(i).expect("small"); 5], to).expect("send");
+            }
+            assert_eq!(ql.fill_ring().expect("read"), count);
+            assert_eq!((ql.rx_len, ql.rx_burst), (count, burst_after), "{count} datagrams");
+            for i in 0..count {
+                let meta = ql.rx_meta[i];
+                assert_eq!((meta.len, meta.src, meta.truncated), (5, Some(from), false));
+                assert_eq!(ql.recv_raw_bufs[i][..5], [u8::try_from(i).expect("small"); 5], "datagram {i} of {count}");
+            }
+            ql.rx_len = 0;
+        }
+    }
 
     #[test]
     fn quic_backend_fused_forwarding_surface() {
