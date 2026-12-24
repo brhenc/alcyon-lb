@@ -63,9 +63,9 @@ this does not happen.
 |---|---|---|---|
 | 2026-11-01, 131d1fd1 | 7.9 h | HTTP/1, /2, /3 and TLS, 847.9 million requests | no failure, memory 25.7 to 28.8 MB |
 | since 2026-12-21 13:28, d1c36ce0 | 1 week, ends 12-28 | topology 5, beside HAProxy | at 56 h: 40.5 million requests; memory +2.7% (HAProxy +34.6%); 32 failed client calls and 3 answers 502 (HAProxy 34 and 2); no restart |
-| since 2026-12-23, a7737b24 | 10 h, ends 12-24 | three peers, two Alcyon and one HAProxy, one restarted at a time | at cycle 98: no entry missing |
+| 2026-12-23 to 12-24, a7737b24 | 10 h | three peers, two Alcyon (`tune.alcyon.peers-lanes 4`) and one HAProxy, one restarted at a time | clean: 1,346 cycles of about 288,000 entries compared, none missing; a different value only right after a restart (659 cycles). Memory flat from the first hour: 305, 284 and 167 MB |
 
-Both running soaks still need their final result here.
+The one-week soak still needs its final result here.
 
 ## 7. Panic audit
 

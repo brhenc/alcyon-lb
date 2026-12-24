@@ -37,9 +37,11 @@ fn start(mode: &str, rules: &str) -> (Engine, UdpSocket, SocketAddr) {
 
 /// Sends `payload` in one write, shuts the write side and returns the stream's log line.
 fn log_of(engine: &mut Engine, collector: &UdpSocket, fe: SocketAddr, payload: Vec<u8>) -> String {
+    // Written before the engine accepts: the rules run on what is there then, and a fetch that
+    // finds nothing sets nothing (`HAProxy` 3.6-dev1 too, for a payload 100 ms late).
+    let mut s = TcpStream::connect(fe).expect("connect");
+    let _ = s.write_all(&payload);
     let c = thread::spawn(move || {
-        let mut s = TcpStream::connect(fe).expect("connect");
-        let _ = s.write_all(&payload);
         thread::sleep(Duration::from_millis(40));
         let _ = s.shutdown(std::net::Shutdown::Write);
         s.set_read_timeout(Some(Duration::from_secs(2))).ok();

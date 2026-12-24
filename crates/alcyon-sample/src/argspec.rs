@@ -385,7 +385,7 @@ pub fn make_arg_list(s: &[u8], at: usize, spec: &KwSpec) -> Result<Parsed, (usiz
 }
 
 /// `HTTP_IS_TOKEN`: a `tchar` of RFC 9110.
-fn is_tchar(c: u8) -> bool {
+pub(crate) fn is_tchar(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c)
 }
 

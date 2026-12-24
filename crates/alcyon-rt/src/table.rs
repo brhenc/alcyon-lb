@@ -161,6 +161,9 @@ pub struct Table {
     observe_count: u32,
     set_nice_count: u32,
     hash_proxies: u32,
+    /// The idle server connections of the workers, shared by every version of the table: the
+    /// statistics read a server's from here ([`Table::srv_conns`]). Unset without a worker.
+    idle: Arc<std::sync::OnceLock<Arc<crate::engine::IdlePools>>>,
 }
 
 fn proxy_counts(p: &Proxy) -> (u32, u32, u32) {
@@ -226,6 +229,7 @@ impl Table {
             observe_count,
             set_nice_count,
             hash_proxies,
+            idle: Arc::default(),
         }
     }
 }
@@ -353,6 +357,7 @@ impl Table {
             observe_count: self.observe_count - po + no,
             set_nice_count: self.set_nice_count - pn + nn,
             hash_proxies: self.hash_proxies - ph + nh,
+            idle: Arc::clone(&self.idle),
         }
     }
 
@@ -421,6 +426,7 @@ impl Table {
             observe_count: self.observe_count - go,
             set_nice_count: self.set_nice_count - gn,
             hash_proxies: self.hash_proxies - gh,
+            idle: Arc::clone(&self.idle),
         }
     }
 
@@ -505,7 +511,19 @@ impl Table {
             observe_count: self.observe_count + no,
             set_nice_count: self.set_nice_count + nn,
             hash_proxies: self.hash_proxies + nh,
+            idle: Arc::clone(&self.idle),
         })
+    }
+
+    /// Tells the statistics which pools the workers keep their idle connections in.
+    pub(crate) fn share_idle_pools(&self, pools: &Arc<crate::engine::IdlePools>) {
+        let _ = self.idle.set(Arc::clone(pools));
+    }
+
+    /// The connections of server `s` of the proxy at `p` now, without a lock of the request path.
+    #[must_use]
+    pub fn srv_conns(&self, p: usize, s: usize) -> crate::engine::SrvConns {
+        self.idle.get().map_or_else(|| crate::engine::SrvConns::in_use(&self[p], s), |i| i.srv_conns(self, (p, s)))
     }
 
     /// Shared GUID tree (`Decision P3`).
