@@ -23,7 +23,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-use alcyon_config::{RingFormat, RingSection, RingServer, RingServerAddr};
+use alcyon_config::{LogLevel, RingFormat, RingSection, RingServer, RingServerAddr};
 
 use crate::loghdr::{build_header, Meta};
 
@@ -471,7 +471,7 @@ pub fn parse_show_events(args: &[&str]) -> Result<ShowEvents, String> {
                 }
             }
         } else if out.sink.is_some() {
-            return Err("show events: only one sink may be dumped".to_string());
+            return Err("only one sink name may be specified.".to_string());
         } else {
             out.sink = Some((*arg).to_string());
         }
@@ -479,12 +479,12 @@ pub fn parse_show_events(args: &[&str]) -> Result<ShowEvents, String> {
     Ok(out)
 }
 
-/// The text `show events` answers with.
+/// The text `show events` answers with, and its severity when it is a message and not the events.
 #[must_use]
-pub fn show_events(args: &[&str]) -> Vec<u8> {
+pub fn show_events(args: &[&str]) -> (Option<LogLevel>, Vec<u8>) {
     let req = match parse_show_events(args) {
         Ok(r) => r,
-        Err(e) => return format!("{e}\n").into_bytes(),
+        Err(e) => return (Some(LogLevel::Err), format!("{e}\n").into_bytes()),
     };
     let Some(name) = req.sink else {
         let mut out = String::from(
@@ -497,12 +497,12 @@ pub fn show_events(args: &[&str]) -> Vec<u8> {
         for r in all() {
             out.push_str(&format!("    {:<10} : type=buffer, 0 dropped, {}\n", r.name, r.description));
         }
-        return out.into_bytes();
+        return (Some(LogLevel::Warning), out.into_bytes());
     };
     match builtin(&name).cloned().or_else(|| find(&name)) {
-        Some(_) if req.from_end => Vec::new(),
-        Some(r) => r.dump(req.delim, req.sanitize),
-        None => format!("No such sink: {name}\n").into_bytes(),
+        Some(_) if req.from_end => (None, Vec::new()),
+        Some(r) => (None, r.dump(req.delim, req.sanitize)),
+        None => (Some(LogLevel::Err), b"No such event sink\n".to_vec()),
     }
 }
 

@@ -285,16 +285,16 @@ fn show_events_lists_the_rings_and_dumps_one() {
     start("ring shown\n  description \"the shown one\"\n  size 1024\n");
     let ring = alcyon_rt::ring::find("shown").expect("the ring exists");
     ring.write(16, 6, &Meta::default(), 1024, b"a\tb\x1b");
-    let list = String::from_utf8(alcyon_rt::ring::show_events(&[])).expect("text");
+    let list = String::from_utf8(alcyon_rt::ring::show_events(&[]).1).expect("text");
     assert!(list.contains("    shown      : type=buffer, 0 dropped, the shown one\n"), "{list}");
     assert!(list.contains("stdout     : type=fd"), "{list}");
-    assert_eq!(alcyon_rt::ring::show_events(&["shown"]), b"a\tb\x1b\n");
-    assert_eq!(alcyon_rt::ring::show_events(&["-s", "shown"]), b"a b?\n");
-    assert_eq!(alcyon_rt::ring::show_events(&["-0", "shown"]), b"a\tb\x1b\0");
+    assert_eq!(alcyon_rt::ring::show_events(&["shown"]).1, b"a\tb\x1b\n");
+    assert_eq!(alcyon_rt::ring::show_events(&["-s", "shown"]).1, b"a b?\n");
+    assert_eq!(alcyon_rt::ring::show_events(&["-0", "shown"]).1, b"a\tb\x1b\0");
     // `-n` starts at the end, where there is nothing without `-w`.
-    assert!(alcyon_rt::ring::show_events(&["-n", "shown"]).is_empty());
-    assert_eq!(alcyon_rt::ring::show_events(&["nosuch"]), b"No such sink: nosuch\n");
-    assert!(String::from_utf8_lossy(&alcyon_rt::ring::show_events(&["-w", "shown"])).contains("not implemented"));
+    assert!(alcyon_rt::ring::show_events(&["-n", "shown"]).1.is_empty());
+    assert_eq!(alcyon_rt::ring::show_events(&["nosuch"]).1, b"No such event sink\n");
+    assert!(String::from_utf8_lossy(&alcyon_rt::ring::show_events(&["-w", "shown"]).1).contains("not implemented"));
 }
 
 /// The `format` of a `log` line is the header its line is written under, whatever it targets.

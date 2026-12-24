@@ -95,3 +95,12 @@ fn a_fd_hard_limit_set_twice_keeps_the_first() {
         g.load_warnings
     );
 }
+
+/// QUIC over a TLS library without QUIC support: `HAProxy` ignores it where the library has it,
+/// and Alcyon's always does. The ingress controller writes it.
+#[test]
+fn limited_quic_is_accepted_without_argument() {
+    assert!(alcyon_config::parse_config("global\n  limited-quic\n").is_ok());
+    let e = alcyon_config::parse_config("global\n  limited-quic on\n").unwrap_err();
+    assert!(e.message.contains("'limited-quic' cannot handle unexpected argument 'on'."), "{}", e.message);
+}

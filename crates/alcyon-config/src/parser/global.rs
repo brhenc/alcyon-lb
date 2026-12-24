@@ -1770,6 +1770,15 @@ pub(crate) fn parse_global_directive(
             global.h2_workaround_bogus_websocket_clients = true;
             Ok(())
         }
+        // Lets QUIC run over a TLS library that has no support for it; HAProxy ignores it where
+        // the library has, and Alcyon's always does.
+        "limited-quic" => match tokens.get(1) {
+            Some(extra) => {
+                let text = format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text);
+                Err(ConfigError::new(kw.line, kw.col, text))
+            }
+            None => Ok(()),
+        },
         // `zero-warning` (cfg_parse_global_mode, src/cfgparse-global.c): set once, at load.
         "zero-warning" => {
             global.zero_warning = true;

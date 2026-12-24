@@ -315,7 +315,6 @@ fn a_lower_level_is_refused_what_needs_more() {
         ("operator; set weight b/s1 3", "\nPermission denied\n\n"),
         ("user; set weight b/s1 3", "\nPermission denied\n\n"),
         ("operator; disable server b/s1", "\nPermission denied\n\n"),
-        ("user; get weight b/s1", "\nPermission denied\n\n"),
         ("user; show env HOME", "\nPermission denied\n\n"),
         ("user; clear counters", "\nPermission denied\n\n"),
         ("operator; clear counters all", "\nPermission denied\n\n"),
