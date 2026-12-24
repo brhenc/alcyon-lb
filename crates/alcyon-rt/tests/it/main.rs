@@ -58,6 +58,7 @@ mod tcp_md5sig;
 mod tcp_keepalive;
 mod access_log;
 mod access_log_states;
+mod h1_early_tunnel_data;
 mod h2_log_errors;
 mod acl_backslash_expr;
 mod acl_bin_patterns;

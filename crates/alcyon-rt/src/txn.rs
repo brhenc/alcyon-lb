@@ -2096,6 +2096,20 @@ fn conn_lens_of(value: &[u8]) -> (Option<usize>, Option<usize>) {
     conn_htx_lens(value.len(), dropped, kept, chars, upg, upg_chars)
 }
 
+/// Whether a request head asks for an upgrade (`H1_MF_CONN_UPG`): an `upgrade` token in
+/// `Connection` and an `Upgrade` header that names a protocol.
+#[must_use]
+pub fn asks_upgrade(head: &[u8]) -> bool {
+    let (mut token, mut proto) = (false, false);
+    for l in head.split(|&b| b == b'\n').skip(1) {
+        let Some(c) = memchr::memchr(b':', l) else { continue };
+        let (name, value) = (&l[..c], &l[c + 1..]);
+        token |= name.eq_ignore_ascii_case(b"connection") && value.split(|&b| b == b',').any(|t| ascii_trim(t).eq_ignore_ascii_case(b"upgrade"));
+        proto |= name.eq_ignore_ascii_case(b"upgrade") && upgrade_value_kept(value);
+    }
+    token && proto
+}
+
 /// Whether an `Upgrade` value names a protocol `HAProxy`'s H1 parser keeps (`h2c` and `h2`
 /// are skipped, `h1_parse_upgrade_header`): with one, a request's `Connection: upgrade` stays.
 fn upgrade_value_kept(value: &[u8]) -> bool {
@@ -2387,6 +2401,9 @@ pub struct HttpTxn {
     /// connection is not used again, or the server reads the next request as the rest of the
     /// body (`HAProxy` closes it, T442).
     pub req_len_long: bool,
+    /// An HTTP/1 client's `CONNECT` or upgrade request, as it was sent: what follows it before
+    /// the answer is tunnel data ([`Self::refuse_early_data`]).
+    pub tunnel_attempt: bool,
     /// The chunked response body is forwarded without its framing, at this point of it: a
     /// rule removed its `Transfer-Encoding` (`h1_process_emit_headers` writes no
     /// `H1_MF_CHNK`, T442). Boxed: few responses have it, and a transaction is held per
@@ -2548,6 +2565,7 @@ impl HttpTxn {
             close_opt: false,
             srv_kal_rule: false,
             req_len_long: false,
+            tunnel_attempt: false,
             rsp_dechunk: None,
             wait_client_gone: false,
             l7: L7Retry::Off,
@@ -2569,6 +2587,16 @@ impl HttpTxn {
     #[must_use]
     pub fn res_out(&self) -> u64 {
         if self.rsp_htx == HTX_NONE { 0 } else { self.rsp_htx.saturating_add_signed(self.res_adj) }
+    }
+
+    /// Before an answer that opens no tunnel: with `more` bytes behind a request that asked for
+    /// one, the client connection closes after the answer, as those bytes are tunnel data and
+    /// never a request (`h1s_is_tunnel_attempt`, `H1S_F_WANT_CLO`, T690).
+    pub fn refuse_early_data(&mut self, more: bool) {
+        if self.tunnel_attempt && more && self.req.is_done() {
+            self.close_after = true;
+            self.close_opt = false;
+        }
     }
 
     /// Records that the first `n` bytes of `data` -- the request, from its current position --

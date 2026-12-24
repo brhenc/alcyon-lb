@@ -4566,6 +4566,7 @@ impl TcpSession {
         let n = txn.req.window(data);
         txn.request_consumed(data, n);
         self.core.req.consume(n);
+        txn.refuse_early_data(!self.core.req.is_empty());
         let head_len = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
         let head = String::from_utf8_lossy(&raw[..head_len]);
         txn.local = true;
@@ -6057,6 +6058,9 @@ impl TcpSession {
                 txn.req_version = txn::version_digits(ver).unwrap_or(txn.req_version);
                 // The client's own method: rules that rewrite it have not run yet.
                 txn.client_head = self.req_method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
+                // Only a `Connection` header that is not plain can hold `upgrade`.
+                txn.tunnel_attempt = self.req_method.as_deref() == Some("CONNECT")
+                    || (conn_scan.is_none_or(|c| !c.plain) && self.req.eoh().is_some_and(|(h, e)| txn::asks_upgrade(&self.req.readable()[..h + e])));
                 self.strm.txn = Some(txn);
                 self.drop_req_trailers = false;
                 self.rewrite_req_chunk_framing();

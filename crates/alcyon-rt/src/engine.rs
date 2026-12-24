@@ -16799,9 +16799,11 @@ impl EngineDispatcher<'_> {
         if s.core().strm.txn.is_some() {
             set_stream_log(s, proxies, pid);
         }
-        let Some(txn) = s.core_mut().strm.txn.take() else {
+        let Some(mut txn) = s.core_mut().strm.txn.take() else {
             return;
         };
+        // What came while the answer was on its way.
+        txn.refuse_early_data(!s.core().req.is_empty());
         // Bytes after the end of the response are not the next response: the server broke
         // framing (a body after a HEAD answer, say), and its connection is not reused.
         let leftover = !s.core().rep.is_empty() && !txn.local;
@@ -18657,6 +18659,9 @@ impl EngineDispatcher<'_> {
             && (txn.srv_kal_rule || !server_close(proxies, entry.route.proxy_idx, entry.route.backend_idx))
             && !txn.req_len_long
             && !matches!(framing, crate::txn::Framing::UntilClose | crate::txn::Framing::Tunnel);
+        if framing != crate::txn::Framing::Tunnel {
+            txn.refuse_early_data(!entry.sess.core.req.is_empty());
+        }
         if framing == crate::txn::Framing::UntilClose {
             // The server's close is the only end the client can see.
             txn.close_after = true;
