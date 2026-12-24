@@ -378,14 +378,14 @@ pub struct ServerSsl {
 }
 
 impl ServerSsl {
-    /// Whether the health checks of a server with this configuration and `check_port`
-    /// use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the check has a
-    /// port of its own (`init_srv_check`, `src/check.c`).
+    /// Whether the health checks of a server with this configuration, `check_port` and
+    /// `check_addr` use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the
+    /// check has a port or an address of its own (`init_srv_check`, `src/check.c`).
     #[must_use]
-    pub fn check_uses_tls(&self, check_port: Option<u16>) -> bool {
+    pub fn check_uses_tls(&self, check_port: Option<u16>, check_addr: Option<std::net::SocketAddr>) -> bool {
         match self.check_ssl {
             Some(explicit) => explicit,
-            None => self.ssl && check_port.is_none(),
+            None => self.ssl && check_port.is_none() && check_addr.is_none(),
         }
     }
 }

@@ -2934,13 +2934,13 @@ impl ServerSetMut<'_> {
         // A backend with no TLS server anywhere keeps both maps empty; indexing is by
         // `.get(i)`, which reads an empty map as "all plaintext". So 60,000 plaintext
         // servers cost nothing here -- the memory-bound tests stay where they were.
-        if !servers.iter().any(|s| s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port))) {
+        if !servers.iter().any(|s| s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port, s.check_addr()))) {
             return Ok(());
         }
         self.0.srv.server_tls.resize_with(servers.len(), || None);
         self.0.srv.server_check_tls.resize_with(servers.len(), || None);
         for (i, s) in servers.iter().enumerate() {
-            if !s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port)) {
+            if !s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port, s.check_addr())) {
                 continue;
             }
             let who = format!("'server {}/{}'", section, s.id);

@@ -1438,7 +1438,7 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
             ));
         }
     }
-    Ok((ssl.ssl || ssl.check_uses_tls(check_port)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none())
+    Ok((ssl.ssl || ssl.check_uses_tls(check_port, None)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none())
 }
 
 /// `server ... http-hardening <name>`: the profile index, as on a `bind` line.

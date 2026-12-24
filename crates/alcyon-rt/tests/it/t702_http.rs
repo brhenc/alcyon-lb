@@ -211,3 +211,72 @@ fn a_server_not_checked_yet_has_haproxys_health() {
     let limits: Vec<&str> = page.lines().filter(|l| l.starts_with("two,dflt,") || l.starts_with("be,up,")).map(|l| l.split(',').nth(25).unwrap_or("?")).collect();
     assert_eq!(limits, ["", "11"], "{page}");
 }
+
+/// An origin that keeps the first byte of each connection that sends one (`0x16` is a TLS
+/// `ClientHello`).
+fn first_bytes() -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = l.local_addr().expect("addr");
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>> = std::sync::Arc::default();
+    let all = seen.clone();
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let all = all.clone();
+            thread::spawn(move || {
+                let mut b = [0u8; 1];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                if matches!(s.read(&mut b), Ok(1)) {
+                    all.lock().expect("lock").push(b[0]);
+                }
+            });
+        }
+    });
+    (addr, seen)
+}
+
+/// `ssl` on the server line reaches the check only of a configured server without a check
+/// `addr` or `port`; `check-ssl` makes it TLS for every one (`init_srv_check`,
+/// `server/cli_add_ssl_server`).
+#[test]
+fn a_check_is_over_tls_where_haproxys_is() {
+    let origins: Vec<_> = (0..6).map(|_| first_bytes()).collect();
+    let at = |i: usize| origins[i].0;
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-tls-{}.sock", std::process::id()));
+    let _p = proxy(
+        "tls",
+        &format!(
+            "global\n  stats socket {sock} level admin\nlisten s\n  bind {fe}\nbackend be\n  default-server check inter 100ms ssl verify none\n  \
+             server plain {}\n  server addr {} addr 127.0.0.1\n  server addrssl {} addr 127.0.0.1 check-ssl\n",
+            at(0),
+            at(1),
+            at(2),
+            sock = sock.display()
+        ),
+        fe,
+    );
+    let cli = |command: String| {
+        let mut c = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+        c.write_all(format!("{command}\n").as_bytes()).expect("write");
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("read");
+        out
+    };
+    for (name, i, option) in [("added", 3, ""), ("addedaddr", 4, "addr 127.0.0.1"), ("addedssl", 5, "check-ssl")] {
+        let said = cli(format!("add server be/{name} {} ssl verify none check inter 100ms {option}", at(i)));
+        assert!(said.contains("New server registered."), "{said}");
+        cli(format!("enable server be/{name}"));
+        cli(format!("enable health be/{name}"));
+    }
+    let tls = [true, false, true, false, false, true];
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let hellos = |i: usize| origins[i].1.lock().expect("lock").contains(&0x16);
+    while std::time::Instant::now() < end && !(0..6).all(|i| !tls[i] || hellos(i)) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(400));
+    for (i, tls) in tls.into_iter().enumerate() {
+        assert_eq!(hellos(i), tls, "server {i}");
+    }
+}

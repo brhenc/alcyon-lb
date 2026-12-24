@@ -2612,6 +2612,11 @@ impl CliApplet {
         } else {
             None
         };
+        // A server added at run time is checked over TLS only with `check-ssl`
+        // (`init_srv_check`: its `ssl` does not reach the check).
+        if let Some(ssl) = server.ssl.as_mut() {
+            ssl.check_ssl.get_or_insert(false);
+        }
         let tls = match crate::srv_tls::ServerTls::from_server(&server, px.mode == alcyon_config::Mode::Http, &who) {
             Ok(t) => t.map(Arc::new),
             Err(e) => {

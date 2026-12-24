@@ -323,7 +323,7 @@ impl CheckTls {
     /// # Errors
     /// As [`ServerTls::from_server`].
     pub fn from_server(server: &Server, who: &str) -> io::Result<Option<Self>> {
-        let Some(ssl) = server.ssl.as_deref().filter(|s| s.check_uses_tls(server.check_port)) else {
+        let Some(ssl) = server.ssl.as_deref().filter(|s| s.check_uses_tls(server.check_port, server.check_addr())) else {
             return Ok(None);
         };
         // Without `check-alpn` the check offers the server's `alpn` (`HAProxy`: `alpn h2`
