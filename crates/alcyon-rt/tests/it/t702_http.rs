@@ -280,3 +280,31 @@ fn a_check_is_over_tls_where_haproxys_is() {
         assert_eq!(hellos(i), tls, "server {i}");
     }
 }
+
+/// `proto h2` on a server of a TCP proxy is refused, at load and by `add server`
+/// (`server/cli_add_server`).
+#[test]
+fn a_tcp_proxy_takes_no_h2_server() {
+    let path = std::env::temp_dir().join(format!("t702h-mux-{}.cfg", std::process::id()));
+    for section in ["listen p\n  bind 127.0.0.1:1", "backend p"] {
+        std::fs::write(&path, format!("defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n{section}\n  server s 127.0.0.1:1 proto h2\n")).expect("write");
+        let out = Command::new(binary()).arg("-c").arg("-f").arg(&path).output().expect("run");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("MUX protocol 'h2' is not usable for server 's'"), "{said}");
+    }
+    let _ = std::fs::remove_file(&path);
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-mux-{}.sock", std::process::id()));
+    let _p = proxy(
+        "mux",
+        &format!("global\n  stats socket {} level admin\nlisten h\n  bind {fe}\nbackend t\n  mode tcp\n", sock.display()),
+        fe,
+    );
+    for (backend, said) in [("t", "MUX protocol is not usable for server."), ("h", "New server registered.")] {
+        let mut c = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+        c.write_all(format!("add server {backend}/a 127.0.0.1:9 proto h2\n").as_bytes()).expect("write");
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("read");
+        assert!(out.contains(said), "{backend}: {out}");
+    }
+}

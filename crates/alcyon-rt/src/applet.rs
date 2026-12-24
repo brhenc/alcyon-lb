@@ -2523,6 +2523,11 @@ impl CliApplet {
                 return;
             }
         };
+        // The h2 mux carries HTTP only (`cli_parse_add_server`).
+        if server.proto_h2 && px.mode == alcyon_config::Mode::Tcp {
+            self.finish_err("MUX protocol is not usable for server.");
+            return;
+        }
         // Only files that the process has (`srv_parse_ca_file` and `srv_parse_crl_file`).
         if let Some(ssl) = server.ssl.as_deref() {
             use alcyon_tls::ca_store::{usable, Kind};
