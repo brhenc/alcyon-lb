@@ -112,6 +112,9 @@ pub struct Listener {
     /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
     /// default) leaves the accepted task's nice alone.
     pub nice: i16,
+    /// `bind ... transparent`: the socket takes connections to addresses it is not bound to
+    /// (TPROXY), so theirs are read from the accepted sockets ([`Listener::dst_of`]).
+    transparent: bool,
     /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
     /// listens on every listener once all workers have bound (T281), so the first bind
     /// accepts only after every bind accepts. False for an adopted socket, which is
@@ -315,6 +318,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: tuning.transparent,
             fresh: true,
         })
     }
@@ -394,6 +398,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: tuning.transparent,
             fresh: false,
         })
     }
@@ -436,6 +441,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
         })
     }
@@ -488,6 +494,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
         })
     }
 
@@ -536,6 +543,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
         })
     }
 
@@ -583,6 +591,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
         })
     }
@@ -728,6 +737,26 @@ impl Listener {
             Err(Errno::AGAIN | Errno::CONNABORTED | Errno::INTR) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The address the client of the accepted connection `fd` connected to, what `dst`,
+    /// `fc_dst` and `%fi` give (`sock_inet_get_dst`): the socket's own address, or, for a
+    /// connection Netfilter redirected here (IPv4 `REDIRECT` or `DNAT`), the address before
+    /// that. As there, the second is not asked for on a transparent bind.
+    ///
+    /// A bind to one address takes connections to no other, so only a wildcard or a
+    /// transparent one costs a `getsockname`.
+    #[must_use]
+    pub fn dst_of(&self, fd: std::os::fd::BorrowedFd<'_>) -> SocketAddr {
+        let own = if self.transparent || self.addr.ip().is_unspecified() {
+            crate::raw::local_addr(fd).unwrap_or(self.addr)
+        } else {
+            self.addr
+        };
+        if self.transparent || own.is_ipv6() {
+            return own;
+        }
+        net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4)
     }
 
     /// Accepts one connection on a UNIX domain stream listener.
@@ -1127,6 +1156,7 @@ mod tests {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
             http_hardening_profile: None,
         };

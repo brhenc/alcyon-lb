@@ -258,7 +258,6 @@ Different, and what to do instead:
 | `show info` `CumConns`, `CumReq` | count the CLI connection too | do not |
 | `log` to a unix datagram socket | works | works (`unix@/path`, `/path`, `unix@@abstract`); not compared with HAProxy, whose `sendmsg()` to a socket bound in the test failed with ENOENT |
 | a client that closes during the TLS handshake | session gone at once | counted in `scur` until its timeout (found, not fixed) |
-| `%fi`, `Connect from ... to` on a wildcard bind | the accepted socket's address | the listener's configured address |
 
 ## `%U` of an HTTP/2 upload whose END_STREAM comes alone (T682)
 

@@ -11067,7 +11067,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             if UNIX {
                 self.admit_connection_impl::<true>(proxy_idx, Some(l_idx), cli_fd, None, None, None);
             } else {
-                let local_addr = self.listeners[l_idx].addr();
+                let local_addr = self.listeners[l_idx].dst_of(cli_fd.as_fd());
                 self.admit_connection_impl::<false>(proxy_idx, Some(l_idx), cli_fd, peer_addr, Some(local_addr), None);
             }
         }
