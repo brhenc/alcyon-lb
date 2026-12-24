@@ -1897,6 +1897,10 @@ impl MuxH2 {
         if (flags & frame_flags::END_STREAM) != 0 {
             stream.rx_htx.push(HtxBlock::Eom);
             stream.state = H2StreamState::HalfClosedRemote;
+        } else if ctx.is_server {
+            // A body is to come: its window opens with the head (`H2_SF_EXPECT_RXDATA`), so
+            // the client need not stop at the initial window to be given more.
+            ctx.grow_rx_window(stream_id);
         }
     }
 
@@ -2777,7 +2781,7 @@ mod tests {
     }
 
     /// `HAProxy` 3.5-dev8 (measured, one POST and 64 KB of DATA): the stream's window grows
-    /// by 1409024 at the first DATA, and the connection's opens by 2147434496 at the first
+    /// by 1409024 at the request's head (3.6-dev1, T690), and the connection's opens by 2147434496 at the first
     /// update. The initial stream window is HAProxy's 16384 (T505; it was 65535): the
     /// grown window is 88 buffers, so the stream is granted 88 x 16384 - 16384, one buffer
     /// more than `HAProxy`'s first update (whose window then slides as DATA are received,
@@ -2785,10 +2789,12 @@ mod tests {
     #[test]
     fn a_receiving_stream_is_granted_its_share_and_the_connection_window_opens_wide() {
         let (mux, mut ctx) = open_conn();
+        let before = ctx.tx_buf.len();
         mux.parse(&mut ctx, &post_headers(1)).expect("open");
+        assert_eq!(wu_sent(&ctx, before, 1), vec![88 * 16384 - 16384], "granted with the head, before any DATA");
         let before = ctx.tx_buf.len();
         mux.parse(&mut ctx, &data(1, 16384, 0)).expect("data");
-        assert_eq!(wu_sent(&ctx, before, 1), vec![88 * 16384 - 16384]);
+        assert_eq!(wu_sent(&ctx, before, 1), Vec::<u64>::new());
         assert!(wu_sent(&ctx, before, 0).iter().sum::<u64>() < 65536, "the connection window is not opened before a byte is taken");
         let before = ctx.tx_buf.len();
         let open_from = ctx.conn_recv_window;
@@ -3486,7 +3492,7 @@ mod tests {
             assert_eq!(s, vec![(3, 1, 1)], "{scheme} {path} {auth} {proto:?}");
         }
         let (mut ctx, s) = answer(&ext(true, true, true, b"websocket"));
-        assert_eq!(s, vec![]);
+        assert_eq!(s.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(), vec![(8, 1)], "the window only (T690): {s:?}");
         let from = ctx.tx_buf.len();
         assert!(ctx.send_h1_head(1, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n", false));
         let block = &ctx.tx_buf[from + 9..];
