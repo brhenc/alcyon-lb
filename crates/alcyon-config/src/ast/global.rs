@@ -1055,7 +1055,7 @@ impl Default for GlobalSection {
             peers_updates_at_once: Default::default(),
             peers_lanes: Default::default(),
             reported_version: Default::default(),
-            reported_name: Default::default(),
+            reported_name: None,
             maxrewrite: Default::default(),
             logurilen: Default::default(),
             cookielen: Default::default(),

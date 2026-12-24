@@ -144,7 +144,7 @@ fn content_length_is_read_as_haproxy_reads_it() {
         &["5\x0c"],
         &["5\x0c, 5"],
     ];
-    let lines = |v: &[&str]| v.iter().map(|x| format!("Content-Length: {x}\r\n")).collect::<String>();
+    let lines = |v: &[&str]| v.iter().flat_map(|x| ["Content-Length: ", x, "\r\n"]).collect::<String>();
     let all: Vec<&[&str]> = taken.iter().map(|t| t.0).chain(refused).collect();
     let answers = all.iter().map(|v| format!("HTTP/1.1 200 OK\r\n{}Connection: close\r\n\r\nhello", lines(v)).into_bytes()).collect();
     let (srv, seen) = scripted(answers);
@@ -155,12 +155,12 @@ fn content_length_is_read_as_haproxy_reads_it() {
         let response = exchange(fe, format!("GET /{i} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").as_bytes());
         let _ = seen.try_recv();
         match &want {
-            Some(w) => assert_eq!(lengths(&response), [w.clone()], "response {v:?}: {response}"),
+            Some(w) => assert_eq!(lengths(&response), std::slice::from_ref(w), "response {v:?}: {response}"),
             None => assert!(response.starts_with("HTTP/1.1 502 "), "response {v:?}: {response}"),
         }
         let response = exchange(fe, format!("POST /{i} HTTP/1.1\r\nHost: a\r\n{}Connection: close\r\n\r\nhello", lines(v)).as_bytes());
         match &want {
-            Some(w) => assert_eq!(lengths(&seen.recv_timeout(Duration::from_secs(2)).expect("forwarded")), [w.clone()], "request {v:?}"),
+            Some(w) => assert_eq!(lengths(&seen.recv_timeout(Duration::from_secs(2)).expect("forwarded")), std::slice::from_ref(w), "request {v:?}"),
             None => assert!(response.starts_with("HTTP/1.1 400 ") && seen.try_recv().is_err(), "request {v:?}: {response}"),
         }
     }

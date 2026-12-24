@@ -659,7 +659,7 @@ pub(crate) fn parse_server(
                 // `none` on the line leaves what `default-server` already set
                 // (`srv_set_init_state` does nothing for it).
                 init_state = match parse_init_state(tokens, i, who)? {
-                    crate::InitState::None => base.map(|d| d.init_state).unwrap_or_default(),
+                    crate::InitState::None => base.map_or_else(Default::default, |d| d.init_state),
                     state => state,
                 };
                 i += 1;

@@ -47,15 +47,18 @@ fn block(method: &str, path: &str, extra: &[(&str, &str)]) -> Vec<u8> {
 
 /// A server that answers each connection's requests with 200 once their head has come, and
 /// keeps what each connection carried.
+/// What each connection carried.
+type Seen = Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>>;
+
 struct Server {
     addr: SocketAddr,
-    seen: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>>,
+    seen: Seen,
 }
 
 fn server() -> Server {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = l.local_addr().expect("addr");
-    let seen: Arc<Mutex<Vec<Arc<Mutex<Vec<u8>>>>>> = Arc::default();
+    let seen = Seen::default();
     let all = Arc::clone(&seen);
     thread::spawn(move || {
         for s in l.incoming() {
@@ -142,7 +145,7 @@ fn exchange(fe: SocketAddr, writes: &[Vec<u8>]) -> Vec<String> {
             match ftype {
                 1 => {
                     let fields = dec.decode(p).expect("hpack");
-                    let st = fields.iter().find(|h| h.name == ":status").map(|h| h.value.clone()).unwrap_or_default();
+                    let st = fields.iter().find(|h| h.name == ":status").map_or_else(String::new, |h| h.value.clone());
                     out.push(format!("{st}@{sid}"));
                 }
                 3 => out.push(format!("RST{sid}:{}", u32::from_be_bytes([p[0], p[1], p[2], p[3]]))),
