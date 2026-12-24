@@ -381,6 +381,18 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// What the system says of `e`, without the number Rust adds.
+fn strerror(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    text.split(" (os error").next().unwrap_or_default().to_string()
+}
+
+/// The refusal of a certificate file that is not there (`ssl_sock_load_cert`).
+#[must_use]
+pub fn no_certificate(path: &str, e: &std::io::Error) -> String {
+    format!("unable to stat SSL certificate from file '{path}' : {}.", strerror(e))
+}
+
 /// Loads CA certificates from a PEM file or directory into a root store.
 ///
 /// # Errors
@@ -388,7 +400,7 @@ pub(crate) fn unix_now() -> u64 {
 pub fn load_ca_file(path: &std::path::Path) -> Result<rustls24::RootCertStore, String> {
     let mut root_store = rustls24::RootCertStore::empty();
     let file = std::fs::File::open(path)
-        .map_err(|e| format!("Failed to open CA file {}: {}", path.display(), e))?;
+        .map_err(|e| format!("Couldn't open the ca-file '{}' ({}).", path.display(), strerror(&e)))?;
     let mut reader = std::io::BufReader::new(file);
     let mut count = 0;
     for item in rustls_pemfile::read_all(&mut reader) {
@@ -1035,7 +1047,7 @@ impl Loader<'_> {
         if self.stores.get(path).is_some() {
             return self.one(path, None);
         }
-        let metadata = std::fs::metadata(path).map_err(|e| format!("Failed to read metadata for {path}: {e}"))?;
+        let metadata = std::fs::metadata(path).map_err(|e| no_certificate(path, &e))?;
         if !metadata.is_dir() {
             return self.one(path, None);
         }

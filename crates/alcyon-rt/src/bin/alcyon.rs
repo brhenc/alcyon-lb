@@ -994,7 +994,10 @@ fn main() {
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
-            alcyon_rt::stderr_line!("Configuration error: {e}");
+            for line in name_places(&config_starts, &e.to_string()).lines() {
+                config_alert(line);
+            }
+            config_alert("Fatal errors found in configuration.");
             process::exit(1);
         }
         if warned {
@@ -1273,7 +1276,7 @@ fn main() {
     let shared_proxies = match Engine::build_shared_state(&config) {
         Ok(p) => p,
         Err(err) => {
-            alcyon_rt::stderr_line!("Failed to build shared state: {err}");
+            alcyon_rt::stderr_line!("Failed to build shared state: {}", name_places(&config_starts, &err.to_string()));
             process::exit(1);
         }
     };
@@ -1499,6 +1502,7 @@ fn main() {
     let mut worker_cost: Option<usize> = None;
     for worker_id in 0..nbthread {
         let config_clone = std::sync::Arc::clone(&config);
+        let starts = config_starts.clone();
         let proxies_clone = shared_proxies.clone();
         let idle_pools = std::sync::Arc::clone(&idle_pools);
         let mailboxes = mailboxes.clone();
@@ -1537,7 +1541,7 @@ fn main() {
             let mut engine = match started {
                 Ok(eng) => eng,
                 Err(err) => {
-                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {}): {}", worker_id, err);
+                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
                     let _ = ready_tx.send(Err(()));
                     return;
                 }

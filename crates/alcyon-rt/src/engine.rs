@@ -6634,16 +6634,35 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
     let servers = config
         .listens
         .iter()
-        .map(|l| (&l.name, &l.servers, l.mode))
-        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, b.mode)));
-    for (name, servers, mode) in servers {
+        .map(|l| (&l.name, &l.servers, &l.server_extras, l.mode))
+        .chain(config.backends.iter().map(|b| (&b.name, &b.servers, &b.server_extras, b.mode)));
+    for (name, servers, extras, mode) in servers {
         for s in servers {
             let who = format!("'server {}/{}'", name, s.id);
-            crate::srv_tls::ServerTls::from_server(s, mode == Mode::Http, &who)?;
-            crate::srv_tls::CheckTls::from_server(s, &who)?;
+            let placed = |e| server_error(extras, &s.id, &e);
+            crate::srv_tls::ServerTls::from_server(s, mode == Mode::Http, &who).map_err(placed)?;
+            crate::srv_tls::CheckTls::from_server(s, &who).map_err(placed)?;
         }
     }
     config.peers.iter().try_for_each(|p| crate::peers::tls(p, &stores, config).map(|_| ()))
+}
+
+/// A `server` line's load error with the line in front, as `[{at:<line>}]`: the printer turns
+/// that into the file and its line.
+pub(crate) fn server_error(extras: &alcyon_config::ast::ServerExtras, id: &str, e: &io::Error) -> io::Error {
+    let place = extras.name_lines.get(id).map(|line| format!("[{{at:{line}}}] : ")).unwrap_or_default();
+    io::Error::new(e.kind(), format!("{place}{e}"))
+}
+
+/// The kind of section `name` is, for an error about one of its binds.
+fn bind_section(config: &Config, name: &str) -> &'static str {
+    if config.listens.iter().any(|l| l.name == name) {
+        "listen"
+    } else if config.frontends.iter().any(|f| f.name == name) {
+        "frontend"
+    } else {
+        "peers"
+    }
 }
 
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
@@ -6672,9 +6691,11 @@ pub(crate) fn bind_tls_for(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "'{section}': bind {} has 'ssl' but no 'crt'; refusing to start \
+                "parsing [{{at:{}}}] : 'bind {}' in section '{}' : 'ssl' but no 'crt'; refusing to start \
                  rather than serve cleartext on a port configured for TLS",
-                bind.display_addr()
+                bind.line,
+                bind.display_addr(),
+                bind_section(config, section)
             ),
         ));
     }
@@ -6686,7 +6707,7 @@ pub(crate) fn bind_tls_for(
     let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("'{section}': bind {} ssl: {e}", bind.display_addr()),
+            format!("parsing [{{at:{}}}] : 'bind {}' in section '{}' : {e}", bind.line, bind.display_addr(), bind_section(config, section)),
         )
     })?;
     Ok(Some(cfg))
@@ -8316,14 +8337,14 @@ impl Engine {
     for (i, listen) in config.listens.iter().enumerate().filter(|(_, l)| !l.disabled) {
         let fullconn = effective_fullconn(listen.fullconn, fe_maxconn.get(&listen.name).copied());
         let mut p = init_proxy_from_listen(proxies.len(), ids.listens[i], listen, fullconn)?;
-        p.srv_set_mut().attach_tls(&listen.servers, listen.mode == Mode::Http, &listen.name)?;
+        p.srv_set_mut().attach_tls(&listen.servers, &listen.server_extras, listen.mode == Mode::Http, &listen.name)?;
         proxies.push(p);
     }
     for (i, backend) in config.backends.iter().enumerate() {
         if !backend.disabled {
             let fullconn = effective_fullconn(backend.fullconn, fe_maxconn.get(&backend.name).copied());
             let mut p = init_proxy_from_backend(proxies.len(), ids.backends[i], backend, fullconn)?;
-            p.srv_set_mut().attach_tls(&backend.servers, backend.mode == Mode::Http, &backend.name)?;
+            p.srv_set_mut().attach_tls(&backend.servers, &backend.server_extras, backend.mode == Mode::Http, &backend.name)?;
             proxies.push(p);
         }
     }

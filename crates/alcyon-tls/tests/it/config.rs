@@ -93,7 +93,7 @@ fn test_cert_path_does_not_exist() {
     bind.crt = vec!["/tmp/does_not_exist.pem".to_string()];
 
     let err = from_bind_config(&bind).unwrap_err();
-    assert!(err.contains("Failed to read metadata for /tmp/does_not_exist.pem") || err.contains("Failed to open file /tmp/does_not_exist.pem"));
+    assert!(err.contains("unable to stat SSL certificate from file '/tmp/does_not_exist.pem' : No such file or directory."));
 }
 
 #[test]
