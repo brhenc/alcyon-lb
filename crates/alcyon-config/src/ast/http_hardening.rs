@@ -113,7 +113,11 @@ pub fn profile_index(name: &str) -> Option<u32> {
         return Some(2);
     }
     HTTP_HARDENING_PROFILES.with_borrow(|all| {
-        all.iter().position(|p| p.name == name).map(|i| 3 + i as u32)
+        // A section that redefines an implicit profile takes that one's place, not one here.
+        all.iter()
+            .filter(|p| !matches!(p.name.as_str(), "untrusted" | "trusted" | "basic-web"))
+            .position(|p| p.name == name)
+            .map(|i| 3 + i as u32)
     })
 }
 

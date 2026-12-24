@@ -208,3 +208,24 @@ fn a_percent_sign_in_the_authority_is_refused() {
         assert_eq!(status(&a), want, "{target}, Host {host}: {a}");
     }
 }
+
+/// A bind or a server gets the profile it names when a section redefines an implicit one:
+/// the redefined section was counted among the declared profiles, so every name after it
+/// meant another profile.
+#[test]
+fn redefining_an_implicit_profile_does_not_shift_the_others() {
+    let implicit = "http-hardening trusted\n    reject-lowercase-method on\nhttp-hardening untrusted\n    reject-duplicate-host-header on\n";
+    let own = "http-hardening first\n    reject-underscore-in-header-name on\nhttp-hardening second\n    delete-underscore-in-header-name on\nhttp-hardening third\n    all off\n";
+    for sections in [format!("{implicit}{own}"), format!("{own}{implicit}"), own.to_string()] {
+        for (name, code, kept) in [("first", "400", false), ("second", "200", false), ("third", "200", true)] {
+            let p = start(&sections, &format!("http-hardening {name}"), "", "");
+            let a = ask(&p, UNDERSCORE);
+            assert_eq!((status(&a), a.contains("x_u: 1")), (code, kept), "bind, {name} of:\n{sections}{a}");
+        }
+        for (name, code, kept) in [("first", "502", false), ("second", "200", false), ("third", "200", true)] {
+            let p = start(&sections, "http-hardening third", "", &format!("http-hardening {name}"));
+            let a = ask(&p, "GET /us HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            assert_eq!((status(&a), a.contains("x_a: 1")), (code, kept), "server, {name} of:\n{sections}{a}");
+        }
+    }
+}
