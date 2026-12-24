@@ -143,7 +143,8 @@ fn foreground(lab: &Lab, args: &[&str]) -> (String, bool) {
     let up = wait_for(|| lab.serves());
     std::thread::sleep(Duration::from_millis(100));
     let still = c.try_wait().unwrap().is_none();
-    let pidfile = lab.path("pid").exists();
+    // The master writes it after its workers serve: on a busy machine more than a moment later.
+    let pidfile = if args.contains(&"-Ws") { wait_for(|| lab.path("pid").exists()) } else { lab.path("pid").exists() };
     // `timeout` passes the signal on.
     let _ = rustix::process::kill_process(rustix::process::Pid::from_child(&c), rustix::process::Signal::Term);
     let mut err = String::new();

@@ -469,21 +469,6 @@ fn parse<'a>(h: &'a [u8], acc: u32, mut header: impl FnMut(Option<Header<'a>>)) 
     Some(Parsed { version, code, status: u16::try_from(status).ok()?, reason, canonical_start, glitch })
 }
 
-/// `http_find_hdr_value_end`: the next comma outside a quoted string, or the end.
-fn value_end(v: &[u8], mut s: usize) -> usize {
-    let mut quoted = false;
-    while s < v.len() {
-        match v[s] {
-            b'\\' if quoted => s += 1,
-            b'"' => quoted = !quoted,
-            b',' if !quoted => return s,
-            _ => {}
-        }
-        s += 1;
-    }
-    v.len()
-}
-
 /// `h1_parse_xfer_enc_header`, step for step: `Err(())` for an error the option may hide,
 /// after updating the flags. `te_chunked` (a `chunked` was seen), `chnk` (the last coding
 /// is `chunked`) and `other` (another coding) carry over from one header to the next.
@@ -494,13 +479,13 @@ fn parse_te(value: &[u8], xfer_enc: &mut bool, te_chunked: &mut bool, chnk: &mut
     *xfer_enc = true;
     let mut ret = Ok(());
     let e = value.len();
-    let mut w = 0;
+    let (mut w, mut ends) = (0, crate::value_ends::ValueEnds::default());
     while w < e {
         if is_spht(value[w]) || is_crlf(value[w]) {
             w += 1;
             continue;
         }
-        let n = value_end(value, w);
+        let n = ends.end(value, w);
         if n + 1 == e {
             // A comma at the end: the last value is empty.
             ret = Err(());
@@ -1020,7 +1005,7 @@ mod tests {
         assert_eq!(run(b"\"x,,y\""), (Ok(()), true));
         assert_eq!(run(b"\"x\\\",,y\""), (Ok(()), true));
         assert_eq!(run(b"x,,y"), (Err(()), true));
-        assert_eq!(value_end(b"a\\,b", 0), 2, "a backslash outside quotes escapes nothing");
+        assert_eq!(run(b"\"x,,y"), (Err(()), true), "a quote that nothing closes hides no comma (T694)");
     }
 
     #[test]

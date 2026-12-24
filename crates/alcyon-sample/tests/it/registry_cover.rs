@@ -224,10 +224,9 @@ fn jwt_verify_direct_sample_types() {
     assert_eq!((conv.func)(Sample::Sint(5), &args), None);
 }
 
-/// An absolute-form target without a path has the path `/` (HAProxy 3.5-dev8 answers `/`, `/`,
-/// `a/`, `a/` to `path`, `pathq`, `base`, `baseq` for `GET http://a` with `Host: a`). Alcyon's
-/// request reader already normalises the target, so the raw form only reaches the fetches
-/// through a context built by hand.
+/// `GET http://a` has the path `/` because the request reader adds the slash
+/// (`http_scheme_based_normalize`). Where nothing added it, there is no path: in the TCP content
+/// rules of `mode tcp`, and after `set-uri http://a` (HAProxy 3.6-dev1, T695).
 #[test]
 fn absolute_uri_without_a_path_from_a_hand_made_context() {
     let reg = Registry::new();
@@ -238,8 +237,8 @@ fn absolute_uri_without_a_path_from_a_hand_made_context() {
         req_headers: Some(&hdrs),
         ..Default::default()
     }, live: None };
-    for (fetch, want) in [("path", "/"), ("pathq", "/"), ("base", "a/"), ("baseq", "a/")] {
-        assert_eq!(reg.eval(fetch, &[], &[], &ctx), Some(Sample::Str(want.to_string())), "{fetch}");
+    for (fetch, want) in [("path", None), ("pathq", None), ("base", Some("a")), ("baseq", Some("a"))] {
+        assert_eq!(reg.eval(fetch, &[], &[], &ctx), want.map(|w| Sample::Str(w.to_string())), "{fetch}");
     }
 }
 

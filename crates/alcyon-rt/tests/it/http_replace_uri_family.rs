@@ -3,12 +3,12 @@
 //! `http-request replace-path`, `replace-pathq` and `replace-uri` (T146 item 9, and the
 //! "Left by T154" finding of `tasks/T154-pcre-syntax-with-fancy-regex.md`).
 //!
-//! Every expected value was measured on `HAProxy 3.5-dev8-885761-29` on 2026-10-04, and
+//! Every expected value was measured on `HAProxy 3.5-dev8-885761-29` on 2026-10-04 (again on 3.6-dev1 on 2026-12-24), and
 //! `http_action_replace_uri` (`src/http_act.c`) read for the rest. What it does: the regex
 //! is run on the path (`replace-path`), the path and query (`replace-pathq`) or the whole
 //! target (`replace-uri`); when it matches, the *whole* of that part -- not just the
 //! matched text -- is replaced by the replacement, which is a log-format string whose
-//! `\0`..`\9` and `\xHH` `exp_replace` then expands; when it does not match, or the part is
+//! `\0`..`\9` `exp_replace` then expands; when it does not match, or the part is
 //! empty, nothing changes. A bad regex stops the load.
 
 use crate::common;
@@ -23,12 +23,14 @@ const BAD: &str = "<html><body><h1>500 Internal Server Error</h1>\nAn internal s
 
 /// `(tag, action, regex, replacement, request target, "path|query|url|pathq|method")`.
 const CASES: &[(&str, &str, &str, &str, &str, &str)] = &[
-    // A match the replacement cannot be expanded for (a trailing or cut-short backslash
-    // escape) fails the request with a 500; a pathq no match leaves alone.
+    // A backslash before anything but a digit is a plain character since `HAProxy` 3.6 (T694; 3.5
+    // read `\\x41`, and answered 500 to one cut short). A line break in the result is a 500. A
+    // pathq no match leaves alone.
     ("X1", "replace-pathq", "nomatch", "Z", "/ab?q=1", "/ab|q=1|/ab?q=1|/ab?q=1|GET"),
-    ("X2", "replace-path", "^/a", r"\\", "/ab?q=1", BAD),
-    ("X3", "replace-pathq", "^/a", r"\\x", "/ab?q=1", BAD),
-    ("X4", "replace-uri", "^/a", r"\\x4", "/ab?q=1", BAD),
+    ("X2", "replace-path", "^/a", r"\\", "/ab?q=1", r"|q=1|\?q=1||GET"),
+    ("X3", "replace-pathq", "^/a", r"\\x", "/ab?q=1", r"||\x||GET"),
+    ("X4", "replace-uri", "^/a", r"\\x4", "/ab?q=1", r"||\x4||GET"),
+    ("X5", "replace-path", "^/a", r#""/\n""#, "/ab?q=1", BAD),
     ("A", "replace-path", "^/a", "/Z", "/ab?q=1", "/Z|q=1|/Z?q=1|/Z?q=1|GET"),
     ("B", "replace-path", "a", "Y", "/ab?q=1", "|q=1|Y?q=1||GET"),
     ("C", "replace-path", "^/(.*)", r"/pre/\1", "/x/y?q=1", "/pre/x/y|q=1|/pre/x/y?q=1|/pre/x/y?q=1|GET"),

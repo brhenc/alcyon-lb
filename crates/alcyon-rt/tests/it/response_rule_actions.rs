@@ -573,7 +573,7 @@ fn an_errorfile_that_is_not_a_response_is_refused() {
 /// server's response (the rest):
 ///
 /// ```text
-/// a: <A.q0>          "v",           replace-header "v" '<\x41\.\q\x2g>'  (\x2g is 0x30, as HAProxy computes it)
+/// a: <\x41\.\q\x2g>   "v",      replace-header "v" '<\x41\.\q\x2g>'  (3.6; `<A.q0>` up to 3.5)
 /// b: "x,1",[y]       '"x,1", y1',   replace-value '^(.)1$' '[\1]'
 /// q: <|z>            'z',           replace-value '^(z)(w)?$' '<\2|\1>'
 /// x-srv: 1           replace-header X-Srv nomatch z
@@ -595,7 +595,7 @@ fn replacement_escapes_quoted_values_and_misses() {
     let (_alcyon, fe) = start(&cfg, None);
     let resp = one(fe, G);
     let got: Vec<String> = ["a", "b", "q"].iter().flat_map(|n| lines_named(&resp, n)).collect();
-    assert_eq!(got, ["a: <A.q0>", "b: \"x,1\",[y]", "q: <|z>"], "{resp:?}");
+    assert_eq!(got, [r"a: <\x41\.\q\x2g>", "b: \"x,1\",[y]", "q: <|z>"], "{resp:?}");
 
     let cfg = format!(
         "{DEFAULTS}listen l\n  bind {{fe}}\n  \
@@ -614,19 +614,19 @@ fn replacement_escapes_quoted_values_and_misses() {
     );
 }
 
-/// A replacement that ends inside an escape fails the rewrite (`exp_replace` returns -1),
-/// which in strict mode is the 500. Measured on a `return` with `add-header x v` then
-/// `replace-header x v 'a\'` (or `'a\x4'`): `HTTP/1.1 500 Internal Server Error`.
+/// A backslash that no digit follows is a plain character, at the end too, since `HAProxy` 3.6
+/// (T694; up to 3.5 `\x4` or a last backslash failed the rewrite). Measured with `add-header x v`
+/// then `replace-header x v 'a\'` (or `'a\x4'`).
 #[test]
-fn a_replacement_cut_short_fails_the_rewrite() {
-    for repl in ["'a\\'", "'a\\x4'"] {
+fn a_backslash_without_a_digit_is_kept() {
+    for (repl, want) in [("'a\\'", "x: a\\"), ("'a\\x4'", "x: a\\x4")] {
         let cfg = format!(
             "{DEFAULTS}listen l\n  bind {{fe}}\n  http-after-response add-header x v\n  \
              http-after-response replace-header x v {repl}\n  http-request return status 200\n"
         );
         let (_alcyon, fe) = start(&cfg, None);
         let resp = one(fe, G);
-        assert!(resp.starts_with("HTTP/1.1 500 "), "{repl}: {resp:?}");
+        assert!(resp.lines().any(|l| l == want), "{repl}: {resp:?}");
     }
 }
 

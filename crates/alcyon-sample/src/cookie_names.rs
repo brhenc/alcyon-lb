@@ -38,30 +38,6 @@ fn cookie_value_end(v: &[u8], mut s: usize) -> usize {
     s
 }
 
-/// The end of a header element starting at `s` (`http_find_hdr_value_end`): the next `,`
-/// outside a quoted string, or the end.
-fn element_end(v: &[u8], mut s: usize) -> usize {
-    let (mut quoted, mut qdpair) = (false, false);
-    while s < v.len() {
-        let c = v[s];
-        if qdpair {
-            qdpair = false;
-        } else if quoted {
-            if c == b'\\' {
-                qdpair = true;
-            } else if c == b'"' {
-                quoted = false;
-            }
-        } else if c == b'"' {
-            quoted = true;
-        } else if c == b',' {
-            return s;
-        }
-        s += 1;
-    }
-    s
-}
-
 /// The next cookie name in `v` from `from` (`http_extract_next_cookie_name`), as its start
 /// and end, and where to search from next.
 fn next_name(v: &[u8], from: usize, is_req: bool) -> Option<(usize, usize, usize)> {
@@ -179,9 +155,9 @@ pub fn append(out: &mut String, value: &str, is_req: bool, delim: &str) {
         return;
     }
     let v = value.as_bytes();
-    let mut s = 0;
+    let (mut s, mut ends) = (0, alcyon_proto::value_ends::ValueEnds::default());
     while s < v.len() {
-        let e = element_end(v, s);
+        let e = ends.end(v, s);
         // `s` and `e` border a `,` or the ends.
         push(value.get(s..e).unwrap_or("").trim_matches([' ', '\t']));
         s = e + 1;

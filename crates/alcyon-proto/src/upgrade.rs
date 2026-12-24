@@ -39,27 +39,7 @@ fn clean_value_drop(value: &str, drop: impl Fn(&[u8]) -> bool) -> Option<String>
         return Some(String::new());
     }
     let lws = |c: u8| c == b' ' || c == b'\t';
-    // `http_find_hdr_value_end`: the next comma outside a quoted string.
-    let word_end = |mut s: usize| {
-        let (mut quoted, mut pair) = (false, false);
-        while s < b.len() {
-            if pair {
-                pair = false;
-            } else if quoted {
-                if b[s] == b'\\' {
-                    pair = true;
-                } else if b[s] == b'"' {
-                    quoted = false;
-                }
-            } else if b[s] == b'"' {
-                quoted = true;
-            } else if b[s] == b',' {
-                return s;
-            }
-            s += 1;
-        }
-        s
-    };
+    let mut ends = crate::value_ends::ValueEnds::default();
     // `out_end` is `value->len` while the output is still a prefix of the input (`contiguous`),
     // `p` where the last word ended.
     let (mut out, mut contiguous, mut out_end, mut p) = (Vec::<u8>::new(), true, 0usize, 0usize);
@@ -69,7 +49,7 @@ fn clean_value_drop(value: &str, drop: impl Fn(&[u8]) -> bool) -> Option<String>
             at += 1;
             continue;
         }
-        let n = word_end(at);
+        let n = ends.end(b, at);
         let mut word = &b[at..n];
         while let [rest @ .., last] = word {
             if !lws(*last) {

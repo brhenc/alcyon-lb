@@ -564,7 +564,7 @@ impl H2SrvCodec {
     /// The stream a request opens, from its method, target and header fields (name, value,
     /// whether the value is held as Latin-1 text, [`alcyon_regex::bytetext`]), as
     /// `h2s_snd_bhdrs` writes it: scheme and authority from an absolute target, userinfo
-    /// dropped, `*` or `/` for an empty path, CONNECT refused, the connection-specific
+    /// dropped, `*` or `/` for an empty path, `/` before one that starts with `?`, CONNECT refused, the connection-specific
     /// fields dropped. `chunked`: the body is chunked whatever the fields say.
     fn open_stream<'a>(
         &mut self,
@@ -584,23 +584,27 @@ impl H2SrvCodec {
         // userinfo); an origin-form one leaves the scheme `https`.
         let mut scheme: &[u8] = b"https";
         let mut auth: &[u8] = b"";
-        let mut path = target;
+        let mut path = std::borrow::Cow::Borrowed(target);
         if target[0] != b'/' && target[0] != b'*' {
             if let Some(c) = target.iter().position(|&b| b == b':') {
                 if target.len() > c + 2 && &target[c + 1..c + 3] == b"//" {
                     scheme = &target[..c];
                     let rest = &target[c + 3..];
-                    let a = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+                    let a = rest.iter().position(|b| matches!(b, b'/' | b'?' | b'#')).unwrap_or(rest.len());
                     auth = &rest[..a];
                     if let Some(at) = auth.iter().rposition(|&b| b == b'@') {
                         auth = &auth[at + 1..];
                     }
-                    path = &rest[a..];
+                    // `http://h?q`: the path sent starts with a slash all the same.
+                    path = match &rest[a..] {
+                        p @ ([] | [b'/', ..]) => p.into(),
+                        p => [b"/", p].concat().into(),
+                    };
                 }
             }
         }
         if path.is_empty() {
-            path = if method == b"OPTIONS" { b"*" } else { b"/" };
+            path = if method == b"OPTIONS" { b"*"[..].into() } else { b"/"[..].into() };
         }
 
         let mut body = if chunked { ReqBody::ChunkSize } else { ReqBody::Done };
@@ -619,7 +623,7 @@ impl H2SrvCodec {
         if !auth.is_empty() {
             encode_field_stateless(b":authority", auth, &mut blk);
         }
-        match path {
+        match &*path {
             b"/" => blk.push(0x84),
             b"/index.html" => blk.push(0x85),
             p => encode_field_stateless(b":path", p, &mut blk),

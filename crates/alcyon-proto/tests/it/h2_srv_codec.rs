@@ -638,6 +638,18 @@ fn request_heads_it_cannot_write() {
     }
 }
 
+/// T695: the authority of an absolute target ends at `?` and `#` too, and the path sent starts
+/// with `/`, as `h2s_snd_bhdrs` writes them (HAProxy 3.6-dev1: `:authority h`, `:path /?q=1`).
+#[test]
+fn an_absolute_target_without_a_slash() {
+    for (target, path) in [("http://h?q=1", "/?q=1"), ("http://h?x=/a", "/?x=/a"), ("http://u@h?x=@", "/?x=@"), ("http://h#f", "/#f")] {
+        let w = request(&mut ready(), format!("GET {target} HTTP/1.1\r\nHost: h\r\n\r\n").as_bytes());
+        let len = u8::try_from(path.len()).unwrap();
+        let want = [&[0x82, 0x86, 0x41, 1, b'h', 0x44, len][..], path.as_bytes()].concat();
+        assert_eq!(&w[9..], &want[..], "{target}");
+    }
+}
+
 #[test]
 fn absolute_targets_userinfo_empty_paths_and_other_schemes() {
     let mut c = ready();

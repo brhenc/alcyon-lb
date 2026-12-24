@@ -3,8 +3,9 @@
 //! The RFC 7239 `Forwarded` helpers behind `option forwarded` and the `rfc7239_*`
 //! converters. Every expected value was measured on the reference binary,
 //! `HAProxy 3.5-dev8-885761-29`, on 2026-10-04, through `rfc7239_is_valid` and
-//! `rfc7239_field(<name>)` fed by `req.hdr(<name>)` (which hands them the last comma-separated
-//! value; `rfc7239::last_value` stands in for that split), and through `option forwarded`.
+//! `rfc7239_field(<name>)` fed by `req.hdr(<name>)`, and through `option forwarded`. A list is no
+//! valid value (`req.hdr` hands over one value of it) unless the four parameters are before the
+//! comma, measured through `req.fhdr(<name>)` on 3.6-dev1 (T694).
 
 use alcyon_sample::rfc7239::{field, is_valid, n2nn, n2np, node_from_sample, nn, np, port_from_sample, valid_host};
 use alcyon_sample::Sample;
@@ -21,12 +22,6 @@ fn is_valid_matches_haproxy() {
         "for=_abc",
         "for=unknown",
         "for=1.2.3.4;by=5.6.7.8",
-        "for=1.2.3.4,for=5.6.7.8",
-        "for=1.2.3.4, for=5.6.7.8",
-        "for=1.2.3.4 , for=5.6.7.8",
-        "for=1.2.3.4,\tfor=5.6.7.8",
-        "for=1.2.3.4,,for=1.2.3.5",
-        ",for=1.2.3.4",
         r#"host="""#,
         r#"by="1.2.3.4:00080""#,
         r#"by="1.2.3.4:65535""#,
@@ -49,9 +44,9 @@ fn is_valid_matches_haproxy() {
         r#"host="a..b""#,
         r#"host="a:080""#,
         "proto=https",
-        "proto=http,proto=https",
         "host=a;proto=http",
         "by=1.2.3.4;for=5.6.7.8;host=h;proto=http",
+        "by=1.2.3.4;for=5.6.7.8;host=h;proto=http, for=1.1.1.1",
     ];
     for v in valid {
         assert!(is_valid(v), "{v}");
@@ -115,6 +110,13 @@ fn is_valid_matches_haproxy() {
         r#"for="[::ffff:1.2.3.4]""#,
         r#"for="[fe80::1%eth0]""#,
         "for=1.2.3.4;;proto=http",
+        "for=1.2.3.4,for=5.6.7.8",
+        "for=1.2.3.4, for=5.6.7.8",
+        "for=1.2.3.4 , for=5.6.7.8",
+        "for=1.2.3.4,\tfor=5.6.7.8",
+        "for=1.2.3.4,,for=1.2.3.5",
+        ",for=1.2.3.4",
+        "proto=http,proto=https",
     ];
     for v in invalid {
         assert!(!is_valid(v), "{v}");
@@ -122,15 +124,13 @@ fn is_valid_matches_haproxy() {
 }
 
 #[test]
-fn field_is_read_from_the_last_element() {
+fn field_is_read_from_the_value() {
     let f = |v: &str, n: &str| field(v, n);
     assert_eq!(f(r#"for="unknown:132";host="[::1]:65535";by="_obfs:_port";proto=https"#, "for").as_deref(), Some("unknown:132"));
     assert_eq!(f(r#"for="unknown:132";host="[::1]:65535";by="_obfs:_port";proto=https"#, "host").as_deref(), Some("[::1]:65535"));
-    assert_eq!(f("for=1.2.3.4,for=5.6.7.8", "for").as_deref(), Some("5.6.7.8"));
-    // Only the last element is read.
-    assert_eq!(f("for=1.1.1.1,proto=http", "for"), None);
-    assert_eq!(f("for=1.1.1.1,proto=http", "proto").as_deref(), Some("http"));
-    assert_eq!(f("proto=http,proto=https", "proto").as_deref(), Some("https"));
+    // A list is not a value; what follows the fourth parameter is not read.
+    assert_eq!(f("for=1.2.3.4,for=5.6.7.8", "for"), None);
+    assert_eq!(f("by=1.2.3.4;for=5.6.7.8;host=h;proto=http, for=1.1.1.1", "for").as_deref(), Some("5.6.7.8"));
     // An invalid header has no field, and neither has a name it does not carry.
     assert_eq!(f("fore=1.2.3.4", "for"), None);
     assert_eq!(f("for=1.2.3.4", "by"), None);

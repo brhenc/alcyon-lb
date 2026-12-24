@@ -192,29 +192,6 @@ const fn is_lws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// `http_find_hdr_value_end`: the next comma of `v` from `at` outside a quoted string.
-fn value_end(v: &[u8], mut at: usize) -> usize {
-    let (mut quoted, mut qdpair) = (false, false);
-    while at < v.len() {
-        let c = v[at];
-        if qdpair {
-            qdpair = false;
-        } else if quoted {
-            if c == b'\\' {
-                qdpair = true;
-            } else if c == b'"' {
-                quoted = false;
-            }
-        } else if c == b'"' {
-            quoted = true;
-        } else if c == b',' {
-            return at;
-        }
-        at += 1;
-    }
-    at
-}
-
 /// `http_parse_cont_len_header`: the canonical value's range in `v` and the length, `None`
 /// for a value that is not a list of the same number (or not `prev` when `prev` is set).
 fn parse_content_length(v: &[u8], prev: Option<u64>) -> Option<(std::ops::Range<usize>, u64)> {
@@ -306,12 +283,13 @@ impl Out<'_> {
     fn list(&mut self, v: &[u8], mut keep: impl FnMut(&[u8]) -> bool) -> Result<usize, HtxError> {
         let start = self.at;
         let (mut len, mut p, mut i) = (0, 0, 0);
+        let mut ends = crate::value_ends::ValueEnds::default();
         while i < v.len() {
             if is_lws(v[i]) {
                 i += 1;
                 continue;
             }
-            let n = value_end(v, i);
+            let n = ends.end(v, i);
             let mut we = n;
             while we > i && is_lws(v[we - 1]) {
                 we -= 1;

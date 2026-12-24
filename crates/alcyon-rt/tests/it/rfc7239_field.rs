@@ -5,11 +5,6 @@
 //! headers, through `req.fhdr()` (the whole line) and `req.hdr()` (on the reference, the last
 //! comma-separated value). Every expected value was measured on the reference (3.5-dev8) with
 //! the same configuration and request.
-//!
-//! Alcyon's `req.hdr()` returns the whole line too, so the converters take the last value
-//! themselves (`rfc7239::last_value`). That matches the reference on `req.hdr()` everywhere and
-//! on `req.fhdr()` for a value without a comma; with a comma, `req.fhdr()` differs until
-//! `req.hdr()` splits values (those rows carry the reference's answer in a comment).
 
 use crate::common;
 
@@ -33,15 +28,15 @@ fn rfc7239_converters_on_request_headers() {
     // (header value, through req.fhdr, through req.hdr), each as
     // rfc7239_is_valid|rfc7239_field(for)|(proto)|(by)|(host)
     let rows: [(&str, Option<&str>, &str); 36] = [
-        ("for=192.0.2.43, for=198.51.100.17", None, "1|198.51.100.17|||"), // the reference on req.fhdr: 0||||
-        ("for=192.0.2.43,for=198.51.100.17", None, "1|198.51.100.17|||"), // the reference on req.fhdr: 0||||
-        ("proto=https, host=example.com", None, "1||||example.com"), // the reference on req.fhdr: 0||||
-        ("for=192.0.2.43;proto=https, by=10.0.0.1", None, "1|||10.0.0.1|"), // the reference on req.fhdr: 0||||
-        (",for=1.2.3.4", None, "1|1.2.3.4|||"), // the reference on req.fhdr: 0||||
-        ("for=1.2.3.4;by=5.6.7.8;host=a.b;proto=http,garbage", None, "0||||"), // the reference on req.fhdr: 1|1.2.3.4|http|5.6.7.8|a.b
-        ("proto=https, for=198.51.100.17", None, "1|198.51.100.17|||"), // the reference on req.fhdr: 0||||
-        ("for=a, for=b", None, "0||||"), // the reference on req.fhdr: 0||||
-        ("for=1.2.3.4;by=5.6.7.8;host=a.b;proto=http,", None, "0||||"), // the reference on req.fhdr: 1|1.2.3.4|http|5.6.7.8|a.b
+        ("for=192.0.2.43, for=198.51.100.17", Some("0||||"), "1|198.51.100.17|||"),
+        ("for=192.0.2.43,for=198.51.100.17", Some("0||||"), "1|198.51.100.17|||"),
+        ("proto=https, host=example.com", Some("0||||"), "1||||example.com"),
+        ("for=192.0.2.43;proto=https, by=10.0.0.1", Some("0||||"), "1|||10.0.0.1|"),
+        (",for=1.2.3.4", Some("0||||"), "1|1.2.3.4|||"),
+        ("for=1.2.3.4;by=5.6.7.8;host=a.b;proto=http,garbage", Some("1|1.2.3.4|http|5.6.7.8|a.b"), "0||||"),
+        ("proto=https, for=198.51.100.17", Some("0||||"), "1|198.51.100.17|||"),
+        ("for=a, for=b", Some("0||||"), "0||||"),
+        ("for=1.2.3.4;by=5.6.7.8;host=a.b;proto=http,", Some("1|1.2.3.4|http|5.6.7.8|a.b"), "0||||"),
         ("for=1.2.3.4; by=5.6.7.8", Some("0||||"), "0||||"),
         ("proto=httpx", Some("0||||"), "0||||"),
         ("for=1.2.3.4;by=5.6.7.8;host=a.b;proto=httpx", Some("1|1.2.3.4|http|5.6.7.8|a.b"), "1|1.2.3.4|http|5.6.7.8|a.b"),
@@ -57,8 +52,8 @@ fn rfc7239_converters_on_request_headers() {
         (r#"for=1.2.3.4;proto="https""#, Some("0||||"), "0||||"),
         ("for=unknownfoo", Some("0||||"), "0||||"),
         ("host=a_b", Some("0||||"), "0||||"),
-        ("garbage, for=1.2.3.4", None, "1|1.2.3.4|||"), // the reference on req.fhdr: 0||||
-        (r#"for=1.2.3.4, host="x,y""#, None, "0||||"), // the reference on req.fhdr: 0||||
+        ("garbage, for=1.2.3.4", Some("0||||"), "1|1.2.3.4|||"),
+        (r#"for=1.2.3.4, host="x,y""#, Some("0||||"), "0||||"),
         ("for=1.2.3.4;host=", Some("0||||"), "0||||"),
         ("for=192.0.2.1:80", Some("0||||"), "0||||"),
         (r#"for="192.0.2.1:80""#, Some("1|192.0.2.1:80|||"), "1|192.0.2.1:80|||"),
@@ -67,8 +62,8 @@ fn rfc7239_converters_on_request_headers() {
         ("for=001.2.3.4", Some("0||||"), "0||||"),
         (r#"for="[::ffff:1.2.3.4]""#, Some("0||||"), "0||||"),
         (r#"host="[::1]:443";proto=http"#, Some("1||http||[::1]:443"), "1||http||[::1]:443"),
-        ("for=1.2.3.4 , for=5.6.7.8", None, "1|5.6.7.8|||"), // the reference on req.fhdr: 0||||
-        (r#"for="_x", by="5.6.7.8:0""#, None, "0||||"), // the reference on req.fhdr: 0||||
+        ("for=1.2.3.4 , for=5.6.7.8", Some("0||||"), "1|5.6.7.8|||"),
+        (r#"for="_x", by="5.6.7.8:0""#, Some("0||||"), "0||||"),
     ];
     let lf = (0..rows.len())
         .map(|i| {
