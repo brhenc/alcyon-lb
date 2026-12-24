@@ -391,6 +391,26 @@ fn shares(threads: usize, n: usize, head: &str, s1: &str) -> (usize, usize) {
 }
 
 #[test]
+fn s3_the_threads_share_a_servers_connection() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let fe = common::reserve_addr();
+    let _proc = spawn_proxy(&path_logger(fe, 4, &format!("  server s {}\n", l.local_addr().expect("addr"))));
+    common::wait_listening(fe);
+    let paths: Vec<String> = (10..50).map(|i| format!("/{i}")).collect();
+    send_requests(fe, &paths.iter().map(String::as_str).collect::<Vec<_>>());
+    let (mut c, _) = l.accept().expect("accept");
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let (mut got, mut buf) = (String::new(), [0u8; 4096]);
+    while !paths.iter().all(|p| got.contains(&format!("M {p}\n"))) {
+        let n = c.read(&mut buf).unwrap_or(0);
+        assert!(n > 0, "lines are missing: {got:?}");
+        got.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    l.set_nonblocking(true).expect("nonblocking");
+    assert!(l.accept().is_err(), "a second connection");
+}
+
+#[test]
 fn b1_round_robin_is_the_backends_not_a_threads() {
     // Few connections over the threads: each would start its own round at the first server.
     assert_eq!(shares(8, 6, "  balance roundrobin\n", ""), (3, 3));
@@ -445,6 +465,7 @@ fn c1_what_a_log_backend_cannot_have_is_refused() {
         (format!("{tcp} log-proto foo"), "'server lb/s' : 'log-proto' expects one of 'legacy' or 'octet-count' but got 'foo'."),
         (format!("{tcp} log-bufsize 0"), "'server lb/s' : log-bufsize has to be > 0.."),
         (format!("{tcp} log-bufsize abc"), "'server lb/s' : log-bufsize has to be > 0.."),
+        (format!("{tcp} log-bufsize"), "'server lb/s' : 'log-bufsize' expects an integer argument."),
         (format!("{tcp} log-bufsize 193"), sink),
         (format!("default-server log-bufsize 12\n  {tcp}"), sink),
         ("server s /tmp/none.sock".into(), "log server address family not supported for log backend server."),

@@ -232,6 +232,36 @@ fn send_and_wait(proxy: &Proxy, seen: &Arc<Mutex<Seen>>) -> Seen {
     }
 }
 
+/// A `mode log` backend's server reached over TLS (T704).
+#[test]
+fn a_log_backend_server_is_sent_its_lines_over_tls() {
+    let (port, seen) = tls_server();
+    let fe = common::reserve_addr();
+    let mut cfg = tempfile::NamedTempFile::new().expect("tmp");
+    write!(
+        cfg,
+        "defaults\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend f\n  mode http\n  bind {fe}\n  log backend@lb format raw local0\n  log-format \"M %HP\"\n  http-request return status 200\n\
+         backend lb\n  mode log\n  server s 127.0.0.1:{port} ssl verify none\n"
+    )
+    .expect("write config");
+    let mut child = Command::new(bin()).arg("-db").arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "never listened");
+    let mut c = std::net::TcpStream::connect(fe).expect("connect");
+    c.write_all(b"GET /over-tls HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n").expect("send");
+    let _ = c.read_to_end(&mut Vec::new());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let got = loop {
+        let got = String::from_utf8_lossy(&seen.lock().expect("lock").payload).into_owned();
+        if got.contains("M /over-tls\n") || std::time::Instant::now() > deadline {
+            break got;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    common::stop(&mut child);
+    assert!(got.contains("M /over-tls\n"), "{got:?}");
+}
+
 /// V1: the ring TLS forwarder sends the configured SNI and enforces the TLS version range.
 #[test]
 fn a_ring_server_sends_the_configured_sni_and_enforces_the_version_range() {

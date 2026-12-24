@@ -628,9 +628,6 @@ pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
         None => return first_backup(proxy),
     };
     let set = proxy.srv_set();
-    if set.len() == 1 {
-        return Some(best);
-    }
     let weight = |i| u64::from(set.effective_weight_at(i).unwrap_or(1).max(1));
     let load = |i| u64::from(set.actconn_at(i));
     let rate = |i| set.sess_rate_at(i).map_or(0, crate::engine::RateCtr::rate);

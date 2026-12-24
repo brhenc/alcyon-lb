@@ -43,6 +43,8 @@ enum Leave {
     Fin,
     Close,
     Rst,
+    /// By a reset before it is accepted.
+    Early,
     /// `RST_STREAM` on its HTTP/2 stream.
     Stream,
     /// Not at all: `timeout client`, 500 ms, does it.
@@ -113,6 +115,10 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
             kept.push(c);
             std::thread::sleep(Duration::from_millis(100));
         }
+        let pid = rustix::process::Pid::from_child(&child);
+        if matches!(leave, Leave::Early) {
+            rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+        }
         let mut s = TcpStream::connect(fe).expect("connect");
         s.write_all(sent).expect("send");
         let me = s.local_addr().expect("addr").to_string();
@@ -120,12 +126,15 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
         let mut s = Some(s);
         match leave {
             Leave::Fin => s.as_ref().expect("open").shutdown(Shutdown::Write).expect("shutdown"),
-            Leave::Rst => rustix::net::sockopt::set_socket_linger(s.as_ref().expect("open"), Some(Duration::ZERO)).expect("linger"),
+            Leave::Rst | Leave::Early => rustix::net::sockopt::set_socket_linger(s.as_ref().expect("open"), Some(Duration::ZERO)).expect("linger"),
             Leave::Stream => s.as_mut().expect("open").write_all(&frame(3, 0, &[0, 0, 0, 8])).expect("reset"),
             Leave::Close | Leave::Not => {}
         }
-        if matches!(leave, Leave::Close | Leave::Rst) {
+        if matches!(leave, Leave::Close | Leave::Rst | Leave::Early) {
             s = None;
+        }
+        if matches!(leave, Leave::Early) {
+            rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
         }
         let mut b = [0u8; 1024];
         let got = loop {
@@ -165,7 +174,7 @@ fn check(rows: &[Row<'_>]) {
 }
 
 use Hold::{Connecting, Queue, Retry, Server, Tarpit};
-use Leave::{Close, Fin, Not, Rst, Stream};
+use Leave::{Close, Early, Fin, Not, Rst, Stream};
 const NO_ABORT: &str = "  no option abortonclose\n";
 
 #[test]
@@ -213,10 +222,12 @@ fn a_tcp_client_is_dropped_only_if_it_sent_nothing() {
     check(&[
         ("tcp", "", Connecting, vec![], &[Fin, Close], "0 CC 0"),
         ("tcp", "", Connecting, vec![], &[Rst], "0 CD 0"),
+        ("tcp", "", Connecting, vec![], &[Early], "0 CR 0"),
         ("tcp", "", Connecting, vec![], &[Not], "0 cC 2"),
         ("tcp", "", Connecting, b"abc".to_vec(), &[Fin, Close, Rst, Not], "0 sC 2"),
         ("tcp", "", Retry, vec![], &[Fin], "0 CC 1"),
         ("tcp", "", Retry, vec![], &[Rst], "0 CD 1"),
+        ("tcp", "", Retry, vec![], &[Not], "0 cC 1"),
         ("tcp", "", Retry, b"abc".to_vec(), &[Fin, Rst], "0 SC 2"),
         ("tcp", "", Queue, vec![], &[Fin, Close], "0 CQ 0"),
         ("tcp", "", Queue, vec![], &[Rst], "0 CD 0"),
