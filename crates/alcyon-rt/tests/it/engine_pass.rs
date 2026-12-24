@@ -513,6 +513,17 @@ fn an_acknowledged_h3_response_does_not_run_its_owner() {
     assert!(steps * 2 <= N * 11, "{steps} owner steps for {N} HTTP/3 requests: more than 5.5 a request");
 }
 
+/// T672: the owner of an HTTP/3 connection is not run for a stream it just started, before
+/// that stream has run (T599, as on HTTP/2): four owner steps a request, five before.
+#[test]
+#[cfg(debug_assertions)]
+fn an_h3_stream_that_starts_runs_before_its_owner_does_again() {
+    const N: u64 = 40;
+    let steps = h3_counts(N, Duration::ZERO).steps;
+    println!("{N} h3 requests: {steps} owner steps");
+    assert!(steps * 2 <= N * 9, "{steps} owner steps for {N} HTTP/3 requests: more than 4.5 a request");
+}
+
 /// The debug counters of the engine's thread over `n` keep-alive HTTP/3 requests (after a
 /// warm-up): passes, in-pass owner wakes, owner steps, owner self-queued passes.
 #[cfg(debug_assertions)]
