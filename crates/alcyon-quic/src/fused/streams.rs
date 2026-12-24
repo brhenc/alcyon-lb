@@ -264,6 +264,21 @@ impl StreamState {
         }
     }
 
+    /// The next range to send again, without what was acknowledged since it was queued: those
+    /// bytes may have left the buffer (T687).
+    fn next_retransmit(&mut self) -> Option<(u64, u32, bool)> {
+        while let Some((offset, len, fin)) = self.tx_retransmit.pop() {
+            let end = offset.saturating_add(u64::from(len));
+            let start = offset.max(self.tx_acked_off);
+            let len = u32::try_from(end.saturating_sub(start)).unwrap_or(0);
+            let fin = fin && !self.tx_fin_acked;
+            if len > 0 || fin {
+                return Some((start, len, fin));
+            }
+        }
+        None
+    }
+
     #[inline]
     fn rx_complete(&self) -> bool {
         // A reset the owner has not read yet keeps the stream: reaped as the response's FIN
@@ -1189,7 +1204,7 @@ impl StreamTable {
                 if let Some(st) = self.get_mut(id) {
                     st.tx_queued = false;
                     if !st.tx_reset {
-                        if let Some((r_off, r_len, r_fin)) = st.tx_retransmit.pop() {
+                        if let Some((r_off, r_len, r_fin)) = st.next_retransmit() {
                             // Retransmit lost slice from `tx_buf`.
                             let hdr_base = 1
                                 + varint::encoded_len(id).unwrap_or(8)
@@ -1467,6 +1482,36 @@ mod tests {
         // An acknowledgement of the first copy after all: nothing ends twice.
         tbl.on_stream_frame_acked(first, &mut finished);
         assert_eq!(finished.len(), 1);
+    }
+
+    /// Bytes queued to be sent again and acknowledged before that: the first of them have left the
+    /// buffer, and what stood there instead went out under their offset (T687).
+    #[test]
+    fn bytes_acknowledged_before_they_are_sent_again_are_left_out() {
+        let tp = test_params();
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+        let _ = tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: true, has_len: true, data: b"req" }).expect("rx");
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain");
+        let mut wire = [0u8; 256];
+        let _ = tbl.write_stream(StreamId(0), b"0123456789abcdef", true).expect("write");
+        let whole = tbl.encode_frames_tracked(&mut wire).stream_frames[0];
+        assert_eq!((whole.offset, whole.len, whole.fin), (0, 16, true));
+        // Probed twice, then the first ten bytes turn out to have arrived.
+        tbl.on_stream_frame_lost(whole);
+        tbl.on_stream_frame_lost(whole);
+        let mut finished = Vec::new();
+        tbl.on_stream_frame_acked(SentStreamFrame { stream_id: 0, offset: 0, len: 10, fin: false }, &mut finished);
+        let meta = tbl.encode_frames_tracked(&mut wire);
+        let again = meta.stream_frames[0];
+        assert_eq!((again.offset, again.len, again.fin), (10, 6, true));
+        assert!(wire[..meta.bytes_written].ends_with(b"abcdef"), "{:?}", &wire[..meta.bytes_written]);
+        // All of it acknowledged: the second copy is dropped, and nothing waits to be sent.
+        tbl.on_stream_frame_acked(SentStreamFrame { stream_id: 0, offset: 10, len: 6, fin: false }, &mut finished);
+        assert!(finished.is_empty(), "the FIN is not acknowledged yet");
+        tbl.get_mut(0).expect("kept").tx_fin_acked = true;
+        assert_eq!(tbl.encode_frames_tracked(&mut wire).stream_frame_count, 0);
+        assert!(!tbl.has_pending_tx());
     }
 
     /// A reset that comes once the response's FIN is acknowledged, or just before, is read
