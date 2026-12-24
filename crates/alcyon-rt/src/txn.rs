@@ -2653,6 +2653,16 @@ impl HttpTxn {
         }
     }
 
+    /// `n` bytes for a tunnel the server refused go nowhere, and count in `%U` as they do in
+    /// `HAProxy` (T548). `false` when there is none.
+    pub fn drop_refused(&mut self, n: usize) -> bool {
+        let refused = self.tunnel_attempt && self.req.is_done() && n > 0;
+        if refused && self.req_htx != HTX_NONE {
+            self.req_htx += n as u64;
+        }
+        refused
+    }
+
     /// Records that the first `n` bytes of `data` -- the request, from its current position --
     /// were consumed, and what `%U` counts of them.
     pub fn request_consumed(&mut self, data: &[u8], n: usize) {

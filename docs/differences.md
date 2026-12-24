@@ -370,8 +370,7 @@ HAProxy: no body, the client's DATA held until the server answers, a tunnel afte
 the data dropped after any other. Measured on 3.6-dev1; what differs:
 
 - a `host` field that is not the `:authority` is refused (`RST_STREAM` PROTOCOL_ERROR), for a CONNECT
-  as for any request; HAProxy sends the server the authority in its place;
-- `%U` does not count tunnel data the client sent to a server that refused; HAProxy counts it.
+  as for any request; HAProxy sends the server the authority in its place.
 
 ## HTTP/2 to servers: one stream per connection (T540)
 
@@ -401,8 +400,27 @@ client session: 26 connections for 26 client sessions, T533 A.3 row 6). Measured
 - `%B` of an h2 response follows HAProxy's HTX count (no reason phrase; the `transfer-encoding:
   chunked` written for a response without a length counts 25 bytes less), measured equal for
   bodies of 2, 19, 1000 and 40000 bytes.
-- CONNECT to an h2 server: HAProxy tunnels it; Alcyon's codec refuses it, 502, no stream opened
-  (CONNECT and WebSocket to h2 servers: T548).
+
+## Tunnels to HTTP/2 servers (T548)
+
+A CONNECT goes to an h2 server as a CONNECT, a WebSocket or another `Upgrade` as an extended CONNECT
+(RFC 8441) once the server's SETTINGS allow it (502 `SH` if they do not), from HTTP/1.1 and HTTP/2
+clients, and each side ends on its own, as in HAProxy. Measured on 3.6-dev1; pinned in
+`crates/alcyon-rt/tests/it/h2_server_tunnels.rs`. What differs:
+
+- the server keyword `ws` is accepted and has no effect: an upgrade goes over the protocol the
+  connection speaks (`ws auto`, HAProxy's default, may choose another by ALPN);
+- `:scheme` is `https` for an HTTP/2 client's request whatever it sent, as for any request to an h2
+  server; HAProxy passes the client's;
+- `timeout tunnel` and a reset by the client close the server connection; HAProxy ends or resets the
+  stream. An HTTP/2 client is reset with CANCEL on that timeout; HAProxy ends the stream, then
+  resets it with NO_ERROR;
+- a 200 with END_STREAM to an upgrade opens a tunnel whose client side goes on; HAProxy ends it;
+- a 201 or 204 to an HTTP/2 client's extended CONNECT is relayed; HAProxy resets the stream
+  (INTERNAL_ERROR);
+- a `content-length` in the 200 that opens an upgrade is not in the client's 101; HAProxy keeps it;
+- `%B` of the 502 for an upgrade asked for in HTTP/1.0 is 0, not 65, and `%U` of a request answered
+  101 before its end counts the body bytes read by then.
 
 ## `tune.maxaccept`: the default is no limit (T295)
 

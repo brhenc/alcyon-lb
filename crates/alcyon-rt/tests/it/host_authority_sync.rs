@@ -52,6 +52,8 @@ fn upstream_head_in(tag: &str, global: &str, rule: &str, req: &str) -> String {
     let mut sink = [0u8; 256];
     let _ = c.read(&mut sink);
     let head = h.join().unwrap();
+    // (After a CONNECT its side of the tunnel is still open, the server's being closed: T548.)
+    drop(c);
     common::stop(&mut child);
     let _ = std::fs::remove_dir_all(&dir);
     head

@@ -1082,6 +1082,24 @@ impl ServerXprt {
         matches!(self, ServerXprt::H2(h) if h.send_blocked())
     }
 
+    /// The server connection carries a tunnel as an h2 stream whose request side is open: the
+    /// server's end of it, or ours, is the stream's and not the connection's (T548).
+    #[must_use]
+    pub fn in_h2_tunnel(&self) -> bool {
+        matches!(self, ServerXprt::H2(h) if h.in_tunnel())
+    }
+
+    /// Ends what the server is sent of a tunnel: an h2 stream's `END_STREAM`, else the
+    /// connection's `close_notify` and FIN.
+    pub fn end_tunnel(&mut self, fd: BorrowedFd<'_>) {
+        if let ServerXprt::H2(h) = self {
+            h.end_tunnel(fd);
+        } else {
+            self.send_close_notify(fd);
+            crate::raw::shutdown_write(fd);
+        }
+    }
+
     /// The h2 server's response was malformed (`PH--`).
     #[must_use]
     pub fn bad_response(&self) -> bool {

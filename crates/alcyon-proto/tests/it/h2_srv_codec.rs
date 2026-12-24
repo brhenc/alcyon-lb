@@ -127,12 +127,6 @@ fn options_asterisk_and_a_method_not_in_the_table() {
 }
 
 #[test]
-fn connect_is_refused_per_request() {
-    let mut c = ready();
-    assert!(matches!(c.send_request(b"CONNECT h.example:443 HTTP/1.1\r\nHost: h.example:443\r\n\r\n"), Err(SrvH2Error::Unsupported(_))));
-}
-
-#[test]
 fn hop_by_hop_fields_dropped_te_kept_as_trailers_chunked_body_and_trailers() {
     let mut c = ready();
     let req = b"POST /sc/a/ HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, x-foo\r\nKeep-Alive: 5\r\nX-Foo: 1\r\nUpgrade: h2c\r\nTE: trailers, deflate\r\nProxy-Connection: x\r\nCookie: a=1; b=2\r\nCookie: c=3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\nx-rt: 9\r\ngrpc-x: y\r\n\r\n";
@@ -856,7 +850,7 @@ fn a_head_as_blocks_writes_the_frames_of_the_same_head_as_text() {
 #[test]
 fn a_head_as_blocks_the_codec_cannot_write_is_refused_with_nothing_written() {
     for (head, what) in [
-        ("CONNECT h.example:443 HTTP/1.1\r\nHost: h.example:443\r\n\r\n", "CONNECT"),
+        ("DELETE / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: foo\r\n\r\n", "an upgrade that is not a GET"),
         ("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1a\r\n\r\n", "content-length"),
     ] {
         let mut c = ready();
@@ -992,4 +986,198 @@ fn an_endless_continuation_run_is_a_connection_error() {
         sent += 1;
     }
     assert_eq!(r, Err(SrvH2Error::Connection(6)), "{sent} CONTINUATION frames of 16384 bytes accepted");
+}
+
+// ----- tunnels (T548): what HAProxy 3.6-dev1 writes to, and makes of, an h2 server -----
+
+/// [`ready`], the server taking extended CONNECT.
+fn ready_ext() -> H2SrvCodec {
+    let mut c = ready();
+    c.receive(&fr(4, 0, 0, &[0, 8, 0, 0, 0, 1])).unwrap();
+    let _ = take_out(&mut c);
+    c
+}
+
+const CONNECT: &[u8] = b"CONNECT h.example:443 HTTP/1.1\r\nHost: h.example:443\r\n\r\n";
+const UPGRADE: &[u8] =
+    b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: k\r\n\r\n";
+
+fn ok(es: bool) -> Vec<u8> {
+    hdrs(1, &[lit(":status", "200")], es)
+}
+
+#[test]
+fn a_connect_is_method_and_authority_alone_and_opens_a_tunnel() {
+    let mut c = ready();
+    let mut head = vec![0x42, 7];
+    head.extend_from_slice(b"CONNECT");
+    head.extend_from_slice(&[0x41, 13]);
+    head.extend_from_slice(b"h.example:443");
+    assert_eq!(request(&mut c, CONNECT)[9..], head);
+    // No byte goes before the answer.
+    assert_eq!(c.send_request(b"early"), Ok(0));
+    assert!(!c.in_tunnel());
+    c.receive(&ok(false)).unwrap();
+    assert_eq!(take_rsp(&mut c), b"HTTP/1.1 200 OK\r\n\r\n");
+    assert!(c.in_tunnel() && !c.tunnel_ended() && !c.is_idle());
+    assert_eq!(request(&mut c, b"early"), data(1, b"early", false));
+    c.receive(&data(1, b"back", false)).unwrap();
+    assert_eq!(take_rsp(&mut c), b"back");
+}
+
+#[test]
+fn the_sides_of_a_tunnel_end_in_either_order_then_the_connection_is_free() {
+    for server_first in [true, false] {
+        let mut c = ready();
+        request(&mut c, CONNECT);
+        c.receive(&ok(false)).unwrap();
+        let _ = take_rsp(&mut c);
+        if server_first {
+            c.receive(&data(1, b"last", true)).unwrap();
+            assert!(c.tunnel_ended() && c.in_tunnel() && !c.is_idle());
+            assert_eq!(request(&mut c, b"more"), data(1, b"more", false));
+            c.end_tunnel();
+        } else {
+            c.end_tunnel();
+            assert!(!c.in_tunnel() && !c.is_idle());
+            c.receive(&data(1, b"last", true)).unwrap();
+        }
+        assert_eq!(take_out(&mut c), data(1, b"", true));
+        assert_eq!(take_rsp(&mut c), b"last");
+        // (What is left is the connection's WINDOW_UPDATE.)
+        c.end_tunnel();
+        assert!(!take_out(&mut c).ends_with(&data(1, b"", true)), "ended once");
+        assert!(c.is_idle() && c.reusable(), "server first: {server_first}");
+        assert_eq!(request(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")[8], 3);
+    }
+}
+
+#[test]
+fn an_answer_with_end_stream_opens_a_tunnel_the_server_has_ended() {
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    c.receive(&ok(true)).unwrap();
+    assert!(c.in_tunnel() && c.tunnel_ended());
+}
+
+#[test]
+fn an_upgrade_is_an_extended_connect_and_its_200_a_101() {
+    let mut c = ready_ext();
+    let w = request(&mut c, UPGRADE);
+    let mut head = vec![0x42, 7];
+    head.extend_from_slice(b"CONNECT");
+    head.extend_from_slice(&[0x87, 0x41, 1, b'x', 0x44, 3]);
+    head.extend_from_slice(b"/ws");
+    let text = String::from_utf8_lossy(&w[9..]).into_owned();
+    assert_eq!(w[9..9 + head.len()], head, "{w:?}");
+    assert!(text.contains(":protocol\u{9}websocket") && text.contains("sec-websocket-key\u{1}k"), "{text:?}");
+    assert!(!text.contains("host") && !text.contains("pgrade"), "{text:?}");
+    c.receive(&ok(false)).unwrap();
+    assert_eq!(take_rsp(&mut c), b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n");
+    assert!(c.in_tunnel());
+    // The same head as blocks gives the same frames.
+    let mut b = ready_ext();
+    b.send_head(htx_of(std::str::from_utf8(UPGRADE).unwrap()).as_slice(), false).unwrap();
+    assert_eq!(take_out(&mut b), w);
+    // A key the proxy made is not sent; without a host there is no authority.
+    let mut m = ready_ext();
+    m.made_key = true;
+    let w = request(&mut m, &String::from_utf8_lossy(UPGRADE).replace("Host: x\r\n", "").into_bytes());
+    assert!(!String::from_utf8_lossy(&w).contains("key") && !w.contains(&0x41), "{w:?}");
+}
+
+#[test]
+fn an_upgrade_waits_for_the_servers_settings_and_needs_their_leave() {
+    let mut c = H2SrvCodec::new();
+    let _ = take_out(&mut c);
+    assert_eq!(c.send_request(UPGRADE), Ok(0), "not known yet");
+    assert_eq!(c.output(), b"");
+    // The same as blocks.
+    let htx = htx_of(std::str::from_utf8(UPGRADE).unwrap());
+    assert!(matches!(c.send_head(htx.as_slice(), false), Err(SrvH2Error::NeedsSettings)));
+    c.receive(&fr(4, 0, 0, &[0, 8, 0, 0, 0, 1])).unwrap();
+    let _ = take_out(&mut c);
+    assert_eq!(c.send_request(UPGRADE), Ok(UPGRADE.len()));
+    // Without ENABLE_CONNECT_PROTOCOL, or with it at 0.
+    for settings in [&[][..], &[0, 8, 0, 0, 0, 0]] {
+        let mut c = H2SrvCodec::new();
+        c.receive(&fr(4, 0, 0, settings)).unwrap();
+        let _ = take_out(&mut c);
+        assert!(matches!(c.send_request(UPGRADE), Err(SrvH2Error::Unsupported(_))));
+        assert_eq!(c.output(), b"");
+        assert!(c.is_idle() && c.reusable());
+    }
+}
+
+#[test]
+fn an_upgrade_with_a_body_is_refused_and_one_that_names_nothing_is_none() {
+    for (fields, refused) in [
+        ("Upgrade: foo\r\nContent-Length: 3\r\n", true),
+        ("Upgrade: foo\r\nTransfer-Encoding: chunked\r\n", true),
+        ("Upgrade: foo\r\nContent-Length: 0\r\n", false),
+        ("", false),
+    ] {
+        let mut c = ready_ext();
+        let r = c.send_request(format!("GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\n{fields}\r\n").as_bytes());
+        assert_eq!(matches!(r, Err(SrvH2Error::Unsupported(_))), refused, "{fields:?}: {r:?}");
+        assert_eq!(c.output().windows(9).any(|w| w == b":protocol"), fields.ends_with(": 0\r\n"), "{fields:?}");
+    }
+}
+
+#[test]
+fn the_protocol_is_the_first_one_cut_to_fifteen_bytes() {
+    let mut c = ready_ext();
+    request(&mut c, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: 0123456789abcdefgh, foo\r\n\r\n");
+    c.receive(&ok(false)).unwrap();
+    assert_eq!(take_rsp(&mut c), b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: 0123456789abcde\r\n\r\n");
+}
+
+#[test]
+fn a_refused_tunnel_is_a_response_and_ends_the_request() {
+    let denied = [hdrs(1, &[lit(":status", "403"), lit("content-length", "2")], false), data(1, b"no", true)].concat();
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    c.receive(&denied).unwrap();
+    assert_eq!(take_rsp(&mut c), b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno");
+    assert!(take_out(&mut c).starts_with(&data(1, b"", true)));
+    assert!(c.is_idle() && c.reusable() && !c.in_tunnel());
+    // Bytes were waiting for the tunnel: the stream is reset behind the response.
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    c.early_data = true;
+    c.receive(&denied).unwrap();
+    assert_eq!(take_rsp(&mut c), b"HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\n\r\nno");
+    assert!(take_out(&mut c).starts_with(&fr(3, 0, 1, &[0, 0, 0, 8])));
+}
+
+#[test]
+fn a_101_to_a_connect_and_trailers_in_a_tunnel_are_errors() {
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    assert!(c.receive(&hdrs(1, &[lit(":status", "101")], false)).is_err());
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    c.receive(&ok(false)).unwrap();
+    assert!(c.receive(&hdrs(1, &[lit("x-t", "1")], true)).is_err());
+    assert_eq!(take_out(&mut c), fr(3, 0, 1, &[0, 0, 0, 1]));
+}
+
+#[test]
+fn tunnel_data_keeps_to_the_servers_window() {
+    let mut c = ready();
+    request(&mut c, CONNECT);
+    c.receive(&ok(false)).unwrap();
+    let big = vec![b'x'; 100_000];
+    let mut sent = 0;
+    loop {
+        let n = c.send_request(&big[sent..]).unwrap();
+        sent += n;
+        if n == 0 && take_out(&mut c).is_empty() {
+            break;
+        }
+        let _ = take_out(&mut c);
+    }
+    assert_eq!(sent, 65_535);
+    c.receive(&[fr(8, 0, 0, &[0, 0, 0, 5]), fr(8, 0, 1, &[0, 0, 0, 5])].concat()).unwrap();
+    assert_eq!(c.send_request(&big[sent..]), Ok(5));
 }

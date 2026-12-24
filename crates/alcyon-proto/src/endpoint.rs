@@ -159,6 +159,15 @@ impl ScState {
         matches!(self, ScState::Ready | ScState::Established | ScState::ShutR)
     }
 
+    /// The state of an endpoint that may be written, once nothing more will be.
+    #[must_use]
+    pub const fn write_ended(self) -> Self {
+        match self {
+            ScState::ShutR => ScState::Closed,
+            _ => ScState::ShutW,
+        }
+    }
+
     /// Whether the endpoint is fully closed or errored.
     #[must_use]
     #[inline]

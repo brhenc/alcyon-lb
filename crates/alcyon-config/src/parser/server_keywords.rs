@@ -77,7 +77,7 @@ const ROUTE: Unimplemented = Refuse("Alcyon does not implement it; requests woul
 pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // src/server.c
     not_for_default!("guid", Arg::Word, Ignore("a global identifier for the CLI and stats")),
-    kw!("ws", Arg::Word, Ignore("the protocol for WebSocket; Alcyon upgrades over HTTP/1.1")),
+    kw!("ws", Arg::Word, Ignore("the protocol for WebSocket; Alcyon upgrades over the one the connection speaks")),
     not_for_default!("id", Arg::Word, Ignore("handled with the other server keywords in parse_server")),
     kw!("idle-ping", Arg::Delay, Ignore("idle connection pings")),
     kw!("max-reuse", Arg::Word, Ignore("handled with the other server keywords in parse_server (h2 only, T540)")),

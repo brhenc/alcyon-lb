@@ -2531,6 +2531,14 @@ impl StreamCore {
         self.rep_window(facts) > 0 || self.pending_resp.as_deref().is_some_and(PendingOut::has_output)
     }
 
+    /// Ends what the server is sent of a tunnel, the client having ended its side.
+    pub(crate) fn end_tunnel_request(&mut self) {
+        if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
+            self.srv_xprt.end_tunnel(sfd);
+        }
+        self.srv_state = self.srv_state.write_ended();
+    }
+
     /// `timeout tunnel` for this stream (see [`StreamCore::tunnel_ms`]); `mode` is the
     /// connection's ([`ConnFacts::mode`]).
     #[must_use]
@@ -2539,7 +2547,7 @@ impl StreamCore {
         let ms = if set != 0 { set } else { self.be_tunnel_ms };
         let on = match facts.mode {
             Mode::Tcp => self.srv_state == ScState::Established,
-            _ => facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.rsp == txn::MsgState::Tunnel && t.req == txn::MsgState::Tunnel),
+            _ => facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel),
         };
         (ms != 0 && on).then_some(ms)
     }
@@ -3798,6 +3806,52 @@ impl TcpSession {
         raw::shutdown_write(fd);
     }
 
+    /// Each side of an HTTP/1 client's tunnel ends on its own, once what came before has gone:
+    /// the client's FIN ends what the server is sent, the server's end is the client's FIN, and
+    /// the other direction goes on. Measured on `HAProxy` 3.6-dev1 for h1 and h2 servers (T548).
+    /// `true` for a tunnel neither side cut: it is over when both have ended.
+    #[cold]
+    pub fn tunnel_half_closes(&mut self) -> bool {
+        if self.is_h2() || !self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
+            return false;
+        }
+        if self.ending.is_some() || matches!(self.srv_state, ScState::Error) {
+            return false;
+        }
+        let cli_ended = matches!(self.cli_state, ScState::ShutR | ScState::Closed);
+        if cli_ended && self.req.is_empty() && self.srv_state.can_write() {
+            self.core.end_tunnel_request();
+        }
+        let srv_ended = matches!(self.srv_state, ScState::ShutR | ScState::Closed);
+        if srv_ended && self.rep.is_empty() {
+            if matches!(self.cli_state, ScState::Ready | ScState::Established) {
+                self.shutw_cli();
+                self.cli_state = ScState::ShutW;
+            }
+            if self.srv_state == ScState::Closed {
+                if let Some(t) = self.strm.txn.as_mut() {
+                    t.rsp = txn::MsgState::Done;
+                    t.srv_reusable = false;
+                    t.close_after = true;
+                }
+            }
+        }
+        true
+    }
+
+    /// A finished tunnel's stream on an h2 server's connection is closed on both sides: the
+    /// connection can carry another request.
+    #[cold]
+    pub fn keep_tunnel_server(&mut self) {
+        if self.strm.txn.as_ref().is_some_and(txn::HttpTxn::finished) && self.srv_state == ScState::Closed && self.ending.is_none() && self.srv_xprt.is_h2() && self.srv_xprt.reusable() && !self.srv_xprt.wants_write() {
+            self.srv_state = ScState::Established;
+            if let Some(t) = self.strm.txn.as_mut() {
+                t.req = txn::MsgState::Done;
+                t.srv_reusable = true;
+            }
+        }
+    }
+
     /// Ends what is sent to the server: `close_notify` first on a TLS connection whose
     /// handshake is done, then the FIN. `option nolinger` on the backend closes with
     /// SO_LINGER {1,0} instead: no close_notify, no FIN, the socket is reset (`PR_O_TCP_NOLING`).
@@ -4456,7 +4510,7 @@ impl TcpSession {
     fn req_body_abandoned(&self) -> bool {
         self.cli_state == ScState::ShutR
             && (match self.strm.txn.as_ref() {
-                Some(t) => !t.req.is_done() && !t.local,
+                Some(t) => !(t.req.is_done() || t.local || t.req == txn::MsgState::Tunnel),
                 None => false,
             })
     }
@@ -4817,6 +4871,16 @@ impl TcpSession {
             let n = t.req.window(data);
             t.request_consumed(data, n);
             self.req.consume(n);
+        }
+        // What an HTTP/2 client still sends for a tunnel the server refused (T548): read, or
+        // its window would not open again.
+        let n = self.core.req.len();
+        if n > 0 && self.is_h2_child() {
+            if let Some(t) = self.core.strm.txn.as_mut().filter(|t| t.rsp != txn::MsgState::Waiting) {
+                if t.drop_refused(n) {
+                    self.req.consume(n);
+                }
+            }
         }
     }
 
@@ -6341,7 +6405,11 @@ impl TcpSession {
         let chunked = self.h2_active().is_some_and(|a| a.chunk_out);
         let sfd = self.core.srv.as_ref().map(AsFd::as_fd).ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
         let htx = alcyon_proto::htx::HtxSliceRef::new(self.core.htx_buf.raw_slice(), self.core.htx_blocks);
-        let r = self.core.srv_xprt.h2_mut().expect("an h2 layer, checked above").send_head(sfd, htx, chunked)?;
+        // The key the proxy made for an HTTP/2 client's websocket stays out of an extended CONNECT.
+        let made_key = self.core.req_ws().is_some_and(|w| w.sent_key.is_some());
+        let h2 = self.core.srv_xprt.h2_mut().expect("an h2 layer, checked above");
+        h2.set_made_key(made_key);
+        let r = h2.send_head(sfd, htx, chunked)?;
         if matches!(r, Io::Done(_)) {
             // The blocks went: a head the send was to write as text is not (X3b-2).
             if self.req_head_deferred.take().is_some() {
@@ -6546,6 +6614,8 @@ impl TcpSession {
                     self.ending.get_or_insert(Ending::ServerAbort);
                     changed = true;
                 }
+                // An upgrade that waits for the server's SETTINGS: a read brings them.
+                Some(Io::WouldBlock) => window = 0,
                 Some(_) => {
                     window = self.req_window();
                     changed = true;
@@ -6561,7 +6631,7 @@ impl TcpSession {
             changed = true;
         }
 
-        if self.srv_state.can_read() && !self.rep.is_full() && self.reads_server() && !self.srv_cant_recv && self.alloc_or_wait_rep()? {
+        if self.srv_side_reads() && !self.rep.is_full() && self.reads_server() && !self.srv_cant_recv && self.alloc_or_wait_rep()? {
             let r = {
                 let sfd = self
                     .core.srv
@@ -6576,6 +6646,10 @@ impl TcpSession {
                 // HAProxy logs `SH` and answers 502. A failure *during* the handshake is
                 // a connect failure instead, which the engine retries (`handshake_failed`),
                 // so it is left to propagate.
+                // Bytes behind a request for a tunnel tell how a refusal ends its stream (T548).
+                if let Some(h2) = self.core.srv_xprt.h2_mut() {
+                    h2.set_early_data(self.core.strm.txn.as_ref().is_some_and(|t| t.tunnel_attempt) && !self.core.req.is_empty());
+                }
                 let r = match self.core.srv_xprt.recv(sfd, dst) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
                     r => r?,
@@ -6587,13 +6661,17 @@ impl TcpSession {
             };
             match r {
                 Io::Eof => {
-                    if let Some(sfd) = self.core.srv.as_ref().map(AsFd::as_fd) {
+                    // The end of an h2 tunnel is its stream's: the connection carries our side
+                    // of it still, and the frames that side needs.
+                    let h2_tunnel = self.srv_xprt.in_h2_tunnel() && self.srv_state != ScState::ShutR;
+                    if let Some(sfd) = self.core.srv.as_ref().map(AsFd::as_fd).filter(|_| !h2_tunnel) {
                         self.core.srv_xprt.send_close_notify(sfd);
                         raw::shutdown_read(sfd);
                     }
                     self.srv_state = match self.srv_state {
                         ScState::Ready | ScState::Established => ScState::ShutR,
-                        ScState::ShutW => ScState::Closed,
+                        // (`ShutR`: the connection under an h2 tunnel whose server side had ended.)
+                        ScState::ShutW | ScState::ShutR => ScState::Closed,
                         other => other,
                     };
                     changed = true;
@@ -6998,6 +7076,13 @@ impl TcpSession {
         }
     }
 
+    /// The server connection is to be read: while the server may send, and for the frames an
+    /// h2 tunnel's request side needs once the server ended its own (T548).
+    #[inline]
+    fn srv_side_reads(&self) -> bool {
+        self.srv_state.can_read() || (self.srv_state == ScState::ShutR && self.srv_xprt.in_h2_tunnel())
+    }
+
     /// What the server side needs from the poller.
     #[must_use]
     #[inline]
@@ -7017,7 +7102,7 @@ impl TcpSession {
                     }
                 } else {
                     Want {
-                        read: self.srv_state.can_read() && !self.rep.is_full() && self.reads_server(),
+                        read: self.srv_side_reads() && !self.rep.is_full() && self.reads_server(),
                         write: self.srv_state.can_write() && ((self.req_window() > 0 && !self.srv_xprt.send_blocked()) || self.srv_xprt.wants_write()),
                     }
                 }

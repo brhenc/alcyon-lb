@@ -1007,15 +1007,3 @@ fn a_tls_handshake_that_ends_in_send_or_recv_puts_the_h2_layer_on_there() {
         assert!(done && text.starts_with(b"HTTP/1.1 200"), "in_send {in_send}: {}", String::from_utf8_lossy(&text));
     }
 }
-
-/// CONNECT to an h2 server: the codec refuses it (no extended CONNECT yet, T548), so the
-/// request fails 502 where `HAProxy` 3.5-dev8 tunnels it (T540's measurements;
-/// docs/differences.md). The server sees no stream.
-#[test]
-fn connect_to_an_h2_server_is_refused_502() {
-    let srv = scripted(Script::Ok { goaway_after: 0 });
-    let p = proxy(&format!("  server s {} proto h2", srv.addr));
-    let (status, _, head) = exchange(p.fe, b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n");
-    assert_eq!(status, 502, "{head}");
-    assert!(srv.streams.lock().unwrap().iter().all(|&n| n == 0), "no stream reached the server");
-}

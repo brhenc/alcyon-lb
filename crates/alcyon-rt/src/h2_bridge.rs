@@ -531,6 +531,9 @@ pub fn pump_request_body(h2: &mut H2MuxContext, active: &mut H2ActiveStream, req
         return (false, 0);
     };
     let mut changed = false;
+    // A tunnel's data is acknowledged as it is taken, however little, as `HAProxy` does: its
+    // sender may wait for that (T548).
+    let grant = if stream.tunnel { 1 } else { 16384 };
     let body = &mut active.body;
     let (before, was_done) = (body.trailer_bytes, body.done);
     let taken = body.consumed;
@@ -548,7 +551,7 @@ pub fn pump_request_body(h2: &mut H2MuxContext, active: &mut H2ActiveStream, req
     // The client may send as much again as has moved on towards the server: a backed-up
     // server stops the grants, and so the client.
     let pending = body.consumed - body.credited;
-    if pending >= 16384 && !body.done {
+    if pending >= grant && !body.done {
         body.credited += pending;
         h2.send_window_update(active.id, pending as u32);
         changed = true;

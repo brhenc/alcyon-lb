@@ -14850,12 +14850,11 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     // The client's END_STREAM on a CONNECT's tunnel ends what the server is sent,
     // once what came before has gone: its FIN, as `HAProxy` sends it, and the stream ends
     // when the server closes (T505).
-    if t.req == MsgState::Tunnel && ch.stream.body.done && cs.core.req.is_empty() && matches!(cs.core.srv_state, ScState::Ready | ScState::Established) {
+    if t.req == MsgState::Tunnel && ch.stream.body.done && cs.core.req.is_empty() && cs.core.srv_state.can_write() {
         if let Some(sfd) = cs.core.srv.as_ref().map(std::os::fd::AsFd::as_fd) {
-            cs.core.srv_xprt.send_close_notify(sfd);
-            crate::raw::shutdown_write(sfd);
+            cs.core.srv_xprt.end_tunnel(sfd);
         }
-        cs.core.srv_state = ScState::ShutW;
+        cs.core.srv_state = cs.core.srv_state.write_ended();
         t.close_after = true;
         moved = true;
     }
@@ -14863,6 +14862,16 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     if crate::h2_bridge::forward_response(h2, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut ch.late_trailers, &mut ch.rsp_head, cap) {
         cs.core.strm.log.term = Some(*b"SD");
         moved = true;
+    }
+    // The server's connection is gone, not only its side of the tunnel: the client's side,
+    // which has nowhere to go, ends too (`DATA` with END_STREAM, then NO_ERROR; T548).
+    if t.req == MsgState::Tunnel && before.1 == MsgState::Tunnel && t.rsp == MsgState::Done && !ch.stream.body.done
+        && matches!(cs.core.srv_state, ScState::Closed | ScState::Error)
+    {
+        h2.send_rst_stream(ch.stream.id, alcyon_proto::h2::H2Error::NoError);
+        ch.stream.body.done = true;
+        cs.core.req.clear();
+        cs.core.strm.log.term = Some(*b"SD");
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
     // Progress on the stream re-arms its own client timer, as `HAProxy`'s stream channels
@@ -16363,7 +16372,10 @@ impl EngineDispatcher<'_> {
         // heads behind waited for `timeout server`, or for ever (T248).
         let mut ran_out = true;
         let snapshot = |entry: &SessionEntry| {
-            (entry.sess.req.len(), entry.sess.rep.len(), entry.sess.strm.txn.as_ref().map(|t| (t.req, t.rsp)))
+            // (An h2 layer refuses an upgrade with no event to come, T548. A connection that failed
+            // before is retried after the passes, not answered in one.)
+            let refused = entry.sess.srv_state == ScState::Closed && entry.sess.srv_xprt.is_h2() && entry.sess.srv_xprt.is_ready();
+            (entry.sess.req.len(), entry.sess.rep.len(), entry.sess.strm.txn.as_ref().map(|t| (t.req, t.rsp)), refused)
         };
         for _ in 0..4 {
             let top = snapshot(entry);
@@ -16425,15 +16437,18 @@ impl EngineDispatcher<'_> {
             return admin;
         }
         let abortonclose = proxies.get(entry.route.proxy_idx).is_none_or(|p| p.abortonclose);
+        let tunnel = entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel);
+        let half_closed = tunnel && entry.sess.tunnel_half_closes();
         let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
             return admin;
         };
         match entry.sess.core.cli_state {
             ScState::Ready | ScState::Established => {}
+            // Each side of a tunnel ends on its own (T548).
+            _ if half_closed => {}
             // The client finished sending. A complete request is still answered; one cut
             // short cannot be.
-            // A tunnel has no end of its own: either side closing ends it, once what is
-            // in flight has been delivered.
+            // A tunnel on an HTTP/2 connection its client left.
             ScState::ShutR if txn.req == MsgState::Tunnel => {
                 txn.close_after = true;
                 txn.aborted = true;
@@ -16457,6 +16472,10 @@ impl EngineDispatcher<'_> {
         }
 
         let drained = !entry.sess.has_pending_output();
+        // An h2 server's connection outlives the tunnel, once its stream is closed (T548).
+        if tunnel {
+            entry.sess.keep_tunnel_server();
+        }
         let Some(txn) = entry.sess.strm.txn.as_ref() else {
             return admin;
         };
@@ -16924,6 +16943,14 @@ impl EngineDispatcher<'_> {
         // the body's end for one that lasts until the close, else `RST_STREAM`, `SD`), as the
         // session did when it moved the response itself before looking here (T280).
         if h2_child && !matches!(txn.rsp, MsgState::Waiting) {
+            return;
+        }
+        // The server ended its side of a tunnel: the client's goes on (`tunnel_half_closes`).
+        // Both ended, it is over and not cut short.
+        if txn.req == MsgState::Tunnel
+            && (entry.sess.core.srv_state == ScState::ShutR
+                || (srv_eof && entry.sess.core.ending.is_none() && matches!(entry.sess.core.cli_state, ScState::ShutR | ScState::Closed)))
+        {
             return;
         }
         match txn.rsp {
@@ -18586,6 +18613,8 @@ impl EngineDispatcher<'_> {
         let mut index: Option<alcyon_proto::response_head::RspHead> = None;
         // The facts of an indexed head, read in the check's pass over it (X3).
         let mut checked_facts = None;
+        // The `sec-websocket-accept` written for an h2 server, which did not send it (T548).
+        let mut made_accept = 0;
         // `index` is the h2 codec's (a canonical start line), not one the check parsed (T618).
         let mut codec_indexed = false;
         // The `http-hardening` profile of the server this response came from (rows 15/16,
@@ -18599,7 +18628,9 @@ impl EngineDispatcher<'_> {
             .map_or(0, |srv| crate::http_hardening::response_mask(proxies[be_idx].srv_set().http_hardening_at(srv)));
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
-            let acc_hres_vio = crate::engine::acc_hres_vio();
+            // An h2 server owes no `sec-websocket-accept`: `check_response` adds it (T548).
+            let from_h2 = if entry.sess.srv_xprt.is_h2() { alcyon_proto::response_head::RSP_FROM_H2 } else { 0 };
+            let acc_hres_vio = crate::engine::acc_hres_vio() & !alcyon_proto::response_head::RSP_FROM_H2 | from_h2;
             // An h2 server's head was indexed by the codec that wrote it (X3b-2): read, not
             // parsed. The index is of the head at the front of `rep` when its length and its
             // status are this head's (an interim head ahead of it has another status).
@@ -18692,10 +18723,14 @@ impl EngineDispatcher<'_> {
                     let req_ws = entry.sess.req_ws().unwrap_or_default();
                     let verdict = match &index {
                         Some(ix) if status != 101 && !ix.upgrade => crate::websocket::Verdict::Keep,
+                        // A `101` cannot come before the request's end (T548).
+                        _ if status == 101 && entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req.is_done()) => crate::websocket::Verdict::Refuse,
+                        // An HTTP/2 client sent no key and is owed no accept for the one made for it.
+                        _ if status == 101 && req_ws.sent_key.is_some() && entry.sess.srv_xprt.is_h2() => crate::websocket::Verdict::Keep,
                         _ => crate::websocket::check_response(&entry.sess.rep.readable()[..total_hdr_len], status, &req_ws, accept),
                     };
                     #[cfg(debug_assertions)]
-                    if index.is_some() {
+                    if index.is_some() && status != 101 {
                         debug_assert_eq!(verdict, crate::websocket::check_response_uncounted(&entry.sess.rep.readable()[..total_hdr_len], status, &req_ws, accept));
                     }
                     if !matches!(verdict, crate::websocket::Verdict::Keep) {
@@ -18715,6 +18750,9 @@ impl EngineDispatcher<'_> {
                         }
                         crate::websocket::Verdict::Rewrite(new) => {
                             note_response_head_write();
+                            if entry.sess.srv_xprt.is_h2() {
+                                made_accept = 48;
+                            }
                             entry.sess.rep.replace_prefix(total_hdr_len, &new);
                             total_hdr_len = new.len();
                         }
@@ -18817,7 +18855,7 @@ impl EngineDispatcher<'_> {
             debug_assert_eq!(n, h2_htx_overcount_uncounted(head), "{:?}", String::from_utf8_lossy(head));
             n
         } else {
-            h2_htx_overcount(&entry.sess.rep.readable()[..total_hdr_len])
+            h2_htx_overcount(&entry.sess.rep.readable()[..total_hdr_len]) + made_accept
         };
         // Read before the `txn` borrow below: the client's protocol is the one the `Connection`
         // (and, for the `set-method HEAD` corner, the body completion) is decided for.
@@ -18905,7 +18943,17 @@ impl EngineDispatcher<'_> {
             && !txn.req_len_long
             && !matches!(framing, crate::txn::Framing::UntilClose | crate::txn::Framing::Tunnel);
         if framing != crate::txn::Framing::Tunnel {
-            txn.refuse_early_data(!entry.sess.core.req.is_empty());
+            let early = entry.sess.core.req.len();
+            if txn.tunnel_attempt && early > 0 {
+                txn.refuse_early_data(true);
+                // An h2 server's stream is reset behind the refusal (T548).
+                if txn.drop_refused(early) {
+                    if entry.sess.core.srv_xprt.is_h2() {
+                        entry.sess.core.strm.log.term.get_or_insert(*b"SD");
+                    }
+                    entry.sess.core.req.clear();
+                }
+            }
         }
         if framing == crate::txn::Framing::UntilClose {
             // The server's close is the only end the client can see.
