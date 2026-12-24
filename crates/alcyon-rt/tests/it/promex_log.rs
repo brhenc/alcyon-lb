@@ -149,7 +149,7 @@ fn promex_log_format_get_head_empty_and_bad_query() {
     let p_fe = common::reserve_addr();
     let p_be = common::reserve_addr();
     let cfg = format!(
-        "global\n  maxconn 64\n\
+        "global\n  nbthread 1\n  maxconn 64\n\
          defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
            log {log} local0\n\
            log-format \"b=%b s=%s T=%Tw/%Tc/%Tr ST=%ST B=%B ts=%ts fwd=%[int(1),when(forwarded)] app=%[int(1),when(toapplet)]\"\n\
@@ -252,7 +252,7 @@ fn promex_httplog_and_client_abort_mid_scrape() {
         let _ = writeln!(bks, "backend bk_{i:03}\n  server s1 127.0.0.1:1\n  server s2 127.0.0.1:1");
     }
     let cfg = format!(
-        "global\n  maxconn 64\n\
+        "global\n  nbthread 1\n  maxconn 64\n\
          defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
          frontend f\n  bind {p_fe}\n  log {log} local0\n  option httplog\n\
            http-request use-service prometheus-exporter if {{ path /metrics }}\n\
