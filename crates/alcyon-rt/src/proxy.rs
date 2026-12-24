@@ -4789,7 +4789,7 @@ impl TcpSession {
         // its window would not open again.
         let n = self.core.req.len();
         if n > 0 && self.is_h2_child() {
-            if let Some(t) = self.core.strm.txn.as_mut().filter(|t| t.rsp != txn::MsgState::Waiting) {
+            if let Some(t) = self.core.strm.txn.as_mut().filter(|t| t.tunnel_attempt && t.rsp != txn::MsgState::Waiting) {
                 if t.drop_refused(n) {
                     self.req.consume(n);
                 }
@@ -6571,8 +6571,10 @@ impl TcpSession {
                 // a connect failure instead, which the engine retries (`handshake_failed`),
                 // so it is left to propagate.
                 // Bytes behind a request for a tunnel tell how a refusal ends its stream (T548).
-                if let Some(h2) = self.core.srv_xprt.h2_mut() {
-                    h2.set_early_data(self.core.strm.txn.as_ref().is_some_and(|t| t.tunnel_attempt) && !self.core.req.is_empty());
+                if self.core.strm.txn.as_ref().is_some_and(|t| t.tunnel_attempt) {
+                    if let Some(h2) = self.core.srv_xprt.h2_mut() {
+                        h2.set_early_data(!self.core.req.is_empty());
+                    }
                 }
                 let r = match self.core.srv_xprt.recv(sfd, dst) {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,

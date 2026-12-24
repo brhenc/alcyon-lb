@@ -618,7 +618,7 @@ impl H2SrvCodec {
         debug_assert!(self.req == ReqBody::Idle, "a head while a request is in progress");
         self.can_open()?;
         let Some(rl) = htx.req_line_bytes() else { return Err(SrvH2Error::Unsupported("request line")) };
-        self.open_stream(rl.method, rl.uri, chunked, htx.header_bytes().map(|(n, v, latin1)| Ok((n, v, latin1))), None)
+        self.open_stream::<false>(rl.method, rl.uri, chunked, htx.header_bytes().map(|(n, v, latin1)| Ok((n, v, latin1))), None)
     }
 
     /// The head: HEADERS (and CONTINUATION). Returns the bytes used, 0 when not whole.
@@ -646,7 +646,7 @@ impl H2SrvCodec {
             };
             Some(Ok((trim(&line[..colon]), trim(&line[colon + 1..]), false)))
         });
-        self.open_stream(method, target, false, lines, None)?;
+        self.open_stream::<false>(method, target, false, lines, None)?;
         Ok(end + 4)
     }
 
@@ -655,8 +655,9 @@ impl H2SrvCodec {
     /// `h2s_snd_bhdrs` writes it: scheme and authority from an absolute target, userinfo
     /// dropped, `*` or `/` for an empty path, `/` before one that starts with `?`, the connection-specific
     /// fields dropped. `chunked`: the body is chunked whatever the fields say. A CONNECT is its
-    /// `:method` and `:authority`; an upgrade starts over with `ext`, as an extended CONNECT.
-    fn open_stream<'a>(
+    /// `:method` and `:authority`; an upgrade starts over with `ext`, as an extended CONNECT
+    /// (`EXT`: a copy of its own, so that an ordinary request pays for none of it).
+    fn open_stream<'a, const EXT: bool>(
         &mut self,
         method: &[u8],
         target: &[u8],
@@ -664,6 +665,7 @@ impl H2SrvCodec {
         fields: impl Iterator<Item = Result<(&'a [u8], &'a [u8], bool), SrvH2Error>> + Clone,
         ext: Option<Extended<'a>>,
     ) -> Result<(), SrvH2Error> {
+        let ext = if EXT { ext } else { None };
         self.head_ix = None;
         if method.is_empty() || target.is_empty() {
             return Err(SrvH2Error::Unsupported("request line"));
@@ -743,17 +745,22 @@ impl H2SrvCodec {
                 _ => std::borrow::Cow::Borrowed(value),
             };
             let value = &*value;
+            // The names looked for below, by their length: most fields are none of them.
+            if !matches!(name.len(), 2 | 4 | 7 | 10 | 14 | 16 | 17) {
+                encode_field_stateless(name, value, &mut blk);
+                continue;
+            }
             let is = |n: &[u8]| name.eq_ignore_ascii_case(n);
             // An upgrade: the pseudo-headers are not those written above, start over. The
             // tokens are compared as `h2s_snd_bhdrs` does, blanks included: `x, upgrade` is not one.
-            if ext.is_none() && is(b"connection") && value.split(|&b| b == b',').any(|t| t.eq_ignore_ascii_case(b"upgrade")) {
+            if !EXT && is(b"connection") && value.split(|&b| b == b',').any(|t| t.eq_ignore_ascii_case(b"upgrade")) {
                 if let Some(e) = upgrade_of(fields.clone()) {
                     self.scratch = blk;
                     self.may_extend(method, body == ReqBody::ChunkSize || has_body(fields.clone()))?;
-                    return self.open_stream(method, target, chunked, fields, Some(e));
+                    return self.open_stream::<true>(method, target, chunked, fields, Some(e));
                 }
             }
-            if ext.is_some() && self.made_key && is(b"sec-websocket-key") {
+            if EXT && self.made_key && is(b"sec-websocket-key") {
                 continue;
             }
             if is(b"connection") || is(b"proxy-connection") || is(b"keep-alive") || is(b"upgrade") {

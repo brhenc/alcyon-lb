@@ -615,6 +615,10 @@ fn draw(proxy: &Proxy, backup: bool, not: Option<usize>) -> Option<usize> {
 /// candidate, so the queue is never picked for a request another server can take.
 #[must_use]
 pub fn random(proxy: &Proxy, draws: u32) -> Option<usize> {
+    // The only server, usable: nothing to draw.
+    if proxy.srv_set().len() == 1 && !proxy.srv_set().backup_at(0) && is_selectable(proxy, 0) {
+        return Some(0);
+    }
     // With `option allbackups`, no usable active server means the draw runs over the
     // backups instead of taking the first one alone (`lbprm.fbck`); without it the
     // first usable backup alone takes it.

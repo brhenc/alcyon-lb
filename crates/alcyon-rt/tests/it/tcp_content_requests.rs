@@ -144,7 +144,9 @@ fn a_tcp_proxy_reads_the_request() {
 fn a_named_acl_and_a_format_read_the_request() {
     let acl = tracks("str(k)", "if p").replace("  tcp-request inspect", "  acl p path /other\n  acl p path /u\n  tcp-request inspect");
     leaves(&acl, &[REQUEST], &[("k", 1)]);
-    let fmt = tracks("var(txn.p)", "").replace("  tcp-request content track", "  tcp-request content set-var-fmt(txn.p) <%[path]>\n  tcp-request content track");
+    // A format does not wait for the request: without the condition it is evaluated on nothing
+    // when the rules run before the first bytes are in.
+    let fmt = tracks("var(txn.p)", "").replace("  tcp-request content track", "  tcp-request content set-var-fmt(txn.p) <%[path]> if { path -m found }\n  tcp-request content track");
     leaves(&fmt, &[REQUEST], &[("</u>", 1)]);
     leaves(&tracks("str(k)", "if { always_true }"), &[REQUEST], &[("k", 1)]);
 }

@@ -57,7 +57,11 @@ fn server(n: &'static str) -> TestServer {
         if n == "1" { S1.parse().unwrap() } else { S2.parse().unwrap() },
         PORT,
     );
-    let listener = TcpListener::bind(addr).expect("bind test server");
+    // The port is part of the cookie, so it cannot be another one: a test that was just handed
+    // it by the kernel gets the time to finish.
+    let listener = (0..200)
+        .find_map(|_| TcpListener::bind(addr).map_err(|_| thread::sleep(std::time::Duration::from_millis(50))).ok())
+        .expect("bind test server");
     listener.set_nonblocking(true).expect("nonblocking");
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
