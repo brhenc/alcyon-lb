@@ -698,8 +698,8 @@ pub struct GlobalSection {
     /// The memory budget in megabytes, `-m` on the command line (`global.rlimit_memmax`): it
     /// sizes `maxconn` and is what `Memmax_MB` shows; it is not a limit on the process.
     pub memmax_mb: Option<u32>,
-    /// Background daemon mode.
-    pub daemon: bool,
+    /// The line of `daemon`: go to the background (`bin/alcyon/daemon.rs`).
+    pub daemon: Option<usize>,
     /// User name for privilege dropping.
     pub user: Option<String>,
     /// Group name for privilege dropping.
@@ -714,7 +714,7 @@ pub struct GlobalSection {
     /// Non-fatal messages of the `global` keywords, printed while the configuration loads.
     pub load_warnings: Vec<LoadWarning>,
     /// Pidfile path.
-    pub pidfile: Option<String>,
+    pub pidfile: Option<(usize, String)>,
     /// `server-state-file` (T490): the file `load-server-state-from-file global` reads;
     /// relative to `server-state-base`, or else to the working directory.
     pub server_state_file: Option<String>,

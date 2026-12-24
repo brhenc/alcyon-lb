@@ -2085,7 +2085,7 @@ pub(crate) fn parse_global_directive(
             Ok(())
         }
         "daemon" => {
-            global.daemon = true;
+            global.daemon = Some(kw.line);
             Ok(())
         }
         // Removed in HAProxy 3.5 (`cfg_parse_global`, src/cfgparse-global.c): the mode is
@@ -2231,9 +2231,19 @@ pub(crate) fn parse_global_directive(
             }
         }
         "pidfile" => {
-            if tokens.len() >= 2 {
-                global.pidfile = Some(tokens[1].text.clone());
+            if global.pidfile.is_some() {
+                global.load_warnings.push(LoadWarning {
+                    line: kw.line,
+                    alert: false,
+                    text: "'pidfile' already specified. Continuing.".into(),
+                    style: crate::ast::global::WarnStyle::Spaced,
+                });
+                return Ok(());
             }
+            let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'pidfile' expects a file name as an argument."));
+            };
+            global.pidfile = Some((kw.line, name.text.clone()));
             Ok(())
         }
         "http-err-codes" | "http-fail-codes" => {

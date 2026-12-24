@@ -16,6 +16,7 @@
 //!   startup logs until the worker writes [`READY_MARK`], its "loaded" signal (on the same
 //!   pipe, so its own startup lines are always ahead of the master's "Loading success.").
 
+use crate::daemon::Detached;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -162,7 +163,7 @@ fn signal(pid: u32, sig: Signal) {
 }
 
 /// `exited with code <n> (<why>)`, as HAProxy's master words it.
-fn exit_text(st: process::ExitStatus) -> (i32, String) {
+pub fn exit_text(st: process::ExitStatus) -> (i32, String) {
     use std::os::unix::process::ExitStatusExt;
     // strsignal(3) for the signals a worker dies of in practice.
     const NAMES: [(i32, &str); 6] =
@@ -278,7 +279,14 @@ fn private_dir() -> io::Result<PathBuf> {
 
 /// Becomes the master. Never returns.
 /// Without `sock` (plain `-W` with `user`/`group`/`chroot`), there is no master CLI.
-pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathBuf>, systemd: bool) -> ! {
+pub fn run(
+    sock: Option<&MasterSocket>,
+    args: &[String],
+    start_dir: Option<PathBuf>,
+    systemd: bool,
+    pid_file: Option<PathBuf>,
+    detached: Option<Detached>,
+) -> ! {
     // Reads NOTIFY_SOCKET and takes it out of the environment the workers inherit.
     alcyon_rt::systemd::init();
     let lifecycle = alcyon_rt::lifecycle::Lifecycle::new();
@@ -348,6 +356,9 @@ pub fn run(sock: Option<&MasterSocket>, args: &[String], start_dir: Option<PathB
         released: false,
         loading_since: None,
         load_timeout: load_timeout(),
+        pid_file,
+        background: detached.is_some(),
+        detached,
     };
     m.start_worker(false);
 
@@ -434,6 +445,10 @@ struct Master {
     /// When the loading worker was started, and whether it was killed for taking too long.
     loading_since: Option<(Instant, bool)>,
     load_timeout: Duration,
+    /// Written, and the launcher told, once the first worker serves.
+    pid_file: Option<PathBuf>,
+    detached: Option<Detached>,
+    background: bool,
 }
 
 /// How long a reloaded worker may take to become ready before it is killed and the reload
@@ -488,6 +503,10 @@ impl Master {
             if let Some(ref d) = self.start_dir {
                 cmd.current_dir(d);
             }
+            if self.background {
+                // Not the launcher's, which whoever started it may be reading to its end.
+                cmd.stdout(Stdio::null());
+            }
             cmd.spawn()
         });
         let mut child = match spawned {
@@ -521,6 +540,14 @@ impl Master {
             st.serving = Some(pid);
             shared.log(&mut st, "NOTICE", "Loading success.");
             self.finish_load(&mut st, true);
+            drop(st);
+            if self.pid_file.take().is_some_and(|p| !crate::handle_pid_file(&p)) {
+                self.stop_workers();
+                process::exit(1);
+            }
+            if let Some(d) = self.detached.take() {
+                d.ready();
+            }
             if self.systemd {
                 let _ = alcyon_rt::systemd::notify_ready();
             }
@@ -630,6 +657,12 @@ impl Master {
     fn terminate(&mut self) -> ! {
         // Sends nothing without a NOTIFY_SOCKET.
         alcyon_rt::systemd::notify_stopping_once();
+        self.stop_workers();
+        process::exit(0);
+    }
+
+    /// Ends every worker at once, and removes what the master left on disk.
+    fn stop_workers(&mut self) {
         for p in self.children.keys() {
             signal(*p, Signal::Term);
         }
@@ -639,7 +672,6 @@ impl Master {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.cleanup();
-        process::exit(0);
     }
 
     fn cleanup(&self) {

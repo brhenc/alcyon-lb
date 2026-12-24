@@ -43,6 +43,7 @@ mod fullconn_minconn;
 mod socket_stats;
 mod client_timeout_connect;
 mod idle_h2c_preface;
+mod daemon_mode;
 mod disable_h2_upgrade;
 mod idle_wakeups;
 mod post_during_connect;
