@@ -529,6 +529,22 @@ pub fn parse_payload_lv_args(args: &[String]) -> Result<(i64, i64, LvOffset), St
     Ok((off1, size, off2))
 }
 
+/// `smp_fetch_payload`: `len` bytes at `offset`, or all there is from `offset` on when `len` is
+/// 0. Never fewer than `len`, and nothing for a range no buffer can hold.
+#[must_use]
+pub fn payload<'a>(d: &'a [u8], args: &[String]) -> Raw<&'a [u8]> {
+    let arg = |i: usize| args.get(i).and_then(|a| a.trim().parse::<usize>().ok()).unwrap_or(0);
+    let (offset, len) = (arg(0), arg(1));
+    let end = offset.saturating_add(len);
+    if end > BUFSIZE {
+        return Raw::No;
+    }
+    match d.get(offset..if len == 0 { d.len().max(offset) } else { end }) {
+        Some(bytes) => Raw::Found(bytes),
+        None => Raw::TooShort,
+    }
+}
+
 /// `smp_fetch_payload_lv`: the bytes whose length is the big-endian number at
 /// `(len offset, len size)` and which start right after it, or at the third argument.
 #[must_use]
@@ -747,6 +763,18 @@ mod tests {
             let _ = (keyshare_groups(&d), sni(&d), alpn(&d), rdp_cookie(&d, Some("x")), rdp_cookie_cnt(&d, None));
             let _ = payload_lv(&d, &["1".into(), "4".into(), "-2".into()]);
         }
+    }
+
+    #[test]
+    fn a_payload_range_is_whole_or_not_there() {
+        let p = |d: &'static [u8], off: &str, len: &str| payload(d, &[off.into(), len.into()]);
+        assert_eq!(p(b"hello", "1", "2"), Raw::Found(&b"el"[..]));
+        assert_eq!(p(b"hello", "1", "0"), Raw::Found(&b"ello"[..]));
+        assert_eq!(p(b"hello", "5", "0"), Raw::Found(&b""[..]));
+        assert_eq!(p(b"hello", "1", "5"), Raw::TooShort);
+        assert_eq!(p(b"hello", "6", "0"), Raw::TooShort);
+        assert_eq!(p(b"hello", "0", "16384"), Raw::TooShort);
+        assert_eq!(p(b"hello", "1", "16384"), Raw::No);
     }
 
     #[test]

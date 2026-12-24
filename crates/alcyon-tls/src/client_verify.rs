@@ -251,6 +251,18 @@ impl BindClientVerifier {
         self.verify_identity_at(identity.identity, identity.now)
     }
 
+    /// Whether a client is served whose certificate did not verify (`crt-ignore-err`,
+    /// `ca-ignore-err`).
+    pub(crate) fn ignores(&self) -> bool {
+        self.crt_ignore_err != X509ErrMask::EMPTY || self.ca_ignore_err != X509ErrMask::EMPTY
+    }
+
+    /// The codes for the certificate of a session that is resumed: without them a rule on
+    /// `ssl_c_verify` would take what was let through for verified.
+    pub(crate) fn verify_again(&self, identity: &Identity<'_>) -> ClientVerifyCodes {
+        self.verify_identity_at(identity, UnixTime::now()).1
+    }
+
     const fn is_ignored(&self, code: i32, is_leaf: bool) -> bool {
         if is_leaf {
             self.crt_ignore_err.contains(code)
@@ -1593,7 +1605,7 @@ mod tests {
 
         // 1. Expired CRL ignored by crt-ignore-err 12: valid leaf passes (12/12/0), while revoked leaf
         //    in that same expired CRL is STILL rejected (Revoked)!
-        let exp_crl_ders = crate::config::load_crl_file(&fx.join("crl-root-expired.pem"), true).expect("exp crl");
+        let exp_crl_ders = crate::config::load_crl_file(&fx.join("crl-root-expired.pem")).expect("exp crl");
         let exp_crls: Vec<CertRevocationList<'static>> = exp_crl_ders
             .into_iter()
             .map(|d| CertRevocationList::Owned(webpki::OwnedCertRevocationList::from_der(d.as_ref()).expect("der")))
@@ -1623,7 +1635,7 @@ mod tests {
 
         // 2. Missing root CRL (ca_err=3 ignored by ca-ignore-err 3) + revoked leaf (crt_err=23 NOT ignored):
         //    exercises `RevMode::Chain -> EndEntity` then `EndEntity` rejecting leaf!
-        let inter1_crl_ders = crate::config::load_crl_file(&fx.join("crl-inter1.pem"), true).expect("i1 crl");
+        let inter1_crl_ders = crate::config::load_crl_file(&fx.join("crl-inter1.pem")).expect("i1 crl");
         let inter1_crls: Vec<CertRevocationList<'static>> = inter1_crl_ders
             .into_iter()
             .map(|d| CertRevocationList::Owned(webpki::OwnedCertRevocationList::from_der(d.as_ref()).expect("der")))

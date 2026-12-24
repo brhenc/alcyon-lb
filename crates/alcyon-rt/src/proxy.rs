@@ -3423,7 +3423,7 @@ impl TcpSession {
         // the connection's store, `engine::conn_vars_enter`, E3-1.)
         // The log the connection started for its next stream: copy only the connection-level
         // timing/counter fields and reset per-stream fields in place (E3-3).
-        c.strm.log.init_from_conn(&owner.strm.log);
+        c.strm.log.init_from_conn(&mut owner.strm.log);
         // (The connection's `tracked_sc` is not copied: each run of the stream binds the
         // connection's slots via `enter_owner_sc`, E3-2; the child holds only its own
         // stream-level `track-sc*` slots.)
@@ -3692,7 +3692,10 @@ impl TcpSession {
         // connection's, live: E3-1, E3-2; stream-level `track-sc*` slots are never handed back.)
         self.local.stick_acct_in = self.local.stick_acct_in.max(child.local.stick_acct_in);
         self.local.stick_out_pending += child.local.stick_out_pending + child.strm.log.bytes_from_server;
+        // The next stream is still timed from where this one started (`init_from_conn`).
+        let start = self.core.strm.log.start;
         self.core.strm.log.reset(self.bytes_in, self.bytes_out);
+        self.core.strm.log.start = start;
         // The memory the stream held for its request is the next stream's (T437): kept by
         // its session when the connection keeps that for its next stream (`keep`, O1b).
         if let Some(o) = self.h2_owner_mut().filter(|_| !keep) {
@@ -5201,10 +5204,6 @@ impl TcpSession {
                 self.strm.log.first_byte_now();
                 self.fail_request(405);
             } else {
-                // The preface is the first request byte of the connection (t_idle, %Ti,
-                // runs from it, as the TLS owner read does); stamp it before the
-                // streams are created from it and clone the owner log.
-                self.strm.log.first_byte_now();
                 let mut h2 = H2MuxContext::new(alcyon_proto::conn::ConnId(0), true);
                 // The global H2 tunables are fixed at load and shared through the engine's
                 // `Arc`; the engine set `self.h2_flood_config` when it admitted this
@@ -5592,7 +5591,6 @@ impl TcpSession {
                         // connection closed below, as HAProxy does, not dropped unsent.
                         let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
                         self.bytes_in += n as u64;
-                        self.strm.log.first_byte_now();
                         changed = true;
                     }
                     Io::Done(_) | Io::WouldBlock => {}
@@ -7128,85 +7126,67 @@ pub(crate) fn waits_for_http_head(expr: &Expr, req_bytes: &[u8]) -> bool {
     reads_http_head(expr) && alcyon_sample::raw_http_head_may_come(req_bytes)
 }
 
-/// A payload-aware ACL term already resolved to its expression (a condition
-/// compiled at load, [`crate::rule_compiled::Cond::eval_extended`]).
-pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry, ctx: &SampleContext, req_bytes: &[u8], can_wait: bool) -> AclEvalResult {
-    if can_wait {
-        // `src/acl.c`: a fetch that returns with `SMP_F_MAY_CHANGE` makes a term
-        // that does not match yet a MISS while the inspect-delay is not over; a
-        // term that matches is a PASS (`acl_exec_cond` breaks on it before ORing
-        // in the miss). `smp_fetch_len` always sets the flag, and
-        // `smp_fetch_proto_http` fails (no parsed head yet) on partial data.
-        if expr.fetch_name == "wait_end" {
-            // `smp_fetch_wait_end`: no sample until the rules cannot wait any longer.
-            return AclEvalResult::MissingData;
-        } else if expr.fetch_name == "req.len" || expr.fetch_name == "len" {
-            if !expr.eval(registry, ctx) {
-                return AclEvalResult::MissingData;
-            }
-        } else if matches!(expr.fetch_name.as_str(), "req.proto_http" | "req_proto_http" | "res.proto_http" | "res_proto_http") {
-            if !expr.eval(registry, ctx) {
-                return AclEvalResult::MissingData;
-            }
-        } else if expr.fetch_name == "req.payload" || expr.fetch_name == "payload" {
-            let offset = expr
-                .fetch_args
-                .first()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let len = expr
-                .fetch_args
-                .get(1)
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(0);
-            let min_needed = if len > 0 {
-                offset.saturating_add(len)
-            } else {
-                let pat_len = expr.matcher.as_ref().map_or(1, alcyon_sample::Matcher::min_pattern_len);
-                offset.saturating_add(pat_len)
-            };
-            if req_bytes.len() < min_needed {
-                return AclEvalResult::MissingData;
-            }
-        }
+/// Whether `expr`, which has not matched yet, may still match when more data comes: its sample is
+/// one `HAProxy` flags `SMP_F_MAY_CHANGE`, or is missing for want of data.
+fn may_match_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
+    match expr.fetch_name.as_str() {
+        // No sample until the rules cannot wait any longer; `smp_fetch_len` always sets the flag.
+        "wait_end" | "req.len" | "req_len" => true,
+        // `src/payload.c`: these read the raw request, which only a TCP stream has.
+        _ if ctx.raw_req.is_none() => false,
+        "req.payload" | "payload" => payload_may_change(expr, req_bytes),
+        "req.proto_http" | "req_proto_http" => alcyon_sample::raw_http_head_may_come(req_bytes),
+        fetch => alcyon_sample::raw_may_change(fetch, &expr.fetch_args, req_bytes) == Some(true) || waits_for_http_head(expr, req_bytes),
     }
+}
 
-    let is_match = expr.eval(registry, ctx);
-    // The raw-buffer fetches (`src/payload.c`) say themselves whether more data could still give them one
-    // (`SMP_F_MAY_CHANGE`): a miss then is not final.
-    let may_change = ctx.raw_req.is_some()
-        && (alcyon_sample::raw_may_change(&expr.fetch_name, &expr.fetch_args, req_bytes) == Some(true) || waits_for_http_head(expr, req_bytes));
-    if can_wait && may_change {
-        return AclEvalResult::MissingData;
-    }
-    if can_wait && !is_match && (expr.fetch_name == "req.payload" || expr.fetch_name == "payload") {
-        let len = expr
-            .fetch_args
-            .get(1)
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(0);
-        // A non-match is not final while the payload can still grow, for an unanchored
-        // substring unless a line delimiter says the message has ended, and for a suffix
-        // or a regex whatever the payload ends with.
-        if len == 0
-            && expr
-                .matcher
-                .as_ref()
-                .is_some_and(|m| m.may_match_later(req_bytes.ends_with(b"\n")))
-        {
-            return AclEvalResult::MissingData;
+/// Whether the sample `req.payload` or `res.payload` takes of `data` may change with more of it:
+/// `smp_fetch_payload` says so of a range not received whole and of one with no end. The FIX
+/// converters decide it themselves from the message (`sample_conv_fix_is_valid`,
+/// `sample_conv_fix_tag_value`): only one that needs more data may change.
+pub(crate) fn payload_may_change(expr: &Expr, data: &[u8]) -> bool {
+    use alcyon_sample::fix;
+    let payload = match alcyon_sample::rawpayload::payload(data, &expr.fetch_args) {
+        alcyon_sample::rawpayload::Raw::Found(payload) => payload,
+        alcyon_sample::rawpayload::Raw::TooShort => return true,
+        alcyon_sample::rawpayload::Raw::No => return false,
+    };
+    match expr.converters.first().map(|(name, args)| (name.as_str(), args)) {
+        Some(("fix_is_valid", _)) => fix::validate_message(payload) == fix::Validity::NeedMoreData,
+        Some(("fix_tag_value", args)) => {
+            let id = args.first().and_then(|a| fix::tag_id(a.trim()));
+            id.is_some_and(|id| fix::tag_value(payload, id) == fix::TagValue::NeedMoreData)
         }
+        _ => expr.fetch_args.get(1).is_none_or(|len| len.trim() == "0"),
     }
-    let effective = if negated { !is_match } else { is_match };
-    if effective {
+}
+
+/// An ACL term already resolved to its expression (a condition compiled at load,
+/// [`crate::rule_compiled::Cond::eval_extended`]), as `acl_exec_cond` (`src/acl.c`) judges it:
+/// one line that matches decides, else one whose sample may still change makes the term a miss
+/// while the rules can wait.
+pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry, ctx: &SampleContext, req_bytes: &[u8], can_wait: bool) -> AclEvalResult {
+    let mut miss = false;
+    let mut hit = false;
+    for line in std::iter::once(expr).chain(&expr.alternates) {
+        // `wait_end` has no sample while the rules can wait.
+        if !(can_wait && line.fetch_name == "wait_end") && line.eval_line(registry, ctx) {
+            hit = true;
+            break;
+        }
+        miss |= can_wait && may_match_with_more(line, ctx, req_bytes);
+    }
+    if !hit && miss {
+        AclEvalResult::MissingData
+    } else if hit != negated {
         AclEvalResult::Matched
     } else {
         AclEvalResult::NotMatched
     }
 }
 
-/// `acl_exec_cond` (src/acl.c): within an alternative a failing term fails it and a
-/// missing one makes it a miss; across alternatives a passing one passes and a miss
+/// `acl_exec_cond` (src/acl.c): within an alternative the first term that fails or is missing
+/// data decides, and the terms after it are not looked at; across alternatives a passing one passes and a miss
 /// leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
 pub fn combine_condition(
     cond: &alcyon_config::AclCondition,
@@ -7235,7 +7215,10 @@ pub(crate) fn combine_suites<'t, T: 't>(
                     suite_res = AclEvalResult::NotMatched;
                     break;
                 }
-                AclEvalResult::MissingData => suite_res = AclEvalResult::MissingData,
+                AclEvalResult::MissingData => {
+                    suite_res = AclEvalResult::MissingData;
+                    break;
+                }
                 AclEvalResult::Matched => {}
             }
         }

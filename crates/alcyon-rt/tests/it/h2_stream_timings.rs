@@ -12,7 +12,15 @@
 //! ```
 //!
 //! and with no reset, `/plain` on 1 then on 3 500 ms later: stream 3 `TR=0 Ta=0 Ti=499`.
-//! Alcyon agrees (the HTTP/3 mux did not, `h3_mux_drain.rs`); these keep it so.
+//!
+//! 3.6-dev1 counts a stream's idle time from the moment the connection's previous stream was
+//! *created* (`h2c_frt_stream_new`, `sess->accept_ts = now_ns`), so stream 3 above has `Ti=1000`
+//! there, and ends it when its own request head is whole, so `TR` is 0 whatever frames came
+//! before the head (T649). Alcyon used to end it at the connection's first byte, a `SETTINGS` or
+//! a `PING` included, and to give a stream opened beside another one the age of the connection
+//! as `TR` and `Ta`.
+//!
+//! Set `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`.
 
 use crate::common;
 
@@ -72,7 +80,7 @@ fn alcyon(be: SocketAddr, collector: &UdpSocket) -> Alcyon {
         collector.local_addr().expect("addr")
     )
     .expect("write cfg");
-    let child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+    let child = common::alcyon_command(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())).arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     assert!(common::wait_listening(port), "alcyon never listened");
     Alcyon { child, port, _cfg: cfg }
 }
@@ -132,7 +140,7 @@ fn the_stream_after_a_reset_stream_is_timed_from_its_own_start() {
     s.write_all(&get(3, b"/after")).expect("get");
     let t = timings(&collector, "/after");
     assert!(t["TR"] <= 50 && t["Ta"] <= 100 && t["Tr"] <= 50, "{t:?}");
-    assert!((400..=700).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+    assert!((900..=1300).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
 }
 
 #[test]
@@ -148,4 +156,58 @@ fn the_stream_after_an_idle_gap_is_timed_from_its_own_start() {
     let t = timings(&collector, "/second");
     assert!(t["TR"] <= 50 && t["Ta"] <= 100, "{t:?}");
     assert!((400..=700).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+}
+
+/// The client opens the connection, sends its preface and `SETTINGS`, and asks 500 ms later (a
+/// browser's preconnect): that wait is idle time, not the request's. `Ti=500 TR=0 Ta=1`.
+#[test]
+fn a_first_request_long_after_the_settings_waited_idle() {
+    let collector = UdpSocket::bind("127.0.0.1:0").expect("collector");
+    let alcyon = alcyon(backend(), &collector);
+    let mut s = client(&alcyon);
+    thread::sleep(Duration::from_millis(500));
+    s.write_all(&get(1, b"/late")).expect("get");
+    let t = timings(&collector, "/late");
+    assert!(t["TR"] <= 50 && t["Ta"] <= 100, "{t:?}");
+    assert!((400..=700).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+}
+
+/// A `PING` between two requests does not start the second one, and a head sent in two parts
+/// counts as received, and as begun, when its last byte is in: `Ti=750 TR=0`.
+#[test]
+fn neither_a_ping_nor_half_a_head_starts_the_request() {
+    let collector = UdpSocket::bind("127.0.0.1:0").expect("collector");
+    let alcyon = alcyon(backend(), &collector);
+    let mut s = client(&alcyon);
+    s.write_all(&get(1, b"/first")).expect("get");
+    timings(&collector, "/first");
+    thread::sleep(Duration::from_millis(250));
+    s.write_all(&frame(6, 0, 0, b"8 bytes!")).expect("ping");
+    thread::sleep(Duration::from_millis(250));
+    let g = get(3, b"/second");
+    s.write_all(&g[..12]).expect("half a head");
+    thread::sleep(Duration::from_millis(250));
+    s.write_all(&g[12..]).expect("the rest");
+    let t = timings(&collector, "/second");
+    assert!(t["TR"] <= 50 && t["Ta"] <= 100, "{t:?}");
+    assert!((650..=1000).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+}
+
+/// Streams opened 300 ms apart while the first is still served are each timed from the one
+/// before: `Ti=300 TR=0 Ta=1` for both, and the end of a stream moves nothing.
+#[test]
+fn streams_beside_a_slow_one_are_timed_from_the_stream_before() {
+    let collector = UdpSocket::bind("127.0.0.1:0").expect("collector");
+    let alcyon = alcyon(backend(), &collector);
+    let mut s = client(&alcyon);
+    s.write_all(&get(1, b"/slow")).expect("get");
+    for (id, path) in [(3, b"/two" as &[u8]), (5, b"/three")] {
+        thread::sleep(Duration::from_millis(300));
+        s.write_all(&get(id, path)).expect("get");
+        let t = timings(&collector, std::str::from_utf8(path).expect("ascii"));
+        assert!(t["TR"] <= 50 && t["Ta"] <= 100 && t["Th"] == 0, "{t:?}");
+        assert!((250..=500).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
+    }
+    let slow = timings(&collector, "/slow");
+    assert!(slow["Ti"] <= 50 && slow["TR"] <= 50 && slow["Ta"] >= 1900, "{slow:?}");
 }

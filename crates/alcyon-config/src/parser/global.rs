@@ -2807,6 +2807,22 @@ pub(crate) fn parse_global_directive(
             global.debug_panic = Some(parse_debug_panic(tokens, kw, cfg!(debug_assertions))?);
             Ok(())
         }
+        "on-unreliable-rules" => {
+            use super::acl_scope::Unreliable;
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+            }
+            super::acl_scope::set_unreliable(match tokens.get(1).map(|t| t.text.as_str()) {
+                Some("warn") => Unreliable::Warn,
+                Some("notice") => Unreliable::Notice,
+                Some("ignore") => Unreliable::Ignore,
+                _ => {
+                    let why = format!("'{}' expects either 'warn', 'notice' or 'ignore' as argument.", kw.text);
+                    return Err(ConfigError::new(kw.line, kw.col, why));
+                }
+            });
+            Ok(())
+        }
         "expose-experimental-directives" => {
             super::acl_scope::allow_experimental();
             Ok(())

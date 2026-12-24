@@ -32,11 +32,13 @@ fn start(tag: &str) -> Proc {
     let fe = common::reserve_addr();
     let d = dir.display();
     let cfg = format!(
-        "global\n  stats socket {d}/s level admin\n\
+        "global\n  stats socket {d}/s level admin\n  stats socket {d}/u level user\n\
          defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
          ring rg\n  format raw\n  size 8192\n\
          peers p\n  peer x {}\n\
          resolvers r\n  nameserver n 127.0.0.1:53\n\
+         backend named\n  stick-table type string len 20 size 10 store gpc0\n  server s1 nohost.invalid:80 resolvers r init-addr none\n\
+         \x20 server-template t 1 _http._tcp.x.invalid resolvers r init-addr none\n\
          backend b\n  server s1 127.0.0.1:1\n  server s2 127.0.0.1:1 check inter 1h disabled\n\
          listen a\n  bind {fe}\n  stick-table type ip size 10 store gpc0\n  acl q src -f {d}/i.acl\n\
          \x20 http-request set-header x %[path,map({d}/m.map)] if q\n  server s1 127.0.0.1:1\n",
@@ -120,4 +122,34 @@ fn a_change_of_address_is_a_warning_a_new_name_a_notice_and_a_done_job_informati
         "show info", "enable server b/s1", "set server b/s1 weight 10", "set table a key 1.2.3.4 data.gpc0 1", "clear table a", "clear counters",
     ]));
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A server still without an address has no family to keep; one of an SRV record takes no name.
+#[test]
+fn a_server_without_an_address_says_why_it_cannot_change() {
+    let p = start("named");
+    assert_eq!(
+        tagged(&p, "set server named/s1 addr 1.2.3.4"),
+        "[4]: Update for the current server address family is only supported through configuration file.\n\n"
+    );
+    assert_eq!(tagged(&p, "set server named/t1 fqdn x.y"), "[3]: set server <b>/<s> fqdn failed because SRV resolution is configured.\n\n");
+}
+
+#[test]
+fn a_maximum_of_something_else_is_an_unknown_command() {
+    let p = start("maxconn");
+    let out = tagged(&p, "set maxconn bogus 3");
+    assert!(out.starts_with("[6]: Unknown command: 'set', but maybe one of the following ones is a better match:\n  set maxconn "), "{out}");
+}
+
+#[test]
+fn one_entry_of_a_table_is_not_for_a_user() {
+    let p = start("entry");
+    assert_eq!(tagged(&p, "set table named key abc data.gpc0 1"), "\n");
+    assert!(tagged(&p, "show table named key abc").contains("key=abc use=0 exp=0 shard=0 gpc0=1\n"));
+    let mut s = UnixStream::connect(p.1.join("u")).unwrap();
+    s.write_all(b"show table named key abc\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert_eq!(out, "Permission denied\n\n");
 }

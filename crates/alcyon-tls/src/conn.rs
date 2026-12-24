@@ -634,6 +634,13 @@ impl TlsCtx {
                 Ok(false)
             }
             Srv::Done(split) => {
+                // A resumed session comes with the certificate and without the result.
+                let again = bind.client_verifier.as_deref().filter(|v| v.ignores()).zip(split.outputs.peer_identity());
+                if let Some((verifier, peer)) = again.filter(|_| !self.tls_info.peer_has_cert) {
+                    let codes = verifier.verify_again(peer.identity());
+                    self.tls_info.peer_verify_codes = codes;
+                    self.tls_info.peer_verify = codes.to_verify_result();
+                }
                 self.finish(split.outputs, split.side_outputs.server_name().map(|n| n.as_ref().to_string()));
                 let t = Traffic { send: Some(split.send), recv: Some(split.receive) };
                 self.session = Some(Session::Server(t));

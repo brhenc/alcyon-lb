@@ -362,7 +362,12 @@ impl StreamLog {
     /// owner connection sets, and resets all per-stream fields in place (reusing `request_line`
     /// memory and releasing capture buffers only when non-empty). Every field is named (no
     /// `..`), so one added to the struct does not compile here until its handling is written.
-    pub fn init_from_conn(&mut self, src: &StreamLog) {
+    ///
+    /// The child's request head is whole, which is where its idle time ends (`%Ti`) and its own
+    /// time begins (`%TR`, `%Ta`), whatever frames came before it. The connection's next stream
+    /// counts its idle time from now, with no handshake in it, whether or not this one is over by
+    /// then (`h2c_frt_stream_new`, `qcs_attach_sc`: `sess->accept_ts = now_ns`; T649).
+    pub fn init_from_conn(&mut self, src: &mut StreamLog) {
         let StreamLog {
             start,
             first_byte,
@@ -396,11 +401,15 @@ impl StreamLog {
             srv_status,
         } = self;
         *start = src.start;
-        *first_byte = src.first_byte;
+        let now = loop_now();
+        *first_byte = Some(now);
         date_cache.set(src.date_cache.get());
         *bytes_in_at_start = src.bytes_in_at_start;
         *bytes_out_at_start = src.bytes_out_at_start;
         *t_handshake = src.t_handshake;
+        src.start = now;
+        src.t_handshake = 0;
+        src.date_cache.set((0, 0));
         // Each H2/H3 stream gets its own monotonic `%rt` (`uniq_id`), matching HAProxy's
         // per-stream `stream_new` id even when multiple streams start concurrently before any
         // finishes (E3-3 fix 3).

@@ -3,6 +3,7 @@
 
 //! TLS configuration types and builders for `alcyon-tls`.
 
+use crate::ca_store::Kind;
 use crate::enckey::EncKey;
 use crate::tcp::crtlist::{self, Line};
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -186,9 +187,7 @@ pub enum CommitCert {
     OtherTransaction(std::path::PathBuf),
     /// The key is not the certificate's. The transaction stays.
     Mismatch,
-    /// A bind needs a key and the payload had none. The transaction is gone.
-    NoKey,
-    /// A bind could not be built with it: no bind changed. The transaction is gone.
+    /// Why no bind changed: the payload had no key a bind can use, or a bind could not be built. The transaction is gone.
     Failed(String),
 }
 
@@ -198,7 +197,7 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
     // In this order everywhere: a provider swap registers files too.
     let _change = crate::tcp::change();
     let mut reg = cert_files();
-    match &reg.transaction {
+    let unreadable = match &reg.transaction {
         None => return CommitCert::NoTransaction,
         Some((other, _)) if other != path => return CommitCert::OtherTransaction(other.clone()),
         Some((_, p)) => {
@@ -206,8 +205,9 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
             if unfit == Some(crate::tcp::Unfit::Mismatch) {
                 return CommitCert::Mismatch;
             }
+            matches!(unfit, Some(crate::tcp::Unfit::Key(_)))
         }
-    }
+    };
     let Some((_, mut pending)) = reg.transaction.take() else {
         return CommitCert::NoTransaction;
     };
@@ -217,16 +217,16 @@ pub fn commit_cert_file(path: &std::path::Path) -> CommitCert {
     };
     let dots = crate::tcp::uses(path);
     let done = match &pending.key {
-        Some(key) => crate::tcp::commit(path, &pending.certs, key).map_err(CommitCert::Failed),
-        None if dots > 0 => Err(CommitCert::NoKey),
-        None => Ok(()),
+        Some(key) if !unreadable => crate::tcp::commit(path, &pending.certs, key).map_err(|e| format!("unable to load SSL certificate from file '{}': {e}", path.display())),
+        _ if dots > 0 => Err(format!("unable to load SSL private key into SSL Context '{}': passed a null parameter", path.display())),
+        _ => Ok(()),
     };
     if done.is_ok() {
         reg.files.insert(path.to_path_buf(), CertFile { certs: pending.certs.clone(), chain_path });
     }
     // The signing keys are made; the bytes they were made from go.
     pending.drop_zeroed();
-    done.err().unwrap_or(CommitCert::Committed { dots })
+    done.err().map_or(CommitCert::Committed { dots }, CommitCert::Failed)
 }
 
 /// The answer of an `abort ssl cert`.
@@ -282,92 +282,6 @@ pub fn cert_file_entry(
     Some((status, e.certs.clone(), e.chain_path.clone()))
 }
 
-/// What `show ssl ca-file` remembers about one CA file: the DER of every certificate it holds,
-/// in file order, and whether a `bind` uses it (the oracle reports it `Used` only then).
-#[derive(Clone, Debug)]
-struct CaFileEntry {
-    certs: Vec<CertificateDer<'static>>,
-    used_by_bind: bool,
-}
-
-/// The CA files loaded by any `bind` or `server`, keyed by the exact path from the
-/// configuration, plus the special `@system-ca` entry. `show ssl ca-file` lists what is in
-/// memory, so the DER is kept here rather than re-read from disk. Populated once, at load; a
-/// file used by several binds or servers is registered once, because the map is keyed by path.
-///
-/// The store is initialized lazily, so a configuration that loads no CA files (and never runs
-/// `show ssl ca-file`) allocates nothing for it: this keeps the binary's startup footprint
-/// unchanged for such configurations (the `memmax` test runs a CA-less config under `-m 1`).
-static CA_FILES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CaFileEntry>>> =
-    std::sync::OnceLock::new();
-
-/// The CA-file registry, allocated on first use; every CA-less configuration leaves it uncreated.
-fn ca_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CaFileEntry>> {
-    CA_FILES
-        .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Record a CA file and the certificates it holds, as loaded for a `bind` or a `server`. The file
-/// is read only the first time a path is seen (the closure runs only on insertion), so each
-/// distinct path is loaded once even if several binds/servers share it. `used_by_bind` is OR-ed so
-/// a file used by both is still reported `Used`.
-pub fn register_ca_file(path: std::path::PathBuf, used_by_bind: bool) {
-    // `ca-file @system-ca` names the system store, which `show ssl ca-file` lists as its own
-    // pseudo-entry, once (review, C0217).
-    if path.as_os_str() == "@system-ca" {
-        return;
-    }
-    let mut map = ca_files();
-    // `read_path` is cloned so the closure can borrow it after `path` is moved into the map
-    // entry; the closure (and thus the file read) runs only on first insertion.
-    let read_path = path.clone();
-    let entry = map.entry(path).or_insert_with(|| CaFileEntry {
-        certs: read_ca_certs(&read_path),
-        used_by_bind: false,
-    });
-    entry.used_by_bind |= used_by_bind;
-}
-
-/// The names of every CA file loaded, sorted, as `show ssl ca-file` lists them.
-pub fn ca_file_names() -> Vec<std::path::PathBuf> {
-    ca_files().keys().cloned().collect()
-}
-
-/// The in-memory DER of every certificate in the named CA file, in file order, `None` when it
-/// was not loaded.
-pub fn ca_file_certs(path: &std::path::Path) -> Option<Vec<CertificateDer<'static>>> {
-    ca_files().get(path).map(|entry| entry.certs.clone())
-}
-
-/// Whether the named CA file was loaded by a `bind`; `show ssl ca-file` reports it `Used` only
-/// then, matching the oracle's `ckch_inst_link` check.
-pub fn ca_file_used_by_bind(path: &std::path::Path) -> bool {
-    ca_files().get(path).map(|entry| entry.used_by_bind).unwrap_or(false)
-}
-
-/// The raw DER of every certificate in a CA PEM file, in file order, as `show ssl ca-file`
-/// displays them. `load_ca_file` keeps only the parsed store, so this re-reads the file for the
-/// CLI; it runs at load time only.
-///
-/// The oracle lists them in its `X509_STORE`'s iteration order (`X509_STORE_get0_objects`), an
-/// OpenSSL internal: measured 2026-12-20 on 3.5-dev11, five certificates came out in a different
-/// order for each of two file orders, sorted neither by position, name nor subject hash. Alcyon
-/// keeps the file's order (review, C0217).
-fn read_ca_certs(path: &std::path::Path) -> Vec<CertificateDer<'static>> {
-    let mut certs = Vec::new();
-    if let Ok(file) = std::fs::File::open(path) {
-        let mut reader = std::io::BufReader::new(file);
-        for item in rustls_pemfile::read_all(&mut reader) {
-            if let Ok(rustls_pemfile::Item::X509Certificate(cert)) = item {
-                certs.push(cert);
-            }
-        }
-    }
-    certs
-}
-
 /// Sessions a server keeps for resumption by session ID: `HAProxy`'s default
 /// `tune.ssl.cachesize`.
 pub(crate) const SESSION_CACHE_SIZE: usize = 20000;
@@ -382,7 +296,7 @@ pub(crate) fn unix_now() -> u64 {
 }
 
 /// What the system says of `e`, without the number Rust adds.
-fn strerror(e: &std::io::Error) -> String {
+pub(crate) fn strerror(e: &std::io::Error) -> String {
     let text = e.to_string();
     text.split(" (os error").next().unwrap_or_default().to_string()
 }
@@ -393,29 +307,21 @@ pub fn no_certificate(path: &str, e: &std::io::Error) -> String {
     format!("unable to stat SSL certificate from file '{path}' : {}.", strerror(e))
 }
 
-/// Loads CA certificates from a PEM file or directory into a root store.
+/// Loads CA certificates from a PEM file into a root store.
 ///
 /// # Errors
 /// Returns an error if reading the file fails or no valid certificates are found.
 pub fn load_ca_file(path: &std::path::Path) -> Result<rustls24::RootCertStore, String> {
-    let mut root_store = rustls24::RootCertStore::empty();
-    let file = std::fs::File::open(path)
-        .map_err(|e| format!("Couldn't open the ca-file '{}' ({}).", path.display(), strerror(&e)))?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut count = 0;
-    for item in rustls_pemfile::read_all(&mut reader) {
-        let item = item.map_err(|e| format!("Failed to read PEM in {}: {}", path.display(), e))?;
-        if let rustls_pemfile::Item::X509Certificate(cert) = item {
-            root_store
-                .add(cert)
-                .map_err(|e| format!("Failed to add certificate to root store: {e}"))?;
-            count += 1;
-        }
+    roots_of(&crate::ca_store::CaFile::read_ca(path)?)
+}
+
+/// The trust anchors of a file.
+fn roots_of(file: &crate::ca_store::CaFile) -> Result<rustls24::RootCertStore, String> {
+    let mut roots = rustls24::RootCertStore::empty();
+    for cert in &file.certs {
+        roots.add(cert.clone()).map_err(|e| format!("Failed to add certificate to root store: {e}"))?;
     }
-    if count == 0 {
-        return Err(format!("No CA certificates found in {}", path.display()));
-    }
-    Ok(root_store)
+    Ok(roots)
 }
 
 /// Standard locations for system CA certificate bundles.
@@ -552,60 +458,12 @@ pub fn load_server_ca(path: &std::path::Path) -> Result<rustls24::RootCertStore,
     if path.as_os_str() == "@system-ca" {
         return Ok(load_system_ca_roots());
     }
-    load_ca_file(path)
+    crate::ca_store::load(path, Kind::Ca).and_then(|f| roots_of(&f))
 }
 
-/// What `show ssl crl-file` remembers about one CRL file: the DER of its lists, in file order,
-/// and whether a `bind` uses it.
-#[derive(Clone)]
-struct CrlFileEntry {
-    lists: Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>,
-    used_by_bind: bool,
-}
-
-/// The CRL files read since the start.
-static CRL_FILES: std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-fn crl_files() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<std::path::PathBuf, CrlFileEntry>> {
-    CRL_FILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Whether a line of the configuration names the `crl-file` `path`.
-pub(crate) fn crl_file_known(path: &std::path::Path) -> bool {
-    crl_files().contains_key(path)
-}
-
-/// The names of every CRL file loaded, sorted.
-#[must_use]
-pub fn crl_file_names() -> Vec<std::path::PathBuf> {
-    crl_files().keys().cloned().collect()
-}
-
-/// The DER of every list in a loaded CRL file, in file order, and whether a `bind` uses it.
-#[must_use]
-pub fn crl_file_lists(path: &std::path::Path) -> Option<(Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, bool)> {
-    crl_files().get(path).map(|e| (e.lists.clone(), e.used_by_bind))
-}
-
-/// Loads the PEM-encoded CRLs of the `crl-file` of a `bind` or of a server.
-pub(crate) fn load_crl_file(path: &std::path::Path, for_bind: bool) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("Couldn't open the crl-file '{}' ({e})", path.display()))?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut crls = Vec::new();
-    for item in rustls_pemfile::read_all(&mut reader) {
-        let item = item.map_err(|e| format!("Failed to read PEM in {}: {e}", path.display()))?;
-        if let rustls_pemfile::Item::Crl(crl) = item {
-            crls.push(crl);
-        }
-    }
-    if crls.is_empty() {
-        return Err(format!("No CRL found in {}", path.display()));
-    }
-    let mut files = crl_files();
-    let entry = files.entry(path.to_path_buf()).or_insert_with(|| CrlFileEntry { lists: Vec::new(), used_by_bind: false });
-    entry.lists.clone_from(&crls);
-    entry.used_by_bind |= for_bind;
-    Ok(crls)
+/// The lists of the `crl-file` `path`.
+pub(crate) fn load_crl_file(path: &std::path::Path) -> Result<Vec<rustls24::pki_types::CertificateRevocationListDer<'static>>, String> {
+    crate::ca_store::load(path, Kind::Crl).map(|f| f.crls.clone())
 }
 
 /// `ssl_sock_srv_hostcheck` (`src/ssl_sock.c`): does the certificate name `pattern` cover
@@ -972,7 +830,8 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
     if let Some(lists) = bind.crt_lists.as_deref() {
         let mut seen = std::collections::BTreeSet::new();
         for (pos, file) in &lists.files {
-            let _ = write!(k, "|crt-list {pos}:");
+            // Its name too: `add ssl crt-list` edits one list, not every list that reads the same.
+            let _ = write!(k, "|crt-list {pos}:{file}:");
             // The text itself: it says what the names are.
             let text = std::fs::read(file).ok()?;
             k.push_str(&String::from_utf8_lossy(&text));
@@ -1055,9 +914,8 @@ impl Loader<'_> {
         let entries = std::fs::read_dir(path).map_err(|e| format!("Failed to read directory {path}: {e}"))?;
         // By name (`scandir` with `alphasort` in `crtlist_load_cert_dir`): the first one is the
         // bind's default certificate.
-        let mut files = entries
-            .map(|e| e.map(|e| e.file_name()).map_err(|e| format!("Failed to read directory entry in {path}: {e}")))
-            .collect::<Result<Vec<_>, String>>()?;
+        let files = entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>();
+        let mut files = files.map_err(|e| format!("Failed to read directory entry in {path}: {e}"))?;
         files.sort_unstable();
         let mut found = Vec::new();
         for file in files {

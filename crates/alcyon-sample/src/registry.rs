@@ -306,7 +306,7 @@ pub fn raw_http_head_may_come(bytes: &[u8]) -> bool {
     }
     match bytes.windows(2).rposition(|w| w == b"\r\n") {
         Some(end) => is_http_head(&bytes[..end]),
-        None => bytes.split(|&b| b == b' ').next().is_some_and(|method| method.iter().all(u8::is_ascii_uppercase)),
+        None => bytes.split(|&b| b == b' ').next().is_some_and(|method| method.iter().all(|&b| crate::argspec::is_tchar(b))),
     }
 }
 
@@ -3983,35 +3983,13 @@ impl Registry {
             if ctx.req_entity().is_some() {
                 return None;
             }
-            let offset = args.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            let len = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-
-            if let Some(body) = ctx.req_body() {
-                if offset >= body.len() {
-                    return None;
-                }
-                let slice = if len == 0 || offset.saturating_add(len) > body.len() {
-                    &body[offset..]
-                } else {
-                    &body[offset..offset + len]
-                };
-                return Some(Sample::Bin(slice.to_vec()));
+            payload_sample(&ctx.req_body()?, args)
+        }
+        fn payload_sample(buffer: &[u8], args: &[String]) -> Option<Sample> {
+            match crate::rawpayload::payload(buffer, args) {
+                crate::rawpayload::Raw::Found(bytes) => Some(Sample::Bin(bytes.to_vec())),
+                _ => None,
             }
-
-            if let Some(h) = ctx.htx_slice() {
-                let body = h.body_bytes();
-                if offset >= body.len() {
-                    return None;
-                }
-                let slice = if len == 0 || offset.saturating_add(len) > body.len() {
-                    &body[offset..]
-                } else {
-                    &body[offset..offset + len]
-                };
-                return Some(Sample::Bin(slice.to_vec()));
-            }
-
-            None
         }
         self.register_fetch(FetchDesc {
             name: "req.payload",
@@ -4094,14 +4072,7 @@ impl Registry {
         let response_payload_fetch_early: FetchFn = |ctx, args| {
             // `payload` takes the direction of the rule set that runs it.
             if ctx.raw_res.is_some() && ctx.raw_req.is_none() {
-                let body = ctx.res_body?;
-                let offset = args.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let len = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                if offset >= body.len() {
-                    return None;
-                }
-                let end = if len == 0 || offset.saturating_add(len) > body.len() { body.len() } else { offset + len };
-                return Some(Sample::Bin(body[offset..end].to_vec()));
+                return payload_sample(ctx.res_body?, args);
             }
             request_payload_fetch(ctx, args)
         };
@@ -4111,20 +4082,7 @@ impl Registry {
             func: response_payload_fetch_early,
         });
 
-        let response_payload_fetch: FetchFn = |ctx, args| {
-            let body = ctx.res_body?;
-            let offset = args.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            if offset >= body.len() {
-                return None;
-            }
-            let len = args.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-            let slice = if len == 0 || offset.saturating_add(len) > body.len() {
-                &body[offset..]
-            } else {
-                &body[offset..offset + len]
-            };
-            Some(Sample::Bin(slice.to_vec()))
-        };
+        let response_payload_fetch: FetchFn = |ctx, args| payload_sample(ctx.res_body?, args);
         self.register_fetch(FetchDesc {
             name: "res.payload",
             out_type: SampleType::Bin,
@@ -11244,9 +11202,10 @@ mod tests {
                 headers: vec![header("Host", "h"), header("X-Empty", ""), header("x-k", "v w")],
             })
         );
-        for other in [&b"\x16\x03\x01"[..], b"get /", b"GET /\r\nHost", b"GET / HTTP/1.1\r\nno colon\r\n"] {
+        for other in [&b"\x16\x03\x01"[..], b"G@T /", b"GET /\r\nHost", b"GET / HTTP/1.1\r\nno colon\r\n"] {
             assert!(!raw_http_head_may_come(other), "{other:?}");
         }
+        assert!(raw_http_head_may_come(b"get /"), "any token is a method");
     }
 
     #[test]

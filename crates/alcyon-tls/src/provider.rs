@@ -29,6 +29,7 @@
 use alcyon_config::TlsCryptoProvider;
 use rustls24::crypto::CryptoProvider;
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -100,6 +101,22 @@ pub trait Rebuild: Send + Sync {
     /// # Errors
     /// What the configuration does not build with on `p`, naming it.
     fn prepare(self: Arc<Self>, p: TlsCryptoProvider) -> Result<Option<Publish>, String>;
+
+    /// Builds this configuration again with the content that the CA or CRL file `file` has now
+    /// (`crate::ca_store`), on every provider it is built on. `Ok(None)`: it does not verify
+    /// with that file.
+    ///
+    /// # Errors
+    /// Why it does not build with it.
+    fn renew(self: Arc<Self>, _file: &Path) -> Result<Option<Publish>, String> {
+        Ok(None)
+    }
+
+    /// How many of `HAProxy`'s instances use the CA or CRL file `file`. `None`: its lines do not
+    /// name it. `Some(0)`: they do, and `HAProxy` counts none of them.
+    fn uses(&self, _file: &Path) -> Option<usize> {
+        None
+    }
 }
 
 /// The configurations a swap builds again. Weak: a configuration dropped (a `-c` check's, a
@@ -120,6 +137,26 @@ pub fn register(c: Weak<dyn Rebuild>) {
         r.swept = r.live.len();
     }
     r.live.push(c);
+}
+
+fn live() -> Vec<Arc<dyn Rebuild>> {
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner).live.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Builds every registered configuration that verifies with the CA or CRL file `file` again,
+/// and publishes them once all are built. The caller holds `crate::tcp::change`.
+///
+/// # Errors
+/// The first one that does not build: then nothing is published.
+pub(crate) fn renew(file: &Path) -> Result<(), String> {
+    let built = live().into_iter().map(|c| c.renew(file)).collect::<Result<Vec<_>, _>>()?;
+    built.into_iter().flatten().for_each(|publish| publish());
+    Ok(())
+}
+
+/// How many instances use the CA or CRL file `file` (`None`: no live line names it).
+pub(crate) fn uses(file: &Path) -> Option<usize> {
+    live().iter().filter_map(|c| c.uses(file)).reduce(|a, b| a + b)
 }
 
 /// Makes `p` the provider of the handshakes that start from now on, after building every
@@ -236,5 +273,8 @@ mod tests {
         drop(r);
         // A live one would have been asked to rebuild; `Gone` has nothing to publish.
         assert!(Arc::new(Gone).prepare(TlsCryptoProvider::ALL[0]).unwrap().is_none());
+        // Nor does it verify with a file.
+        assert!(Arc::new(Gone).renew(Path::new("ca")).unwrap().is_none());
+        assert_eq!(Gone.uses(Path::new("ca")), None);
     }
 }

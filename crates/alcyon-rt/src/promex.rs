@@ -514,7 +514,7 @@ fn gen_row(c: &Ctx<'_>, kind: Kind, p_idx: usize, s_idx: usize, buf: &mut String
         Kind::Back => crate::stats::write_backend_row(buf, Csv, proxy, c.pid, iid, true, false, None),
         Kind::Server => {
             let check = crate::track::check_view(proxy, c.checks, p_idx, s_idx);
-            crate::stats::write_server_row(buf, Csv, proxy, s_idx, check, c.pid, iid, proxy.server_puid(s_idx), true, false);
+            crate::stats::write_server_row(buf, Csv, proxy, s_idx, check, c.proxies.srv_conns(p_idx, s_idx), iid, proxy.server_puid(s_idx), true, false);
         }
     }
     offs.clear();
@@ -706,12 +706,6 @@ const UNTRACKED: &[&str] = &[
     "agg_server_check_status",
     "agg_check_status",
     "lastsess",
-    "priv_idle_cur",
-    "srv_icur",
-    "idle_conn_cur",
-    "safe_conn_cur",
-    "used_conn_cur",
-    "need_conn_est",
     "reqbin",
     "reqbout",
     "resbin",

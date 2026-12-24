@@ -764,14 +764,12 @@ struct Session {
 fn read_payload(reader: &mut impl BufRead, out: &mut UnixStream, cmd: &str, interactive: bool, reply: &mut String) -> Option<Option<String>> {
     let Some((_, end)) = alcyon_rt::applet::payload_marker(cmd) else { return Some(None) };
     // The answers to the commands before it on the line come before its prompts.
-    if out.write_all(std::mem::take(reply).as_bytes()).is_err() {
-        return None;
-    }
+    out.write_all(std::mem::take(reply).as_bytes()).ok()?;
     let mut body = String::new();
     loop {
         // HAProxy prompts for each line of a payload.
-        if interactive && out.write_all(b"+ ").is_err() {
-            return None;
+        if interactive {
+            out.write_all(b"+ ").ok()?;
         }
         let start = body.len();
         if reader.read_line(&mut body).ok()? == 0 || !body.ends_with('\n') {

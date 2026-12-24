@@ -467,7 +467,7 @@ fn inspect_delay_is_a_maximum_not_a_fixed_wait() {
              timeout server 20s\n\n\
              frontend fe\n\tbind 127.0.0.1:{port}\n\t\
              tcp-request inspect-delay 5s\n\t\
-             tcp-request content reject if {{ req.payload(0,0) -m sub NEVERMATCHES }}\n\t\
+             tcp-request content reject if {{ req.payload(0,8) -m sub NEVER }}\n\t\
              default_backend be\n\n\
              backend be\n\tserver s1 127.0.0.1:{}\n",
             be.port
@@ -479,8 +479,9 @@ fn inspect_delay_is_a_maximum_not_a_fixed_wait() {
     let started = Instant::now();
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(15))).ok();
-    // The whole payload in one write: the rules can decide immediately and they do not
-    // match, so there is nothing left for the delay to wait for.
+    // The eight bytes the rule reads are in the one write: it can decide immediately and does
+    // not match, so there is nothing left for the delay to wait for. (`req.payload(0,0)` has
+    // no end: `HAProxy` waits for a match in it until the delay is over.)
     s.write_all(b"entirely benign traffic, decided on the first pass\n")
         .expect("write");
     s.flush().ok();

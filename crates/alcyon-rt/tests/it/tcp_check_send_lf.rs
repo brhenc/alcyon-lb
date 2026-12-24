@@ -240,7 +240,8 @@ fn send_lf_whose_socket_is_reset_mid_send_fails_the_step() {
         let _ = rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO));
     });
     let rules = format!("  tcp-check send-lf \"{}\"\n", "A".repeat(8 * 1024 * 1024));
-    let line = check_line(&tcp_body(srv, &rules, "1s"));
+    // 4 s: the render alone took 1.8 s in a debug build on a loaded host (12-24).
+    let line = check_line(&tcp_body(srv, &rules, "4s"));
     has(&line, &["failed, reason: Layer7 invalid response", "at step 2 of tcp-check"]);
 }
 

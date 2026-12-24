@@ -252,7 +252,8 @@ Different, and what to do instead:
 |---|---|---|
 | `fc_err` (in `option httpslog`) | the connection error code (48 for a client that reset) | always `0` |
 | `ssl_c_err`, `ssl_c_ca_err`, `ssl_fc_err` | the verify error and the last TLS error | `0` on a TLS connection, no sample otherwise |
-| `show stat` `h1_*`, `h2_*`, `ssl_*`, `connect`, `reuse`, `srv_icur`, `idle_conn_cur`, `req_rate` windows, `agg_*`, `reqbin`.. | filled | empty (not counted) |
+| `show stat` `h1_*`, `h2_*`, `ssl_*`, `connect`, `reuse`, `req_rate` windows, `agg_*`, `reqbin`.. | filled | empty (not counted) |
+| `show stat` `srv_icur`, `idle_conn_cur`, `safe_conn_cur`, `used_conn_cur`, `need_conn_est`, `priv_idle_cur`; `show servers conn` | the server's connection lists | the same, of Alcyon's pools; what differs is in [Connection gauges of a server](#connection-gauges-of-a-server-t667) |
 | `smax` of a server or backend | the peak when a stream started | the peak seen when a stream ended (the same for a request that overlaps another, never above it) |
 | `show info` `CumConns`, `CumReq` | count the CLI connection too | do not |
 | `log` to a unix datagram socket | works | works (`unix@/path`, `/path`, `unix@@abstract`); not compared with HAProxy, whose `sendmsg()` to a socket bound in the test failed with ENOENT |
@@ -302,8 +303,6 @@ go on. What differs:
   `curves`, `ecdhe`, `ktls`, `npn`, `sigalgs`, `ocsp-update`, the file keywords of a `crt-store`
   line (`ocsp`, `issuer`, `key`, `sctl`, `alias`), and a version below TLS 1.2. HAProxy accepts them.
 - On a QUIC `bind` (`quic4@`, `quic6@`) a line with options is refused; lines without them work.
-- Adding a line with options reads the CA and CRL files it names from the disk again. HAProxy
-  uses the ones it read at the start.
 - A certificate named through a `crt-store` (`@store/name`) is listed under the path of its file.
 
 ## `tune.alcyon.reported-version <x.y.z[-text]>`: an Alcyon-only global keyword (T685)
@@ -329,6 +328,24 @@ configuration and forks; a program with threads cannot do that safely, so Alcyon
 again and waits until that process is ready. So the configuration is read twice, and a
 `ssl-passphrase-cmd` can run twice. If a file changes between the two readings, the second one
 counts, and its errors are reported like those of the first.
+
+## Replacing CA files and CRLs at runtime (`ssl ca-file`, `ssl crl-file`, T655 C2)
+
+`new`, `set`, `add` (CA files only), `commit`, `abort`, `del` and `show` work as in HAProxy, with its
+answers. A commit reaches every bind, `crt-list` line, server, server added at run time and health
+check that names the file; open connections go on. As in HAProxy, a CA file that only `server`
+lines name can be deleted, a CRL file that a line names cannot. What differs:
+
+- **A commit that cannot work fails and changes nothing**: a CA file without a certificate, or a CRL
+  file without a list, that a verifying line needs, and a list webpki does not read (X.509 v1).
+  HAProxy commits the first two and then refuses every peer; it takes v1 lists.
+- **Sessions end with the commit.** A client whose certificate a new CRL revokes gets a full
+  handshake and is refused. HAProxy resumes its session until that expires. On a bind with
+  `tls-ticket-keys` a ticket is good only for the same CA and CRL content, in other processes too.
+- Servers with `ca-file` and without `crt` get the new files as well. HAProxy leaves them on the old
+  ones. (Neither shows a dot for them.)
+- Certificates in a `crl-file` and lists in a `ca-file` are not used for verification.
+- `@system-ca` is listed and cannot be changed.
 
 ## An IP address as the SNI to a server is not sent (T538)
 
@@ -713,8 +730,8 @@ handshakes completed on each provider since start, front and back, QUIC included
 
 `set ssl crypto-provider ring|ring-alcyon` (CLI, admin level) changes the provider at run time, for
 the handshakes that start after it. Every TLS configuration (each `bind ... ssl`, each `server ...
-ssl` and its checks) is built again on the new provider, reading its certificate, CA and CRL files
-again; only once all of them are built is the new provider published, so a file that no longer
+ssl` and its checks) is built again on the new provider, with the CA and CRL files as the process has
+them (a content committed on the CLI is kept); only once all of them are built is the new provider published, so a file that no longer
 loads leaves everything as it was and the answer says `Crypto provider unchanged ('ring'): <the
 error>`. A connection already open keeps the session and the provider it started with, and so does
 the server connection of its session. A configuration keeps both builds once it has them: swapping
@@ -908,7 +925,6 @@ Left out, because Alcyon does not count them (printing 0 would pass a default fo
 | families | why |
 |---|---|
 | `haproxy_{frontend,backend,server}_{req,res}_bytes_{in,out}_total` | bytes by direction are not tracked |
-| `haproxy_server_{idle,private_idle,unsafe_idle,safe_idle,used,need}_connections_current` | no per-server connection pool gauges |
 | `haproxy_{backend,server}_last_session_seconds` | `lastsess` is not tracked |
 | `haproxy_resolver_*` | present once a `resolvers` section is configured (T485); the implicit `default` section (C0241) is built like any other, so its rows appear too |
 | `haproxy_frontend_intercepted_requests_total`, `haproxy_{frontend,backend}_http_cache_hint_hits_total` | not tracked |
@@ -1175,6 +1191,13 @@ apply:
 * **X.509 v1 CRLs:** HAProxy (OpenSSL) accepts v1 CRLs, while `rustls-webpki`
   (`OwnedCertRevocationList::from_der`) requires RFC 5280 v2 CRLs (`UnsupportedCrlVersion`).
   Issue v2 CRLs (e.g. with `crlnumber` enabled in OpenSSL).
+* **A CRL for every issuer up to the configured CA:** with an intermediate CA in `ca-file`, HAProxy
+  also wants the list of the root that issued the intermediate and refuses the client without it;
+  Alcyon stops at the CA it was given.
+* **Resumed sessions with `crt-ignore-err` / `ca-ignore-err`:** HAProxy does not resume the session
+  of a certificate that did not verify. Alcyon resumes it and verifies the certificate again, so
+  `ssl_c_verify`, `ssl_c_err` and `ssl_c_ca_err` are those of a full handshake. A bind with either
+  keyword takes no early data (`allow-0rtt` loads and has no effect there).
 * **Built-in intermediate distrust list:** `rustls-webpki` 0.104 (`PathBuilder`) rejects any
   chain through the intermediates on its built-in distrust list (eMudhra
   `EM{DV,EV,OV}TLSCAG3{B,C}`), even when the chain ends at a configured CA. HAProxy (OpenSSL) has
@@ -1556,3 +1579,23 @@ what no `bind` or `server` line of Alcyon has (`namespace`, `interface` after `s
   shows the earlier one in `show table`, but finds the entry until the time it was first due.
 - Keys of `type string` that are not UTF-8 are learned with the invalid bytes replaced. Keys of `type
   integer` are 32 bits wide in the protocol: two that differ above that are one key for the others.
+
+## Connection gauges of a server (T667)
+
+`srv_icur`, `idle_conn_cur`, `safe_conn_cur`, `used_conn_cur`, `need_conn_est` and `priv_idle_cur`
+(`show stat`, the Prometheus exporter), and `used_cur`, `used_max`, `need_est`, `idle_sess`,
+`unsafe_nb`, `safe_nb`, `idle_cur` and `idle_per_thr` (`show servers conn`), count what HAProxy's
+count, measured on 3.6-dev1. They differ where Alcyon keeps its connections in another way:
+
+- A connection that waits up to 100 ms on its session for the client's next request, before it
+  goes to the pool, is counted as idle (safe or not), as HAProxy has it in its list by then.
+- An HTTP/2 server connection carries one stream at a time in Alcyon: three concurrent requests
+  are 3 in `used_conn_cur`, 1 in HAProxy under `http-reuse aggressive` or `always`.
+- Under `http-reuse safe` an HTTP/2 server connection stays its client's own: it is in
+  `priv_idle_cur`. HAProxy 3.6 has it in `safe_conn_cur`.
+- `used_conn_cur` is 0 for a TCP backend and under `http-reuse never`, as in HAProxy;
+  `need_conn_est` is then 0 too, where HAProxy says 1 after the first connection.
+- A request that waits to retry a refused connection is in `used_conn_cur`; not in HAProxy.
+- The peak in use is noted when a connection is released, not when it is taken: after one of
+  three clients aborts, `need_conn_est` may say 2 where HAProxy says 3. Health checks are not in it.
+- Connections held by sessions are published every 10 ms, so a gauge may be some 20 ms old.

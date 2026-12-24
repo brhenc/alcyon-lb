@@ -472,7 +472,7 @@ backend be
     let info = execute_cmd("show info nonexistent\n");
     assert!(info.starts_with("Name: Alcyon"), "show info nonexistent should return info dump");
 
-    assert_eq!(execute_cmd("show servers state nonexistent\n"), "Can't find backend.\n");
+    assert_eq!(execute_cmd("show servers state nonexistent\n"), "Can't find backend.\n\n");
     
     assert_eq!(execute_cmd("set server nosuch/s1 state maint\n"), "No such backend.\n\n");
     assert_eq!(execute_cmd("set server be/nosuch state maint\n"), "No such server.\n\n");

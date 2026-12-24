@@ -50,6 +50,12 @@ fn check(dir: &Path, cfg: &str) -> (i32, String) {
 /// Starts `<bin> <args> -f <cfg>` and waits for it to exit (it must, within 5 s): the exit
 /// code and stderr. A process still running at 5 s is killed and reported as -1.
 fn start(dir: &Path, cfg: &str, args: &[String]) -> (i32, String) {
+    let (code, err, _) = start_pid(dir, cfg, args);
+    (code, err)
+}
+
+/// [`start`], and the process id it ran with.
+fn start_pid(dir: &Path, cfg: &str, args: &[String]) -> (i32, String, u32) {
     let path = dir.join("cfg.txt");
     std::fs::write(&path, cfg).unwrap();
     let mut child = Command::new(bin())
@@ -80,7 +86,13 @@ fn start(dir: &Path, cfg: &str, args: &[String]) -> (i32, String) {
         .unwrap()
         .read_to_string(&mut err)
         .unwrap();
-    (code, err)
+    (code, err, child.id())
+}
+
+/// Whether `.<pid>.tmp` makes a 97-byte path too long for `sun_path` (108 with its NUL). With a
+/// pid below 100000 it fits, and `HAProxy` starts as well (seen in a pid namespace).
+fn temporary_name_is_too_long(pid: u32) -> bool {
+    97 + format!(".{pid}.tmp").len() + 1 > 108
 }
 
 fn listen(port: u16) -> String {
@@ -308,7 +320,11 @@ fn r5_a_stats_socket_whose_temporary_name_is_too_long_does_not_start() {
         sock.display(),
         listen(port)
     );
-    let (code, err) = start(dir.path(), &cfg, &[]);
+    let (code, err, pid) = start_pid(dir.path(), &cfg, &[]);
+    if !temporary_name_is_too_long(pid) {
+        assert_eq!(code, -1, "R5: pid {pid} fits, so it runs: {err}");
+        return;
+    }
     assert_eq!(code, 1, "R5: {err}");
     let want = format!(
         "for frontend GLOBAL: protocol unix_stream: name too long for UNIX socket (limit usually 97) [{}].",
@@ -328,7 +344,11 @@ fn r5_a_unix_bind_whose_temporary_name_is_too_long_does_not_start() {
         "{DEFAULTS}listen l\n  bind unix@{}\n  server s 127.0.0.1:1\n",
         sock.display()
     );
-    let (code, err) = start(dir.path(), &cfg, &[]);
+    let (code, err, pid) = start_pid(dir.path(), &cfg, &[]);
+    if !temporary_name_is_too_long(pid) {
+        assert_eq!(code, -1, "R5 bind: pid {pid} fits, so it runs: {err}");
+        return;
+    }
     assert_eq!(code, 1, "R5 bind: {err}");
     let want = format!(
         "for proxy l: protocol unix_stream: name too long for UNIX socket (limit usually 97) [{}].",

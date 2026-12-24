@@ -37,12 +37,12 @@ fn unhex(h: &str) -> Vec<u8> {
 /// Sends `chunks` (a pause between them), shuts the write side and returns the log line.
 fn log_of(engine: &mut Engine, collector: &UdpSocket, fe: SocketAddr, chunks: Vec<Vec<u8>>) -> String {
     let (tx, rx) = mpsc::channel();
+    // The first chunk is there before the engine accepts: the rules run on what is there then.
+    let mut s = TcpStream::connect(fe).expect("connect");
+    let _ = s.write_all(chunks.first().map_or(&[], Vec::as_slice));
     let c = thread::spawn(move || {
-        let mut s = TcpStream::connect(fe).expect("connect");
-        for (i, chunk) in chunks.iter().enumerate() {
-            if i > 0 {
-                thread::sleep(Duration::from_millis(80));
-            }
+        for chunk in chunks.iter().skip(1) {
+            thread::sleep(Duration::from_millis(80));
             let _ = s.write_all(chunk);
         }
         thread::sleep(Duration::from_millis(40));

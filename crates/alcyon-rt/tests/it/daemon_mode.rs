@@ -205,3 +205,39 @@ fn the_command_line_pidfile_wins() {
     assert!(!lab.path("pid").exists());
     is_background(lab.pid("other").expect("a pid"));
 }
+
+/// No process left for the user: the start fails and says so. (Root has no such limit.)
+#[test]
+fn a_fork_that_fails_is_reported() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let lab = Lab::new("nofork", "  pidfile DIR/pid", None);
+    let out = Command::new("bash")
+        .args(["-c", "ulimit -u 1; exec \"$0\" -D -f \"$1\""])
+        .arg(bin())
+        .arg(lab.path("c.cfg"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Cannot fork") || err.contains("Failed to daemonize"), "{err}");
+    assert!(!lab.serves());
+}
+
+/// The process that is to stay has no descriptor left for the terminal it lets go of. (What the
+/// launcher tells it with is Alcyon's own, so this one is not run on HAProxy.)
+#[test]
+fn a_child_that_cannot_detach_is_reported() {
+    let out = Command::new("bash")
+        .args(["-c", "ulimit -n 4; exec \"$0\" -D -f /dev/null"])
+        .arg(env!("CARGO_BIN_EXE_alcyon"))
+        .env("ALCYON_DAEMON_CHILD", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Failed to daemonize: "), "{err}");
+}
