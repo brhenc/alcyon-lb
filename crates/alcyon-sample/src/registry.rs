@@ -4184,7 +4184,7 @@ impl Registry {
                 let uri = get_context_uri(ctx)?;
                 let method = get_context_method(ctx);
                 let limit = requri_len().saturating_sub(method.map(str::len).unwrap_or(0) + 1);
-                let path = http_parse_path(&uri[..limit.min(uri.len())], method == Some("OPTIONS"))?;
+                let path = http_parse_path(&uri[..limit.min(uri.len())])?;
                 Some(Sample::Str(crate::spare::string_from(path)))
             },
         });
@@ -8572,11 +8572,7 @@ fn pathq_b<'c>(ctx: &'c SampleContext<'_>, _args: &[String]) -> Option<Smp<'c>> 
 }
 
 fn pathq_bytes<'c>(ctx: &'c SampleContext<'_>) -> Option<&'c [u8]> {
-    // The HTX start line read once for the target and the method.
-    if let Some(line) = ctx.htx_slice().and_then(|h| h.req_line_bytes()) {
-        return http_parse_path_b(line.uri, line.method == b"OPTIONS");
-    }
-    http_parse_path_b(get_context_uri_b(ctx)?, get_context_method_b(ctx) == Some(b"OPTIONS"))
+    http_parse_path_b(get_context_uri_b(ctx)?)
 }
 
 /// `url`, `req.uri`: the request target as it is.
@@ -8584,19 +8580,13 @@ fn url_b<'c>(ctx: &'c SampleContext<'_>, _args: &[String]) -> Option<Smp<'c>> {
     get_context_uri_b(ctx).map(Smp::str)
 }
 
-/// `query`: what follows the first `?` of the target ([`split_uri`]), empty without one.
-fn query_b<'c>(ctx: &'c SampleContext<'_>, _args: &[String]) -> Option<Smp<'c>> {
+/// `query`: what follows the first `?` of the target, wherever it is; no sample without one.
+/// `query(with_qm)` keeps the `?`, unless nothing follows it (`smp_fetch_query`).
+fn query_b<'c>(ctx: &'c SampleContext<'_>, args: &[String]) -> Option<Smp<'c>> {
     let uri = get_context_uri_b(ctx)?;
-    // [`split_uri`]: an `http://` or `https://` target's query is in what follows its first
-    // `/` after the scheme, none when there is no such `/`.
-    let rest = match uri.strip_prefix(b"http://").or_else(|| uri.strip_prefix(b"https://")) {
-        Some(after) => match after.iter().position(|&c| c == b'/') {
-            Some(i) => &after[i..],
-            None => &b""[..],
-        },
-        None => uri,
-    };
-    Some(Smp::str(rest.iter().position(|&c| c == b'?').map_or(&b""[..], |q| &rest[q + 1..])))
+    let from = uri.iter().position(|&c| c == b'?')?;
+    let keep = args.first().is_some_and(|a| a == "with_qm") && from + 1 < uri.len();
+    Some(Smp::str(&uri[from + usize::from(!keep)..]))
 }
 
 fn get_context_method<'a>(ctx: &'a SampleContext) -> Option<&'a str> {
@@ -8630,7 +8620,7 @@ fn fetch_base(ctx: &SampleContext, _args: &[String]) -> Option<Sample> {
 /// `?` (or with its query for `baseq`) when it starts with `/`. Without a Host header, or with
 /// an empty one, it is what `path` (or `pathq`) gives.
 fn fetch_base_path(ctx: &SampleContext, with_query: bool) -> Option<Sample> {
-    let path = http_parse_path(get_context_uri(ctx)?, get_context_method(ctx) == Some("OPTIONS"));
+    let path = http_parse_path(get_context_uri(ctx)?);
     let cut = |p: &'_ str| -> usize {
         if with_query {
             p.len()
@@ -8648,13 +8638,12 @@ fn fetch_base_path(ctx: &SampleContext, with_query: bool) -> Option<Sample> {
     Some(Sample::Str(out))
 }
 
-/// T327: the path of the request target `uri` as the oracle's `http_parse_path` finds it:
-/// all of an absolute path; for an absolute URI (any scheme, any case) what follows the
-/// authority, which may start with `?` or `#`; nothing for `*` or an authority (CONNECT).
-/// An absolute URI that ends with its authority reads `/` (T326: the oracle's
-/// `http_scheme_based_normalize`, `src/http_htx.c`, adds it on the way in), except for an
-/// OPTIONS request (`options`), where it has no path.
-fn http_parse_path_b(uri: &[u8], options: bool) -> Option<&[u8]> {
+/// T327, T695: the path of the request target `uri` with its query, as `http_parse_path`
+/// (`src/http.c`) finds it: all of an absolute path; for an absolute URI (any scheme, any case)
+/// what follows the authority, which may start with `?` or `#`; none for `*`, an authority
+/// (CONNECT) or an absolute URI that ends with its authority. (A client's `http://h` is
+/// `http://h/` by then: `alcyon_proto::authority` adds the slash on the way in.)
+fn http_parse_path_b(uri: &[u8]) -> Option<&[u8]> {
     match uri.first()? {
         b'*' => return None,
         b'/' => return Some(uri),
@@ -8663,29 +8652,14 @@ fn http_parse_path_b(uri: &[u8], options: bool) -> Option<&[u8]> {
     }
     let scheme = 1 + uri[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')).count();
     let rest = uri[scheme..].strip_prefix(b"://")?;
-    match rest.iter().position(|c| matches!(c, b'/' | b'?' | b'#')) {
-        Some(i) => Some(&rest[i..]),
-        None if options => None,
-        None => Some(b"/"),
-    }
+    rest.iter().position(|c| matches!(c, b'/' | b'?' | b'#')).map(|i| &rest[i..])
 }
 
 /// [`http_parse_path_b`] of a text target.
-fn http_parse_path(uri: &str, options: bool) -> Option<&str> {
-    let b = uri.as_bytes();
-    match b.first()? {
-        b'*' => return None,
-        b'/' => return Some(uri),
-        c if !c.is_ascii_alphabetic() => return None,
-        _ => {}
-    }
-    let scheme = 1 + b[1..].iter().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')).count();
-    let rest = uri[scheme..].strip_prefix("://")?;
-    match rest.find(['/', '?', '#']) {
-        Some(i) => Some(&rest[i..]),
-        None if options => None,
-        None => Some("/"),
-    }
+#[must_use]
+pub fn http_parse_path(uri: &str) -> Option<&str> {
+    // What it finds is the end of `uri`, from an ASCII character on.
+    http_parse_path_b(uri.as_bytes()).and_then(|p| uri.get(uri.len() - p.len()..))
 }
 
 /// `HAProxy`'s `smp_fetch_base32`: SDBM from 0 over the Host header's value, when there is
@@ -8693,7 +8667,7 @@ fn http_parse_path(uri: &str, options: bool) -> Option<&str> {
 /// `/`, then `full_hash`.
 fn base32_hash(ctx: &SampleContext) -> Option<u32> {
     let uri = get_context_uri(ctx)?;
-    let (_, path, _) = split_uri(uri);
+    let path = http_parse_path(uri).map_or("", |p| p.split_once('?').map_or(p, |(p, _)| p));
     let mut input = get_req_header(ctx, "host").map(String::into_bytes).unwrap_or_default();
     if path.starts_with('/') {
         input.extend_from_slice(path.as_bytes());
@@ -9807,41 +9781,11 @@ fn url_ipv4_authority(uri: &str) -> Option<(Ipv4Addr, u16)> {
 fn url32_hash(ctx: &SampleContext) -> u32 {
     let mut data = get_req_header(ctx, "host").unwrap_or_default().into_bytes();
     let uri = get_context_uri(ctx).unwrap_or("");
-    let path = http_parse_path(uri, get_context_method(ctx) == Some("OPTIONS")).unwrap_or("");
+    let path = http_parse_path(uri).unwrap_or("");
     if path.starts_with('/') {
         data.extend_from_slice(path.as_bytes());
     }
     full_hash(hash_sdbm(&data))
-}
-
-fn split_uri(uri: &str) -> (&str, &str, &str) {
-    let (prefix, rest) = if let Some(stripped) = uri.strip_prefix("http://") {
-        if let Some(idx) = stripped.find('/') {
-            let p = &uri[..7 + idx];
-            let r = &stripped[idx..];
-            (p, r)
-        } else {
-            (uri, "/")
-        }
-    } else if let Some(stripped) = uri.strip_prefix("https://") {
-        if let Some(idx) = stripped.find('/') {
-            let p = &uri[..8 + idx];
-            let r = &stripped[idx..];
-            (p, r)
-        } else {
-            (uri, "/")
-        }
-    } else {
-        ("", uri)
-    };
-
-    let (path, query) = if let Some((p, q)) = rest.split_once('?') {
-        (p, q)
-    } else {
-        (rest, "")
-    };
-
-    (prefix, path, query)
 }
 
 fn parse_ip_addr(s: &str) -> Option<IpAddr> {

@@ -20681,12 +20681,8 @@ impl EngineDispatcher<'_> {
         if let Some(mon) = proxies[proxy_idx].monitor.as_deref().filter(|_| resume.is_none()) {
             let m_uri = &*mon.uri;
             let req_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-            let path = if m_uri.starts_with('/') && req_uri.contains("://") {
-                split_uri(req_uri).1
-            } else {
-                req_uri
-            };
-            if path == m_uri {
+            let path = if m_uri.starts_with('/') { alcyon_sample::registry::http_parse_path(req_uri) } else { None };
+            if path == Some(m_uri) || req_uri == m_uri {
                 // A `monitor-uri` hit is the frontend's own answer (`http_ana.c`): count it as
                 // intercepted.
                 proxies[proxy_idx].counters().intercepted_req.fetch_add(1, Ordering::Relaxed);
@@ -21060,13 +21056,23 @@ impl EngineDispatcher<'_> {
                         let ctx = make_ctx!(&entry.sess);
                         let target = render_rule_fmt(rc, &ctx, registry);
                         let uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-                        let (pfx, path, query) = split_uri(uri);
-                        let query_part = if query.is_empty() { String::new() } else { format!("?{query}") };
+                        // The path with its query, and what a redirect adds to its target.
+                        let pathq = alcyon_sample::registry::http_parse_path(uri);
+                        let kept = match pathq {
+                            Some(p) if r.drop_query => p.split('?').next().unwrap_or(""),
+                            Some(p) => p,
+                            None => "/",
+                        };
                         let mut loc = match r.kind {
                             alcyon_config::RedirectKind::Location => {
                                 let mut l = target;
+                                let query = pathq.and_then(|p| p.split_once('?')).map_or("", |(_, q)| q);
                                 if r.keep_query && !query.is_empty() {
-                                    l.push(if l.contains('?') { '&' } else { '?' });
+                                    match l.find('?') {
+                                        None => l.push('?'),
+                                        Some(at) if at + 1 < l.len() => l.push('&'),
+                                        Some(_) => {}
+                                    }
                                     l.push_str(query);
                                 }
                                 l
@@ -21080,22 +21086,22 @@ impl EngineDispatcher<'_> {
                                 if r.target != "/" {
                                     l.push_str(&target);
                                 }
-                                l.push_str(path);
-                                if !r.drop_query {
-                                    l.push_str(&query_part);
+                                // No prefix: a path that a browser reads as another host
+                                // (`//host`, `/\host`) is kept on this one with `/.`
+                                // (`http_redirect_protect_self_path`).
+                                if l.is_empty() && matches!(kept.as_bytes(), [b'/', b'/' | b'\\', ..]) {
+                                    l.push_str("/.");
                                 }
+                                l.push_str(kept);
                                 l
                             }
                             alcyon_config::RedirectKind::Scheme => {
                                 let mut host = String::new();
                                 host_format().render_into(&mut host, &ctx, registry, None);
-                                if host.is_empty() {
-                                    host = pfx.split_once("://").map(|(_, a)| a.to_string()).unwrap_or_default();
-                                }
-                                format!("{target}://{host}{path}{}", if r.drop_query { "" } else { &query_part })
+                                format!("{target}://{host}{kept}")
                             }
                         };
-                        if r.append_slash && r.kind != alcyon_config::RedirectKind::Location && !loc.ends_with('/') {
+                        if r.append_slash && r.kind != alcyon_config::RedirectKind::Location && !loc.is_empty() && !loc.ends_with('/') {
                             loc.push('/');
                         }
                         if loc.is_empty() && r.ignore_empty {
@@ -21132,8 +21138,7 @@ impl EngineDispatcher<'_> {
                         let new_path = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
                             let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-                            let (pfx, _, query) = split_uri(current_uri);
-                            rebuild_uri(pfx, &new_path, query)
+                            with_req_path(current_uri, &new_path, false)
                         };
                         if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
@@ -21143,10 +21148,10 @@ impl EngineDispatcher<'_> {
                         let step = {
                             let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
                             // A target with no path (`*`, `http://h?q=1`) is left alone.
-                            target_parts(current_uri).filter(|(_, path, _)| !path.is_empty()).and_then(|(pfx, path, query)| {
-                                replace_uri_part(path, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry)
-                                    .map(|r| r.map(|new_path| rebuild_uri(pfx, &new_path, query)))
-                            })
+                            let pathq = alcyon_sample::registry::http_parse_path(current_uri).unwrap_or("");
+                            let path = pathq.split('?').next().unwrap_or("");
+                            replace_uri_part(path, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry)
+                                .map(|r| r.map(|new| with_req_path(current_uri, &new, false)))
                         };
                         match step {
                             None => {}
@@ -21163,8 +21168,7 @@ impl EngineDispatcher<'_> {
                         let new_pathq = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
                             let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-                            let (pfx, _, _) = split_uri(current_uri);
-                            format!("{pfx}{new_pathq}")
+                            with_req_path(current_uri, &new_pathq, true)
                         };
                         if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
@@ -21173,10 +21177,9 @@ impl EngineDispatcher<'_> {
                     alcyon_config::HttpReqAction::ReplacePathq { regex, .. } => {
                         let step = {
                             let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-                            target_parts(current_uri).and_then(|(pfx, path, query)| {
-                                let pathq = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
-                                replace_uri_part(&pathq, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry).map(|r| r.map(|n| format!("{pfx}{n}")))
-                            })
+                            let pathq = alcyon_sample::registry::http_parse_path(current_uri).unwrap_or("");
+                            replace_uri_part(pathq, regex, rc.fmt.as_ref(), &make_ctx!(&entry.sess), registry)
+                                .map(|r| r.map(|new| with_req_path(current_uri, &new, true)))
                         };
                         match step {
                             None => {}
@@ -21210,8 +21213,7 @@ impl EngineDispatcher<'_> {
                         let new_query = render_rule_fmt(rc, &make_ctx!(&entry.sess), registry);
                         let rebuilt = {
                             let current_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
-                            let (pfx, path, _) = split_uri(current_uri);
-                            rebuild_uri(pfx, path, &new_query)
+                            with_req_query(current_uri, &new_query)
                         };
                         if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                             return Err(500);
@@ -23374,69 +23376,24 @@ fn resolve_tracked_key(expr: Option<&Expr>, registry: &Registry, ctx: &SampleCon
     }
 }
 
-fn split_uri(uri: &str) -> (&str, &str, &str) {
-    let (prefix, rest) = if let Some(stripped) = uri.strip_prefix("http://") {
-        if let Some(idx) = stripped.find('/') {
-            let p = &uri[..7 + idx];
-            let r = &stripped[idx..];
-            (p, r)
-        } else {
-            (uri, "/")
-        }
-    } else if let Some(stripped) = uri.strip_prefix("https://") {
-        if let Some(idx) = stripped.find('/') {
-            let p = &uri[..8 + idx];
-            let r = &stripped[idx..];
-            (p, r)
-        } else {
-            (uri, "/")
-        }
-    } else {
-        ("", uri)
-    };
-
-    let (path, query) = if let Some((p, q)) = rest.split_once('?') {
-        (p, q)
-    } else {
-        (rest, "")
-    };
-
-    (prefix, path, query)
+/// `uri` with another path, and with another query too when `with_query`
+/// (`http_replace_req_path`, `src/http_htx.c`). In a target without a path (`*`, `h:80`,
+/// `http://h`) the new one takes the place of all of it, up to the `?` without `with_query`.
+fn with_req_path(uri: &str, path: &str, with_query: bool) -> String {
+    let old = alcyon_sample::registry::http_parse_path(uri).unwrap_or(uri);
+    let head = &uri[..uri.len() - old.len()];
+    let tail = if with_query { "" } else { old.find('?').map_or("", |q| &old[q..]) };
+    [head, path, tail].concat()
 }
 
-/// A request target as (scheme and authority, path, query), for the rules that rewrite the
-/// path. `None` for `*` (`OPTIONS *` has no path). The path is empty for `http://h?q=1`
-/// and is `/` for `http://h`, as `HAProxy` normalizes it.
-fn target_parts(uri: &str) -> Option<(&str, &str, &str)> {
-    if uri == "*" {
-        return None;
+/// `uri` with another query, given without its `?` (`http_replace_req_query`): after the first
+/// `?` of the target, which stays even when the new query is empty.
+fn with_req_query(uri: &str, query: &str) -> String {
+    match uri.find('?') {
+        Some(q) => [&uri[..=q], query].concat(),
+        None if query.is_empty() => uri.to_string(),
+        None => [uri, "?", query].concat(),
     }
-    let after_scheme = uri.find("://").map(|i| i + 3);
-    let (pfx, rest) = match after_scheme {
-        Some(i) => {
-            let end = uri[i..].find(['/', '?']).map_or(uri.len(), |e| i + e);
-            (&uri[..end], &uri[end..])
-        }
-        None => ("", uri),
-    };
-    let rest = if after_scheme.is_some() && rest.is_empty() { "/" } else { rest };
-    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    Some((pfx, path, query))
-}
-
-fn rebuild_uri(prefix: &str, path: &str, query: &str) -> String {
-    let mut res = String::new();
-    res.push_str(prefix);
-    if path.is_empty() {
-        res.push('/');
-    } else {
-        res.push_str(path);
-    }
-    if !query.is_empty() {
-        res.push('?');
-        res.push_str(query);
-    }
-    res
 }
 
 pub(crate) fn format_sample_string(fmt: &str, ctx: &SampleContext, registry: &Registry) -> String {
@@ -23758,7 +23715,9 @@ fn apply_normalize_uri(
     full: bool,
     strict: bool,
 ) -> Result<String, ()> {
-    let (prefix, path, query) = split_uri(uri);
+    // A target without a path is left alone; the authority of one that has it, always.
+    let Some(pathq) = alcyon_sample::registry::http_parse_path(uri) else { return Ok(uri.to_string()) };
+    let (path, query) = pathq.split_once('?').unwrap_or((pathq, ""));
 
     match normalizer {
         "path-merge-slashes" => {
@@ -23775,10 +23734,7 @@ fn apply_normalize_uri(
                     last_was_slash = false;
                 }
             }
-            if merged_path.is_empty() {
-                merged_path.push('/');
-            }
-            Ok(rebuild_uri(prefix, &merged_path, query))
+            Ok(with_req_path(uri, &merged_path, false))
         }
         // T359: ports of `uri_normalizer_path_dot` and `uri_normalizer_path_dotdot`
         // (src/uri_normalizer.c). They keep empty segments (`//`) and the trailing slash, and
@@ -23846,21 +23802,21 @@ fn apply_normalize_uri(
                 out.reverse();
             }
             let new_path = String::from_utf8(out).map_err(|_| ())?;
-            let tail = uri.get(prefix.len() + path.len()..).unwrap_or("");
-            Ok(format!("{prefix}{new_path}{tail}"))
+            Ok(with_req_path(uri, &new_path, false))
         }
         "query-sort-by-name" => {
             if query.is_empty() {
                 return Ok(uri.to_string());
             }
-            let mut pairs: Vec<&str> = query.split('&').collect();
+            // `istsplit`: a last `&` ends a parameter, it does not start an empty one.
+            let mut pairs: Vec<&str> = query.strip_suffix('&').unwrap_or(query).split('&').collect();
             pairs.sort_by(|a, b| {
                 let ka = a.split_once('=').map_or(*a, |(k, _)| k);
                 let kb = b.split_once('=').map_or(*b, |(k, _)| k);
                 ka.cmp(kb)
             });
             let new_query = pairs.join("&");
-            Ok(rebuild_uri(prefix, path, &new_query))
+            Ok(with_req_query(uri, &new_query))
         }
         // Both work on bytes and copy every byte they do not rewrite, so a multibyte
         // character after a `%` stays whole (T358 #1: slicing the `str` at `i + 1..i + 3`
@@ -23868,8 +23824,8 @@ fn apply_normalize_uri(
         // hex digits as it is (measured, 3.5-dev8), or refuses it with `strict`.
         "percent-to-uppercase" | "percent-decode-unreserved" => {
             let decode = normalizer == "percent-decode-unreserved";
-            let mut res: Vec<u8> = Vec::with_capacity(uri.len());
-            let bytes = uri.as_bytes();
+            let mut res: Vec<u8> = Vec::with_capacity(pathq.len());
+            let bytes = pathq.as_bytes();
             let mut i = 0;
             while i < bytes.len() {
                 if bytes[i] != b'%' {
@@ -23900,15 +23856,13 @@ fn apply_normalize_uri(
                 i += 3;
             }
             // Only ASCII bytes were replaced by ASCII bytes: still valid UTF-8.
-            String::from_utf8(res).map_err(|_| ())
+            String::from_utf8(res).map(|new| with_req_path(uri, &new, true)).map_err(|_| ())
         }
         "fragment-strip" => {
-            let cleaned = uri.split_once('#').map_or(uri, |(u, _)| u);
-            Ok(cleaned.to_string())
+            Ok(with_req_path(uri, pathq.split('#').next().unwrap_or(""), true))
         }
         "fragment-encode" => {
-            let encoded = uri.replace('#', "%23");
-            Ok(encoded)
+            Ok(with_req_path(uri, &pathq.replace('#', "%23"), true))
         }
         _ => Ok(uri.to_string()),
     }
@@ -24883,7 +24837,7 @@ fn req_update_authority(sess: &mut TcpSession, host: &str) -> bool {
 fn req_update_host(sess: &mut TcpSession) -> bool {
     let connect = sess.req_method.as_deref() == Some("CONNECT");
     let Some(uri) = sess.req_uri.as_deref() else { return true };
-    if uri.is_empty() || uri.starts_with('/') || uri == "*" {
+    if uri.is_empty() || uri.starts_with(['/', '*']) {
         return true;
     }
     let Some((a, e)) = uri_authority_span(uri, connect, false) else { return true };

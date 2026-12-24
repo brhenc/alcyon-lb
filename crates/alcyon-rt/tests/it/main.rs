@@ -590,6 +590,7 @@ mod rule_format_aliases;
 mod content_length_early_reject;
 mod request_line_validation;
 mod request_rule_actions;
+mod request_target_rules;
 mod res_hdrs;
 mod req_hdr_names;
 mod req_cook_names;

@@ -381,6 +381,12 @@ fn words3(raw: &str) -> [Option<&str>; 3] {
     [parts.next(), parts.next(), parts.next()]
 }
 
+/// Whether a request line whose method has `method_len` bytes has an empty target, as `set-path`
+/// with nothing leaves it: `GET  HTTP/1.1`.
+fn no_target(line: &[u8], method_len: usize) -> bool {
+    line.get(method_len..).is_some_and(|rest| rest.starts_with(b"  "))
+}
+
 /// [`words3`] of an ASCII string, on its bytes.
 fn ascii_words3(raw: &str) -> [Option<&str>; 3] {
     // ASCII: every index is a character boundary.
@@ -856,8 +862,11 @@ impl<'a> HtxSliceRef<'a> {
                 let start = desc.addr as usize;
                 let end = start + desc.value_len as usize;
                 let raw = utf8(&self.buf[start..end]).ok()?;
-                let [method, uri, version] = if raw.is_ascii() { ascii_words3(raw) } else { words3(raw) };
+                let [method, mut uri, mut version] = if raw.is_ascii() { ascii_words3(raw) } else { words3(raw) };
                 let method = method?;
+                if version.is_none() && no_target(raw.as_bytes(), method.len()) {
+                    (uri, version) = (Some(""), uri);
+                }
                 let uri = uri?;
                 let version = version.unwrap_or("HTTP/1.1");
                 return Some(RequestLineView {
@@ -904,14 +913,18 @@ impl<'a> HtxSliceRef<'a> {
         let desc = (0..self.num_blocks).map(|i| self.read_desc(i)).find(|d| d.blk_type == HtxBlockType::ReqLine)?;
         let start = desc.addr as usize;
         let raw = &self.buf[start..start + desc.value_len as usize];
-        let [method, uri, version] = if raw.is_ascii() {
+        let [method, mut uri, mut version] = if raw.is_ascii() {
             ascii_words3_bytes(raw)
         } else if let Ok(s) = utf8(raw) {
             words3(s).map(|w| w.map(str::as_bytes))
         } else {
             ascii_words3_bytes(raw)
         };
-        Some(RequestLineBytes { method: method?, uri: uri?, version: version.unwrap_or(b"HTTP/1.1") })
+        let method = method?;
+        if version.is_none() && no_target(raw, method.len()) {
+            (uri, version) = (Some(&[][..]), uri);
+        }
+        Some(RequestLineBytes { method, uri: uri?, version: version.unwrap_or(b"HTTP/1.1") })
     }
 
     #[must_use]
