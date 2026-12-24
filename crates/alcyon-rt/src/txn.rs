@@ -2393,6 +2393,9 @@ pub struct HttpTxn {
     /// The client asked for a HEAD. The response is framed by the method the server
     /// answered (a rule may have rewritten it), and the client gets its head alone.
     pub client_head: bool,
+    /// An h2 stream's: a body its `HEAD` client does not get is read by the mux bridge,
+    /// which drops it, so it is in the window.
+    pub mux_drains: bool,
     /// The method the client sent, once `set-method` has written another over it (`HAProxy`'s
     /// `txn->meth`, set as the head is parsed and by nothing after): who gets the stats page.
     pub client_method: Option<ClientMethod>,
@@ -2600,6 +2603,7 @@ impl HttpTxn {
             srv_reused: false,
             keepalive_lost: false,
             client_head: false,
+            mux_drains: false,
             client_method: None,
             error: None,
             quiet: false,
@@ -2704,7 +2708,7 @@ impl HttpTxn {
             MsgState::Head { left, .. } if self.client_head => {
                 MsgState::Head { left, body: Framing::None }.window(rep)
             }
-            MsgState::Body(_) if self.client_head => 0,
+            MsgState::Body(_) if self.client_head && !self.mux_drains => 0,
             rsp => rsp.window(rep),
         }
     }

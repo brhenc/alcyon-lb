@@ -17963,6 +17963,11 @@ impl EngineDispatcher<'_> {
                     if !c.sess.rep.is_empty() && h2_bridge_moves(o, c, now) {
                         let pending = o.sess.h2_ctx.as_deref().is_some_and(|h| h.tx_consumed < h.tx_buf.len());
                         if let Some(ch) = c.sess.h2_child_mut() { ch.owner_tx_pending = pending; }
+                        // A `HEAD`'s body is dropped, so nothing the client takes wakes the
+                        // stream to read the rest of it.
+                        if c.sess.strm.txn.as_ref().is_some_and(|t| t.client_head && !t.rsp.is_done()) {
+                            self.wake_now.push(c.task);
+                        }
                     }
                 }
             }

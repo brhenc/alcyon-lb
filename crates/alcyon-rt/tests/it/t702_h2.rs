@@ -249,3 +249,78 @@ fn a_pri_request_is_a_400() {
     }
     assert_eq!(srv.all(), "");
 }
+
+/// A `HEAD` over h2 whose server is sent a `GET`: the client gets no body, and the server
+/// connection is read to the body's end and used again
+/// (`http-messaging/http_bodyless_response`).
+#[test]
+fn a_head_over_h2_drops_the_body_the_server_sends() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let srv = l.local_addr().expect("addr");
+    let connections: Arc<Mutex<usize>> = Arc::default();
+    let count = Arc::clone(&connections);
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            *count.lock().unwrap() += 1;
+            thread::spawn(move || {
+                let mut got = Vec::new();
+                let mut b = [0u8; 4096];
+                while let Ok(n @ 1..) = s.read(&mut b) {
+                    got.extend_from_slice(&b[..n]);
+                    if !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        continue;
+                    }
+                    let answer = if got.starts_with(b"GET /length") {
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\n{}", "a".repeat(50000))
+                    } else {
+                        let chunk = format!("{:x}\r\n{}\r\n", 20000, "b".repeat(20000));
+                        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunk}{chunk}0\r\nx-t: 1\r\n\r\n")
+                    };
+                    got.clear();
+                    // In pieces, the head first: the body is still coming when the
+                    // client has its whole answer.
+                    let (head, body) = answer.split_at(answer.find("\r\n\r\n").expect("head") + 4);
+                    let _ = s.write_all(head.as_bytes());
+                    for piece in body.as_bytes().chunks(9000) {
+                        thread::sleep(Duration::from_millis(30));
+                        let _ = s.write_all(piece);
+                    }
+                }
+            });
+        }
+    });
+    let (_p, fe) = proxy("head", "", "  http-request set-method GET\n", srv);
+    let mut conn = TcpStream::connect(fe).expect("connect");
+    conn.set_read_timeout(Some(Duration::from_secs(8))).expect("timeout");
+    let mut first = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    first.extend(frame(4, 0, 0, &[]));
+    conn.write_all(&first).expect("preface");
+    for (i, path) in ["/length", "/chunked", "/length"].into_iter().enumerate() {
+        let sid = 2 * u32::try_from(i).expect("few") + 1;
+        conn.write_all(&frame(1, 5, sid, &block("HEAD", path, &[]))).expect("request");
+        // Frames until this stream ends.
+        let mut data = 0;
+        loop {
+            let mut h = [0u8; 9];
+            conn.read_exact(&mut h).expect("frame header");
+            let len = usize::from(h[0]) << 16 | usize::from(h[1]) << 8 | usize::from(h[2]);
+            let mut p = vec![0; len];
+            conn.read_exact(&mut p).expect("payload");
+            if u32::from_be_bytes([h[5], h[6], h[7], h[8]]) != sid {
+                continue;
+            }
+            assert_ne!(h[3], 3, "{path}: reset {p:?}");
+            if h[3] == 0 {
+                data += len;
+            }
+            if h[4] & 1 != 0 {
+                break;
+            }
+        }
+        assert_eq!(data, 0, "{path}");
+        // The next request comes once this body is over.
+        thread::sleep(Duration::from_millis(400));
+    }
+    assert_eq!(*connections.lock().unwrap(), 1);
+}
