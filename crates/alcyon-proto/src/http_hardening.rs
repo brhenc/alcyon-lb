@@ -125,7 +125,7 @@ pub const HTTP_HRD_BASIC_WEB_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
 
 /// The default contents of the implicit `untrusted` profile, per `HAProxy`'s
 /// `HTTP_HRD_UNTRUSTED_DEFAULT`: ten checks, rows 5, 6, 14, 15 and 16 added in
-/// 3.6 (five before).
+/// 3.5.0 (five before).
 pub const HTTP_HRD_UNTRUSTED_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
     | HTTP_HRD_REJ_HDR_FOLD
     | HTTP_HRD_REJ_CTL_IN_HDR
