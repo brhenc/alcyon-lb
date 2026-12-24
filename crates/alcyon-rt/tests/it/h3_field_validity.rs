@@ -102,18 +102,23 @@ impl Drop for Alcyon {
 }
 
 fn alcyon(be: SocketAddr) -> Alcyon {
+    alcyon_with(be, "", "", env!("CARGO_BIN_EXE_alcyon"))
+}
+
+/// `sections` before `defaults`, `bind_opt` on the QUIC bind; `bin` may be a `HAProxy`.
+fn alcyon_with(be: SocketAddr, sections: &str, bind_opt: &str, bin: &str) -> Alcyon {
     let tcp = common::reserve_addr();
     let quic = common::reserve_addr();
     let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
     let mut cfg = NamedTempFile::new().expect("cfg");
     write!(
         cfg,
-        "global\n    nbthread 1\ndefaults\n    mode http\n    timeout client 3s\n    timeout server 3s\n    \
-         timeout connect 1s\nfrontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3\n    \
+        "global\n    nbthread 1\n{sections}defaults\n    mode http\n    timeout client 3s\n    timeout server 3s\n    \
+         timeout connect 1s\nfrontend f\n    bind {tcp}\n    bind quic4@{quic} ssl crt {crt} alpn h3 {bind_opt}\n    \
          default_backend b\nbackend b\n    http-reuse never\n    server s {be}\n"
     )
     .expect("write cfg");
-    let child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+    let child = common::alcyon_command(bin)
         .arg("-f")
         .arg(cfg.path())
         .stdout(Stdio::null())
@@ -505,4 +510,62 @@ fn an_undecodable_section_closes_the_connection_and_an_empty_path_resets_the_str
     let id = cl.open(&request_with(&[(b":path", b"")]));
     assert_eq!(cl.outcome(id).reset, Some(MESSAGE_ERROR));
 }
+}
+
+/// T691: the `http-hardening` rows on HTTP/3 requests: a method or a payload is refused with
+/// `H3_REQUEST_REJECTED`, the others with `H3_MESSAGE_ERROR`, a lower case method too; deleted
+/// fields and trailers do not reach the server. `T691_QUIC_ORACLE=/path/to/haproxy` (built with
+/// QUIC, 3.5-dev11) passes it.
+#[test]
+fn http_hardening_rows() {
+    const REJECTED: u64 = 0x10b;
+    type List<'a> = &'a [(&'a [u8], &'a [u8])];
+    // Option, fields over the request's, body, trailers, the reset.
+    type Row<'a> = (&'a str, List<'a>, Option<&'a [u8]>, List<'a>, u64);
+    let rows: &[Row] = &[
+        ("reject-underscore-in-header-name", &[(b"x_a", b"1")], None, &[], MESSAGE_ERROR),
+        ("reject-ctl-in-header-trailer", &[(b"b", b"x\x01")], None, &[], MESSAGE_ERROR),
+        ("reject-lowercase-method", &[(b":method", b"Get")], None, &[], MESSAGE_ERROR),
+        ("reject-content-length-leading-zero", &[(b":method", b"POST"), (b"content-length", b"02")], Some(b"ok"), &[], MESSAGE_ERROR),
+        ("reject-advanced-methods", &[(b":method", b"TRACE")], None, &[], REJECTED),
+        ("reject-unexpected-request-payload", &[], Some(b"ok"), &[], REJECTED),
+        ("reject-underscore-in-trailer-name", &[(b":method", b"POST")], Some(b"ok"), &[(b"x_a", b"1")], MESSAGE_ERROR),
+    ];
+    let bin = std::env::var("T691_QUIC_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let message = |head: List, body: Option<&[u8]>, trailers: List| {
+        let mut m = request_with(head);
+        if let Some(b) = body {
+            alcyon_proto::mux_h3::encode_frame(&mut m, 0x00, b);
+        }
+        if !trailers.is_empty() {
+            m.extend(fields(trailers));
+        }
+        m
+    };
+    let (be, heads) = backend();
+    let run = |option: &str, m: &[u8]| {
+        let a = alcyon_with(be, &format!("http-hardening p\n{option}"), "http-hardening p", &bin);
+        let mut cl = Client::connect(a.quic);
+        let id = cl.open(m);
+        cl.outcome(id)
+    };
+    let oracle = std::env::var_os("T691_QUIC_ORACLE").is_some();
+    for (option, head, body, trailers, code) in rows {
+        // 3.5-dev11 does not have these two yet (3.6-dev1 does, `src/h3.c`).
+        if oracle && matches!(*option, "reject-advanced-methods" | "reject-unexpected-request-payload") {
+            continue;
+        }
+        let m = message(head, *body, trailers);
+        let o = run(&format!("    {option} on\n"), &m);
+        assert_eq!((o.lost, o.reset), (None, Some(*code)), "{option}");
+        let o = run("", &m);
+        assert_eq!((o.lost, o.status), (None, Some(200)), "{option} off");
+    }
+    heads.lock().unwrap().clear();
+    let m = message(&[(b"x_a", b"1"), (b"x-b", b"2"), (b"y-c", b"3")], None, &[]);
+    for option in ["delete-underscore-in-header-name", "delete-unregistered-header-fields"] {
+        assert_eq!(run(&format!("    {option} on\n"), &m).status, Some(200), "{option}");
+    }
+    let seen: Vec<_> = heads.lock().unwrap().iter().map(|h| ["x_a: 1", "x-b: 2", "y-c: 3"].map(|f| String::from_utf8_lossy(h).contains(f))).collect();
+    assert_eq!(seen, [[false, true, true], [true, false, true]]);
 }

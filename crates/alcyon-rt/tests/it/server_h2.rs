@@ -992,7 +992,7 @@ fn a_tls_handshake_that_ends_in_send_or_recv_puts_the_h2_layer_on_there() {
         assert!(matches!(x.send(fd, b"").expect("empty send"), Io::WouldBlock), "in_send {in_send}");
         assert!(matches!(x.recv(fd, &mut []).expect("empty recv"), Io::WouldBlock), "in_send {in_send}");
         // Cleartext under the layer (`proto h2`) has no handshake to drive.
-        let mut clear = ServerXprt::Plain.into_h2().expect("h2c_srv pool");
+        let mut clear = ServerXprt::Plain.into_h2(None).expect("h2c_srv pool");
         assert!(clear.handshake(fd).expect("handshake"), "h2c is ready at once");
         if !sent {
             assert!(wait_for(|| matches!(x.send(fd, req).expect("send"), Io::Done(n) if n == req.len())), "the request taken");

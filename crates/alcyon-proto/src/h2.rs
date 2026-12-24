@@ -1513,7 +1513,7 @@ fn known_pseudo(name: &[u8]) -> bool {
 
 /// The name a field may have (`h2_make_htx_request`): tokens without uppercase, the colon
 /// of a known pseudo-header excepted.
-fn name_ok(name: &[u8]) -> bool {
+pub(crate) fn name_ok(name: &[u8]) -> bool {
     let skip = usize::from(known_pseudo(name));
     !name.is_empty() && name.iter().skip(skip).all(|&b| LOWER_TCHAR[usize::from(b)])
 }
@@ -1531,7 +1531,7 @@ static LOWER_TCHAR: [bool; 256] = {
 
 /// `http_header_has_forbidden_char`: NUL, CR and LF are refused in any value, since an
 /// HTTP/1 head written from it would carry them as line ends (RFC 9113 section 8.2.1).
-fn value_ok(value: &[u8]) -> bool {
+pub(crate) fn value_ok(value: &[u8]) -> bool {
     memchr::memchr3(0, b'\r', b'\n', value).is_none()
 }
 
@@ -1614,13 +1614,14 @@ pub fn check_request_fields<'a>(fields: impl IntoIterator<Item = (&'a [u8], &'a 
 ///
 /// # Errors
 /// [`MalformedFields`] for any other.
-pub fn check_trailer_fields<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<(), MalformedFields> {
+pub fn check_trailer_fields<'a, T: AsRef<[u8]> + ?Sized + 'a>(fields: impl IntoIterator<Item = (&'a T, &'a T)>) -> Result<(), MalformedFields> {
     for (name, value) in fields {
+        let name = name.as_ref();
         let forbidden = matches!(
             name,
-            "host" | "content-length" | "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "te" | "transfer-encoding"
+            b"host" | b"content-length" | b"connection" | b"proxy-connection" | b"keep-alive" | b"upgrade" | b"te" | b"transfer-encoding"
         );
-        if name.starts_with(':') || !name_ok(name.as_bytes()) || forbidden || !value_ok(value.as_bytes()) {
+        if name.starts_with(b":") || !name_ok(name) || forbidden || !value_ok(value.as_ref()) {
             return Err(MalformedFields);
         }
     }
@@ -1632,9 +1633,9 @@ pub fn check_trailer_fields<'a>(fields: impl IntoIterator<Item = (&'a str, &'a s
 ///
 /// # Errors
 /// [`MalformedFields`] for any other.
-pub fn check_response_fields<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<(), MalformedFields> {
+pub fn check_response_fields<'a>(fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Result<(), MalformedFields> {
     for (name, value) in fields {
-        if !name_ok(name.as_bytes()) || !value_ok(value.as_bytes()) {
+        if !name_ok(name) || !value_ok(value) {
             return Err(MalformedFields);
         }
     }

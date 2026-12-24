@@ -1778,9 +1778,11 @@ fn attach_server_to(
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
     let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
+    // The rows an h2 connection applies to what the server sends (T691).
+    let hardening = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().http_hardening_at(i)));
     let Some(tls) = tls else {
         if h2 {
-            attach_h2(sess, srv_fd, crate::xprt::ServerXprt::Plain, now);
+            attach_h2(sess, srv_fd, crate::xprt::ServerXprt::Plain, hardening, now);
         } else {
             sess.attach_server(srv_fd, now);
         }
@@ -1811,8 +1813,11 @@ fn attach_server_to(
         });
     }
     if h2 {
-        attach_h2(sess, srv_fd, xprt, now);
+        attach_h2(sess, srv_fd, xprt, hardening, now);
         return;
+    }
+    if let crate::xprt::ServerXprt::Tls(t) = &mut xprt {
+        t.hardening = hardening;
     }
     sess.attach_server_with_xprt(srv_fd, xprt, now);
 }
@@ -1862,8 +1867,8 @@ pub fn h2_overcount_scans() -> u64 {
 
 /// Attaches a `proto h2` connection: `xprt` under the h2 layer. Without memory for its codec
 /// the connection fails as a connect failure does.
-fn attach_h2(sess: &mut TcpSession, srv_fd: OwnedFd, xprt: crate::xprt::ServerXprt, now: Tick) {
-    match xprt.into_h2() {
+fn attach_h2(sess: &mut TcpSession, srv_fd: OwnedFd, xprt: crate::xprt::ServerXprt, hardening: Option<u32>, now: Tick) {
+    match xprt.into_h2(hardening) {
         Ok(x) => sess.attach_server_with_xprt(srv_fd, x, now),
         Err(_) => {
             sess.attach_server(srv_fd, now);
@@ -7042,6 +7047,7 @@ fn open_quic_bind(
         quic_transport,
     )?;
     ql.set_frontend(proxy_idx);
+    ql.set_http_hardening(b.http_hardening);
     ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
     // Only a configuration that reads them has each stream take the acknowledgement counts.
     ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
@@ -9760,6 +9766,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     }
                 };
                 let raw_fd = ql.raw_fd();
+                let hardening_profile = ql.http_hardening_profile();
                 let (proxies, now) = (&self.proxies, self.now);
                 let (bufsize, maxrewrite, flood, h1_glitch_threshold) = (self.global_bufsize, self.global_maxrewrite, Arc::clone(&self.global_h2_flood_config), self.global_h1_fe_glitches_threshold);
                 let lb_snap = &mut self.lb_snap;
@@ -9792,7 +9799,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         (false, false, None),
                         0,
-                        0,
+                        hardening_profile,
                         None,
                         false,
                         lb_snap,
@@ -17011,7 +17018,9 @@ impl EngineDispatcher<'_> {
         // `HAProxy`'s `conn_complete_session`, for a QUIC connection: the owner's session is
         // created once the connection is up, so its first pass stamps `t_handshake`, once.
         e.sess.handshake_done();
+        let hardening = e.sess.request_hardening();
         let Some(h3) = e.sess.h3_owner_mut() else { return Outcome::Done };
+        h3.mux.hardening = hardening;
         let (q_idx, conn) = (h3.listener as usize, h3.conn);
         let Some(ql) = self.quic_listeners.get_mut(q_idx) else { return Outcome::Done };
         if ql.owner_recv(conn, &mut h3.mux, u64::from(now.0)) == crate::quic_listener::OwnerConn::Closed {
@@ -18353,9 +18362,8 @@ impl EngineDispatcher<'_> {
         // The `http-hardening` profile of the server this response came from (rows 15/16,
         // and the trailer deletes in `rewrite_rep_chunk_framing` below): its live mask, as
         // for the frontend's profile. A server without a profile has `trusted`'s, a response
-        // with no server behind it no hardening (mask 0). The codec branch below bypasses it:
-        // an h2 server's head was indexed by the codec that wrote it, and H2 enforcement
-        // is slice 5.
+        // with no server behind it no hardening (mask 0). An h2 server's head, taken by its
+        // index below, had the rules in the codec that wrote it (`H2SrvCodec::hardening`).
         let hardening = entry
             .route
             .target_server_idx
@@ -18544,6 +18552,7 @@ impl EngineDispatcher<'_> {
         // chunked_diff). Once the head has gone, an error closes the client connection
         // behind what was relayed (`http_server_side`).
         if framing == crate::txn::Framing::Chunked && entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
+            MsgState::head(framing).refuse_trailers(entry.sess.rep.readable_mut(), hardening);
             let check = MsgState::head(framing).check_body(entry.sess.rep.readable());
             if matches!(check, crate::txn::BodyCheck::Held { trailer: true, .. }) && entry.sess.rep.len() >= entry.sess.facts.bufsize {
                 // Held whole until the section is (`MsgState::holds_trailer`); refused in
@@ -19026,6 +19035,8 @@ impl EngineDispatcher<'_> {
         };
         let rep_full = entry.sess.rep.len() >= limit;
         let rep_fits_large = rep_full && entry.sess.rep.fits_large();
+        // An h2 response refused for its trailers is malformed as a whole, held as it is.
+        let bad_trailers = has_wait && entry.sess.core.srv_xprt.bad_trailers();
         let srv_ended = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
         let srv_timed_out = entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Server));
 
@@ -19323,7 +19334,7 @@ impl EngineDispatcher<'_> {
                     if large_buffer && more && rep_fits_large && body_progress == crate::txn::BodyProgress::Partial {
                         large_rep = crate::buf::Buf::try_large();
                     }
-                    let outcome = if body_progress == crate::txn::BodyProgress::Error {
+                    let outcome = if body_progress == crate::txn::BodyProgress::Error || bad_trailers {
                         BodyWait::Malformed
                     } else if body_progress == crate::txn::BodyProgress::Complete || enough || (rep_full && large_rep.is_none()) {
                         BodyWait::Ready

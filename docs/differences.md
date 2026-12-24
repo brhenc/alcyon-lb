@@ -489,19 +489,23 @@ empty host alone. Pinned in
 The 3.6 `http-hardening` table (19 rows, the `trusted`, `untrusted` and `basic-web` profiles,
 `bind`/`server`/`default-server ... http-hardening <profile>|auto`, `show`/`set http-hardening`)
 parses and shows as HAProxy 3.6 does, and `auto` classifies a bind's client by source address
-with HAProxy's `is_ip_untrusted` table. Enforcement is narrower than HAProxy's:
+with HAProxy's `is_ip_untrusted` table. Enforcement:
 
 - **Which profile**: as HAProxy. A `bind` without one takes `untrusted` for a client whose
   address (after a PROXY header or `set-src`) is not local, `trusted` otherwise; a `server`
   without one takes `trusted` (T690). So an HTTP/1 client from the Internet loses its
   `x_y: ...` headers without a word in the configuration, as on HAProxy 3.6.
-- **HTTP/1 requests**: every row except row 4 (`reject-underscore-in-trailer-name`).
-- **HTTP/1 responses** (the serving server's profile): every row on the head (T690), and the
-  trailer deletes (rows 6, 8, 9) when the whole trailer section arrives with the head; a
-  trailer section that arrives in a later read is forwarded unfiltered.
-- **Row 4** rejects nothing on the forwarded chunked path, in either direction.
-- **HTTP/2 and HTTP/3**: no row is applied, on either side (HAProxy applies the header rows
-  there too).
+- **HTTP/1**: every row, on requests (the bind's profile) and responses (the serving server's),
+  on the head and on the trailers of a chunked body, whichever read they come in (T691). A
+  refused trailer section is never forwarded: 400 or 502 while nothing of the message has
+  gone, the message cut short after that.
+- **HTTP/2 and HTTP/3** requests, and the responses of a `proto h2` server: every row that
+  applies there (T691). A refused request is `RST_STREAM` PROTOCOL_ERROR on HTTP/2 (400 for
+  `reject-lowercase-method`), `H3_MESSAGE_ERROR` or `H3_REQUEST_REJECTED` on HTTP/3. The
+  `relay` path of HTTP/3 (`tune.alcyon.h3-path relay`) applies none, nor do the health checks
+  of a `proto h2` server.
+- A request trailer value that is not UTF-8 is refused on HTTP/2 and HTTP/3, whatever the
+  profile (HAProxy forwards the bytes).
 - `fs.hdng.found`, `fs.hdng.fixed`, `bs.hdng.found`, `bs.hdng.fixed` and `hdng_rej_name` are
   refused at load (`unknown fetch method`), and `add server ... http-hardening` is refused.
 

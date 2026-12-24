@@ -703,6 +703,52 @@ impl MsgState {
         None
     }
 
+    /// The `http-hardening` rows that refuse a trailer (4, 10 and 11 of `hardening`), on a
+    /// trailer section that is whole in `data`, which starts at this message's current
+    /// position: a refused section is made one [`Self::check_body`] and [`Self::window`]
+    /// refuse, by a NUL where its first name was, so nothing of it is ever forwarded and the
+    /// message ends as one whose trailers do not parse does.
+    pub fn refuse_trailers(&self, data: &mut [u8], hardening: u32) {
+        use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
+        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) == 0 {
+            return;
+        }
+        let (mut i, mut c) = match *self {
+            MsgState::Head { left, body: Framing::Chunked } => {
+                let head = if left == 0 { find_eoh(data).map(|(h, e)| h + e) } else { Some(left) };
+                let Some(head) = head else { return };
+                (head, CHUNK_START)
+            }
+            MsgState::Body(Body::Chunked(c)) => (0, c),
+            _ => return,
+        };
+        while i < data.len() && !matches!(c, Chunk::Trailer { len: 0, fields: 0 }) {
+            if let Chunk::Data(n) = c {
+                let take = usize::try_from(n).unwrap_or(usize::MAX).min(data.len() - i);
+                i += take;
+                c = if take as u64 == n { Chunk::DataCr } else { Chunk::Data(n - take as u64) };
+                continue;
+            }
+            let (1, Ok(Some(next))) = c.scan(&data[i..=i], &mut 0, false) else { return };
+            c = next;
+            i += 1;
+        }
+        let Some((n, Ok(None))) = data.get(i..).map(|d| c.scan(d, &mut 0, false)) else { return };
+        let refused = data[i..i + n].split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if matches!(line.first(), Some(b' ' | b'\t')) && hardening & HTTP_HRD_REJ_HDR_FOLD != 0 {
+                return true;
+            }
+            // (A fold is all value; a name holds no control byte.)
+            let name = if matches!(line.first(), Some(b' ' | b'\t')) { 0 } else { line.iter().position(|&b| b == b':').unwrap_or(0) };
+            hardening & HTTP_HRD_REJ_USCORE_TLR_NAM != 0 && line[..name].contains(&b'_')
+                || hardening & HTTP_HRD_REJ_CTL_IN_HDR != 0 && line.iter().any(|&b| b != b'\t' && b.is_ascii_control())
+        });
+        if refused {
+            data[i] = 0;
+        }
+    }
+
     /// Rewrites in place each whole chunk-size line of `data` -- which starts at this
     /// message's current position -- the way `HAProxy` writes it out of HTX: the size in
     /// upper-case hex without leading zeros, no blanks, no extension (`0005;a=b` is `5`,
@@ -847,8 +893,8 @@ fn normalize_trailer_section(data: &mut [u8], from: usize, len: usize, to: usize
             return w + n - to;
         }
         let name_len = data[r..end].iter().position(|&b| b == b':').unwrap_or(0);
-        // A trailer the hardening mask deletes (rows 6, 8, 9) is cut whole; row 4's
-        // refusal has no channel here, as `canonical_chunk_lines` only rewrites.
+        // A trailer the hardening mask deletes (rows 6, 8, 9) is cut whole; the rows that
+        // refuse one are `MsgState::refuse_trailers`'s.
         if hardening != 0
             && (hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_ALL_TLR != 0
                 || hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_USCORE_TLR_NAM != 0
@@ -2314,6 +2360,9 @@ impl ClientMethod {
 pub struct HttpTxn {
     pub req: MsgState,
     pub rsp: MsgState,
+    /// The `http-hardening` mask of the server the response in `rsp` comes from, for the
+    /// trailers that arrive after its head; 0 until the head is processed.
+    pub rsp_hardening: u32,
     /// The response in flight is interim (1xx other than 101); a final one follows it.
     pub rsp_interim: bool,
     /// The final response's status, 0 before there is one.
@@ -2535,6 +2584,7 @@ impl HttpTxn {
         HttpTxn {
             req: MsgState::head(req_body),
             rsp: MsgState::Waiting,
+            rsp_hardening: 0,
             rsp_interim: false,
             status: 0,
             req_rules_done: false,

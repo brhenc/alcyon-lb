@@ -681,6 +681,8 @@ pub struct H2MuxContext {
     /// The frontend's `option accept-unsafe-violations-in-http-request`: a request's
     /// `:path` gets the relaxed check of `h2_make_htx_request(.., relaxed)` (T451).
     pub relaxed_path: bool,
+    /// The `http-hardening` mask of this connection's requests, as of the last read (T691).
+    pub hardening: u32,
     /// Whether this HTTP/2 frontend announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441,
     /// id 8) and accepts an extended `CONNECT` from the client. Off when the global
     /// `h2-workaround-bogus-websocket-clients` is set: the setting is omitted from the first
@@ -801,6 +803,7 @@ impl H2MuxContext {
             rx_frame_len: 0,
             flood_config: H2FloodConfig::default(),
             relaxed_path: false,
+            hardening: 0,
             enable_connect_protocol: true,
             total_streams: 0,
             glitch_count: 0,
@@ -1036,8 +1039,8 @@ impl H2MuxContext {
     #[inline(never)]
     pub fn retry_head(&mut self) {
         let Some((stream_id, flags)) = self.head_wait.take() else { return };
-        let decoded = std::mem::take(&mut self.decoded);
-        MuxH2::decoded_head(self, stream_id, flags, &decoded);
+        let mut decoded = std::mem::take(&mut self.decoded);
+        MuxH2::decoded_head(self, stream_id, flags, &mut decoded);
         self.decoded = decoded;
         if self.head_wait.is_none() {
             self.resume();
@@ -1797,7 +1800,7 @@ impl MuxH2 {
     /// A header block of `stream_id` decoded into `decoded`: a stream opened, its trailers, or
     /// (no memory for a request head) the demux set waiting ([`H2MuxContext::retry_head`] is
     /// here again with the same fields).
-    fn decoded_head(ctx: &mut H2MuxContext, stream_id: u32, flags: u8, decoded: &DecodedFields) {
+    fn decoded_head(ctx: &mut H2MuxContext, stream_id: u32, flags: u8, decoded: &mut DecodedFields) {
         if !ctx.streams.contains_key(&stream_id) {
             let active = ctx
                 .streams
@@ -1830,7 +1833,12 @@ impl MuxH2 {
             // with CR or LF would end the chunked body early for the server.
             // A name or value that is not UTF-8 reads as a NUL here, and is refused (T451).
             let malformed = crate::h2::check_trailer_fields(decoded.iter_text()).is_err();
-            if (flags & frame_flags::END_STREAM) == 0 || too_big || malformed || decoded.iter().any(|(n, _)| n.starts_with(b":")) {
+            if (flags & frame_flags::END_STREAM) == 0
+                || too_big
+                || malformed
+                || decoded.iter().any(|(n, _)| n.starts_with(b":"))
+                || (ctx.hardening != 0 && crate::harden::harden_trailers(decoded, ctx.hardening).is_err())
+            {
                 ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
@@ -1848,8 +1856,13 @@ impl MuxH2 {
         // A client connection's response gets the name and value checks of
         // `h2_make_htx_response` (no runtime path speaks h2 to a server yet: `proto h2` on
         // a server is refused by the parser).
-        let checked = if ctx.is_server { Ok(()) } else { crate::h2::check_response_fields(decoded.iter_text()) };
+        let checked = if ctx.is_server { Ok(()) } else { crate::h2::check_response_fields(decoded.iter()) };
         let (take_rx, ws_key, relaxed) = (ctx.take_rx_head, ctx.ws_key, ctx.relaxed_path);
+        // The `http-hardening` rows, before the head is written: a field they delete is not in it.
+        let mut hardened = Ok(false);
+        if ctx.is_server && ctx.hardening != 0 {
+            hardened = crate::harden::harden_request(decoded, ctx.hardening, (flags & frame_flags::END_STREAM) == 0);
+        }
         // A server connection's request head: written once, as the HTX blocks of the memory
         // the stream's buffer adopts (CP2a), checked and limited as it is written; asked for
         // before the stream is made, so that with no memory to be had nothing is (T615).
@@ -1861,7 +1874,7 @@ impl MuxH2 {
                 ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
-            let head = write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed);
+            let head = if hardened.is_err() { HeadOut::Refused } else { write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed) };
             if matches!(head, HeadOut::NoMemory) {
                 ctx.head_wait = Some((stream_id, flags));
                 return;
@@ -1893,6 +1906,7 @@ impl MuxH2 {
             ctx.send_rst_stream(stream_id, code);
             return;
         }
+        stream.bad_request |= hardened == Ok(true);
 
         if (flags & frame_flags::END_STREAM) != 0 {
             stream.rx_htx.push(HtxBlock::Eom);

@@ -73,6 +73,7 @@ pub mod fuzzy;
 pub mod h1;
 pub mod h1_encode;
 pub mod http_hardening;
+mod harden;
 pub mod parser;
 pub mod response_head;
 pub mod h2;

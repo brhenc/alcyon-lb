@@ -3896,13 +3896,13 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
     }
     let h2 = check.config.h2 && matches!(check.resolved_config.as_deref(), Some(ResolvedCheckConfig::Http(_)));
     let Some(tls) = check.tls.as_ref() else {
-        check.xprt = if h2 { ServerXprt::Plain.into_h2()? } else { ServerXprt::Plain };
+        check.xprt = if h2 { ServerXprt::Plain.into_h2(None)? } else { ServerXprt::Plain };
         return Ok((sock, immediate));
     };
     let host = check_host(check);
     check.xprt = tls.connect(&sock, host.as_deref(), addr.ip());
     if h2 {
-        check.xprt = std::mem::replace(&mut check.xprt, ServerXprt::Plain).into_h2()?;
+        check.xprt = std::mem::replace(&mut check.xprt, ServerXprt::Plain).into_h2(None)?;
     }
     Ok((sock, false))
 }

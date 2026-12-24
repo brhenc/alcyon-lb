@@ -952,6 +952,12 @@ impl DecodedFields {
         self.iter().find(|(n, _)| *n == name).map(|(_, v)| v)
     }
 
+    /// Keeps the fields whose name `keep` takes, in order.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+        let text = &self.text;
+        self.spans.retain(|&(n, v, _)| keep(&text[n as usize..v as usize]));
+    }
+
     /// The fields as [`HeaderField`]s (what [`HpackDecoder::decode`] returns), a byte that
     /// is not UTF-8 as a NUL ([`push_as_text`]).
     #[must_use]

@@ -379,6 +379,7 @@ fn print_size_map() {
         vec![
             field!(HttpTxn, req),
             field!(HttpTxn, rsp),
+            field!(HttpTxn, rsp_hardening),
             field!(HttpTxn, rsp_interim),
             field!(HttpTxn, status),
             field!(HttpTxn, req_rules_done),

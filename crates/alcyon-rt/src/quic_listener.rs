@@ -374,6 +374,8 @@ pub struct QuicListener {
     conns: Vec<Option<ConnSlot>>,
     /// Set by the engine: each request is handed to the frontend's stream engine.
     frontend: Option<usize>,
+    /// The bind's `http-hardening` profile (`AUTO_PROFILE` when it names none).
+    http_hardening_profile: u32,
     /// `stats calculate-max-counters` of the frontend this listener hands requests to.
     calculate_max_counters: bool,
     /// Whether the configuration reads the `alcyon_fc_quic_ack_*` fetches: without them a
@@ -675,6 +677,7 @@ impl QuicListener {
             tx_heads: Vec::with_capacity(BATCH_SIZE),
             conns: Vec::new(),
             frontend: None,
+            http_hardening_profile: crate::http_hardening::AUTO_PROFILE,
             calculate_max_counters: true,
             ack_fetches: true,
             relays: Vec::new(),
@@ -957,6 +960,17 @@ impl QuicListener {
     pub fn set_frontend(&mut self, proxy_idx: usize) {
         self.frontend = Some(proxy_idx);
         self.endpoint.set_ack_sink(crate::stats::fe_ack_totals(proxy_idx));
+    }
+
+    /// Sets the `http-hardening` profile of the bind; `None` when its line names none.
+    pub fn set_http_hardening(&mut self, profile: Option<u32>) {
+        self.http_hardening_profile = profile.unwrap_or(crate::http_hardening::AUTO_PROFILE);
+    }
+
+    /// The `http-hardening` profile the sessions of this listener take.
+    #[must_use]
+    pub const fn http_hardening_profile(&self) -> u32 {
+        self.http_hardening_profile
     }
 
     /// The frontend (proxy index) the requests are handed to, if any.

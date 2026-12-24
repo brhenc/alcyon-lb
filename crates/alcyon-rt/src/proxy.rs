@@ -4322,8 +4322,9 @@ impl TcpSession {
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
         let hardening = self.request_hardening();
-        let n = self
-            .req_msg(t)
+        let msg = self.req_msg(t);
+        msg.refuse_trailers(self.core.req.readable_mut(), hardening);
+        let n = msg
             .canonical_chunk_lines(self.core.req.readable_mut(), self.core.drop_req_trailers, hardening);
         self.core.req.cut(n, self.core.req.len());
     }
@@ -4334,7 +4335,9 @@ impl TcpSession {
         if self.facts.mode != Mode::Http {
             return;
         }
-        let Some(t) = &self.core.strm.txn else { return };
+        let Some(t) = &mut self.core.strm.txn else { return };
+        t.rsp_hardening = hardening;
+        t.rsp.refuse_trailers(self.core.rep.readable_mut(), hardening);
         let n = t
             .rsp
             .canonical_chunk_lines(self.core.rep.readable_mut(), self.core.flags.has(sess_flags::DROP_RSP_TRAILERS), hardening);
@@ -5221,6 +5224,7 @@ impl TcpSession {
                 h2.header_table_size = flood.header_table_size;
                 h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
                 h2.relaxed_path = self.facts.accept_unsafe_request;
+                h2.hardening = self.request_hardening();
                 // The global `h2-workaround-bogus-websocket-clients` is fixed at load
                 // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
                 // mux does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` and refuses an
@@ -5550,6 +5554,10 @@ impl TcpSession {
         if is_h2 {
             // A head that waited for memory is written again first (T615), in a run after the
             // one it was refused in: the connection is woken for a buffer given back.
+            let hardening = self.request_hardening();
+            if let Some(h2) = self.h2_ctx.as_mut() {
+                h2.hardening = hardening;
+            }
             if let Some(h2) = self.h2_ctx.as_mut().filter(|h| h.head_waiting()) {
                 h2.retry_head();
                 changed |= !h2.head_waiting();
@@ -5992,6 +6000,8 @@ impl TcpSession {
                 // A trailer section past its cap is refused too, but `HAProxy` writes nothing
                 // back then: it logs a 400 `PR` and closes (3.5-dev8, T281).
                 if framing == txn::Framing::Chunked {
+                    let hardening = self.request_hardening();
+                    txn::MsgState::head(framing).refuse_trailers(self.req.readable_mut(), hardening);
                     match txn::MsgState::head(framing).check_body(self.req.readable()) {
                         txn::BodyCheck::Broken | txn::BodyCheck::TooLarge { trailer: false } => {
                             self.fail_request(400);
@@ -6547,10 +6557,9 @@ impl TcpSession {
                 Io::Done(n) if n > 0 => {
                     self.rep.commit(n);
                     self.dechunk_rep(self.rep.len() - n);
-                    // No hardening mask here: the read loop has no access to the serving
-                    // server's profile (the engine computes it at the head). Trailer deletes
-                    // on a response apply when the section is whole at head processing.
-                    self.rewrite_rep_chunk_framing(0);
+                    // The mask of the server the head came from, which the engine set there.
+                    let hardening = self.strm.txn.as_ref().map_or(0, |t| t.rsp_hardening);
+                    self.rewrite_rep_chunk_framing(hardening);
                     self.strm.log.bytes_from_server += n as u64;
                     // Trailers after a content-length body (T559): the codec has them when
                     // the body's last byte came; `h2_bridge` sends them to an h2/h3 client.
