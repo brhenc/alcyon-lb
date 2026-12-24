@@ -448,7 +448,7 @@ impl FusedEndpoint {
         let tp = TransportParams::for_server(&self.config, odcid, scid, rscid, reset_token);
         let mut streams = StreamTable::new(&tp);
         streams.set_send_window(self.config.send_window);
-        let tls = FusedTls::new(&self.bind, tp.encode());
+        let tls = FusedTls::new(&self.bind, tp.encode(), self.config.hello_capture);
 
         let suite = Self::initial_suite();
         let initial_keys = initial_keys_v1(&suite, pkt_dcid.as_bytes(), rq::Side::Server);

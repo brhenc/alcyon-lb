@@ -6765,6 +6765,7 @@ fn open_quic_bind(
         streams = streams.min(total);
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
+    qc.hello_capture = (g.map_or(0, |g| g.tune_ssl_capture_buffer_size), g.is_some_and(|g| g.alcyon_ja4_compat_spec));
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
     // Q-6: `fused` is the default QUIC transport in mux mode; `quinn` remains selectable via
     // `tune.alcyon.quic-transport quinn` or `ALCYON_QUIC_TRANSPORT=quinn`. Relay mode stays on
@@ -9501,9 +9502,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// TLS session as it is now, and one held by `wait-for-handshake` goes on.
     fn end_quic_early_data(&mut self) {
         for ql in &mut self.quic_listeners {
-            while let Some((owner, info)) = ql.take_early_done() {
-                // Not admitted yet, or refused: `adopt_quic_owners` reads it when it is.
-                let Some((idx, task)) = owner else { continue };
+            while let Some(((idx, task), info)) = ql.take_early_done() {
                 let Some(o) = self.sessions.get_mut(idx).filter(|e| e.task == task).and_then(|e| e.sess.h2_owner_mut()) else { continue };
                 let info = Arc::new(info);
                 o.tls = Some(Arc::clone(&info));
@@ -14380,10 +14379,10 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
 fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[crate::quic_listener::QuicListener]) {
     if owner.facts.client_proto == ClientProto::H3 {
         sess.facts.client_proto = ClientProto::H3;
-        // `allow-0rtt`: the session the connection has now, not the one it had when this child
-        // served its last stream.
+        // The TLS session the connection has now: a child that is used again has the last
+        // connection's, or the one from before the end of the handshake (`allow-0rtt`).
         if let Some(tls) = owner.h2_owner().and_then(|o| o.tls.as_ref()) {
-            if let Some(c) = sess.h2_child_mut() {
+            if let Some(c) = sess.h2_child_mut().filter(|c| !c.tls.as_ref().is_some_and(|t| Arc::ptr_eq(t, tls))) {
                 c.tls = Some(Arc::clone(tls));
             }
         }

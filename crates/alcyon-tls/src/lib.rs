@@ -27,6 +27,7 @@ pub mod jws;
 pub mod keylog;
 pub mod passphrase;
 pub mod provider;
+pub mod quic_facts;
 pub mod resolver;
 pub mod tcp;
 pub mod ticket_keys;

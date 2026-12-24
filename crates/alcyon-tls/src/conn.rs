@@ -39,7 +39,7 @@ use std::sync::Arc;
 pub use rustls24::TlsInputBuffer as InputBuffer;
 
 /// What a handshake settled, for the logs and the `ssl_*` fetches.
-fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<String>, is_server: bool) {
+pub(crate) fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<String>, is_server: bool) {
     info.sni = sni;
     info.cipher = outputs.negotiated_cipher_suite().map(|cs| format!("{:?}", cs.suite()));
     info.curve = outputs.negotiated_key_exchange_group().map(|g| curve_name(g.name()));
@@ -79,15 +79,6 @@ fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<
     if info.peer_verify == VerifyResult::NotRequested {
         info.peer_verify = if has_peer { VerifyResult::Ok } else { VerifyResult::NotRequested };
     }
-}
-
-/// The same of a client connection whose TLS is not a [`RustlsConn`]'s: a QUIC bind's, which asks
-/// for no client certificate (the parser refuses `verify` there).
-#[must_use]
-pub fn server_info(outputs: &ConnectionOutputs, sni: Option<String>) -> RustlsTlsInfo {
-    let mut info = RustlsTlsInfo::default();
-    fill_info(&mut info, outputs, sni, true);
-    info
 }
 
 /// The OpenSSL/IANA name of a negotiated key exchange group (`ssl_bc_curve`).

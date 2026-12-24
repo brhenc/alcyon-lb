@@ -201,6 +201,7 @@ impl qc::Session for ClientSession {
             protocol: self.conn.alpn_protocol().map(|p| p.as_ref().to_vec()),
             server_name: Some(self.server_name.clone()),
             provider: Some(self.provider),
+            facts: None,
         }))
     }
 

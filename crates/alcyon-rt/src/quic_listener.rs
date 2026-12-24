@@ -1049,21 +1049,22 @@ impl QuicListener {
     }
 
     /// A connection of an `allow-0rtt` bind accepted before the end of its handshake whose
-    /// handshake ended since: its owner, if it has one, and what its TLS session is now.
-    pub fn take_early_done(&mut self) -> Option<(Option<(u32, alcyon_sched::TaskRef)>, alcyon_tls::RustlsTlsInfo)> {
+    /// handshake ended since: its owner, and what its TLS session is now.
+    pub fn take_early_done(&mut self) -> Option<((u32, alcyon_sched::TaskRef), alcyon_tls::RustlsTlsInfo)> {
         while let Some(conn) = self.early_done.pop() {
+            // One not admitted yet reads them when it is.
+            let Some(owner) = owned_of(&mut self.conns, conn).and_then(|oc| oc.owner) else { continue };
             let Some(info) = self.tls_facts(conn) else { continue };
-            return Some((owned_of(&mut self.conns, conn).and_then(|oc| oc.owner), info));
+            return Some((owner, info));
         }
         None
     }
 
-    /// The TLS session of `conn` for the `ssl_fc*` fetches; `None` on a bind without `allow-0rtt`.
-    #[must_use]
-    pub fn tls_facts(&self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {
-        match &self.endpoint {
+    /// The TLS session of `conn` for the `ssl_fc*` fetches. Given once after the handshake.
+    pub fn tls_facts(&mut self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {
+        match &mut self.endpoint {
             QuicBackend::Fused(e) => e.tls_facts(conn),
-            QuicBackend::Quinn(_) => None,
+            QuicBackend::Quinn(e) => e.tls_facts(conn),
         }
     }
 

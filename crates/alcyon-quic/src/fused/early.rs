@@ -322,11 +322,10 @@ impl FusedEndpoint {
         }
     }
 
-    /// The TLS session of `conn` as the `ssl_fc*` fetches read it, on a bind with early data.
-    #[must_use]
-    pub fn tls_facts(&self, conn: ConnHandle) -> Option<RustlsTlsInfo> {
-        self.early.as_ref()?;
-        let c = self.conn_ref(conn)?;
+    /// The TLS session of `conn` as the `ssl_fc*` fetches read it. Given once after the
+    /// handshake.
+    pub fn tls_facts(&mut self, conn: ConnHandle) -> Option<RustlsTlsInfo> {
+        let c = self.conn_mut(conn)?;
         let served = c.early.as_deref().is_some_and(|e| e.served);
         let mut info = c.tls.facts()?;
         info.early_rcvd = served;

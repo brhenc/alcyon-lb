@@ -343,6 +343,17 @@ impl HelloTap {
         self.rec.drain(..used.min(self.rec.len()));
     }
 
+    /// Feeds handshake messages that come without records: QUIC's `CRYPTO` bytes, in order.
+    pub fn feed_messages(&mut self, bytes: &[u8]) {
+        if self.done {
+            return;
+        }
+        self.hs.extend_from_slice(bytes);
+        if !self.messages() {
+            self.stop();
+        }
+    }
+
     /// Parses the complete handshake messages in `hs`. `false` when the stream cannot be TLS.
     fn messages(&mut self) -> bool {
         let mut used = 0usize;

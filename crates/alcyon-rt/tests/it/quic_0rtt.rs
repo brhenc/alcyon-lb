@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
-fn oracle() -> Option<String> {
+pub fn oracle() -> Option<String> {
     std::env::var("T281_ORACLE").ok()
 }
 
@@ -51,13 +51,13 @@ impl ServerCertVerifier for Any {
 
 /// An origin that keeps each request (its head in lower case, then `body=<length>`) and
 /// answers `200`.
-struct Origin {
+pub struct Origin {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
 impl Origin {
-    fn start() -> Self {
+    pub fn start() -> Self {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -87,7 +87,7 @@ impl Origin {
         Some(self.seen.lock().unwrap()[n].clone())
     }
 
-    fn nth(&self, n: usize) -> String {
+    pub fn nth(&self, n: usize) -> String {
         self.within(n, Duration::from_secs(3)).unwrap_or_else(|| panic!("request {n} never reached the origin"))
     }
 
@@ -125,7 +125,7 @@ fn serve(mut c: TcpStream, log: &Mutex<Vec<String>>) {
     }
 }
 
-struct Proxy {
+pub struct Proxy {
     child: Child,
     quic: SocketAddr,
     tcp: SocketAddr,
@@ -149,7 +149,7 @@ fn config(quic: SocketAddr, tcp: SocketAddr, origin: &Origin, global: &str, opts
     )
 }
 
-fn proxy(origin: &Origin, global: &str, opts: &str, rules: &str) -> Proxy {
+pub fn proxy(origin: &Origin, global: &str, opts: &str, rules: &str) -> Proxy {
     let (quic, tcp) = (common::reserve_addr(), common::reserve_addr());
     let mut cfg = NamedTempFile::new().unwrap();
     cfg.write_all(config(quic, tcp, origin, global, opts, rules).as_bytes()).unwrap();
@@ -170,10 +170,10 @@ impl Proxy {
 
 /// A client's memory: its tickets, and its address tokens when it keeps them.
 #[derive(Clone)]
-struct Profile(ClientConfig);
+pub struct Profile(ClientConfig);
 
 impl Profile {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut tls = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(Any)).with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
@@ -200,7 +200,7 @@ fn varint(v: usize, out: &mut Vec<u8>) {
 }
 
 /// `HEADERS` (and `DATA`) of a request to `path`: a `GET`, or a `POST` with `body` bytes.
-fn request(path: &str, body: usize) -> Vec<u8> {
+pub fn request(path: &str, body: usize) -> Vec<u8> {
     let mut q = vec![0, 0, if body == 0 { 0xc0 | 17 } else { 0xc0 | 20 }, 0xc0 | 23, 0x50, 9];
     q.extend_from_slice(b"localhost");
     q.extend_from_slice(&[0x51, u8::try_from(path.len()).unwrap()]);
@@ -239,7 +239,7 @@ fn status(raw: &[u8]) -> Option<String> {
     f.iter().find(|h| h.name.as_bytes() == b":status").map(|h| String::from_utf8_lossy(h.value.as_bytes()).into_owned())
 }
 
-struct Client {
+pub struct Client {
     sock: UdpSocket,
     ep: Endpoint,
     handle: ConnectionHandle,
@@ -253,12 +253,16 @@ struct Client {
 }
 
 impl Client {
-    fn new(p: &Proxy, prof: &Profile) -> Self {
+    pub fn new(p: &Proxy, prof: &Profile) -> Self {
+        Self::to(p.quic, prof)
+    }
+
+    pub fn to(server: SocketAddr, prof: &Profile) -> Self {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
         let mut ep = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
-        let (handle, conn) = ep.connect(Instant::now(), prof.0.clone(), p.quic, "localhost").unwrap();
-        Self { sock, ep, handle, conn, server: p.quic, flight: Vec::new(), got: HashMap::new(), fin: Vec::new() }
+        let (handle, conn) = ep.connect(Instant::now(), prof.0.clone(), server, "localhost").unwrap();
+        Self { sock, ep, handle, conn, server, flight: Vec::new(), got: HashMap::new(), fin: Vec::new() }
     }
 
     /// A new connection whose first flight carries `req` in 0-RTT packets, sent; what the
@@ -266,11 +270,16 @@ impl Client {
     fn early(p: &Proxy, prof: &Profile, req: &[u8]) -> (Self, StreamId) {
         let mut c = Self::early_unsent(p, prof);
         let id = c.open(req);
-        c.collect();
-        for d in &c.flight {
-            c.sock.send_to(d, c.server).unwrap();
-        }
+        c.send();
         (c, id)
+    }
+
+    /// Sends what the connection has to send, and reads nothing.
+    pub fn send(&mut self) {
+        self.collect();
+        for d in &self.flight {
+            self.sock.send_to(d, self.server).unwrap();
+        }
     }
 
     fn early_unsent(p: &Proxy, prof: &Profile) -> Self {
@@ -280,13 +289,13 @@ impl Client {
         c
     }
 
-    fn control(&mut self) {
+    pub fn control(&mut self) {
         let s = self.conn.streams().open(Dir::Uni).unwrap();
         self.conn.send_stream(s).write(&[0, 4, 0]).unwrap();
     }
 
     /// Opens a request stream and writes `req` and the end of the stream.
-    fn open(&mut self, req: &[u8]) -> StreamId {
+    pub fn open(&mut self, req: &[u8]) -> StreamId {
         let id = self.conn.streams().open(Dir::Bi).unwrap();
         let n = self.conn.send_stream(id).write(req).unwrap();
         assert_eq!(n, req.len(), "the request does not fit the remembered limits");
@@ -348,7 +357,7 @@ impl Client {
     }
 
     /// Completes the handshake: whether the server took the early data.
-    fn finish(&mut self) -> bool {
+    pub fn finish(&mut self) -> bool {
         let end = Instant::now() + Duration::from_secs(4);
         while self.conn.is_handshaking() {
             assert!(Instant::now() < end, "the handshake never ended");
@@ -366,7 +375,7 @@ impl Client {
         self.open(req)
     }
 
-    fn response(&mut self, id: StreamId) -> String {
+    pub fn response(&mut self, id: StreamId) -> String {
         let end = Instant::now() + Duration::from_secs(4);
         while !self.fin.contains(&id) {
             assert!(Instant::now() < end, "no whole response, {} bytes, closed: {}", self.got[&id].len(), self.conn.is_closed());
@@ -376,7 +385,7 @@ impl Client {
     }
 
     /// Steps for a little while: tickets, tokens and acknowledgements of the server arrive.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         let end = Instant::now() + Duration::from_millis(150);
         while Instant::now() < end {
             self.step();
@@ -394,7 +403,7 @@ fn warm(p: &Proxy, prof: &Profile) {
     c.settle();
 }
 
-fn line<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+pub fn line<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().find(|l| l.starts_with(name))
 }
 
@@ -546,10 +555,7 @@ fn without_the_keyword_tickets_offer_no_early_data() {
     assert_eq!(c.response(id), "200");
     let r = o.nth(1);
     assert_eq!(line(&r, "early-data"), None);
-    // Alcyon's `ssl_fc*` fetches are empty on a QUIC bind without the keyword.
-    if oracle().is_some() {
-        assert_eq!(line(&r, "x-f:"), Some("x-f: rcvd=0 has=0 res=1"));
-    }
+    assert_eq!(line(&r, "x-f:"), Some("x-f: rcvd=0 has=0 res=1"));
 }
 
 /// A flight for a process that is gone: the ticket is refused, and the request sent again in
@@ -574,10 +580,7 @@ fn a_ticket_of_the_process_before_falls_back_to_a_full_handshake() {
         assert_eq!(c.response(id), "200");
         let r = o.nth(1);
         assert_eq!(line(&r, "early-data"), None);
-        // As in the test above, without the keyword.
-        if oracle().is_some() || !opts.is_empty() {
-            assert_eq!(line(&r, "x-f:"), Some("x-f: rcvd=0 has=0 res=0"));
-        }
+        assert_eq!(line(&r, "x-f:"), Some("x-f: rcvd=0 has=0 res=0"));
         assert_eq!(o.count(), 2);
     }
 }

@@ -103,7 +103,7 @@ pub(crate) fn collect<R>(secrets: Box<Secrets>, step: impl FnOnce() -> R) -> (R,
 }
 
 /// The `key_log` of a bind's configuration under `tune.ssl.keylog on`. Outside [`collect`]
-/// (a QUIC connection) it drops what it is given.
+/// it drops what it is given.
 #[derive(Debug)]
 pub(crate) struct ConnKeyLog;
 

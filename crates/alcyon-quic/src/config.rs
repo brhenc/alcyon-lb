@@ -65,6 +65,9 @@ pub struct QuicConfig {
     pub ack_frequency: Option<(u32, Duration)>,
     /// Anti-amplification factor limit for unvalidated peer paths (default: 3, per RFC 9000 §8.1).
     pub anti_amplification_factor: u64,
+    /// `tune.ssl.capture-buffer-size` (0: nothing is kept of a `ClientHello`), and whether
+    /// `alcyon.ja4-compat` is `spec`.
+    pub hello_capture: (usize, bool),
 }
 
 impl Default for QuicConfig {
@@ -91,6 +94,7 @@ impl Default for QuicConfig {
             retry_threshold: 100,
             ack_frequency: None,
             anti_amplification_factor: 3,
+            hello_capture: (0, false),
         }
     }
 }
@@ -226,7 +230,7 @@ impl QuicConfig {
         } else {
             Arc::clone(bind)
         };
-        let quic_crypto = crate::crypto::QuicServerConfig::new(bind)
+        let quic_crypto = crate::crypto::QuicServerConfig::capturing(bind, self.hello_capture)
             .map_err(|e| QuicError::Tls(format!("failed to build the QUIC TLS configuration: {e}")))?;
         let token_key = crate::crypto::TokenKey::new().map_err(QuicError::Tls)?;
         let mut server_config = quinn_proto::ServerConfig::new(Arc::new(quic_crypto), Arc::new(token_key));

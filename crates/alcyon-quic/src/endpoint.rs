@@ -1241,6 +1241,15 @@ impl QuicTransport for QuicEndpoint {
     }
 }
 
+impl QuicEndpoint {
+    /// The TLS session of `conn` as the `ssl_fc*` fetches read it.
+    #[must_use]
+    pub fn tls_facts(&self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {
+        let hd = self.live(conn)?.conn.crypto_session().handshake_data()?;
+        hd.downcast::<crate::crypto::HandshakeData>().ok()?.facts
+    }
+}
+
 #[cfg(test)]
 mod copy_block_tests {
     use super::CopyBlock;
