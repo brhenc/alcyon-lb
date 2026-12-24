@@ -360,10 +360,9 @@ impl FusedTls {
         }
     }
 
-    /// The session as the `ssl_fc*` fetches read it; the client's certificate is judged again by
-    /// `verifier`, for the `ssl_c_*` ones.
-    pub(super) fn facts(&self, verifier: Option<&alcyon_tls::client_verify::BindClientVerifier>) -> Option<alcyon_tls::RustlsTlsInfo> {
-        Some(alcyon_tls::conn::server_info(self.outputs()?, self.server_name.clone(), verifier))
+    /// The session as the `ssl_fc*` fetches read it.
+    pub(super) fn facts(&self) -> Option<alcyon_tls::RustlsTlsInfo> {
+        Some(alcyon_tls::conn::server_info(self.outputs()?, self.server_name.clone()))
     }
 
     /// Negotiated ALPN protocol, if any.

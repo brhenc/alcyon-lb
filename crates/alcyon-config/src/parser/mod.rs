@@ -1792,11 +1792,7 @@ fn apply_early_data(
                 bind.allow_0rtt = Some(limit);
             }
             if let Some(lists) = bind.crt_lists.as_deref_mut() {
-                lists.early_data = Some(if bind.quic {
-                    Err("in a crt-list is not supported on a QUIC bind: set it on the 'bind' line".to_string())
-                } else {
-                    Ok(limit)
-                });
+                lists.early_data = Some(Ok(limit));
             }
             continue;
         };

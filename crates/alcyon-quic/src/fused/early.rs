@@ -328,8 +328,7 @@ impl FusedEndpoint {
         self.early.as_ref()?;
         let c = self.conn_ref(conn)?;
         let served = c.early.as_deref().is_some_and(|e| e.served);
-        let bind = std::sync::Arc::clone(&self.bind).into_current();
-        let mut info = c.tls.facts(bind.client_verifier.as_deref().filter(|_| c.handshake_complete))?;
+        let mut info = c.tls.facts()?;
         info.early_rcvd = served;
         info.early_pending = served && !c.handshake_complete;
         Some(info)

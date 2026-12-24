@@ -81,28 +81,12 @@ fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<
     }
 }
 
-/// The same of a client connection whose TLS is not a [`RustlsConn`]'s (QUIC's). `verifier`
-/// judges the certificate of the client, if it sent one, for the `ssl_c_*` fetches; with none
-/// the certificate is left out, for nothing would be known of it.
+/// The same of a client connection whose TLS is not a [`RustlsConn`]'s: a QUIC bind's, which asks
+/// for no client certificate (the parser refuses `verify` there).
 #[must_use]
-pub fn server_info(outputs: &ConnectionOutputs, sni: Option<String>, verifier: Option<&crate::client_verify::BindClientVerifier>) -> RustlsTlsInfo {
+pub fn server_info(outputs: &ConnectionOutputs, sni: Option<String>) -> RustlsTlsInfo {
     let mut info = RustlsTlsInfo::default();
     fill_info(&mut info, outputs, sni, true);
-    match (outputs.peer_identity(), verifier) {
-        (Some(id), Some(v)) => {
-            let (codes, root_dn) = v.codes_of(id.identity());
-            info.peer_verify = codes.to_verify_result();
-            info.peer_verify_codes = codes;
-            info.client_root_dn = root_dn;
-        }
-        (Some(_), None) => {
-            info.peer_has_cert = false;
-            info.peer_verify = VerifyResult::NotRequested;
-            info.client_cert = None;
-            info.client_chain = None;
-        }
-        (None, _) => {}
-    }
     info
 }
 

@@ -15,7 +15,7 @@ use alcyon_quic::quinn_proto::{
     EndpointConfig, NoneTokenStore, StreamId,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -174,16 +174,8 @@ struct Profile(ClientConfig);
 
 impl Profile {
     fn new() -> Self {
-        Self::with_cert(None)
-    }
-
-    fn with_cert(cert: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let tls = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(Any));
-        let mut tls = match cert {
-            Some((c, k)) => tls.with_client_auth_cert(vec![c], k).unwrap(),
-            None => tls.with_no_client_auth(),
-        };
+        let mut tls = rustls::ClientConfig::builder().dangerous().with_custom_certificate_verifier(Arc::new(Any)).with_no_client_auth();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         tls.enable_early_data = true;
         Self(ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap())))
@@ -699,59 +691,6 @@ fn a_1rtt_request_waits_for_the_clients_finished() {
     assert_eq!(c.response(id), "200");
 }
 
-/// `verify required`: the request of a resumed session runs early with the certificate that
-/// session was opened with, and a client without one gets nothing.
-#[test]
-fn an_early_request_keeps_the_certificate_of_its_session() {
-    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair};
-    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.distinguished_name.push(DnType::CommonName, "Early CA");
-    let ca_key = KeyPair::generate().unwrap();
-    let ca = ca.self_signed(&ca_key).unwrap();
-    let mut leaf = CertificateParams::new(Vec::<String>::new()).unwrap();
-    leaf.distinguished_name = rcgen::DistinguishedName::new();
-    leaf.distinguished_name.push(DnType::CommonName, "early-client");
-    leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-    let key = KeyPair::generate().unwrap();
-    let leaf = leaf.signed_by(&key, &ca, &ca_key).unwrap();
-    let mut ca_file = NamedTempFile::new().unwrap();
-    ca_file.write_all(ca.pem().as_bytes()).unwrap();
-
-    let o = Origin::start();
-    let opts = format!("allow-0rtt verify required ca-file {}", ca_file.path().display());
-    let rule = "http-request set-header x-c \"used=%[ssl_c_used] verify=%[ssl_c_verify] cn=%[ssl_c_s_dn(cn)]\"";
-    let p = proxy(&o, "nbthread 1", &opts, rule);
-    let prof = Profile::with_cert(Some((leaf.der().clone(), PrivateKeyDer::try_from(key.serialize_der()).unwrap())));
-    warm(&p, &prof);
-    let full = o.nth(0);
-    let full = line(&full, "x-c:").unwrap().to_string();
-    let (mut c, id) = Client::early(&p, &prof, &request("/early", 0));
-    let r = o.nth(1);
-    assert_eq!(line(&r, "early-data"), Some("early-data: 1"), "{r}");
-    let early = line(&r, "x-c:").unwrap().to_string();
-    println!("full {full} early {early}");
-    if oracle().is_none() {
-        assert_eq!(full, "x-c: used=1 verify=0 cn=early-client");
-        assert_eq!(early, full);
-    }
-    assert!(c.finish(), "0-RTT accepted");
-    assert_eq!(c.response(id), "200");
-
-    let mut none = Client::new(&p, &Profile::new());
-    let end = Instant::now() + Duration::from_millis(600);
-    let mut sent = false;
-    while Instant::now() < end && !none.conn.is_closed() {
-        none.step();
-        if !sent && !none.conn.is_handshaking() && !none.conn.is_closed() {
-            none.control();
-            none.open(&request("/anonymous", 0));
-            sent = true;
-        }
-    }
-    assert_eq!(o.count(), 2, "a client without a certificate was served");
-}
-
 /// A client that never finishes its handshake does not hold its early request for ever.
 #[test]
 fn a_held_request_ends_with_timeout_client() {
@@ -766,23 +705,5 @@ fn a_held_request_ends_with_timeout_client() {
     while Instant::now() < end && !c.conn.is_closed() {
         c.step();
     }
-    if oracle().is_none() {
-        assert_eq!(o.count(), 1, "the request ran after its timeout");
-    }
-    println!("closed {} got {:?} count {}", c.conn.is_closed(), c.got.values().map(|g| status(g)).collect::<Vec<_>>(), o.count());
-}
-
-/// `[allow-0rtt]` of one certificate of a crt-list works on TCP only, and the load says so.
-#[test]
-fn a_crt_list_line_cannot_ask_for_early_data() {
-    if oracle().is_some() {
-        return;
-    }
-    let mut list = NamedTempFile::new().unwrap();
-    writeln!(list, "{}/../../examples/certs/localhost.pem [allow-0rtt]", env!("CARGO_MANIFEST_DIR")).unwrap();
-    let mut cfg = NamedTempFile::new().unwrap();
-    write!(cfg, "defaults\n  mode http\nfrontend f\n  bind quic4@{} ssl crt-list {} alpn h3\n", common::reserve_addr(), list.path().display()).unwrap();
-    let out = Command::new(proxy_bin()).arg("-c").arg("-f").arg(cfg.path()).output().unwrap();
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && text.contains("'allow-0rtt' in a crt-list is not supported on a QUIC bind"), "{text}");
+    assert_eq!(o.count(), 1, "the request ran after its timeout");
 }
