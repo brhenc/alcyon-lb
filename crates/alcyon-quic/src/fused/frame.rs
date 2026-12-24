@@ -188,7 +188,17 @@ impl<'a> FrameIter<'a> {
         self.buf.get(self.pos..).unwrap_or(&[])
     }
 
+    #[inline]
     fn take_varint(&mut self) -> Result<u64, WireError> {
+        // One byte is what most are, several to a packet.
+        if let Some(&b) = self.buf.get(self.pos).filter(|b| **b < 0x40) {
+            self.pos += 1;
+            return Ok(u64::from(b));
+        }
+        self.take_long_varint()
+    }
+
+    fn take_long_varint(&mut self) -> Result<u64, WireError> {
         let rest = self.buf.get(self.pos..).ok_or(WireError::Truncated)?;
         let (v, n) = varint::decode(rest)?;
         self.pos += n;
@@ -414,7 +424,16 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    #[inline]
     fn put_varint(&mut self, v: u64) -> Result<(), WireError> {
+        // As `FrameIter::take_varint`.
+        match u8::try_from(v) {
+            Ok(b) if b < 0x40 => self.put_u8(b),
+            _ => self.put_long_varint(v),
+        }
+    }
+
+    fn put_long_varint(&mut self, v: u64) -> Result<(), WireError> {
         let rest = self.out.get_mut(self.pos..).ok_or(WireError::BufferTooShort)?;
         let n = varint::encode(v, rest)?;
         self.pos += n;
