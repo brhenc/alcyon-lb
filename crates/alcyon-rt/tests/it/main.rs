@@ -865,3 +865,4 @@ mod maxsslconn;
 mod config_errors_1221;
 mod spoe_types_1221;
 mod zero_rtt;
+mod quic_0rtt;

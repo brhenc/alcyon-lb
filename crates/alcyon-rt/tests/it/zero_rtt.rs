@@ -275,7 +275,8 @@ fn allow_0rtt_is_refused_where_it_cannot_work() {
         ("", format!("127.0.0.1:18443 ssl crt {crt} allow-0rtt tls-ticket-keys {}", keys.path().display()), "single use"),
         ("", format!("127.0.0.1:18443 ssl crt {crt} allow-0rtt tls-tickets"), "single use"),
         ("tune.ssl.cachesize 0", format!("127.0.0.1:18443 ssl crt {crt} allow-0rtt"), "tune.ssl.cachesize"),
-        ("", format!("quic4@127.0.0.1:18443 ssl crt {crt} alpn h3 allow-0rtt"), "QUIC"),
+        ("", format!("quic4@127.0.0.1:18443 ssl crt {crt} alpn h3 allow-0rtt tls-tickets"), "single use"),
+        ("tune.alcyon.quic-transport quinn", format!("quic4@127.0.0.1:18443 ssl crt {crt} alpn h3 allow-0rtt"), "quic-transport"),
     ] {
         let (ok, e) = check_bind(global, &bind);
         assert!(!ok, "{bind} loaded");

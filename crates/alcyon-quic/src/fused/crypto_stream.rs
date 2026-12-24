@@ -3,7 +3,7 @@
 
 //! CRYPTO frame reassembly, send buffer, and `rustls24::quic::ServerHandshake` driver.
 //!
-//! No 0-RTT support: early data is neither accepted nor negotiated.
+//! Early data is the bind's to allow (`allow-0rtt`); its keys are read by `early.rs`.
 
 use std::sync::Arc;
 
@@ -324,11 +324,6 @@ impl FusedTls {
     #[must_use]
     pub fn new(bind: &Arc<BindTls>, local_params: Vec<u8>) -> Self {
         let cur = Arc::clone(bind).into_current();
-        // N4: 0-RTT is explicitly disabled by design in FusedEndpoint.
-        assert_eq!(
-            cur.config.max_early_data_size, 0,
-            "0-RTT early data must remain disabled on FusedEndpoint"
-        );
         Self {
             state: HsState::Hs(ServerHandshake::start(Version::V1)),
             config: Arc::clone(&cur.config),
@@ -346,14 +341,35 @@ impl FusedTls {
         matches!(self.state, HsState::Done(_))
     }
 
+    /// What the handshake settled so far.
+    fn outputs(&self) -> Option<&rustls24::ConnectionOutputs> {
+        match &self.state {
+            HsState::Hs(n) => Some(n),
+            HsState::Done(c) => Some(c),
+            HsState::Failed => None,
+        }
+    }
+
+    /// The keys of the client's 0-RTT packets, once its `ClientHello` is read and only if its
+    /// early data was accepted.
+    pub(super) fn zero_rtt_keys(&self) -> Option<rq::DirectionalKeys> {
+        match &self.state {
+            HsState::Hs(n) => n.zero_rtt_keys(),
+            HsState::Done(c) => c.zero_rtt_keys(),
+            HsState::Failed => None,
+        }
+    }
+
+    /// The session as the `ssl_fc*` fetches read it; the client's certificate is judged again by
+    /// `verifier`, for the `ssl_c_*` ones.
+    pub(super) fn facts(&self, verifier: Option<&alcyon_tls::client_verify::BindClientVerifier>) -> Option<alcyon_tls::RustlsTlsInfo> {
+        Some(alcyon_tls::conn::server_info(self.outputs()?, self.server_name.clone(), verifier))
+    }
+
     /// Negotiated ALPN protocol, if any.
     #[must_use]
     pub fn alpn(&self) -> Option<Vec<u8>> {
-        let outputs: &rustls24::ConnectionOutputs = match &self.state {
-            HsState::Hs(n) => n,
-            HsState::Done(c) => c,
-            HsState::Failed => return None,
-        };
+        let outputs = self.outputs()?;
         outputs.alpn_protocol().map(|p| p.as_ref().to_vec())
     }
 

@@ -398,6 +398,8 @@ pub struct QuicListener {
     gated: bool,
     /// Connections whose handshake completed since the engine last counted them.
     handshaken: Vec<ConnHandle>,
+    /// Of the connections accepted with their early data, those whose handshake ended.
+    early_done: Vec<ConnHandle>,
     /// Counted by the engine, held by `maxconn` until it admits them, oldest first.
     waiting: VecDeque<ConnHandle>,
     /// Connections that ended since the engine last looked, and whether each was admitted.
@@ -425,6 +427,8 @@ struct ConnSlot {
     h3: Option<H3State>,
     /// Handshaken or waiting: not served yet.
     pending: bool,
+    /// Accepted with its early data, before the end of its handshake (`allow-0rtt`).
+    early: bool,
     /// Admitted as a session.
     admitted: bool,
     /// Stream events while it was not admitted yet, replayed when it is.
@@ -438,7 +442,7 @@ struct ConnSlot {
 
 impl ConnSlot {
     const fn new(conn: ConnHandle) -> Self {
-        Self { conn, peer: None, h3: None, pending: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
+        Self { conn, peer: None, h3: None, pending: false, early: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
     }
 }
 
@@ -674,6 +678,7 @@ impl QuicListener {
             released: Vec::new(),
             gated: false,
             handshaken: Vec::new(),
+            early_done: Vec::new(),
             waiting: VecDeque::new(),
             closed: Vec::new(),
             mux: false,
@@ -1043,6 +1048,25 @@ impl QuicListener {
         self.endpoint.close_connection(conn_id, H3_NO_ERROR, b"");
     }
 
+    /// A connection of an `allow-0rtt` bind accepted before the end of its handshake whose
+    /// handshake ended since: its owner, if it has one, and what its TLS session is now.
+    pub fn take_early_done(&mut self) -> Option<(Option<(u32, alcyon_sched::TaskRef)>, alcyon_tls::RustlsTlsInfo)> {
+        while let Some(conn) = self.early_done.pop() {
+            let Some(info) = self.tls_facts(conn) else { continue };
+            return Some((owned_of(&mut self.conns, conn).and_then(|oc| oc.owner), info));
+        }
+        None
+    }
+
+    /// The TLS session of `conn` for the `ssl_fc*` fetches; `None` on a bind without `allow-0rtt`.
+    #[must_use]
+    pub fn tls_facts(&self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {
+        match &self.endpoint {
+            QuicBackend::Fused(e) => e.tls_facts(conn),
+            QuicBackend::Quinn(_) => None,
+        }
+    }
+
     /// Whether a connection waits for admission.
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -1398,7 +1422,10 @@ impl QuicListener {
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
-                    if alpn.as_deref() == Some(b"h3".as_slice()) {
+                    if slot_of(&mut self.conns, conn).is_some_and(|s| s.early) {
+                        // Accepted as its early data was.
+                        self.early_done.push(conn);
+                    } else if alpn.as_deref() == Some(b"h3".as_slice()) {
                         // `HAProxy` accepts a QUIC connection once, after its handshake
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
@@ -1412,6 +1439,17 @@ impl QuicListener {
                             crate::engine::count_global_sess(calculate_max);
                             self.open_control_stream(conn);
                         }
+                    }
+                }
+                TransportEvent::EarlyData { conn, alpn, serve } => {
+                    let Some(slot) = slot_of(&mut self.conns, conn) else { continue };
+                    // Its streams wait: for its admission if it is accepted now, else for the
+                    // end of its handshake.
+                    slot.pending = true;
+                    if serve && self.gated && alpn.as_deref() == Some(b"h3".as_slice()) {
+                        slot.early = true;
+                        crate::engine::count_global_conn(calculate_max);
+                        self.handshaken.push(conn);
                     }
                 }
                 TransportEvent::NewConnection { conn, remote, .. } => {
@@ -2113,6 +2151,7 @@ mod fused_backend_tests {
             peer: None,
             admitted: true,
             pending: false,
+            early: false,
             held: Vec::new(),
             h3: None,
             owned: Some(OwnedConn {
@@ -2206,6 +2245,7 @@ mod fused_backend_tests {
             peer: Some(peer),
             admitted: true,
             pending: false,
+            early: false,
             held: Vec::new(),
             h3: None,
             owned: Some(OwnedConn {

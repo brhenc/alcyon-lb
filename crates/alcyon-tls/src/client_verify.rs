@@ -251,6 +251,13 @@ impl BindClientVerifier {
         self.verify_identity_at(identity.identity, identity.now)
     }
 
+    /// The `X509_V_ERR` codes of an identity a handshake took (or resumed), and its root's name.
+    #[must_use]
+    pub fn codes_of(&self, identity: &Identity<'_>) -> (ClientVerifyCodes, Option<Vec<u8>>) {
+        let (_, codes, root_dn) = self.verify_identity_at(identity, UnixTime::now());
+        (codes, root_dn)
+    }
+
     const fn is_ignored(&self, code: i32, is_leaf: bool) -> bool {
         if is_leaf {
             self.crt_ignore_err.contains(code)

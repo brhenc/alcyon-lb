@@ -133,9 +133,34 @@ fn the_other_tune_quic_keywords_are_refused_by_name() {
 
 #[test]
 fn the_quic_bind_keywords_that_do_nothing_stay_refused() {
-    for kw in ["allow-0rtt", "quic-cc-algo cubic", "quic-socket connection"] {
+    for kw in ["quic-cc-algo cubic", "quic-socket connection"] {
         let cfg = format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:4433 ssl crt /x.pem alpn h3 {kw}\n");
         let e = parse_str(&cfg).unwrap_err().to_string();
         assert!(e.contains(kw.split(' ').next().expect("kw")), "{kw}: {e}");
+    }
+}
+
+/// `allow-0rtt` on a QUIC bind: TLS wants "no limit" said there (RFC 9001 4.6.1), QUIC's own
+/// windows are the limit. Where early data could never be taken the bind is refused.
+#[test]
+fn allow_0rtt_on_a_quic_bind() {
+    let bind = |g: &str, kw: &str| {
+        parse_str(&format!(
+            "global\n  {g}\nfrontend f\n  mode http\n  bind quic4@127.0.0.1:4433 ssl crt /x.pem alpn h3 {kw}\n"
+        ))
+        .map(|c| c.frontends[0].binds[0].allow_0rtt)
+        .map_err(|e| e.to_string())
+    };
+    assert_eq!(bind("tune.bufsize 16384", "").unwrap(), None);
+    assert_eq!(bind("tune.bufsize 16384", "allow-0rtt").unwrap(), Some(u32::MAX));
+    assert_eq!(bind("tune.alcyon.quic-transport fused", "allow-0rtt").unwrap(), Some(u32::MAX));
+    for (g, kw, why) in [
+        ("tune.alcyon.quic-transport quinn", "allow-0rtt", "tune.alcyon.quic-transport quinn"),
+        ("tune.alcyon.h3-path relay", "allow-0rtt", "tune.alcyon.h3-path relay"),
+        ("tune.ssl.cachesize 0", "allow-0rtt", "tune.ssl.cachesize 0"),
+        ("tune.bufsize 16384", "allow-0rtt tls-tickets", "single use"),
+    ] {
+        let e = bind(g, kw).unwrap_err();
+        assert!(e.contains("allow-0rtt") && e.contains(why), "{g} {kw}: {e}");
     }
 }

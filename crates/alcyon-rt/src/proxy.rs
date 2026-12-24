@@ -6790,6 +6790,19 @@ impl TcpSession {
         .is_some()
     }
 
+    /// The request, or what was read of it, is early data, and the handshake that proves its
+    /// client is not done: that of the connection, or of the HTTP/3 one the stream is on.
+    #[must_use]
+    #[inline]
+    pub fn early_pending(&self) -> bool {
+        self.cli_xprt.early_pending() || self.h3_early_pending()
+    }
+
+    #[inline]
+    fn h3_early_pending(&self) -> bool {
+        self.h2_child().is_some_and(|c| c.tls.as_deref().is_some_and(|i| i.early_pending))
+    }
+
     /// [`StreamCore::cli_timer_live`], with what the HTTP/2 mux owes it read here: whether this
     /// connection's streams are attached, and whether the mux holds output for the client.
     #[inline]
@@ -6800,6 +6813,7 @@ impl TcpSession {
             // client owes its `Finished`.
             || (self.cli_xprt.early_pending()
                 && (self.has_pending_output() || self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect))))
+            || (self.h3_early_pending() && self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)))
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
