@@ -19,6 +19,9 @@ const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub struct ReqWs {
     /// `Connection: upgrade` with an `Upgrade` header that is still there.
     pub upgrade: bool,
+    /// `Upgrade` lists `websocket`, or it is an extended CONNECT, of whatever protocol: the
+    /// server's `ws` applies (`SE_FL_WEBSOCKET`).
+    pub websocket: bool,
     /// The client's key, when the request is a websocket handshake with one of 24
     /// characters; 24 NULs otherwise, as `HAProxy` computes the accept from then.
     pub key: [u8; 24],
@@ -55,7 +58,7 @@ impl ReqWs {
         }
         let upgrade = conn_upg && upg_hdr;
         let handshake = upgrade && websocket;
-        let mut ws = ReqWs { upgrade, key: key.filter(|_| handshake).unwrap_or([0; 24]), sent_key: None };
+        let mut ws = ReqWs { upgrade, websocket, key: key.filter(|_| handshake).unwrap_or([0; 24]), sent_key: None };
         let written = (handshake && !any_key && write_key).then(|| {
             let k = fresh_key();
             ws.sent_key = <[u8; 24]>::try_from(k.as_bytes()).ok();

@@ -5097,10 +5097,12 @@ impl TcpSession {
         // has none and the frontend accepts that (`h1_process_mux`).
         // Without an `Upgrade` line the request asks for nothing (T436: not looked for).
         let (ws, written) = if h1_parser.saw_upgrade() {
-            crate::websocket::ReqWs::of(
+            let (ws, written) = crate::websocket::ReqWs::of(
                 slice.as_ref().header_blocks_where(crate::websocket::ReqWs::reads).map(|(_, n, v)| (n, v)),
                 self.facts.accept_unsafe_request,
-            )
+            );
+            // The parser took the `Upgrade` out if `Connection` does not say `upgrade`.
+            (crate::websocket::ReqWs { websocket: h1_parser.saw_websocket(), ..ws }, written)
         } else {
             (crate::websocket::ReqWs::default(), None)
         };

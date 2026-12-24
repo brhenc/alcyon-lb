@@ -851,6 +851,7 @@ mod rate_limit_sessions;
 mod size_map;
 mod server_observe;
 mod server_unix_addr;
+mod server_ws;
 mod del_server_gaps;
 mod cli_health_unchecked;
 mod cli_purge;

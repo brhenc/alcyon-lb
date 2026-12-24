@@ -123,10 +123,15 @@ pub struct SrvPoolCfg {
     pub h2: bool,
     /// `max-reuse`: an h2 connection is reused this many times (-1: no limit).
     pub max_reuse: i32,
+    /// `h2` for a connection opened for a WebSocket: `ws h1`, `ws h2`, or what `h2` is (T705).
+    pub ws_h2: bool,
+    /// `ws` asks for another protocol than the server's own: a WebSocket takes no connection
+    /// that is already there (`srv_check_reuse_ws`).
+    pub ws_apart: bool,
 }
 
 impl SrvPoolCfg {
-    pub const DEFAULT: Self = Self { max_conn: -1, low_conn: 0, purge_delay_ms: 5000, h2: false, max_reuse: -1 };
+    pub const DEFAULT: Self = Self { max_conn: -1, low_conn: 0, purge_delay_ms: 5000, h2: false, max_reuse: -1, ws_h2: false, ws_apart: false };
 
     /// Whether the server keeps idle connections at all.
     fn keeps_any(self) -> bool {
@@ -1276,7 +1281,7 @@ mod shared_pool_tests {
         IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
-    const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
+    const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1, ws_h2: false, ws_apart: false };
 
     /// A connection worker 0 released is taken by worker 1 when shared, not when not, nor
     /// when `pool-low-conn` forbids it; worker 0's lock held a while is waited for (T224).
@@ -1656,7 +1661,7 @@ mod pool_tests {
         IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
     }
 
-    const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1 };
+    const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1, ws_h2: false, ws_apart: false };
 
     /// HAProxy, eight connections idle after a burst of eight, `pool-purge-delay 500`:
     /// nothing is closed at the first two purges, then 3, 3 and 2 (the estimate 8, 8, 4, 2,
@@ -1777,7 +1782,12 @@ fn attach_server_to(
     }
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
-    let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
+    // A WebSocket's is the one `ws` asks for (T705).
+    let ws = sess.req_ws().is_some_and(|w| w.websocket);
+    let h2 = s_idx.is_some_and(|i| {
+        let cfg = proxies.get(be_idx).map(|p| p.ids.server_pool(i));
+        cfg.is_some_and(|c| if ws { c.ws_h2 } else { c.h2 })
+    });
     // The rows an h2 connection applies to what the server sends (T691).
     let hardening = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().http_hardening_at(i)));
     let Some(tls) = tls else {
@@ -1793,7 +1803,7 @@ fn attach_server_to(
     let ip = s_idx.and_then(|i| be.srv_set().addr_get(i)).map_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), |a| a.ip());
     let fc = crate::proxy::ConnView::from_conn(sess);
     let mut xprt = tls.with_sni(sample_registry(), &stream_sample_ctx(sess, fe, be, &ProxiesView(proxies), &stick, fc.as_ref()).as_ctx(), |sni| {
-        tls.connect(&srv_fd, sni, ip)
+        tls.connect(&srv_fd, sni, ip, ws)
     });
     // A PROXY header (`send-proxy*`) was put at the head of the request; to a TLS
     // server it goes on the wire in plaintext, before the ClientHello, as
@@ -1907,6 +1917,13 @@ fn with_server_sni<R>(
 /// for the SNI (`server_parse_exprs`): connections of one name are shared whatever theirs.
 fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
     Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni.filter(|_| pool_key == 0), pool_key })
+}
+
+/// Whether the request is a WebSocket whose connection to server `s_idx` must be a new one
+/// ([`SrvPoolCfg::ws_apart`]).
+#[inline]
+fn ws_apart(entry: &SessionEntry, proxies: &crate::table::Table, be_idx: usize, s_idx: Option<usize>) -> bool {
+    entry.sess.req_ws().is_some_and(|w| w.websocket) && s_idx.is_some_and(|i| proxies[be_idx].ids.server_pool(i).ws_apart)
 }
 
 /// The `pool-conn-name` sample's hash for the request `sess` carries to server `s_idx` of
@@ -22510,6 +22527,7 @@ impl EngineDispatcher<'_> {
                         .is_none_or(|i| proxies[be_idx].ids.server_pool(i).keeps_any()));
             if same
                 && alone
+                && !ws_apart(entry, proxies, be_idx, entry.route.target_server_idx)
                 && matches!(entry.sess.srv_state, ScState::Ready | ScState::Established)
                 && entry.sess.rep.is_empty()
             {
@@ -22579,7 +22597,7 @@ impl EngineDispatcher<'_> {
         // (`connect_server`, `srv_add_to_idle_list`).
         let pkey = pool_conn_key(&entry.sess, proxies, entry.route.proxy_idx, be_idx, s_idx);
         entry.sess.set_pool_conn_key(pkey);
-        if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
+        if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() && !ws_apart(entry, proxies, be_idx, s_idx) {
             let sni = server_sni(&entry.sess, proxies, entry.route.proxy_idx, be_idx, s_idx);
             // (`real` and not the server's address: the two differ for a mapped destination.)
             let at = if maps_destination(target_addr) { real } else { target_addr };

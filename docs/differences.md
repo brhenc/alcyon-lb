@@ -408,8 +408,8 @@ A CONNECT goes to an h2 server as a CONNECT, a WebSocket or another `Upgrade` as
 clients, and each side ends on its own, as in HAProxy. Measured on 3.6-dev1; pinned in
 `crates/alcyon-rt/tests/it/h2_server_tunnels.rs`. What differs:
 
-- the server keyword `ws` is accepted and has no effect: an upgrade goes over the protocol the
-  connection speaks (`ws auto`, HAProxy's default, may choose another by ALPN);
+- a server with `proto h1` and a TLS `alpn` that selects `h2` is spoken to in HTTP/2; HAProxy speaks
+  HTTP/1.1 to it all the same and answers 502;
 - `:scheme` is `https` for an HTTP/2 client's request whatever it sent, as for any request to an h2
   server; HAProxy passes the client's;
 - `timeout tunnel` and a reset by the client close the server connection; HAProxy ends or resets the
@@ -1172,7 +1172,7 @@ rather than parsing and silently dropping it:
   `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`, `no-tls-tickets`,
   `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`, `renegotiate`,
   `send-proxy-v2-ssl`, `send-proxy-v2-ssl-cn`, `shard`, `sigalgs`, `slowstart`, `source`,
-  `strict-maxconn`, `tls-tickets`, `usesrc`, `ws`.
+  `strict-maxconn`, `tls-tickets`, `usesrc`.
 * **Non-dynamic server options** (not in HAProxy's `add server help`, e.g. `socks4`, `resolvers`,
   `enabled`, `tcp-md5sig`, `init-addr`, `resolve-*`, `namespace`, `non-stick`, `redir`, `cc`,
   `tcp-ut`, `log-*`, `max-reuse`, `stick`, `no-check*`, `no-ssl`, `sni-auto`, `ssl-reuse`,
