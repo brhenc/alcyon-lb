@@ -1320,7 +1320,7 @@ impl StreamTable {
             let before = st.tx_complete();
             released = st.mark_tx_acked(sf.offset, u64::from(sf.len));
             st.tx_fin_acked |= sf.fin;
-            finished_now = !before && st.tx_complete();
+            finished_now = st.tx_fin_acked && !before && st.tx_complete();
         }
         if released > 0 {
             self.tx_buffered = self.tx_buffered.saturating_sub(released);

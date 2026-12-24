@@ -2191,7 +2191,9 @@ impl QuicTransport for FusedEndpoint {
             }
         }
 
-        for &handle in &handles {
+        // Only a move sets this timer.
+        let moved = if self.any_moved { &handles[..] } else { &[] };
+        for &handle in moved {
             if self.conn_ref(handle).is_some_and(|c| c.path.validation.timer.is_some_and(|t| now >= t)) {
                 self.on_path_timer(handle, now);
             }

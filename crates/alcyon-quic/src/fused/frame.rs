@@ -202,10 +202,7 @@ impl<'a> FrameIter<'a> {
         Ok(slice)
     }
 
-    // `path::is_probing` calls it too, for a packet from another address: without this that rare caller
-    // takes it out of line for `process_frames` (T687).
-    #[allow(clippy::too_many_lines, clippy::inline_always)]
-    #[inline(always)]
+    #[allow(clippy::too_many_lines)]
     fn parse_next(&mut self) -> Result<Frame<'a>, WireError> {
         let frame_type = self.take_varint()?;
         match frame_type {
