@@ -85,6 +85,7 @@ mod backend_reuse_dead_idle;
 mod backend_tls;
 mod backup_servers;
 mod bwlim;
+mod bwlim_pace;
 mod base32_sdbm;
 mod binary_var_bytes;
 mod bc_info;

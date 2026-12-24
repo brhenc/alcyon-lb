@@ -54,8 +54,8 @@ fn set_bandwidth_limit_parses_in_the_three_rule_sets() {
     let cfg = frontend(&format!("{FILTER}  http-response set-bandwidth-limit lim limit 1k period 1s\n")).expect("http-response");
     assert!(matches!(
         &cfg.frontends[0].http_res_rules[0].action,
-        alcyon_config::HttpResAction::SetBandwidthLimit { name, limit, period_ms }
-            if name == "lim" && *limit == Some(1024) && *period_ms == Some(1000)
+        alcyon_config::HttpResAction::SetBandwidthLimit { name, limit, period }
+            if name == "lim" && *limit == Some(alcyon_config::BwlimValue::Fixed(1024)) && *period == Some(alcyon_config::BwlimValue::Fixed(1000))
     ));
 }
 
@@ -112,7 +112,13 @@ fn set_bandwidth_limit_naming_no_filter_is_an_alert() {
 
 #[test]
 fn a_bad_limit_or_period_in_the_action_is_refused() {
-    let e = err_of(frontend(&format!("{FILTER}  http-response set-bandwidth-limit lim limit abc period 1s\n")));
+    let e = err_of(frontend(&format!("{FILTER}  http-response set-bandwidth-limit lim limit 12x period 1s\n")));
     assert!(e.contains("invalid size"), "{e}");
     frontend(&format!("{FILTER}  http-response set-bandwidth-limit lim limit 0 period 0\n")).expect("limit 0 / period 0 load");
+    // A name is a sample expression: the load checks it with the rules' others.
+    frontend(&format!("{FILTER}  http-response set-bandwidth-limit lim limit int(5) period int(6)\n")).expect("expressions");
+    let cfg = frontend("  filter bwlim-out lim default-limit 1k default-period 1s min-size 2k\n").expect("min-size");
+    assert_eq!(cfg.frontends[0].bwlim_filters[0].min_size, 2048);
+    let e = err_of(frontend("  filter bwlim-out lim default-limit 1k default-period 1s min-size 2x\n"));
+    assert!(e.contains("'bwlim-out' : invalid value for option 'min-size' (unexpected character 'x')"), "{e}");
 }

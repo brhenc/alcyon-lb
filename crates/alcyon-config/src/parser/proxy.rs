@@ -31,7 +31,7 @@ pub(crate) fn parse_send_name_header(tokens: &[Token], kw: &Token) -> Result<Str
     Ok(name.to_string())
 }
 
-/// `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time>`:
+/// `filter bwlim-in|bwlim-out <name> default-limit <size> default-period <time> [min-size <size>]`:
 /// the per-stream bandwidth filter (C0383). Only the per-stream mode is taken; the
 /// shared mode (`key`/`table`) and every other filter type are refused by name.
 fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
@@ -62,6 +62,7 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
     let fail = |at: &Token, msg: String| ConfigError::new(at.line, at.col, msg);
     let mut default_limit = None;
     let mut default_period_ms = None;
+    let mut min_size = 0;
     let mut i = 3;
     while let Some(t) = tokens.get(i) {
         let Some(value) = tokens.get(i + 1) else {
@@ -83,6 +84,10 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
                 default_period_ms = Some(super::rules_http::parse_time_ms(&value.text).map_err(|m| {
                     fail(value, format!("'filter' : '{}' : <default-period> : {m}", kind.text))
                 })?);
+            }
+            "min-size" => {
+                min_size = super::rules_http::parse_size_u32(&value.text)
+                    .map_err(|m| fail(value, format!("'{}' : invalid value for option 'min-size' ({})", kind.text, m.trim_end_matches('.'))))?;
             }
             "key" | "table" | "limit" | "period" => {
                 return Err(fail(
@@ -107,7 +112,7 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
     let Some(default_limit) = default_limit.filter(|v| *v > 0) else {
         return Err(ConfigError::new(kw.line, kw.col, format!("'filter' : '{}' : <default-limit> option is missing", kind.text)));
     };
-    filters.push(BwlimFilter { direction, name: name.text.clone(), default_limit, default_period_ms });
+    filters.push(BwlimFilter { direction, name: name.text.clone(), default_limit, default_period_ms, min_size });
     Ok(())
 }
 

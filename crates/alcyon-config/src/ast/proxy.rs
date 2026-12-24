@@ -784,6 +784,8 @@ pub struct BwlimFilter {
     pub default_limit: u32,
     /// Milliseconds.
     pub default_period_ms: u32,
+    /// `min-size`: the smallest piece forwarded while the limit holds the rest back, 0 for any.
+    pub min_size: u32,
 }
 
 /// A `listen` proxy section combining frontend and backend.

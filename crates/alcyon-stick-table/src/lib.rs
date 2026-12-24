@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bwlim;
 pub mod entry;
 pub mod rate;
 pub mod server_key;

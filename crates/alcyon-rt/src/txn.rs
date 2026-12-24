@@ -504,6 +504,51 @@ impl MsgState {
         }
     }
 
+    /// How many bytes at the front of `data` (which starts at this message's current position)
+    /// carry at most `max` bytes of payload, and that payload: what a bandwidth limit lets go
+    /// (T701). A head, the chunk lines and the trailers are none, and the framing after the last
+    /// payload byte goes with it.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // each cast is at most `data.len()`
+    pub fn payload_upto(&self, data: &[u8], max: u64) -> (usize, u64) {
+        let mut i = self.head_window(data);
+        let mut c = match *self {
+            MsgState::Head { .. } if i == 0 => return (0, 0),
+            MsgState::Head { body: Framing::Chunked, .. } => CHUNK_START,
+            MsgState::Body(Body::Chunked(c)) => c,
+            MsgState::Head { body: Framing::None, .. } | MsgState::Waiting | MsgState::Done | MsgState::Error => return (data.len(), 0),
+            MsgState::Head { body: Framing::Length(n), .. } | MsgState::Body(Body::Length(n)) => {
+                let pay = max.min(n).min((data.len() - i) as u64);
+                return (if pay == n { data.len() } else { i + pay as usize }, pay);
+            }
+            MsgState::Head { .. } | MsgState::Body(Body::UntilClose) | MsgState::Tunnel => {
+                let pay = max.min((data.len() - i) as u64);
+                return (i + pay as usize, pay);
+            }
+        };
+        let mut pay = 0;
+        while i < data.len() {
+            if let Chunk::Data(left) = c {
+                let n = left.min((data.len() - i) as u64).min(max - pay);
+                if n == 0 {
+                    return (i, pay);
+                }
+                i += n as usize;
+                pay += n;
+                c = if n == left { Chunk::DataCr } else { Chunk::Data(left - n) };
+                continue;
+            }
+            // Past the end of the message, or no chunk: nothing here to count.
+            let (n, Ok(Some(next))) = c.scan(&data[i..=i], &mut 0, false) else { break };
+            c = next;
+            i += n;
+            if matches!(c, Chunk::Trailer { .. }) {
+                break;
+            }
+        }
+        (data.len(), pay)
+    }
+
     fn take_body_in(&mut self, data: &[u8], limit: usize, out: &mut Vec<u8>, to_trailers: bool) -> usize {
         let start = out.len();
         let room = |out: &Vec<u8>| limit.saturating_sub(out.len() - start);
@@ -2790,6 +2835,33 @@ mod tests {
         let body = MsgState::Body(Body::Length(7));
         assert_eq!(body.past_head(), body);
         assert_eq!(MsgState::Tunnel.past_head(), MsgState::Tunnel);
+    }
+
+    /// What a bandwidth limit lets go: payload up to `max`, and the framing around it freely.
+    #[test]
+    fn payload_upto_counts_payload_alone() {
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let h = head.len();
+        let with = |body: &[u8]| [&head[..], body].concat();
+        let all = u64::MAX;
+        // A length: the head is free, the end of the body lets what is after it go.
+        let len = MsgState::head(Framing::Length(5));
+        assert_eq!(len.payload_upto(&with(b"abcde"), 3), (h + 3, 3));
+        assert_eq!(len.payload_upto(&with(b"abcdeHTTP"), all), (h + 9, 5));
+        assert_eq!(len.payload_upto(b"HTTP/1.1 200", all), (0, 0), "no whole head");
+        assert_eq!(MsgState::Body(Body::Length(5)).payload_upto(b"abc", all), (3, 3));
+        // No body, or none left; all is payload.
+        assert_eq!(MsgState::head(Framing::None).payload_upto(&with(b""), 0), (h, 0));
+        assert_eq!(MsgState::Done.payload_upto(b"abc", 0), (3, 0));
+        assert_eq!(MsgState::Tunnel.payload_upto(b"abc", 2), (2, 2));
+        // Chunks: lines and trailers are free, the data stops at `max`, within or between chunks.
+        let c = b"3\r\nabc\r\n2\r\nde\r\n0\r\nx-a: 1\r\n\r\n";
+        let chunked = MsgState::head(Framing::Chunked);
+        assert_eq!(chunked.payload_upto(&with(c), all), (h + c.len(), 5));
+        assert_eq!(chunked.payload_upto(&with(c), 2), (h + 5, 2));
+        assert_eq!(chunked.payload_upto(&with(c), 3), (h + 11, 3), "up to the next chunk's data");
+        assert_eq!(MsgState::Body(Body::Chunked(CHUNK_START)).payload_upto(c, 5), (c.len(), 5));
+        assert_eq!(MsgState::Body(Body::Chunked(CHUNK_START)).payload_upto(b"zz\r\n", 5), (4, 0), "no chunk: the state machine's to refuse");
     }
 
     #[test]

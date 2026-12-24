@@ -669,10 +669,10 @@ fn parse_tcp_req_content_at(
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetFcMark { expr }, cond });
             }
             "set-bandwidth-limit" => {
-                let (name, limit, period_ms, next) =
+                let (name, limit, period, next) =
                     super::rules_http::parse_set_bandwidth_limit_args("tcp-request content", tokens, act_tok, 3)?;
                 let (_, cond) = parse_rule_condition(tokens, next)?;
-                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBandwidthLimit { name, limit, period_ms }, cond });
+                return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBandwidthLimit { name, limit, period }, cond });
             }
             "set-bc-tos" => {
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;

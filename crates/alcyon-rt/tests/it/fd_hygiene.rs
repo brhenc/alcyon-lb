@@ -72,8 +72,8 @@ fn start(cfg: &str, fe: SocketAddr) -> Alcyon {
     Alcyon(child, f)
 }
 
-/// The sockets `pid` holds that are connected to `peer`: a client of another test that still knows a port this one
-/// was given is not counted.
+/// The sockets `pid` holds that are connected to `peer`: a client of another test that still knows a
+/// port this one was given is not counted.
 fn sockets_to(pid: u32, peer: SocketAddr) -> Vec<String> {
     let inodes: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("fd dir")
