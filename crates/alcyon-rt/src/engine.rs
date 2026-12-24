@@ -12488,6 +12488,9 @@ fn eval_tcp_req_content_rules(
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, &sess.core.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
+            // The rules run again for every request of the connection: one that is HTTP already
+            // has its request parsed, and there is nothing to switch (T690).
+            alcyon_config::TcpReqContentAction::SwitchModeHttp { .. } if sess.facts.mode == Mode::Http => {}
             alcyon_config::TcpReqContentAction::SwitchModeHttp { .. } => {
                 sess.facts.mode = Mode::Http;
                 sess.core.cli_state = ScState::Ready;
@@ -17540,6 +17543,7 @@ impl EngineDispatcher<'_> {
                         entry.sess.strm.log.req_captures.clear();
                         entry.sess.strm.log.req_captures.resize(self.proxies[proxy_idx].req_capture_slots.len(), None);
                     }
+                    let was_tcp = entry.sess.facts.mode == Mode::Tcp;
                     crate::resolvers::dr_set_task(entry.task);
                     match eval_tcp_req_content_rules(
                         &self.proxies[proxy_idx],
@@ -17557,6 +17561,11 @@ impl EngineDispatcher<'_> {
                             // `switch-mode http` made the first request's head a thing to wait
                             // for: `timeout http-request` starts now, not at the next event.
                             entry.sess.arm_request(now);
+                            // What the rules looked at is that request, or its start: it is
+                            // parsed now, no other event may come (T690).
+                            if was_tcp && entry.sess.facts.mode == Mode::Http && !entry.sess.req.is_empty() {
+                                advance_entry(entry, &self.proxies, now);
+                            }
                         }
                         ContentEvalResult::Reject => {
                             // `HAProxy`'s `tcp_inspect_request` deny ends with `stream_abort`, and the
