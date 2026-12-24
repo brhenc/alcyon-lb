@@ -320,12 +320,16 @@ fn trim_idle_returns_the_pages_of_freed_buffers() {
     // the switch is process-wide and an earlier test may have left `no-memory-trimming` on
     alcyon_alloc::set_trim_disabled(false);
     let rss = || -> usize {
-        let s = std::fs::read_to_string("/proc/self/statm").expect("statm");
-        s.split_whitespace().nth(1).and_then(|v| v.parse::<usize>().ok()).expect("rss") * 4096
+        // the exact figure; statm's is only approximate
+        let s = std::fs::read_to_string("/proc/self/smaps_rollup").expect("smaps_rollup");
+        let kb = s.lines().find_map(|l| l.strip_prefix("Rss:")).and_then(|v| v.trim().trim_end_matches(" kB").parse::<usize>().ok());
+        kb.expect("rss") * 1024
     };
     // a live neighbour per buffer keeps the freed chunks from being the top of the heap
     let mut keep = Vec::new();
     let mut bufs = Vec::new();
+    // what the first buffer of a process sets up is no part of the burst
+    drop(alcyon_rt::buf::Buf::standard());
     let base = rss();
     for _ in 0..1500 {
         let mut b = alcyon_rt::buf::Buf::standard();

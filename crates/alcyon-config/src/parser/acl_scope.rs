@@ -161,9 +161,6 @@ pub(crate) fn enter_line(tokens: &[Token]) {
 pub(crate) fn declare(name: &str, expr: &str) {
     SCOPE.with(|s| {
         let mut s = s.borrow_mut();
-        if !s.active {
-            return;
-        }
         let kw = || Some(keyword(expr)).filter(|kw| has_many_forms(kw)).map(str::to_string);
         match s.acls.iter_mut().find(|(a, _)| a == name) {
             Some((_, first)) => *first = first.take().or_else(kw),
