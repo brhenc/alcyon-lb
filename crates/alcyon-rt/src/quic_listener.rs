@@ -492,6 +492,11 @@ struct OwnedConn {
     /// the connection only once this is empty, for quinn retransmits nothing after a close
     /// (T521; `HAProxy` keeps a stream until its FIN is acknowledged, `qcc_streams_sent_done`).
     unacked: Vec<u64>,
+    /// The owner has work the acknowledgement of a FIN lets on: output the transport did not
+    /// take, or a request head still arriving (its `timeout client` runs from the owner's last
+    /// step). Otherwise only the drain of a soft stop looks at `unacked`, and an owner woken
+    /// for each acknowledgement stepped once a request to find nothing (T672).
+    ack_wakes: bool,
 }
 
 /// What an owner's read of its connection found ([`QuicListener::owner_recv`]).
@@ -894,6 +899,9 @@ impl QuicListener {
             } else if n == 0 {
                 break;
             }
+        }
+        if let Some(oc) = owned_of(&mut self.conns, conn_id).filter(|oc| !oc.unacked.is_empty()) {
+            oc.ack_wakes = alcyon_proto::htx_mux::HtxMux::tx_pending(mux) || mux.head_partial().is_some();
         }
     }
 
@@ -1474,7 +1482,8 @@ impl QuicListener {
                         slot.streams_done += 1;
                         close = slot.streams_done >= self.stream_max_total;
                     }
-                    let acked = slot.owned.as_mut().is_some_and(|oc| Self::acked(oc, stream_id.0));
+                    let stopping = self.stopping;
+                    let wakes = slot.owned.as_mut().is_some_and(|oc| Self::acked(oc, stream_id.0) && (stopping || oc.ack_wakes));
                     if let Some(st) = slot.h3.as_mut() {
                         st.req.remove(&stream_id);
                         st.unacked.retain(|s| *s != stream_id);
@@ -1484,7 +1493,7 @@ impl QuicListener {
                     if close {
                         self.endpoint.close_connection(conn, H3_NO_ERROR, b"");
                     }
-                    if acked {
+                    if wakes {
                         self.owned_news(conn, None, None);
                     }
                 }

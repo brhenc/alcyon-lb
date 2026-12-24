@@ -473,7 +473,7 @@ fn a_keepalive_stream_run_checks_timers_only_when_one_is_due() {
 #[cfg(debug_assertions)]
 fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
     const N: u64 = 40;
-    let c = h3_counts(N);
+    let c = h3_counts(N, Duration::ZERO);
     #[allow(clippy::cast_precision_loss)]
     let per = c.passes as f64 / N as f64;
     println!("h3: {per:.2} passes a request, {} in-pass owner wakes", c.wakes);
@@ -494,11 +494,23 @@ fn an_h3_owner_and_its_stream_wake_each_other_in_the_same_pass() {
 #[cfg(debug_assertions)]
 fn an_h3_owner_queues_itself_again_only_when_output_is_left() {
     const N: u64 = 40;
-    let c = h3_counts(N);
+    let c = h3_counts(N, Duration::ZERO);
     #[allow(clippy::cast_precision_loss)]
     let (steps, requeues, passes) = (c.steps as f64 / N as f64, c.requeues as f64 / N as f64, c.passes as f64 / N as f64);
     println!("h3: {steps:.2} owner steps a request, {requeues:.2} self-queued, {passes:.2} passes");
     assert!(c.requeues < N / 4, "{requeues:.2} self-queued owner passes a request: the owner queues an empty pass after each response");
+}
+
+/// T672: the acknowledgement of a response's FIN runs no owner: nothing but the drain of a
+/// soft stop looks at it. The client here sends it on its own, well before its next request:
+/// six owner steps a request before, one of them for it.
+#[test]
+#[cfg(debug_assertions)]
+fn an_acknowledged_h3_response_does_not_run_its_owner() {
+    const N: u64 = 20;
+    let steps = h3_counts(N, Duration::from_millis(40)).steps;
+    println!("{N} h3 requests, each acknowledged on its own: {steps} owner steps");
+    assert!(steps * 2 <= N * 11, "{steps} owner steps for {N} HTTP/3 requests: more than 5.5 a request");
 }
 
 /// The debug counters of the engine's thread over `n` keep-alive HTTP/3 requests (after a
@@ -513,9 +525,9 @@ struct H3Counts {
 
 /// [`H3Counts`] of `n` requests on one connection. The engine runs on a thread of its own
 /// here (the client drives quinn by hand); its counters are read from what it publishes
-/// after each pass.
+/// after each pass. The client goes on for `pause` after each response (it acknowledges it).
 #[cfg(debug_assertions)]
-fn h3_counts(n: u64) -> H3Counts {
+fn h3_counts(n: u64, pause: Duration) -> H3Counts {
     use crate::h3_mux_drain::{get, Client as H3Client};
     use std::sync::atomic::AtomicU64;
     let srv = TcpListener::bind("127.0.0.1:0").expect("bind backend");
@@ -549,6 +561,7 @@ fn h3_counts(n: u64) -> H3Counts {
         let id = c.open(&get(b"/"), true);
         let o = c.outcome(id);
         assert_eq!(o.status, Some(200), "{o:?}");
+        c.run_until(pause, |_| false);
     };
     for _ in 0..10 {
         one();
