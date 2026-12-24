@@ -2426,6 +2426,49 @@ alcyon_alloc::declare_pool!(
     pub static RES_INSPECT_POOL: Pool<Box<ResInspect>> = alcyon_alloc::PoolSpec::new("res_inspect");
 );
 
+/// Size of the per-thread HTTP/2 client-read scratch buffer.
+const H2_RX_SCRATCH_LEN: usize = 16_384;
+
+/// Reusable 16 KiB scratch buffer for reading HTTP/2 client frames off the transport so the
+/// hot path does not zero 16 KiB on the stack per read (`T708`), while holding 0 bytes per
+/// idle connection.
+struct H2RxScratch {
+    buf: Box<[u8]>,
+    used: usize,
+}
+
+impl alcyon_alloc::Poolable for H2RxScratch {
+    #[inline]
+    fn footprint(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    fn reset(&mut self, wipe: bool) {
+        if wipe && self.used > 0 {
+            self.buf[..self.used].fill(0);
+        }
+        self.used = 0;
+    }
+
+    fn nominal_size() -> usize {
+        H2_RX_SCRATCH_LEN
+    }
+
+    fn try_new() -> Option<Self> {
+        Some(Self { buf: crate::buf::try_zeroed(H2_RX_SCRATCH_LEN)?, used: 0 })
+    }
+}
+
+alcyon_alloc::declare_pool!(
+    /// `show pools` `h2_rx_scratch`: one 16 KiB scratch buffer per thread for reading client
+    /// HTTP/2 frames without zeroing 16 KiB on the stack per read (`T708`).
+    static H2_RX_SCRATCH: Pool<H2RxScratch> = alcyon_alloc::PoolSpec::new("h2_rx_scratch")
+        .size(H2_RX_SCRATCH_LEN)
+        .max_item(H2_RX_SCRATCH_LEN)
+        .max_count(1);
+);
+
 impl Drop for TcpSession {
     fn drop(&mut self) {
         self.res_inspect.reset(&RES_INSPECT_POOL);
@@ -5530,6 +5573,41 @@ impl TcpSession {
         }
     }
 
+    /// Reads client HTTP/2 frames into `raw_buf` and feeds them to `MuxH2::parse`.
+    /// Returns `(changed, bytes_written_to_raw_buf)`.
+    #[inline]
+    fn recv_h2_cli(&mut self, raw_buf: &mut [u8]) -> io::Result<(bool, usize)> {
+        let r = self.cli.recv(&mut self.cli_xprt, raw_buf)?;
+        self.cli_cant_recv = self.polls_cli() && self.cli_xprt.drained(r, raw_buf.len());
+        match r {
+            Io::Eof => {
+                self.cli.shutdown_read();
+                self.cli_state = match self.cli_state {
+                    ScState::Ready | ScState::Established => ScState::ShutR,
+                    ScState::ShutW => ScState::Closed,
+                    other => other,
+                };
+                self.client_left_connecting(false);
+                Ok((true, 0))
+            }
+            Io::Closed => {
+                self.cli_state = ScState::Closed;
+                self.client_left_connecting(true);
+                self.ending.get_or_insert(Ending::ClientAbort);
+                Ok((true, 0))
+            }
+            Io::Done(n) if n > 0 => {
+                let h2 = self.h2_ctx.as_mut().unwrap();
+                // A connection error leaves its GOAWAY queued; it is flushed and the
+                // connection closed below, as HAProxy does, not dropped unsent.
+                let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
+                self.bytes_in += n as u64;
+                Ok((true, n))
+            }
+            Io::Done(_) | Io::WouldBlock => Ok((false, 0)),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     #[inline(always)]
     fn process_cli_io(&mut self) -> io::Result<bool> {
@@ -5588,35 +5666,17 @@ impl TcpSession {
             // Not while the demux is held (`H2MuxContext::wants_input`): what the client
             // sends then waits in the socket, as with `HAProxy` (T235).
             if self.cli_state.can_read() && !self.cli_cant_recv && self.h2_ctx.as_ref().is_some_and(|h| h.wants_input()) {
-                let mut raw_buf = [0u8; 16384];
-                let r = self.cli.recv(&mut self.cli_xprt, &mut raw_buf)?;
-                self.cli_cant_recv = self.polls_cli() && self.cli_xprt.drained(r, raw_buf.len());
-                match r {
-                    Io::Eof => {
-                        self.cli.shutdown_read();
-                        self.cli_state = match self.cli_state {
-                            ScState::Ready | ScState::Established => ScState::ShutR,
-                            ScState::ShutW => ScState::Closed,
-                            other => other,
-                        };
-                        self.client_left_connecting(false);
-                        changed = true;
-                    }
-                    Io::Closed => {
-                        self.cli_state = ScState::Closed;
-                        self.client_left_connecting(true);
-                        self.ending.get_or_insert(Ending::ClientAbort);
-                        changed = true;
-                    }
-                    Io::Done(n) if n > 0 => {
-                        let h2 = self.h2_ctx.as_mut().unwrap();
-                        // A connection error leaves its GOAWAY queued; it is flushed and the
-                        // connection closed below, as HAProxy does, not dropped unsent.
-                        let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
-                        self.bytes_in += n as u64;
-                        changed = true;
-                    }
-                    Io::Done(_) | Io::WouldBlock => {}
+                if let Some(mut scratch) = H2_RX_SCRATCH.take() {
+                    // Wipe the whole buffer on an early `?` error under `zero-buffers`; on the
+                    // normal path below, `used` is narrowed to the exact bytes read.
+                    scratch.used = scratch.buf.len();
+                    let (c, used) = self.recv_h2_cli(&mut scratch.buf)?;
+                    scratch.used = used;
+                    changed |= c;
+                } else {
+                    let mut fallback = [0u8; 1024];
+                    let (c, _) = self.recv_h2_cli(&mut fallback)?;
+                    changed |= c;
                 }
             }
         } else {
@@ -8373,5 +8433,30 @@ mod tests {
         c.take_from_owner(&mut l, 50);
         assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp, c.is_first_req), (5, 7, alcyon_sched::Tick(9), true));
         assert_eq!((l.stick_acct_in, l.stick_out_pending, l.inspect_exp), (50, 0, alcyon_sched::Tick::ETERNITY));
+    }
+
+    /// T708 P3: `H2_RX_SCRATCH` keeps at most one 16 KiB buffer per thread, does not zero it
+    /// when `wipe` is false, and zeroes only the used prefix when `wipe` is true.
+    #[test]
+    fn h2_rx_scratch_pool_reuses_one_buffer_and_respects_wipe() {
+        use alcyon_alloc::{PoolDyn, Poolable};
+        let _ = super::H2_RX_SCRATCH.drain_local();
+        let mut a = super::H2_RX_SCRATCH.take().expect("take a");
+        let b = super::H2_RX_SCRATCH.take().expect("take b");
+        assert_eq!(a.buf.len(), super::H2_RX_SCRATCH_LEN);
+        a.buf[..8].fill(0xAB);
+        a.used = 8;
+        a.reset(false);
+        assert_eq!(a.used, 0);
+        assert_eq!(&a.buf[..8], &[0xAB; 8]);
+        a.used = 4;
+        a.reset(true);
+        assert_eq!(a.used, 0);
+        assert_eq!(&a.buf[..4], &[0u8; 4]);
+        assert_eq!(&a.buf[4..8], &[0xAB; 4]);
+        drop(a);
+        drop(b);
+        assert!(super::H2_RX_SCRATCH.local_count() <= 1, "max_count(1) exceeded: {}", super::H2_RX_SCRATCH.local_count());
+        let _ = super::H2_RX_SCRATCH.drain_local();
     }
 }
