@@ -250,10 +250,22 @@ binary, and can check that a released binary came from the published source.
     could.
   - `codegen-units` and LTO settings fixed in the release profile.
   - sccache must not change the output.
-- **The release binary contains no C.** The only build script, `crates/alcyon-h1-sys` (the
-  test-only `haproxy-ffi` feature, which compiles HAProxy's `h1.c` from
-  `/home/bhenc/reference/haproxy`), stays out of release builds. A check in the script
-  proves it.
+- **The release binary contains no HAProxy C code.** The only C and assembly compiled into
+  it is the cryptography in `ring` and in our patched copy `vendor/ringalcyon` (15 C and 14
+  assembly files each, on x86-64). It also links the system's C library and `libgcc_s`
+  dynamically. `crates/alcyon-h1-sys` (the test-only `haproxy-ffi` feature, which compiles
+  HAProxy's `h1.c` from the reference tree) stays out of release builds;
+  `tools/repro-check.sh` checks that.
+- **`unsafe` Rust of our own is in two crates**; every other crate of the workspace that goes
+  into the release binary has `forbid(unsafe_code)`:
+  - `crates/alcyon-mmsg`: UDP batches for QUIC. Neither the standard library nor `rustix` has
+    a safe `recvmmsg`, so it calls `recvmmsg`, `sendmmsg` and the socket options through
+    `libc` and reads the control messages itself.
+  - `crates/alcyon-alloc`: the global allocator, which cannot be written in safe Rust, with
+    its stack probe (inline assembly) and the call to glibc's `malloc_trim`.
+
+  The dependencies contain `unsafe` code too (`ring`, `rustix`, `libc`, the vendored
+  `quinn-proto` and others), as does the standard library.
 - **Verification.** A script, `tools/repro-check.sh`:
   - builds the same commit twice, in two different directories with different
     `CARGO_TARGET_DIR`s, users or containers, and at different times;

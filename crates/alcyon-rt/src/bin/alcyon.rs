@@ -149,8 +149,10 @@ fn print_extended_version() {
     println!("         h1 : mode=HTTP  side=FE|BE  mux=H1    flags=");
     println!("       none : mode=TCP   side=FE|BE  mux=PASS  flags=");
     println!();
-    println!("Memory Safety Guarantee :");
-    println!("  100% pure safe Rust (#![forbid(unsafe_code)] enforced across all crates).");
+    println!("Memory safety :");
+    println!("  Alcyon's own code forbids unsafe Rust, except in alcyon-alloc (global allocator)");
+    println!("  and alcyon-mmsg (batched UDP system calls). C and assembly: cryptography only");
+    println!("  (ring, ringalcyon). Dependencies may contain unsafe Rust.");
 }
 
 /// Expands a list of files and directories into a flattened, lexically-ordered file list.
