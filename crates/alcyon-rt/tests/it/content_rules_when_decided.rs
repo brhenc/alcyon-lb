@@ -113,12 +113,14 @@ fn a_content_condition_is_decided_as_soon_as_no_data_can_change_it() {
             std::thread::spawn(move || std::io::copy(&mut c, &mut std::io::sink()));
         }
     });
+    let full = common::reserve_addr();
     let mut cfg = "defaults\n  mode tcp\n  timeout connect 2s\n  timeout client 9s\n  timeout server 9s\n".to_string();
     let addrs: Vec<SocketAddr> = ROWS
         .iter()
         .enumerate()
         .map(|(i, (cond, ..))| {
-            let addr = common::reserve_addr();
+            // One reserved port on as many loopback addresses: each reserved port is an open file.
+            let addr = SocketAddr::from(([127, 0, 1, u8::try_from(i + 1).unwrap()], full.port()));
             writeln!(
                 cfg,
                 "frontend f{i}\n  bind {addr}\n  tcp-request inspect-delay {}ms\n{ACLS}  \
@@ -130,7 +132,6 @@ fn a_content_condition_is_decided_as_soon_as_no_data_can_change_it() {
         })
         .collect();
     // A full buffer has no room for more: nothing to wait for.
-    let full = common::reserve_addr();
     writeln!(
         cfg,
         "frontend full\n  bind {full}\n  tcp-request inspect-delay {}ms\n  \
