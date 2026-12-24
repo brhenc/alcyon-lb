@@ -233,6 +233,74 @@ fn packets_that_wait_for_a_client_hello_are_bounded() {
     assert_eq!(held(&s), None);
 }
 
+/// Packets held for one client's `ClientHello` stay held when another's comes, and a `Retry`
+/// from a client is nothing.
+#[test]
+fn held_packets_wait_for_their_own_client() {
+    let now = Instant::now();
+    let mut s = endpoint("allow-0rtt");
+    let prof = profile();
+    warm(now, &mut s, &prof);
+    let mut p = vec![0u8; 200];
+    let (hdr, _) = encode_long_header(LongPacketType::ZeroRtt, QUIC_VERSION_1, &[7; 8], &[9; 8], &[], 0, 4, 100, &mut p).unwrap();
+    p.truncate(hdr + 100);
+    assert_eq!(give(now, &mut s, &p), DatagramOutcome::Accepted);
+    p[0] |= 0x30;
+    assert_eq!(give(now, &mut s, &p), DatagramOutcome::Ignored, "a Retry");
+    // The second client's 0-RTT packets are first too: they are taken with its `ClientHello`.
+    let mut c = Client::new(now, &prof);
+    let id = c.conn.streams().open(Dir::Bi).unwrap();
+    assert_eq!(c.conn.send_stream(id).write(&[b'x'; 3000]).unwrap(), 3000);
+    let first = c.sends(now);
+    assert!(first.len() > 1);
+    for d in first.iter().rev() {
+        give(now, &mut s, d);
+    }
+    let h = events(&mut s).iter().find_map(|e| if let TransportEvent::EarlyData { conn, .. } = e { Some(*conn) } else { None }).expect("accepted");
+    assert!(s.conn_ref(h).unwrap().early.as_ref().unwrap().taken > 1000);
+    let held: Vec<_> = s.early.as_ref().unwrap().held.iter().map(|p| p.dcid.as_bytes().to_vec()).collect();
+    assert_eq!(held, [[7; 8]]);
+}
+
+/// Early data is decided once the whole `ClientHello` is read, and not at all when it is refused.
+#[test]
+fn early_data_waits_for_the_whole_client_hello() {
+    let now = Instant::now();
+    let mut s = endpoint("allow-0rtt");
+    let with_alpn = |names: Vec<Vec<u8>>| {
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Any))
+            .with_no_client_auth();
+        tls.alpn_protocols = names;
+        ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()))
+    };
+    // Two datagrams of it.
+    let long = (0..12u8).map(|i| vec![b'a' + i; 200]).chain([b"h3".to_vec()]).collect();
+    let mut c = Client::new(now, &with_alpn(long));
+    let hello = c.sends(now);
+    assert!(hello.len() > 1);
+    give(now, &mut s, &hello[0]);
+    let h = s.slots[0].live.as_ref().unwrap().handle;
+    assert!(s.conn_ref(h).unwrap().early.is_none(), "not decided on a part");
+    for d in &hello[1..] {
+        give(now, &mut s, d);
+    }
+    assert!(s.conn_ref(h).unwrap().early.as_ref().unwrap().keys.is_none(), "none was offered");
+    exchange(now, &mut s, &mut c);
+    assert!(!c.conn.is_handshaking());
+
+    let mut s = endpoint("allow-0rtt");
+    let mut c = Client::new(now, &with_alpn(vec![b"nope".to_vec()]));
+    for d in c.sends(now) {
+        give(now, &mut s, &d);
+    }
+    let conn = s.slots[0].live.as_ref().unwrap();
+    assert!(conn.closing.is_some() && conn.early.is_none());
+}
+
 /// RFC 9001 4.9.3: the keys outlive the handshake by three PTO, for packets that were late.
 #[test]
 fn the_keys_go_three_pto_after_the_handshake() {
@@ -352,6 +420,13 @@ fn a_lost_token_is_sent_again() {
     assert!(conn.has_pending_tx());
     assert_eq!(answers(now, &mut s).len(), 1);
     assert!(!s.conn_ref(h).unwrap().has_pending_tx());
+    // It waits for room in the congestion window, as any packet that is not an ACK.
+    let conn = s.conn_mut(h).unwrap();
+    conn.early.as_mut().unwrap().token_due = true;
+    let was = std::mem::replace(&mut conn.recovery.cc.bytes_in_flight, conn.recovery.cc.cwnd - 63);
+    assert!(answers(now, &mut s).is_empty());
+    s.conn_mut(h).unwrap().recovery.cc.bytes_in_flight = was;
+    assert_eq!(answers(now, &mut s).len(), 1);
 
     let mut s = endpoint("");
     let mut c = Client::new(now, &profile());

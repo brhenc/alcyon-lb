@@ -1128,9 +1128,8 @@ impl FusedEndpoint {
         if pos == 0 && conn.handshake_complete && conn.early.is_some() {
             if let Some((n, pkt)) = early::token_packet(conn, now, &mut buf[..max_dgram]) {
                 pos = n;
-                if let Some(evicted) = conn.recovery.on_packet_sent(2, pkt) {
-                    requeue_lost_packets(conn, 2, &[evicted], cfg_af, pkt_thresh);
-                }
+                let evicted = conn.recovery.on_packet_sent(2, pkt);
+                requeue_lost_packets(conn, 2, evicted.as_slice(), cfg_af, pkt_thresh);
             }
         }
 
