@@ -2085,6 +2085,18 @@ pub(crate) fn parse_global_directive(
             global.reported_version = Some(v.text.clone());
             Ok(())
         }
+        // Alcyon only: the `Name` of `show info` (`stats::set_reported_name`).
+        "tune.alcyon.reported-name" => {
+            if let Some(extra) = tokens.get(2) {
+                return Err(ConfigError::new(extra.line, extra.col, format!("'tune.alcyon.reported-name' cannot handle unexpected argument '{}'.", extra.text)));
+            }
+            let is_name = |v: &str| !v.is_empty() && v.len() <= 64 && !v.chars().any(|c| c.is_control() || c.is_whitespace());
+            let Some(v) = tokens.get(1).filter(|t| is_name(&t.text)) else {
+                return Err(ConfigError::new(kw.line, kw.col, "'tune.alcyon.reported-name' expects one word of at most 64 bytes, without control characters."));
+            };
+            global.reported_name = Some(v.text.clone());
+            Ok(())
+        }
         // `cfg_parse_global` (src/cfgparse-global.c); reaches `show info` and the stats page
         // through `GlobalSection::node` / `description` (`alcyon-rt` `stats.rs`).
         "node" => {

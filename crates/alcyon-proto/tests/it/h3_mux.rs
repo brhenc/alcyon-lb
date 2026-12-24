@@ -628,7 +628,7 @@ fn resets_either_way() {
     assert_eq!(m.on_stop_sending(400, 0x10c), Ok(()));
     assert!(m.send_head(400, b"HTTP/1.1 200 OK", true));
     assert_eq!(m.send_data(400, b"x", true), 1);
-    assert_eq!(m.rx_room(400), mux_h3::RX_CAP, "a new stream may send a buffer");
+    assert_eq!(m.rx_room(400), mux_h3::rx_cap(), "a new stream may send a buffer");
     assert_eq!(m.tx_bytes(400), b"");
     m.tx_written(400, 5);
     m.fin_written(400);
@@ -740,7 +740,7 @@ fn the_corners_of_the_stream_and_connection_state() {
     b.extend(frame(SETTINGS, &[0x01, 0x00]));
     m.recv(2, &b[..3], false, 0).expect("part");
     assert!(!m.settings_recv);
-    assert!(m.rx_room(2) < mux_h3::RX_CAP, "the control stream holds its partial frame");
+    assert!(m.rx_room(2) < mux_h3::rx_cap(), "the control stream holds its partial frame");
     m.recv(2, &b[3..], false, 0).expect("rest");
     assert!(m.settings_recv);
 }

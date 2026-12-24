@@ -238,6 +238,13 @@ fn hash_balance_factor_is_read_and_inherited() {
     assert_eq!(cfg.backends[0].hash_balance_factor, 101);
 }
 
+/// A `listen` section takes the line too (T709: it was refused there).
+#[test]
+fn hash_balance_factor_is_read_in_a_listen() {
+    let cfg = parse_str("listen l\n  bind 127.0.0.1:8080\n  hash-balance-factor 150\n  server s1 127.0.0.1:8001\n").expect("listen");
+    assert_eq!(cfg.listens[0].hash_balance_factor, 150);
+}
+
 /// `hash-balance-factor` validation, as `proxy_parse_balance` (`cfgparse-listen.c`) refuses it;
 /// the messages are `haproxy -c`'s (3.5-dev11, 2026-11-30).
 #[test]

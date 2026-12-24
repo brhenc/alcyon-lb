@@ -311,6 +311,9 @@ impl Config {
                     "{word} '{name}': 'do-ocsp-request' does not contact the OCSP responder in Alcyon: a client certificate that names one gets the status 'unknown', even when it is revoked."
                 ));
             }
+            if !matches!(mode, Mode::Http) && redirects_at(http) < http.len() {
+                out.push(format!("'redirect' rules ignored for {word} '{name}' as they require HTTP mode."));
+            }
             if unused_rules {
                 out.push(format!("{word} '{name}' uses tcp-check rules without 'option tcp-check', so the rules are ignored."));
             }

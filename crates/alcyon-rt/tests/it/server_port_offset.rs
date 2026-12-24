@@ -102,7 +102,8 @@ fn pick_base(row: &Row) -> (u16, [u16; 4], Vec<File>) {
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(1))
         ^ row.l.unsigned_abs() as u64;
-    for _ in 0..128 {
+    // Four ports free at once: with the whole suite running, 128 tries were not always enough.
+    for _ in 0..4096 {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);

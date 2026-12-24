@@ -52,6 +52,11 @@ serde_json = { workspace = true }
 name = "it"
 path = "tests/it/main.rs"
 
+# Own process: lowers the test process's RLIMIT_DATA and installs its #[global_allocator]
+[[test]]
+name = "memory_reserve"
+path = "tests/memory_reserve.rs"
+
 # Own process: counts the test process's allocations (#[global_allocator]) and RSS
 [[test]]
 name = "backend_memory"

@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 use alcyon_rt::fdtab::FdState;
 use alcyon_rt::Engine;
 
-const MAX_FD: i32 = 4096;
+/// Past any number a socket gets here: the whole suite is one process with thousands of files
+/// open, and a number above the scan was "no server socket".
+const MAX_FD: i32 = 65_536;
 
 /// Runs one request through an engine on `cfg` (`@FE@` its frontend), holding a duplicate
 /// of every server socket it opens, then a few more passes once the client is answered.

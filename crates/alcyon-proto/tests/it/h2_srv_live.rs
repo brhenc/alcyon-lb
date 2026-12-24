@@ -160,6 +160,7 @@ impl Conn {
                     r?;
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Err(SrvH2Error::Connection(0)),
                 Err(e) => panic!("read: {e}"),
             }
         }
@@ -287,8 +288,20 @@ fn haproxy_server_goaway_after_three_streams_gives_3_3_1() {
 #[test]
 fn haproxy_server_reset_is_a_reset_before_the_head_and_the_connection_goes_on() {
     let Some(srv) = haproxy_server("reset") else { return };
-    let mut c = Conn::open(srv.port);
-    let r = c.exchange(b"GET /rej HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    let ask = || {
+        let mut c = Conn::open(srv.port);
+        let r = c.exchange(b"GET /rej HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        (c, r)
+    };
+    // It closes with our last frames unread: the kernel's reset may overtake its answer, and
+    // the codec has then read nothing to judge.
+    let (mut c, mut r) = ask();
+    for _ in 0..5 {
+        if r != Err(SrvH2Error::Connection(0)) {
+            break;
+        }
+        (c, r) = ask();
+    }
     // HAProxy writes RST_STREAM ENHANCE_YOUR_CALM, then GOAWAY (last stream 1, the same
     // code) and closes (captured): a reset before the head (502 SH-- in HAProxy's log as the
     // client's proxy), and the connection is not used again.

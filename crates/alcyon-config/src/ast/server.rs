@@ -148,6 +148,8 @@ pub struct DefaultServerConfig {
     pub check_proto: Option<&'static str>,
     /// `proto h2` (T540).
     pub proto_h2: bool,
+    /// `ws`.
+    pub ws: WsProto,
     /// The TLS keywords (`ssl`, `verify`, `sni`, `check-ssl`, ...).
     pub ssl: ServerSsl,
     /// `proxy-v2-options`: the options of the PROXY v2 header this line sends
@@ -169,6 +171,10 @@ pub struct DefaultServerConfig {
     /// so `srv_parse_tcp_ut` stores nothing), and has no field here.
     pub cc: Option<String>,
     pub cookie: Option<String>,
+    /// `log-bufsize <size>`: the buffer of the servers of a `mode log` backend
+    /// ([`LogServer::bufsize`]); 0 without one. (A `default-server`'s `log-proto` is not
+    /// inherited, as in `HAProxy`.)
+    pub log_bufsize: u32,
     /// `redir <prefix>`: `GET`/`HEAD` requests to the servers become a `302` to
     /// `<prefix><path>` instead of reaching them.
     pub redir: Option<String>,
@@ -294,6 +300,16 @@ pub enum SslVerify {
     Required,
 }
 
+/// `ws { auto | h1 | h2 }`: the protocol a WebSocket is relayed to the server over (T705).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsProto {
+    /// The server's own; over TLS, `http/1.1` when its `alpn` has it and a connection is opened.
+    #[default]
+    Auto,
+    H1,
+    H2,
+}
+
 /// A TLS protocol version rustls speaks (`ssl-min-ver`, `ssl-max-ver`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TlsVersion {
@@ -363,6 +379,8 @@ pub struct ServerSsl {
     pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
+    /// `no-ssl` was written and no later `ssl` undid it: `srv_use_ssl` is -1, not 0.
+    pub no_ssl: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`
     /// unless the check has its own `port`.
     pub check_ssl: Option<bool>,
@@ -378,14 +396,14 @@ pub struct ServerSsl {
 }
 
 impl ServerSsl {
-    /// Whether the health checks of a server with this configuration and `check_port`
-    /// use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the check has a
-    /// port of its own (`init_srv_check`, `src/check.c`).
+    /// Whether the health checks of a server with this configuration, `check_port` and
+    /// `check_addr` use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the
+    /// check has a port or an address of its own (`init_srv_check`, `src/check.c`).
     #[must_use]
-    pub fn check_uses_tls(&self, check_port: Option<u16>) -> bool {
+    pub fn check_uses_tls(&self, check_port: Option<u16>, check_addr: Option<std::net::SocketAddr>) -> bool {
         match self.check_ssl {
             Some(explicit) => explicit,
-            None => self.ssl && check_port.is_none(),
+            None => self.ssl && check_port.is_none() && check_addr.is_none(),
         }
     }
 }
@@ -464,10 +482,9 @@ pub struct UriHash {
 }
 
 /// Load balancing algorithm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BalanceAlgorithm {
-    /// Round-robin across active servers (default).
-    #[default]
+    /// Round-robin across active servers.
     RoundRobin,
     /// Source IP hash.
     Source,
@@ -482,6 +499,15 @@ pub enum BalanceAlgorithm {
     /// Random draw over the weighted server set. The value is the number of
     /// draws (`random(N)`; bare `random` is `N == 2`, matching HAProxy).
     Random(u32),
+}
+
+impl Default for BalanceAlgorithm {
+    /// What a section without a `balance` line does, HAProxy's default since 3.3: one random
+    /// draw by weight. `proxy_finalize` chooses `BE_LB_ALGO_RND` without setting a number of draws, so
+    /// `get_server_rnd` never compares two servers as it does for a `balance random` line.
+    fn default() -> Self {
+        Self::Random(1)
+    }
 }
 
 /// Hashing method for hash-based balancing algorithms (`hash-type`), with the hash
@@ -700,9 +726,47 @@ pub struct ServerExtras {
     /// most servers have none: kept here, not in `Server`, whose size is bounded in
     /// `struct_sizes.rs`.
     pub healthcheck: Vec<(u32, Box<str>)>,
+    /// What a `mode log` backend needs to know of each server that says more than its address;
+    /// sparse, see [`Self::log_server`].
+    pub log: Vec<(u32, LogServer)>,
+}
+
+/// How a `mode log` backend reaches a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LogServer {
+    /// `udp@`: a datagram for each message. Otherwise the messages go through a buffer to one
+    /// connection, as a `ring` section's do.
+    pub dgram: bool,
+    /// `log-proto octet-count`: each message is sent as `<len> <message>` (RFC 6587) instead of
+    /// ending with a line feed.
+    pub octet_count: bool,
+    /// `log-bufsize <size>`: the size of that buffer; 0 for `HAProxy`'s `BUFSIZE`.
+    pub bufsize: u32,
+    /// The line of its `server` line, for what is refused once the whole section is read.
+    pub line: u32,
+}
+
+impl LogServer {
+    /// `BUFSIZE`: the buffer of a server without `log-bufsize`.
+    const DEFAULT_BUFSIZE: usize = 16384;
+    /// `sizeof(struct ring_storage)`: what the header of the buffer takes of its size.
+    const HEADER: usize = 192;
+
+    /// The bytes the buffer holds, or `None` when the size does not leave it two (`ring_new`).
+    #[must_use]
+    pub fn room(self) -> Option<usize> {
+        let size = if self.bufsize == 0 { Self::DEFAULT_BUFSIZE } else { self.bufsize as usize };
+        size.checked_sub(Self::HEADER).filter(|&n| n >= 2)
+    }
 }
 
 impl ServerExtras {
+    /// How a `mode log` backend reaches server `idx`.
+    #[must_use]
+    pub fn log_server(&self, idx: usize) -> LogServer {
+        self.log.iter().find(|(i, _)| *i as usize == idx).map(|(_, l)| *l).unwrap_or_default()
+    }
+
     /// The `maxqueue` on server `idx` after `default-server` inheritance: 0 (unlimited,
     /// `HAProxy`'s default) when no positive one was written for it.
     #[must_use]
@@ -892,6 +956,7 @@ impl Server {
         let at = |i: u32| i as usize == index;
         let name = extras.names.iter().find(|n| at(n.index));
         DefaultServerConfig {
+            log_bufsize: extras.log_server(index).bufsize,
             check: self.check,
             inter: self.inter,
             fastinter: pool.and_then(|p| (p.fastinter_ms > 0).then(|| Duration::from_millis(p.fastinter_ms as u64))),
@@ -915,6 +980,7 @@ impl Server {
             on_error: self.on_error(),
             check_proto: self.check_proto,
             proto_h2: self.proto_h2,
+            ws: pool.map_or(WsProto::Auto, |p| p.ws),
             ssl: self.ssl.as_ref().map(|b| b.as_ref().clone()).unwrap_or_default(),
             proxy_v2_options: self.proxy_v2_options,
             ppv2_tlvs: extras.ppv2_tlvs.iter().find(|(i, _)| at(*i)).map(|(_, t)| t.clone()).unwrap_or_default(),
@@ -976,6 +1042,8 @@ pub struct ServerPool {
     pub error_limit: u32,
     /// `on-error <mode>`: action when `error-limit` is reached (default `fail-check`).
     pub on_error: OnErrorMode,
+    /// `ws`: the protocol of a WebSocket's connection (T705).
+    pub ws: WsProto,
 }
 
 impl Default for ServerPool {
@@ -991,6 +1059,7 @@ impl Default for ServerPool {
             observe: ObserveMode::None,
             error_limit: 10,
             on_error: OnErrorMode::FailCheck,
+            ws: WsProto::Auto,
         }
     }
 }
@@ -1030,6 +1099,12 @@ impl Server {
     #[must_use]
     pub fn on_error(&self) -> OnErrorMode {
         self.pool.as_ref().map_or(OnErrorMode::FailCheck, |p| p.on_error)
+    }
+
+    /// `ws`: the protocol of a WebSocket's connection.
+    #[must_use]
+    pub fn ws(&self) -> WsProto {
+        self.pool.as_ref().map_or(WsProto::Auto, |p| p.ws)
     }
 
     #[must_use]

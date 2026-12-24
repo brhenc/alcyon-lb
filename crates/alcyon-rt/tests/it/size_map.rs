@@ -428,7 +428,6 @@ fn print_size_map() {
             field!(Proxy, addr),
             field!(Proxy, mode),
             field!(Proxy, balance),
-            field!(Proxy, balance_set),
             field!(Proxy, timeouts),
             field!(Proxy, retries),
             field!(Proxy, redisp),

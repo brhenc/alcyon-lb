@@ -2,7 +2,7 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 use super::*;
-use crate::ast::AgentCheckConfig;
+use crate::ast::{AgentCheckConfig, WsProto};
 use crate::{ObserveMode, OnErrorMode};
 
 /// The settings a `server` line starts from, and where its keyword loop begins.
@@ -219,20 +219,6 @@ pub(crate) fn parse_server(
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
-    // `udp@`/`udp4@`/`udp6@` select the dgram protocol, which a backend server cannot use --
-    // except in a `mode log` backend, whose whole job is to be a syslog collector.
-    // HAProxy reports this as a check that names its own place (one alert, its `[file:line]` in
-    // the text) followed by the `Fatal errors found in configuration.` summary line. The parser
-    // stops at the first such server, so the summary is emitted exactly once.
-    if is_udp && mode != Mode::Log {
-        return Err(ConfigError::alerts(vec![
-            (kw.line, format!(
-                "{{at}} : unsupported transport for server address in '{}' backend.",
-                mode.name()
-            )),
-            (0, "Fatal errors found in configuration.".to_string()),
-        ]));
-    }
     // A family that contradicts an IP literal (`tcp4@` with an IPv6 address) is refused at parse
     // time, with the same text the resolution step produces for an unresolvable host.
     if let (Some(fam), None) = (family, fqdn.as_ref()) {
@@ -297,6 +283,7 @@ pub(crate) fn parse_server(
     let mut on_error = base.map(|d| d.on_error).unwrap_or_default();
     let mut check_proto = base.and_then(|d| d.check_proto);
     let mut proto_h2 = base.is_some_and(|d| d.proto_h2);
+    let mut ws = base.map_or(WsProto::Auto, |d| d.ws);
     let mut weight = base.and_then(|d| d.weight);
     let mut slowstart = base.and_then(|d| d.slowstart);
     let mut backup = base.is_some_and(|d| d.backup);
@@ -328,6 +315,7 @@ pub(crate) fn parse_server(
     // stores the value only for servers that have one; a `default-server`'s `tcp-ut` is accepted
     // and dropped, and nothing inherits it.
     let mut tcp_ut = None;
+    let mut log = crate::ast::server::LogServer { dgram: is_udp, octet_count: false, bufsize: base.map_or(0, |d| d.log_bufsize), line: 0 };
     let mut agent = base.map(|d| d.agent.clone()).unwrap_or_default();
     let mut puid = 0u32;
     // `hash-key` (HAProxy's `def` flag is 1): inherited from the `default-server` unless the
@@ -338,9 +326,9 @@ pub(crate) fn parse_server(
         extras.unix.push((index, path));
     }
     // `srv_check_health` of a server nothing checks: the last `rise` given (`srv_settings_cpy`
-    // copies the one of `default-server`, `srv_parse_check_rise` sets it again), 0 when there
-    // is none, and for a server `disabled` after it.
-    let mut health = if disabled { 0 } else { base.and_then(|d| d.rise).unwrap_or(0) };
+    // copies the one of `default-server`, 2 if it gives none, `srv_parse_check_rise` sets it
+    // again if it is not 0), 0 without a `default-server`, and for a server `disabled` after it.
+    let mut health = if disabled { 0 } else { base.map_or(0, |d| d.rise.unwrap_or(2)) };
 
     // Every keyword HAProxy knows is either implemented here or listed, with what Alcyon
     // does about it, in `server_keywords.rs`. A keyword's argument is consumed with it.
@@ -380,7 +368,10 @@ pub(crate) fn parse_server(
             "rise" => {
                 let value = parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "rise")?;
                 rise = Some(value);
-                health = value;
+                // `srv_parse_check_rise`: only a counter that has started.
+                if health != 0 {
+                    health = value;
+                }
                 i += 1;
             }
             "send-proxy" => send_proxy = true,
@@ -528,6 +519,10 @@ pub(crate) fn parse_server(
                 proto_h2 = parse_server_proto(tokens, i, who)? == "h2";
                 i += 1;
             }
+            "ws" => {
+                ws = parse_server_ws(tokens, i, who)?;
+                i += 1;
+            }
             "cookie" => {
                 cookie = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
                 i += 1;
@@ -540,6 +535,14 @@ pub(crate) fn parse_server(
                 // `srv_parse_pool_conn_name`: the sample expression is stored as text and
                 // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
                 pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                i += 1;
+            }
+            "log-proto" => {
+                log.octet_count = server_keywords::parse_log_proto(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
+                i += 1;
+            }
+            "log-bufsize" => {
+                log.bufsize = server_keywords::parse_log_bufsize(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
                 i += 1;
             }
             "http-hardening" => {
@@ -641,7 +644,7 @@ pub(crate) fn parse_server(
             }
             "enabled" => {
                 disabled = false;
-                health = rise.unwrap_or(0);
+                health = rise.unwrap_or(2);
             }
             "track" => {
                 track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
@@ -653,7 +656,12 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "init-state" => {
-                init_state = parse_init_state(tokens, i, who)?;
+                // `none` on the line leaves what `default-server` already set
+                // (`srv_set_init_state` does nothing for it).
+                init_state = match parse_init_state(tokens, i, who)? {
+                    crate::InitState::None => base.map_or_else(Default::default, |d| d.init_state),
+                    state => state,
+                };
                 i += 1;
             }
             // `srv_parse_tcp_md5sig`: the key is kept only when the server line has an
@@ -774,6 +782,10 @@ pub(crate) fn parse_server(
     if let Some(ms) = tcp_ut {
         extras.tcp_ut.push((index, ms));
     }
+    if log != crate::ast::server::LogServer::default() || extras.unix.last().is_some_and(|(i, _)| *i == index) {
+        log.line = u32::try_from(kw.line).unwrap_or(u32::MAX);
+        extras.log.push((index, log));
+    }
     if port_ofst != 0 {
         extras.port_ofst.push((index, port_ofst));
     }
@@ -863,6 +875,7 @@ pub(crate) fn parse_server(
                 observe,
                 error_limit,
                 on_error,
+                ws,
             };
             (pool != crate::ast::server::ServerPool::default()).then(|| Box::new(pool))
         },
@@ -1254,10 +1267,12 @@ fn parse_server_ssl_keyword(
     let last = match kw.text.as_str() {
         "ssl" => {
             ssl.ssl = true;
+            ssl.no_ssl = false;
             i
         }
         "no-ssl" => {
             ssl.ssl = false;
+            ssl.no_ssl = true;
             i
         }
         "verify" => {
@@ -1430,7 +1445,7 @@ fn validate_server_ssl(ssl: &ServerSsl, check_port: Option<u16>, kw: &Token, who
             ));
         }
     }
-    Ok((ssl.ssl || ssl.check_uses_tls(check_port)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none())
+    Ok((ssl.ssl || ssl.check_uses_tls(check_port, None)) && ssl.verify != Some(SslVerify::None) && ssl.ca_file.is_none())
 }
 
 /// `server ... http-hardening <name>`: the profile index, as on a `bind` line.
@@ -1476,6 +1491,19 @@ fn parse_server_proto(tokens: &[Token], i: usize, server: Option<&str>) -> Resul
             kw.col,
             format!("{prefix}'{}' :  unknown MUX protocol '{other}'.", kw.text),
         )),
+    }
+}
+
+/// `ws { auto | h1 | h2 }` (`srv_parse_ws`): a missing value is a wrong one.
+fn parse_server_ws(tokens: &[Token], i: usize, server: Option<&str>) -> Result<WsProto, ConfigError> {
+    match tokens.get(i + 1).map(|t| t.text.as_str()) {
+        Some("auto") => Ok(WsProto::Auto),
+        Some("h1") => Ok(WsProto::H1),
+        Some("h2") => Ok(WsProto::H2),
+        _ => {
+            let kw = &tokens[i];
+            Err(ConfigError::new(kw.line, kw.col, format!("{}'{}' has to be 'auto', 'h1' or 'h2'.", server_prefix(server), kw.text)))
+        }
     }
 }
 
@@ -1834,6 +1862,10 @@ fn parse_default_server_settings(
                 cfg.proto_h2 = parse_server_proto(tokens, i, None)? == "h2";
                 i += 1;
             }
+            "ws" => {
+                cfg.ws = parse_server_ws(tokens, i, None)?;
+                i += 1;
+            }
             "cookie" => {
                 cfg.cookie = Some(server_kw_arg(tokens, i, None, "expects <value> as argument.")?.text.clone());
                 i += 1;
@@ -1882,6 +1914,15 @@ fn parse_default_server_settings(
             }
             "http-hardening" => {
                 cfg.http_hardening = parse_server_http_hardening(tokens, i, None)?;
+                i += 1;
+            }
+            // Read, and not inherited (`srv_settings_cpy` leaves it out).
+            "log-proto" => {
+                let _ = server_keywords::parse_log_proto(tokens, i, None)?;
+                i += 1;
+            }
+            "log-bufsize" => {
+                cfg.log_bufsize = server_keywords::parse_log_bufsize(tokens, i, None)?;
                 i += 1;
             }
             "tcp-ut" => {
@@ -2723,6 +2764,7 @@ fn setting_not_dynamic(d: &DefaultServerConfig) -> Option<&'static str> {
         (d.slowstart.is_some_and(|v| v > 0), "slowstart"),
         (d.non_stick, "non-stick"),
         (d.cc.is_some(), "cc"),
+        (d.log_bufsize > 0, "log-bufsize"),
         (d.redir.is_some(), "redir"),
         (d.pool_conn_name.is_some(), "pool-conn-name"),
         (d.http_hardening.is_some(), "http-hardening"),
@@ -2826,6 +2868,7 @@ pub fn parse_dynamic_server(
     let mut track = base.track;
     let mut agent = base.agent;
     let mut proto_h2 = base.proto_h2;
+    let mut ws = base.ws;
     let mut weight = base.weight;
     let mut backup = base.backup;
     let mut tfo = base.tfo;
@@ -2868,7 +2911,6 @@ pub fn parse_dynamic_server(
                 | "sigalgs"
                 | "tls-tickets"
                 | "guid"
-                | "ws"
                 | "idle-ping"
                 | "init-state"
                 | "minconn"
@@ -3036,6 +3078,10 @@ pub fn parse_dynamic_server(
                 proto_h2 = parse_server_proto(&tokens, i, None).map_err(|e| e.message)? == "h2";
                 i += 1;
             }
+            "ws" => {
+                ws = parse_server_ws(&tokens, i, None).map_err(|e| e.message)?;
+                i += 1;
+            }
             "cookie" => {
                 cookie = Some(server_kw_arg(&tokens, i, None, "expects <value> as argument..").map_err(|e| e.message)?.text.clone());
                 i += 1;
@@ -3142,6 +3188,7 @@ pub fn parse_dynamic_server(
         observe,
         error_limit,
         on_error,
+        ws,
         ..crate::ast::server::ServerPool::default()
     };
     let server = Server {

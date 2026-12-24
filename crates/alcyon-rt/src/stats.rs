@@ -397,6 +397,14 @@ pub fn set_reported_version(version: &str) {
     let _ = REPORTED_VERSION.set(version.into());
 }
 
+/// `tune.alcyon.reported-name`, set once at startup.
+static REPORTED_NAME: std::sync::OnceLock<Box<str>> = std::sync::OnceLock::new();
+
+/// Records `tune.alcyon.reported-name`: `show info` gives it as `Name` instead of `Alcyon`.
+pub fn set_reported_name(name: &str) {
+    let _ = REPORTED_NAME.set(name.into());
+}
+
 /// `tune.alcyon.reported-version`, if it was given.
 #[must_use]
 pub fn reported_version() -> Option<&'static str> {
@@ -795,7 +803,7 @@ fn fill_info_pairs(
         .map_or(0, |d| d.as_secs().saturating_sub(total_secs));
     let idle_pct = cpu::get_idle_pct();
     let (pool_alloc, pool_used) = alcyon_alloc::global_pool_registry().totals();
-    p.put("Name", format_args!("{}", "Alcyon"));
+    p.put("Name", format_args!("{}", REPORTED_NAME.get().map_or("Alcyon", |v| &**v)));
     p.put("Version", format_args!("{}", reported_version().unwrap_or(crate::version::VERSION)));
     p.put("Release_date", format_args!("{}", crate::version::DATE));
     p.put("Nbthread", format_args!("{}", nbthread));
@@ -943,11 +951,10 @@ fn fill_counters(r: &mut StatRow, n: &crate::statcnt::Snapshot, c: &crate::statc
 }
 
 /// `algo`: the balance algorithm as `HAProxy` names it. `random` and the default
-/// (no `balance` line, own or from `defaults`) print `unknown` on HAProxy, as here.
+/// (no `balance` line, which is `random`) print `unknown` on HAProxy, as here.
 fn balance_name(proxy: &Proxy) -> &'static str {
     use alcyon_config::BalanceAlgorithm as B;
     match proxy.balance {
-        B::RoundRobin if !proxy.balance_set => "unknown",
         B::RoundRobin => "roundrobin",
         B::Source => "source",
         B::Uri => "uri",
@@ -1217,6 +1224,10 @@ pub(crate) fn write_server_row(
         r.set("throttle", t);
     }
     let (wretr, wredis, econ) = proxy.srv_set().retr(s_idx);
+    let maxqueue = proxy.srv_set().maxqueue_at(s_idx);
+    if maxqueue > 0 {
+        r.set("qlimit", maxqueue);
+    }
     r.set("econ", econ);
     r.set("wretr", wretr);
     r.set("wredis", wredis);
@@ -1809,7 +1820,6 @@ mod tests {
             stats_config: alcyon_config::StatsConfig::default(),
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
-            balance_set: true,
             allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),

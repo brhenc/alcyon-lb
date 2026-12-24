@@ -1429,7 +1429,8 @@ impl CliApplet {
                         s_idx,
                         p.srv_counters_if_init(s_idx).map_or(0, |c| c.last_chg.load(std::sync::atomic::Ordering::Relaxed)),
                     );
-                    let use_ssl = u8::from(srv.has_tls());
+                    // -1: `no-ssl` was written (`srv_parse_no_ssl`).
+                    let use_ssl = if p.server_no_ssl(s_idx) { -1 } else { i8::from(srv.has_tls()) };
 
                     let puid = p.server_puid(s_idx);
                     let bk_forced = u8::from(p.ids.forced_id);
@@ -2268,7 +2269,8 @@ impl CliApplet {
         let Some(srv) = px.srv_set().find(sv_name) else {
             return WaitResult::Done;
         };
-        if srv.raw_status() == Some(crate::check::RETIRING) {
+        // Gone soon: retiring, or `purge server` waits for its streams to end.
+        if srv.raw_status() == Some(crate::check::RETIRING) || px.srv_set().to_purge(srv.index()) {
             WaitResult::Wait("(null)")
         } else {
             WaitResult::Fail("Server not scheduled for purge.")
@@ -2523,6 +2525,11 @@ impl CliApplet {
                 return;
             }
         };
+        // The h2 mux carries HTTP only (`cli_parse_add_server`).
+        if server.proto_h2 && px.mode == alcyon_config::Mode::Tcp {
+            self.finish_err("MUX protocol is not usable for server.");
+            return;
+        }
         // Only files that the process has (`srv_parse_ca_file` and `srv_parse_crl_file`).
         if let Some(ssl) = server.ssl.as_deref() {
             use alcyon_tls::ca_store::{usable, Kind};
@@ -2612,6 +2619,11 @@ impl CliApplet {
         } else {
             None
         };
+        // A server added at run time is checked over TLS only with `check-ssl`
+        // (`init_srv_check`: its `ssl` does not reach the check).
+        if let Some(ssl) = server.ssl.as_mut() {
+            ssl.check_ssl.get_or_insert(false);
+        }
         let tls = match crate::srv_tls::ServerTls::from_server(&server, px.mode == alcyon_config::Mode::Http, &who) {
             Ok(t) => t.map(Arc::new),
             Err(e) => {
@@ -5452,6 +5464,8 @@ impl CliApplet {
             }
         }
         for (p_idx, s_idx, st) in track_changes {
+            // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
@@ -5494,6 +5508,8 @@ impl CliApplet {
             }
         }
         for (p_idx, s_idx, st) in track_changes {
+            // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
@@ -5772,6 +5788,8 @@ impl CliApplet {
                     self.finish_err("The server is being deleted; its state cannot be changed.");
                     return;
                 }
+                // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+                ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
                 crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, status, crate::srvlog::Cause::Cli);
                 self.finish_msg("");
             }

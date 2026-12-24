@@ -43,7 +43,14 @@ impl<S: Read + Write> BlockingTls<S> {
     /// # Errors
     /// rustls refuses to start a session on `config`.
     pub fn connect(config: &Arc<ClientConfig>, provider: TlsCryptoProvider, name: ServerName<'static>, sock: S) -> io::Result<Self> {
-        let ctx = TlsCtx::connect(config, name, None);
+        Self::over(TlsCtx::connect(config, name, None), provider, sock)
+    }
+
+    /// A session `ctx` that was started elsewhere on `provider`, over `sock`.
+    ///
+    /// # Errors
+    /// As [`Self::connect`].
+    pub fn over(ctx: TlsCtx, provider: TlsCryptoProvider, sock: S) -> io::Result<Self> {
         // A session rustls refused to start is not handshaking: no ClientHello to send.
         ctx.is_handshaking().then_some(()).ok_or_else(|| io::Error::other("TLS client session refused"))?;
         Ok(Self { ctx, input: VecInput::default(), sock, provider, counted: false })

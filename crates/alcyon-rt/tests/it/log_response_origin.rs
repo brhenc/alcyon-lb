@@ -9,8 +9,7 @@
 //! Every expected value was measured on `HAProxy` 3.5-dev11 (this test's payloads). Set
 //! `T281_ORACLE=/path/to/haproxy` to run the test against `HAProxy`: it passes all.
 //! Relaxations, as measured: row 5 allows any non-negative `%Tt`; row 11 checks the five
-//! `%OG` tokens only (the `%ST` at `txn_accept` is `0` on `HAProxy`, `-1` here); rows 15-17
-//! check `%OG` and `%B` only (the TCP `%ST` is `0` vs `-1`). `%B` on the HTTP rows is 56,
+//! `%OG` tokens and the first line's `%ST`. `%B` on the HTTP rows is 56,
 //! not the 49 wire bytes: `HAProxy`'s `%B` counts its internal client channel, not the
 //! socket (measured: 49-byte answer logs 56, and the offset moves with the header set).
 
@@ -518,13 +517,17 @@ fn check(row: &Row, lines: &[(String, u64)], llo: u64) -> Result<(), String> {
             row.n,
             lines,
             &["txn_accept", "txn_request", "txn_connect", "txn_response", "txn_close"],
-        ),
+        )
+        .and_then(|()| match lines[0].0.as_str() {
+            "txn_accept 0" => Ok(()),
+            l => Err(format!("row {}: wanted no status at the accept, got {l:?}", row.n)),
+        }),
         12 => one_fields(row.n, lines, &["txn_close", "200", RESP_B]),
         13 => one(row.n, lines, "txn_close 201"),
         14 => one(row.n, lines, "sess_error 400"),
-        15 => one_fields(row.n, lines, &["txn_connect", "?"]),
-        16 => one_fields(row.n, lines, &["txn_close", "?", "2"]),
-        17 => one_fields(row.n, lines, &["txn_connect", "?", "+0"]),
+        15 => one_fields(row.n, lines, &["txn_connect", "0"]),
+        16 => one_fields(row.n, lines, &["txn_close", "0", "2"]),
+        17 => one_fields(row.n, lines, &["txn_connect", "0", "+0"]),
         // `log-format-sd` with `%B`: the sd format waits for bytes, so the line is held
         // until the close.
         18 => one(row.n, lines, "txn_close 200"),

@@ -156,10 +156,13 @@ fn run(first: usize) -> (Vec<(u16, usize)>, Vec<usize>) {
 
     let mut b = TcpStream::connect(fe).expect("connect");
     b.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let began = Instant::now();
     let seq = vec![
         exchange(&mut b, "POST /p1 HTTP/1.1\r\nHost: x\r\n\r\n"),
         exchange(&mut b, "POST /p2 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"),
     ];
+    // Shown when the test fails: a host that stalls between the two gives the pool time to purge.
+    println!("both requests took {:?}", began.elapsed());
     let closed = rx.try_iter().filter_map(|e| if let Event::PeerClosed(n) = e { Some(n) } else { None }).collect();
     (seq, closed)
 }

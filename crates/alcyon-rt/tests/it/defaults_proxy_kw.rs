@@ -97,7 +97,13 @@ fn drain_lines(sock: &UdpSocket, wait: Duration) -> Vec<String> {
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
         match sock.recv(&mut buf) {
-            Ok(n) => lines.push(String::from_utf8_lossy(&buf[..n]).into_owned()),
+            Ok(n) => {
+                let line = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // The readiness probe's (it connects and leaves): on a loaded host it comes late.
+                if !line.contains("<BADREQ>") {
+                    lines.push(line);
+                }
+            }
             Err(_) => break,
         }
     }

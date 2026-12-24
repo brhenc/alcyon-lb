@@ -418,6 +418,8 @@ pub struct CompiledPersistRule {
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
     pub http_req: Vec<Rule>,
+    /// Where the `redirect` statements start in `http_req` (`alcyon_config::redirects_at`).
+    pub redirects_at: usize,
     pub http_res: Vec<Rule>,
     pub http_after_res: Vec<Rule>,
     /// The `tcp-request connection|session|content` and `tcp-response content` rules, in the
@@ -519,6 +521,8 @@ pub enum PatOpKind {
 pub struct Rule {
     pub cond: Option<Cond>,
     pub expr: Option<Expr>,
+    /// A second expression of the rule: the `period` of a `set-bandwidth-limit`.
+    pub expr2: Option<Box<Expr>>,
     pub fmt: Option<Format>,
     /// A second format of the rule: a `redirect`'s `set-cookie-fmt`.
     pub fmt2: Option<Format>,
@@ -564,6 +568,7 @@ impl Rule {
         Self {
             cond: cond.map(|c| Cond::compile(c, acls)),
             expr: expr.and_then(|e| Expr::parse(e).ok()),
+            expr2: None,
             fmt: fmt.map(|(f, http)| Format::compile(f, http)),
             fmt2: None,
             reply: None,
@@ -573,6 +578,12 @@ impl Rule {
             pat: None,
             table: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A `set-bandwidth-limit`: the expression of its limit and that of its period.
+    fn bwlim(cond: Option<&AclCondition>, acls: &Acls, limit: Option<&alcyon_config::BwlimValue>, period: Option<&alcyon_config::BwlimValue>) -> Self {
+        let expr2 = period.and_then(alcyon_config::BwlimValue::expr).and_then(|e| Expr::parse(e).ok()).map(Box::new);
+        Self { expr2, ..Self::new(cond, acls, limit.and_then(alcyon_config::BwlimValue::expr), None) }
     }
 
     /// The rule with its condition as a response rule evaluates it ([`Cond::in_response`]).
@@ -645,6 +656,9 @@ pub fn http_req(rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], ac
     rules
         .iter()
         .map(|r| {
+            if let HttpReqAction::SetBandwidthLimit { limit, period, .. } = &r.action {
+                return Rule::bwlim(r.cond.as_ref(), acls, limit.as_ref(), period.as_ref());
+            }
             let (expr, fmt) = match &r.action {
                 HttpReqAction::Capture { expr, .. }
                 | HttpReqAction::DoResolve(alcyon_config::ast::DoResolve { expr, .. })
@@ -741,6 +755,7 @@ pub fn http_res(rules: &[alcyon_config::Located<alcyon_config::HttpResRule>], ac
                 Rule::new(r.cond.as_ref(), acls, Some(expr), None)
             }
             HttpResAction::Capture { expr, .. } | HttpResAction::Pause { expr: Some(expr), .. } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
+            HttpResAction::SetBandwidthLimit { limit, period, .. } => Rule::bwlim(r.cond.as_ref(), acls, limit.as_ref(), period.as_ref()),
             HttpResAction::SetFcTos { expr } | HttpResAction::SetFcMark { expr } => Rule::new(r.cond.as_ref(), acls, Some(expr), None),
             // `set-timeout`: the rule's expression is the timeout value, evaluated at fire.
             HttpResAction::SetTimeout { timeout_val, .. } => Rule::new(r.cond.as_ref(), acls, Some(timeout_val), None),
@@ -943,6 +958,9 @@ pub fn tcp_req_content(rules: &[alcyon_config::Located<alcyon_config::TcpReqCont
     rules
         .iter()
         .map(|r| {
+            if let TcpReqContentAction::SetBandwidthLimit { limit, period, .. } = &r.action {
+                return Rule::bwlim(r.cond.as_ref(), acls, limit.as_ref(), period.as_ref());
+            }
             let (expr, fmt) = match &r.action {
                 TcpReqContentAction::TrackSc { expr, .. }
                 | TcpReqContentAction::SetVar { expr, .. }

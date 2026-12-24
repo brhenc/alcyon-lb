@@ -163,7 +163,28 @@ pub fn send_uncounted(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
         return Ok(Io::Done(0));
     }
     WRITES.with(|c| c.set(c.get() + 1));
-    match rustix::io::write(fd, buf) {
+    sent(rustix::io::write(fd, buf))
+}
+
+/// [`send`] when more follows soon (`MSG_MORE`): the kernel holds a partial segment for it, up
+/// to 200 ms.
+///
+/// # Errors
+/// Propagates genuinely unexpected failures.
+#[cold]
+pub fn send_more(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
+    WRITES.with(|c| c.set(c.get() + 1));
+    let r = sent(rustix::net::send(fd, buf, rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL));
+    if let Ok(Io::Done(n)) = r {
+        count_out(n);
+    }
+    r
+}
+
+/// What a write to a socket gave.
+#[inline]
+fn sent(r: Result<usize, Errno>) -> io::Result<Io> {
+    match r {
         Ok(n) => Ok(Io::Done(n)),
         Err(Errno::AGAIN | Errno::INTR) => Ok(Io::WouldBlock),
         Err(Errno::CONNRESET | Errno::PIPE | Errno::NOTCONN | Errno::TIMEDOUT) => Ok(Io::Closed),

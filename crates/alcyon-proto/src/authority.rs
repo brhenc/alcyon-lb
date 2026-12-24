@@ -78,6 +78,11 @@ fn is_default_port(scheme: Option<&str>, port: &str) -> bool {
 
 /// Drops `:port` when `port` is empty or the default port for `scheme` (with or without `://`).
 pub(crate) fn strip_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
+    // Every HTTP/2 request comes here, and few name a default port.
+    let b = authority.as_bytes();
+    if !(b.ends_with(b":443") || b.ends_with(b":80") || b.ends_with(b":")) {
+        return authority;
+    }
     let port = host_port(authority);
     if port.is_some_and(|p| is_default_port(Some(scheme), p)) {
         strip_port(authority, port)

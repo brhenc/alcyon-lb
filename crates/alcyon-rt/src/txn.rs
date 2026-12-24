@@ -504,6 +504,51 @@ impl MsgState {
         }
     }
 
+    /// How many bytes at the front of `data` (which starts at this message's current position)
+    /// carry at most `max` bytes of payload, and that payload: what a bandwidth limit lets go
+    /// (T701). A head, the chunk lines and the trailers are none, and the framing after the last
+    /// payload byte goes with it.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)] // each cast is at most `data.len()`
+    pub fn payload_upto(&self, data: &[u8], max: u64) -> (usize, u64) {
+        let mut i = self.head_window(data);
+        let mut c = match *self {
+            MsgState::Head { .. } if i == 0 => return (0, 0),
+            MsgState::Head { body: Framing::Chunked, .. } => CHUNK_START,
+            MsgState::Body(Body::Chunked(c)) => c,
+            MsgState::Head { body: Framing::None, .. } | MsgState::Waiting | MsgState::Done | MsgState::Error => return (data.len(), 0),
+            MsgState::Head { body: Framing::Length(n), .. } | MsgState::Body(Body::Length(n)) => {
+                let pay = max.min(n).min((data.len() - i) as u64);
+                return (if pay == n { data.len() } else { i + pay as usize }, pay);
+            }
+            MsgState::Head { .. } | MsgState::Body(Body::UntilClose) | MsgState::Tunnel => {
+                let pay = max.min((data.len() - i) as u64);
+                return (i + pay as usize, pay);
+            }
+        };
+        let mut pay = 0;
+        while i < data.len() {
+            if let Chunk::Data(left) = c {
+                let n = left.min((data.len() - i) as u64).min(max - pay);
+                if n == 0 {
+                    return (i, pay);
+                }
+                i += n as usize;
+                pay += n;
+                c = if n == left { Chunk::DataCr } else { Chunk::Data(left - n) };
+                continue;
+            }
+            // Past the end of the message, or no chunk: nothing here to count.
+            let (n, Ok(Some(next))) = c.scan(&data[i..=i], &mut 0, false) else { break };
+            c = next;
+            i += n;
+            if matches!(c, Chunk::Trailer { .. }) {
+                break;
+            }
+        }
+        (data.len(), pay)
+    }
+
     fn take_body_in(&mut self, data: &[u8], limit: usize, out: &mut Vec<u8>, to_trailers: bool) -> usize {
         let start = out.len();
         let room = |out: &Vec<u8>| limit.saturating_sub(out.len() - start);
@@ -2393,6 +2438,9 @@ pub struct HttpTxn {
     /// The client asked for a HEAD. The response is framed by the method the server
     /// answered (a rule may have rewritten it), and the client gets its head alone.
     pub client_head: bool,
+    /// An h2 stream's: a body its `HEAD` client does not get is read by the mux bridge,
+    /// which drops it, so it is in the window.
+    pub mux_drains: bool,
     /// The method the client sent, once `set-method` has written another over it (`HAProxy`'s
     /// `txn->meth`, set as the head is parsed and by nothing after): who gets the stats page.
     pub client_method: Option<ClientMethod>,
@@ -2600,6 +2648,7 @@ impl HttpTxn {
             srv_reused: false,
             keepalive_lost: false,
             client_head: false,
+            mux_drains: false,
             client_method: None,
             error: None,
             quiet: false,
@@ -2647,6 +2696,16 @@ impl HttpTxn {
             self.close_after = true;
             self.close_opt = false;
         }
+    }
+
+    /// `n` bytes for a tunnel the server refused go nowhere, and count in `%U` as they do in
+    /// `HAProxy` (T548). `false` when there is none.
+    pub fn drop_refused(&mut self, n: usize) -> bool {
+        let refused = self.tunnel_attempt && self.req.is_done() && n > 0;
+        if refused && self.req_htx != HTX_NONE {
+            self.req_htx += n as u64;
+        }
+        refused
     }
 
     /// Records that the first `n` bytes of `data` -- the request, from its current position --
@@ -2704,7 +2763,7 @@ impl HttpTxn {
             MsgState::Head { left, .. } if self.client_head => {
                 MsgState::Head { left, body: Framing::None }.window(rep)
             }
-            MsgState::Body(_) if self.client_head => 0,
+            MsgState::Body(_) if self.client_head && !self.mux_drains => 0,
             rsp => rsp.window(rep),
         }
     }
@@ -2725,14 +2784,14 @@ impl HttpTxn {
     /// A not-complete request keeps the stream alive whatever `close_after` says:
     /// `HAProxy` lets the server's `Connection: close` close the server connection, but the
     /// transaction lives until the client's body ends, or `timeout client` ends it
-    /// (`cL--`, measured on 3.5-dev8). Two exceptions end at the response's end whatever
-    /// the upload: a tunnel, where either side's close ends it once the other has (T505),
-    /// and a reply of the proxy's own, which no upload is owed to -- a 408 over a body that
-    /// never comes logs `cR--` at the page's end, and so does the stats applet's cut body
-    /// (`LR`); both measured on 3.5-dev8.
+    /// (`cL--`, measured on 3.5-dev8). A tunnel ends at the response's end whatever the
+    /// upload: either side's close ends it once the other has (T505). So does a reply without a
+    /// byte (an empty `errorfile`), which is a close. Behind any other reply of the proxy's own
+    /// the rest of the upload is read and dropped first, also when the connection then closes
+    /// (`H1_CS_DRAINING`, T704).
     #[must_use]
     pub fn finished(&self) -> bool {
-        self.rsp.is_done() && (self.req.is_done() || (self.close_after && (self.local || self.req == MsgState::Tunnel)))
+        self.rsp.is_done() && (self.req.is_done() || (self.close_after && (self.req == MsgState::Tunnel || (self.local && self.status == 0))))
     }
 }
 
@@ -2776,6 +2835,33 @@ mod tests {
         let body = MsgState::Body(Body::Length(7));
         assert_eq!(body.past_head(), body);
         assert_eq!(MsgState::Tunnel.past_head(), MsgState::Tunnel);
+    }
+
+    /// What a bandwidth limit lets go: payload up to `max`, and the framing around it freely.
+    #[test]
+    fn payload_upto_counts_payload_alone() {
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        let h = head.len();
+        let with = |body: &[u8]| [&head[..], body].concat();
+        let all = u64::MAX;
+        // A length: the head is free, the end of the body lets what is after it go.
+        let len = MsgState::head(Framing::Length(5));
+        assert_eq!(len.payload_upto(&with(b"abcde"), 3), (h + 3, 3));
+        assert_eq!(len.payload_upto(&with(b"abcdeHTTP"), all), (h + 9, 5));
+        assert_eq!(len.payload_upto(b"HTTP/1.1 200", all), (0, 0), "no whole head");
+        assert_eq!(MsgState::Body(Body::Length(5)).payload_upto(b"abc", all), (3, 3));
+        // No body, or none left; all is payload.
+        assert_eq!(MsgState::head(Framing::None).payload_upto(&with(b""), 0), (h, 0));
+        assert_eq!(MsgState::Done.payload_upto(b"abc", 0), (3, 0));
+        assert_eq!(MsgState::Tunnel.payload_upto(b"abc", 2), (2, 2));
+        // Chunks: lines and trailers are free, the data stops at `max`, within or between chunks.
+        let c = b"3\r\nabc\r\n2\r\nde\r\n0\r\nx-a: 1\r\n\r\n";
+        let chunked = MsgState::head(Framing::Chunked);
+        assert_eq!(chunked.payload_upto(&with(c), all), (h + c.len(), 5));
+        assert_eq!(chunked.payload_upto(&with(c), 2), (h + 5, 2));
+        assert_eq!(chunked.payload_upto(&with(c), 3), (h + 11, 3), "up to the next chunk's data");
+        assert_eq!(MsgState::Body(Body::Chunked(CHUNK_START)).payload_upto(c, 5), (c.len(), 5));
+        assert_eq!(MsgState::Body(Body::Chunked(CHUNK_START)).payload_upto(b"zz\r\n", 5), (4, 0), "no chunk: the state machine's to refuse");
     }
 
     #[test]

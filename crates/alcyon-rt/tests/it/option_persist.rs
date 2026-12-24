@@ -69,7 +69,7 @@ fn start(backend_lines: &str) -> (Alcyon, SocketAddr) {
     let (s1, s2) = (server("s1"), server("s2"));
     let text = format!(
         "global\n  nbthread 1\n  stats socket {sock} mode 600 level admin\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
-         frontend f\n  bind {fe}\n  default_backend b\nbackend b\n{backend_lines}  server s1 {s1} cookie c1\n  server s2 {s2} cookie c2\n",
+         frontend f\n  bind {fe}\n  default_backend b\nbackend b\n  balance roundrobin\n{backend_lines}  server s1 {s1} cookie c1\n  server s2 {s2} cookie c2\n",
         sock = sock.display()
     );
     let mut f = NamedTempFile::new().expect("tmp");

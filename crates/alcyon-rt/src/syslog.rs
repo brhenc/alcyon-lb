@@ -133,42 +133,24 @@ fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
     }
 }
 
-/// Sends `line` to the `mode log` backend at `slot` of `table`, round-robin over its
-/// active servers, falling back to `backup` servers when no primary is active.
-fn send_backend(
-    table: &crate::table::Table,
-    slot: usize,
-    sock: Option<&UdpSocket>,
-    cursor: &AtomicUsize,
-    line: &[u8],
-) -> bool {
-    let Some(sock) = sock else { return false };
-    let Some(proxy) = table.get(slot) else { return false };
-    let srv_set = proxy.srv_set();
-    let n = srv_set.len();
-    if n == 0 {
-        return false;
-    }
-    let start = cursor.fetch_add(1, Ordering::Relaxed) % n;
-    for i in 0..n {
-        let idx = (start + i) % n;
-        if !srv_set.backup_at(idx)
-            && crate::lb::is_server_available(proxy, idx)
-            && srv_set.weight_at(idx).unwrap_or(1) > 0
-        {
-            return sock.send_to(line, srv_set.addr_at(idx)).is_ok();
+/// Sends `line` to a server of the `mode log` backend at `slot` of `table`, chosen as its
+/// `balance` says (`__do_send_log_backend`): `roundrobin`, or at random without one. The
+/// weights, the server states and the place in the round are the backend's, not the worker's.
+fn send_backend(table: &crate::table::Table, slot: usize, sock: Option<&UdpSocket>, rings: &[Option<Arc<Ring>>], line: &[u8]) -> bool {
+    let Some(px) = table.get(slot) else { return false };
+    let chosen = match px.balance {
+        alcyon_config::BalanceAlgorithm::RoundRobin => crate::lb::round_robin(px),
+        _ => crate::lb::random(px, 1),
+    };
+    let Some(idx) = chosen else { return false };
+    match rings.get(idx) {
+        // The buffer's reader ends the message as `log-proto` says.
+        Some(Some(ring)) => {
+            ring.write_line(line.strip_suffix(b"\n").unwrap_or(line));
+            true
         }
+        _ => sock.is_some_and(|s| s.send_to(line, px.srv_set().addr_at(idx)).is_ok()),
     }
-    for i in 0..n {
-        let idx = (start + i) % n;
-        if srv_set.backup_at(idx)
-            && crate::lb::is_server_available(proxy, idx)
-            && srv_set.weight_at(idx).unwrap_or(1) > 0
-        {
-            return sock.send_to(line, srv_set.addr_at(idx)).is_ok();
-        }
-    }
-    false
 }
 
 /// Splits the `name[pid]` tag the engine hands over into its two header fields.
@@ -251,8 +233,8 @@ enum Sink {
     /// A `ring` section's buffer (`ring@<name>`).
     Ring(Arc<Ring>),
     /// A `mode log` backend (`backend@<name>`): the table, the slot of the backend, the
-    /// socket the datagrams leave from and the round-robin cursor over its servers.
-    Backend(Arc<crate::table::Table>, usize, Option<UdpSocket>, AtomicUsize),
+    /// socket the datagrams leave from and the buffers of the servers that take a stream.
+    Backend(Arc<crate::table::Table>, usize, Option<UdpSocket>, Box<[Option<Arc<Ring>>]>),
     /// Configured but unwritable: `fd@<n>` for some other descriptor. Lines are dropped rather than sent somewhere they were not addressed to.
     ///
     /// Writing to an arbitrary inherited descriptor needs `BorrowedFd::borrow_raw`, which
@@ -361,8 +343,7 @@ impl SyslogTarget {
     }
 
     /// [`SyslogTarget::new`] with the live proxy table, for a `log backend@<name>` target:
-    /// the sink holds the table so a send can resolve the backend's servers, and the
-    /// round-robin cursor is per target (per worker).
+    /// the sink holds the table so a send can choose among the backend's servers.
     #[must_use]
     pub fn new_with_table(
         cfg: &LogConfig,
@@ -390,7 +371,11 @@ impl SyslogTarget {
                     let sock = UdpSocket::bind("0.0.0.0:0")
                         .ok()
                         .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
-                    Sink::Backend(table.unwrap(), slot, sock, AtomicUsize::new(0))
+                    let table = table.unwrap();
+                    let n = table.get(slot).map_or(0, |p| p.srv_set().len());
+                    let stream = |i| table.get(slot).is_some_and(|p| !p.srv_set().log_server_at(i).dgram);
+                    let rings = (0..n).map(|i| stream(i).then(|| crate::ring::log_server(&table, slot, i)).flatten()).collect();
+                    Sink::Backend(table, slot, sock, rings)
                 }
                 // The parser refuses `log backend@<name>` for a backend that does not
                 // exist, so this is only the build path (no table): the sink is discarded.
@@ -507,8 +492,8 @@ impl SyslogTarget {
             Sink::Discard | Sink::Udp(_, None) | Sink::Unix(_, None) => false,
             Sink::Unix(path, Some(sock)) => self.with_line(level, facility, meta, msg, |line| send_unix(sock, path, line)),
             Sink::Udp(addr, Some(sock)) => self.with_line(level, facility, meta, msg, |line| sock.send_to(line, *addr).is_ok()),
-            Sink::Backend(table, slot, sock, cursor) => {
-                self.with_line(level, facility, meta, msg, |line| send_backend(table, *slot, sock.as_ref().map(|s| s), cursor, line))
+            Sink::Backend(table, slot, sock, rings) => {
+                self.with_line(level, facility, meta, msg, |line| send_backend(table, *slot, sock.as_ref(), rings, line))
             }
             // A descriptor is a stream, so unlike a datagram there is no frame boundary to mark
             // the end of the line: a newline terminates the record.

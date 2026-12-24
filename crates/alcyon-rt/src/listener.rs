@@ -93,6 +93,8 @@ pub struct Listener {
     pub accept_netscaler_cip: Option<u32>,
     /// `bind ... proto h2`: connections start as HTTP/2 (the preface is expected).
     pub proto_h2: bool,
+    /// `bind ... proto h1`: the h2 preface is not upgraded.
+    pub proto_h1: bool,
     /// `bind ... tcp-ss <0|1|2>`: the `TCP_SAVE_SYN` mode of this socket — the kernel
     /// records the SYN of each accepted connection for the one-time
     /// `getsockopt(TCP_SAVED_SYN)` (`fc_saved_syn`), mode 2 adding its Ethernet header.
@@ -112,6 +114,9 @@ pub struct Listener {
     /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
     /// default) leaves the accepted task's nice alone.
     pub nice: i16,
+    /// `bind ... transparent`: the socket takes connections to addresses it is not bound to
+    /// (TPROXY), so theirs are read from the accepted sockets ([`Listener::dst_of`]).
+    transparent: bool,
     /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
     /// listens on every listener once all workers have bound (T281), so the first bind
     /// accepts only after every bind accepts. False for an adopted socket, which is
@@ -308,6 +313,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
             http_hardening_profile: None,
@@ -315,6 +321,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: tuning.transparent,
             fresh: true,
         })
     }
@@ -387,6 +394,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
             http_hardening_profile: None,
@@ -394,6 +402,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: tuning.transparent,
             fresh: false,
         })
     }
@@ -429,6 +438,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             http_hardening_profile: None,
@@ -436,6 +446,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
         })
     }
@@ -482,12 +493,14 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
         })
     }
 
@@ -530,12 +543,14 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
         })
     }
 
@@ -576,6 +591,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             http_hardening_profile: None,
@@ -583,6 +599,7 @@ impl Listener {
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
         })
     }
@@ -728,6 +745,26 @@ impl Listener {
             Err(Errno::AGAIN | Errno::CONNABORTED | Errno::INTR) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The address the client of the accepted connection `fd` connected to, what `dst`,
+    /// `fc_dst` and `%fi` give (`sock_inet_get_dst`): the socket's own address, or, for a
+    /// connection Netfilter redirected here (IPv4 `REDIRECT` or `DNAT`), the address before
+    /// that. As there, the second is not asked for on a transparent bind.
+    ///
+    /// A bind to one address takes connections to no other, so only a wildcard or a
+    /// transparent one costs a `getsockname`.
+    #[must_use]
+    pub fn dst_of(&self, fd: std::os::fd::BorrowedFd<'_>) -> SocketAddr {
+        let own = if self.transparent || self.addr.ip().is_unspecified() {
+            crate::raw::local_addr(fd).unwrap_or(self.addr)
+        } else {
+            self.addr
+        };
+        if self.transparent || own.is_ipv6() {
+            return own;
+        }
+        net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4)
     }
 
     /// Accepts one connection on a UNIX domain stream listener.
@@ -1121,12 +1158,14 @@ mod tests {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog: 16,
             rate_paused: false,
             stopped: false,
             nice: 0,
+            transparent: false,
             fresh: false,
             http_hardening_profile: None,
         };

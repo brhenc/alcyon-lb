@@ -479,13 +479,13 @@ fn a_frontend_cookie_is_ignored_with_a_warning() {
     assert!(ok, "{out}");
     assert!(out.contains("'cookie' ignored because frontend 'f' has no backend capability"), "{out}");
     let (_alcyon, fe) = start(&cfg);
-    let mut servers = Vec::new();
-    for _ in 0..3 {
+    // The servers are drawn at random: `s1` comes sooner or later.
+    let s1 = (0..60).any(|_| {
         let r = get(fe, &["Cookie: SRV=b"]);
         assert!(r.set_cookies.is_empty(), "{r:?}");
-        servers.push(r.server);
-    }
-    assert!(servers.iter().any(|s| s == "s1"), "the frontend's cookie chose the server: {servers:?}");
+        r.server == "s1"
+    });
+    assert!(s1, "the frontend's cookie chose the server");
 }
 
 /// The last `cookie` line wins, whole: the defaults' is replaced by the backend's, and a

@@ -47,6 +47,15 @@ pub enum ResponseHead {
 /// The most fields a [`RspHead`] indexes: a head with more is read the long way.
 pub const RSP_FIELDS: usize = 32;
 
+/// In `acc_vio`: the head is an h2 server's, whose `101` (its 200 to an extended CONNECT) owes
+/// no `sec-websocket-accept` (T548). No violation has this bit ([`crate::vio`]).
+pub const RSP_FROM_H2: u32 = 1 << 31;
+
+/// The violations relaxed for this head.
+fn accepted_of(accept_unsafe: bool, acc_vio: u32) -> u32 {
+    crate::vio::accepted(accept_unsafe, acc_vio) | if acc_vio & RSP_FROM_H2 != 0 { crate::vio::VIO_WEBSOCKET_KEY } else { 0 }
+}
+
 /// One field of a [`RspHead`]: the line `name: value\r\n` at `at..end` of the head, the
 /// colon at `colon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -277,6 +286,18 @@ struct Parsed<'a> {
     glitch: bool,
 }
 
+/// A field value without the spaces and tabs around it, all `HAProxy` trims: a form feed
+/// is part of the value.
+fn trim_blanks(mut v: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] = v {
+        v = rest;
+    }
+    while let [rest @ .., b' ' | b'\t'] = v {
+        v = rest;
+    }
+    v
+}
+
 /// The value of a header line starting at `*i` (just after the colon), up to and past its
 /// line end and any folded continuation, with whether the line was `: value\r\n` already
 /// (one space, nothing to trim, no fold, CRLF). `None`: refused. A NUL is kept only with
@@ -321,10 +342,10 @@ fn parse_value<'a>(h: &'a [u8], i: &mut usize, acc: u32) -> Option<(Cow<'a, [u8]
             let raw = &h[start..line_end];
             let canonical = crlf
                 && (raw == b" " || (raw.len() >= 2 && raw[0] == b' ' && !is_spht(raw[1]) && !is_spht(raw[raw.len() - 1])));
-            return Some((Cow::Borrowed(raw.trim_ascii()), canonical));
+            return Some((Cow::Borrowed(trim_blanks(raw)), canonical));
         };
         o.extend_from_slice(&h[seg..line_end]);
-        return Some((Cow::Owned(o.trim_ascii().to_vec()), false));
+        return Some((Cow::Owned(trim_blanks(&o).to_vec()), false));
     }
 }
 
@@ -511,24 +532,7 @@ fn parse_te(value: &[u8], xfer_enc: &mut bool, te_chunked: &mut bool, chnk: &mut
 /// `http_parse_cont_len_header`: the value of one `Content-Length` header against what an
 /// earlier one said. `Err`: refused, whatever the option. `Ok(n)`: the length.
 fn parse_cl(value: &[u8], prev: Option<u64>) -> Result<u64, ()> {
-    let mut check = prev;
-    let mut last = None;
-    for word in value.split(|&c| c == b',') {
-        let word = word.trim_ascii();
-        if word.is_empty() || !word.iter().all(u8::is_ascii_digit) {
-            return Err(());
-        }
-        let mut n: u64 = 0;
-        for &c in word {
-            n = n.checked_mul(10).and_then(|n| n.checked_add(u64::from(c - b'0'))).ok_or(())?;
-        }
-        if check.is_some_and(|p| p != n) {
-            return Err(());
-        }
-        check = Some(n);
-        last = Some(n);
-    }
-    last.ok_or(())
+    crate::h1_encode::parse_content_length(value, prev).map(|(_, n)| n).ok_or(())
 }
 
 /// `H1_MF_VER_11` of a response: the version is `HTTP/<d>.<d>` and at least 1.1. A version
@@ -702,7 +706,7 @@ pub fn check_response_head_with(
     count_head_scan();
     #[cfg(debug_assertions)]
     PARSES.with(|c| c.set(c.get() + 1));
-    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    let acc = accepted_of(accept_unsafe, acc_vio);
     fast_check(head, acc, hardening, field).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 
@@ -710,7 +714,7 @@ pub fn check_response_head_with(
 /// codec made against, X3b-2).
 #[must_use]
 pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
-    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    let acc = accepted_of(accept_unsafe, acc_vio);
     fast_check(head, acc, hardening, |_, _, _| {}).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 
