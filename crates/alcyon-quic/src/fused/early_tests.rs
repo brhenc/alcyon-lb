@@ -425,7 +425,9 @@ fn a_lost_token_is_sent_again() {
     conn.early.as_mut().unwrap().token_due = true;
     let was = std::mem::replace(&mut conn.recovery.cc.bytes_in_flight, conn.recovery.cc.cwnd - 63);
     assert!(answers(now, &mut s).is_empty());
-    s.conn_mut(h).unwrap().recovery.cc.bytes_in_flight = was;
+    let conn = s.conn_mut(h).unwrap();
+    assert!(super::token_packet(conn, now, &mut [0; 1500]).is_none() && conn.early.as_ref().unwrap().token_due);
+    conn.recovery.cc.bytes_in_flight = was;
     assert_eq!(answers(now, &mut s).len(), 1);
 
     let mut s = endpoint("");

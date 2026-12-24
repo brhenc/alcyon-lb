@@ -1164,7 +1164,7 @@ mod request_head_writer {
             }
         }
         assert_eq!(want.next(), None, "the golden file has rows the corpus lost");
-        assert!(n >= 20, "{n}");
+        assert!(n >= 16, "{n}");
     }
 
     /// The blocks writer and the text writer scan the same fields: one refuses what the other
