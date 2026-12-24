@@ -20,7 +20,7 @@
 
 use crate::matcher::Matcher;
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
 
 /// One entry of a pattern file.
@@ -310,18 +310,21 @@ impl PatTable {
         self.walk(|e| e.int.is_some_and(|(lo, hi)| lo <= n && n <= hi))
     }
 
-    /// Borrowed `ip` lookup on a parsed address (longest prefix).
+    /// Borrowed `ip` lookup on a parsed address (longest prefix): among the networks of its
+    /// own family, then of the other one if the address has a form in it (`pat_match_ip`).
     #[must_use]
     pub fn lookup_ip_addr(&self, addr: IpAddr) -> Option<&Entry> {
+        let v4 = |a: Ipv4Addr| {
+            let a = u32::from(a);
+            self.v4_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V4(l, mask4(a, l))).and_then(|v| v.first().copied()))
+        };
+        let v6 = |a: Ipv6Addr| {
+            let a = u128::from(a);
+            self.v6_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V6(l, mask6(a, l))).and_then(|v| v.first().copied()))
+        };
         let id = match addr {
-            IpAddr::V4(a) => {
-                let a = u32::from(a);
-                self.v4_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V4(l, mask4(a, l))).and_then(|v| v.first().copied()))
-            }
-            IpAddr::V6(a) => {
-                let a = u128::from(a);
-                self.v6_lens.keys().rev().find_map(|&l| self.by_ip.get(&IpKey::V6(l, mask6(a, l))).and_then(|v| v.first().copied()))
-            }
+            IpAddr::V4(a) => v4(a).or_else(|| v6(a.to_ipv6_mapped())),
+            IpAddr::V6(a) => v6(a).or_else(|| crate::cast::v6tov4(a).and_then(v4)),
         }?;
         self.entries.get(&id)
     }

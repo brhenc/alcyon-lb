@@ -721,6 +721,8 @@ mod cli_show_table_filter;
 mod cli_unpublish_del_backend;
 mod cli_set_server_name;
 mod str_to_int_cast;
+mod stream_state_fetches;
+mod embedded_ipv4;
 mod stream_timeouts;
 mod strftime_specifiers;
 mod struct_sizes;

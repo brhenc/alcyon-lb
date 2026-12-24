@@ -427,3 +427,21 @@ fn dynamic_fetch_src() {
 fn empty_tlv_only() {
     wire_case("", "send-proxy-v2 set-proxy-v2-tlv-fmt(0xE2)", "OK 1 e2");
 }
+
+/// `%{+bin}o` before the format keeps every byte of a value, NUL ones included; without it a
+/// value ends at its first NUL, as text does (the reg-test
+/// `connection/proxy_protocol_send_generic_bin.vtc`, HAProxy 3.6-dev1).
+#[test]
+fn a_binary_value_whole_and_as_text() {
+    wire_case(
+        "",
+        "send-proxy-v2 set-proxy-v2-tlv-fmt(0xE1) \"%{+bin}o%[bin(4100420000430a)]\" \
+         set-proxy-v2-tlv-fmt(0xE2) \"%[bin(4100420000430a)]\" \
+         set-proxy-v2-tlv-fmt(0xE3) \"%{+bin,+Q}o%[bin(410042)]\" \
+         set-proxy-v2-tlv-fmt(0xE4) \"%{+bin,+E}o%[bin(4122005d42)]\" \
+         set-proxy-v2-tlv-fmt(0xE5) \"x%{+bin}[bin(410042)]y\" \
+         set-proxy-v2-tlv-fmt(0xE6) \"%{+bin}o%[bin(00)]%[str(b)]\" \
+         set-proxy-v2-tlv-fmt(0xE7) \"%{+bin,+M}o%[bin(00)]\"",
+        "OK 7 e1 4100420000430a e2 41 e3 410042 e4 415c22005c5d42 e5 784179 e6 0062 e7 00",
+    );
+}

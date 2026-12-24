@@ -264,9 +264,21 @@ fn c_ip2bin(smp: Sample) -> Option<Sample> {
     }
 }
 
+/// The IPv4 address an IPv6 one carries (`v6tov4`): `::ffff:a.b.c.d`, `::a.b.c.d`, or the
+/// 6to4 `2002:abcd:efgh::/48`.
+#[must_use]
+pub fn v6tov4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let v = u128::from(ip);
+    // The high 96 bits of a mapped address, and of a compatible one.
+    if matches!(v >> 32, 0xffff | 0) {
+        return Some(Ipv4Addr::from(v as u32));
+    }
+    (v >> 112 == 0x2002).then(|| Ipv4Addr::from((v >> 80) as u32))
+}
+
 fn c_ipv62ip(smp: Sample) -> Option<Sample> {
     match smp {
-        Sample::Ipv6(ip) => ip.to_ipv4_mapped().map(Sample::Ipv4),
+        Sample::Ipv6(ip) => v6tov4(ip).map(Sample::Ipv4),
         _ => None,
     }
 }

@@ -313,3 +313,73 @@ fn p5c_default_server_missing_expr_rejected() {
         "missing expression must not be rejected as 'not supported': {err}"
     );
 }
+
+/// `1` for each request that opened a TLS connection to the server, `0` for each that took a
+/// pooled one: one client, a request for each `(x-sni, x-name)` pair.
+fn tls_opens(server_extra: &str, asks: &[(&str, &str)]) -> Vec<String> {
+    let (fe, rcv) = (common::reserve_addr(), common::reserve_addr());
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
+    let mut pem = NamedTempFile::new().expect("tmp");
+    write!(pem, "{}{}", ck.cert.pem(), ck.key_pair.serialize_pem()).expect("write pem");
+    let cfg = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         listen sender\n  bind {fe}\n  http-reuse always\n  server srv {rcv} ssl verify none sni req.hdr(x-sni) pool-low-conn 4 {server_extra}\n\
+         listen receiver\n  bind {rcv} ssl crt {}\n  http-request return status 200 hdr x-first %[http_first_req]\n",
+        pem.path().display()
+    );
+    let p = start(&cfg, fe);
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    asks.iter()
+        .map(|(sni, name)| {
+            c.write_all(format!("GET / HTTP/1.1\r\nHost: x\r\nx-sni: {sni}\r\nx-name: {name}\r\n\r\n").as_bytes()).expect("send");
+            let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).is_ok_and(|n| n == 1) {
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            head.lines().find_map(|l| l.strip_prefix("x-first: ")).unwrap_or("none").to_string()
+        })
+        .collect()
+}
+
+/// `server_parse_exprs`: the `sni` names the pooled connections of a TLS server only when it
+/// has no `pool-conn-name` (the reg-test `connection/http_reuse_conn_hash.vtc`).
+#[test]
+fn p6_the_name_stands_in_for_the_sni() {
+    let asks = [("a", "1"), ("b", "1"), ("b", "2"), ("c", "2"), ("a", "1")];
+    assert_eq!(tls_opens("pool-conn-name req.hdr(x-name)", &asks), ["1", "0", "1", "0", "0"]);
+    assert_eq!(tls_opens("", &asks), ["1", "1", "0", "1", "0"]);
+    // A name without a value is a name of its own, whatever the sni.
+    assert_eq!(tls_opens("pool-conn-name req.hdr(x-none)", &asks), ["1", "0", "0", "0", "0"]);
+}
+
+/// A server without a port is connected where each request's destination says, and its
+/// connections are pooled by that address (`be_calculate_conn_hash`; the same reg-test).
+#[test]
+fn p7_a_mapped_destination_is_part_of_the_key() {
+    let (fe, one, two) = (common::reserve_addr(), common::reserve_addr(), common::reserve_addr());
+    let part = |n: u32, a: SocketAddr| format!("listen l{n}\n  bind {a}\n  http-request return status 200 hdr x-got \"{n}/%[http_first_req]\"\n");
+    let cfg = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
+         listen sender\n  bind {fe}\n  http-request set-dst-port hdr(x-port)\n  server srv 127.0.0.1:0 pool-low-conn 4\n{}{}",
+        part(1, one),
+        part(2, two)
+    );
+    let p = start(&cfg, fe);
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let got: Vec<String> = [one, one, two, one, two]
+        .iter()
+        .map(|a| {
+            c.write_all(format!("GET / HTTP/1.1\r\nHost: x\r\nx-port: {}\r\n\r\n", a.port()).as_bytes()).expect("send");
+            let (mut head, mut b) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && c.read(&mut b).is_ok_and(|n| n == 1) {
+                head.push(b[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            head.lines().find_map(|l| l.strip_prefix("x-got: ")).unwrap_or("none").to_string()
+        })
+        .collect();
+    assert_eq!(got, ["1/1", "1/0", "2/1", "1/0", "2/0"]);
+}

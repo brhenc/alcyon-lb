@@ -1903,9 +1903,10 @@ fn with_server_sni<R>(
 
 /// The pool key of a connection to `addr` for server `s_idx` of backend `be_idx`, opened
 /// with `sni` (a plaintext connection has none) and the `pool-conn-name` sample's hash for
-/// `pool_key` (0: no `pool-conn-name`); none without a server.
+/// `pool_key` (0: no `pool-conn-name`); none without a server. A `pool-conn-name` stands in
+/// for the SNI (`server_parse_exprs`): connections of one name are shared whatever theirs.
 fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
-    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni, pool_key })
+    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni.filter(|_| pool_key == 0), pool_key })
 }
 
 /// The `pool-conn-name` sample's hash for the request `sess` carries to server `s_idx` of
@@ -4913,6 +4914,7 @@ fn stream_sample_ctx_of<'a>(
         fs_rst_code: child.and_then(|c| c.rst_code),
         bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
         bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
+        bc_streams_limit: s.srv_xprt.h2().map(|h| h.streams_limit()),
         req_version: s.client_version_with(facts.client_proto, cc.is_h2),
         request_line: s.strm.log.request_line.as_deref(),
         ssl_bc: s.srv_xprt.ssl_facts(),
@@ -14555,14 +14557,27 @@ fn release_server<S: StreamSlot>(
             });
         // Whether the server closes it later is an event on it while it is idle
         // (`IdlePool::idle_event`): nothing is probed, here or when it is taken (T434).
-        // The pool is keyed by server; a server that maps the destination may have been
-        // connected anywhere, so its connections are not pooled.
+        // The pool is keyed by server and address. A server that maps the destination is
+        // connected where its request said, so the key is the address the socket has (the
+        // request's destination may have changed since); behind a SOCKS4 proxy the socket
+        // does not say, and the connection is not pooled.
         let xprt = std::mem::replace(&mut s.core_mut().srv_xprt, crate::xprt::ServerXprt::Plain);
         // Only a server's connections are pooled (`srv_add_to_idle_list` needs one).
         let target_addr = s.core().target_addr;
         let (srv_backend_idx, target_server_idx) = (s.route().srv_backend_idx, s.route().target_server_idx);
         let key = target_addr
-            .filter(|&a| reusable && !maps_destination(a))
+            .filter(|_| reusable)
+            .and_then(|a| {
+                if !maps_destination(a) {
+                    return Some(a);
+                }
+                let direct = socks4_proxy_of(proxies, srv_backend_idx, target_server_idx).is_none();
+                match rustix::net::getpeername(&srv_fd).ok().flatten().filter(|_| direct)? {
+                    rustix::net::SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
+                    rustix::net::SocketAddrAny::V6(a) => Some(SocketAddr::V6(a)),
+                    _ => None,
+                }
+            })
             .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
         if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
@@ -19145,6 +19160,7 @@ impl EngineDispatcher<'_> {
         // The keys of the request, and the response's own, wait for the server's id.
         let mut stick_stores = std::mem::take(&mut entry.sess.core.strm.stick_stores);
         let stick = StickView::for_rules(proxies, &entry.sess.tracked_sc);
+        let (child, srv_h2) = (entry.sess.h2_child(), entry.sess.core.srv_xprt.h2());
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&ProxiesView(proxies)),
             stick: Some(&stick),
@@ -19188,7 +19204,14 @@ impl EngineDispatcher<'_> {
             stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
             bc_err: entry.sess.core.bc_err.copied(),
             bc_reused: Some(entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
-            bs_id: Some(i64::from(entry.route.bs_id)),
+            // Both streams (`smp_fetch_sid`, `smp_fetch_strm_aborted`), as the log reads them.
+            sid: child.map(|c| i64::from(c.stream.id)).or(Some(i64::from(entry.sess.req_index))),
+            fs_aborted: child.map(|c| c.reset),
+            fs_rst_code: child.and_then(|c| c.rst_code),
+            bs_id: Some(srv_h2.map_or(i64::from(entry.route.bs_id), |h| i64::from(h.stream_id()))),
+            bs_aborted: srv_h2.map(|h| h.aborted()),
+            bs_rst_code: srv_h2.and_then(|h| h.rst_code()),
+            bc_streams_limit: srv_h2.map(|h| h.streams_limit()),
             term_state: Some(sess_term_state(&entry.sess.core, entry.sess.conn_ref())),
             bc_dst: entry.sess.bc_dst(|| {
                 let slot = entry.route.target_server_idx.or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
@@ -22505,7 +22528,9 @@ impl EngineDispatcher<'_> {
         entry.sess.set_pool_conn_key(pkey);
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.route.proxy_idx, be_idx, s_idx);
-            let key = idle_key(target_addr, be_idx, s_idx, sni, pkey);
+            // (`real` and not the server's address: the two differ for a mapped destination.)
+            let at = if maps_destination(target_addr) { real } else { target_addr };
+            let key = idle_key(at, be_idx, s_idx, sni, pkey);
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);

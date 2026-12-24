@@ -2183,6 +2183,17 @@ impl StickTable {
     }
 }
 
+/// The IPv4 address an IPv6 one carries (`v6tov4`; `alcyon_sample::cast::v6tov4`, a crate
+/// this one does not use): `::ffff:a.b.c.d`, `::a.b.c.d`, or the 6to4 `2002:abcd:efgh::/48`.
+#[allow(clippy::cast_possible_truncation)]
+fn v6tov4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let v = u128::from(ip);
+    if matches!(v >> 32, 0xffff | 0) {
+        return Some(std::net::Ipv4Addr::from(v as u32));
+    }
+    (v >> 112 == 0x2002).then(|| std::net::Ipv4Addr::from((v >> 80) as u32))
+}
+
 /// [`StickTable::coerce_key`] for a table of key type `ty`.
 #[must_use]
 // `i as u32` is the cast `HAProxy` makes (`htonl((uint32_t)sint)`): the low 32 bits.
@@ -2195,7 +2206,7 @@ pub fn coerce_key(ty: KeyType, key: StickKey) -> Option<StickKey> {
         | (KeyType::Integer, k @ StickKey::Integer(_))
         | (KeyType::String, k @ StickKey::String(_))
         | (KeyType::Binary, k @ StickKey::Binary(_)) => Some(k),
-        (KeyType::Ip, StickKey::Ip(IpAddr::V6(v6))) => v6.to_ipv4_mapped().map(|v4| StickKey::Ip(IpAddr::V4(v4))),
+        (KeyType::Ip, StickKey::Ip(IpAddr::V6(v6))) => v6tov4(v6).map(|v4| StickKey::Ip(IpAddr::V4(v4))),
         (KeyType::Ip, StickKey::Integer(i)) => {
             // The low 32 bits, as `htonl((uint32_t)sint)` takes them.
             Some(StickKey::Ip(IpAddr::V4(Ipv4Addr::from(i as u32))))
@@ -2995,12 +3006,18 @@ mod tests {
         assert_eq!(coerce_key(KeyType::Ipv6, v4([127, 0, 0, 1])), Some(mapped));
         assert_eq!(coerce_key(KeyType::Ipv6, s("10.0.0.11")), None);
         assert!(coerce_key(KeyType::Ipv6, s("2001:db8::1")).is_some());
-        // An IPv4-mapped IPv6 address is an IPv4 key for an `ip` table; another is not.
+        // An IPv4-mapped IPv6 address is an IPv4 key for an `ip` table.
         let mapped_v6 = |last: [u8; 4]| {
             StickKey::Ip(IpAddr::V6(Ipv6Addr::from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, last[0], last[1], last[2], last[3]])))
         };
         assert_eq!(coerce_key(KeyType::Ip, mapped_v6([1, 2, 3, 4])), Some(v4([1, 2, 3, 4])));
-        assert_eq!(coerce_key(KeyType::Ip, StickKey::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST))), None);
+        // So are `::a.b.c.d`, `::1` with them, and the address of a 6to4 network (`v6tov4`;
+        // measured on 3.6-dev1).
+        let v6 = |t: &str| StickKey::Ip(IpAddr::V6(t.parse().unwrap()));
+        assert_eq!(coerce_key(KeyType::Ip, v6("::1")), Some(v4([0, 0, 0, 1])));
+        assert_eq!(coerce_key(KeyType::Ip, v6("::1.2.3.4")), Some(v4([1, 2, 3, 4])));
+        assert_eq!(coerce_key(KeyType::Ip, v6("2002:102:304::1")), Some(v4([1, 2, 3, 4])));
+        assert_eq!(coerce_key(KeyType::Ip, v6("2001:db8::1")), None);
         // An integer or 16 raw bytes make an ipv6 key.
         assert_eq!(coerce_key(KeyType::Ipv6, StickKey::Integer(0x0a00_0001)), Some(mapped_v6([10, 0, 0, 1])));
         assert_eq!(

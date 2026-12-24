@@ -644,6 +644,9 @@ pub struct PhaseCtx<'a> {
     pub bs_aborted: Option<bool>,
     /// T326: the 32-bit H2 error code of that `RST_STREAM` (`bs.rst_code`).
     pub bs_rst_code: Option<u32>,
+    /// The stream limit of an HTTP/2 server connection (`bc_settings_streams_limit`); an
+    /// HTTP/1 one has none here and answers 1.
+    pub bc_streams_limit: Option<u32>,
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
@@ -764,6 +767,7 @@ impl PhaseCtx<'_> {
         fs_rst_code: None,
         bs_aborted: None,
         bs_rst_code: None,
+        bc_streams_limit: None,
         ssl_fc: SslFacts::NONE,
         ssl_fc_crt_name: None,
         ssl_bc: None,
@@ -3110,14 +3114,14 @@ impl Registry {
         });
         // `smp_fetch_fc_streams_limit` / `smp_fetch_fc_glitches` (src/connection.c), the
         // backend connection's half: `bc_settings_streams_limit` is 1 on an HTTP/1.1
-        // backend connection (the only one Alcyon makes) and `bc_glitches` is the backend
+        // backend connection, what the server's SETTINGS allow on an HTTP/2 one, and `bc_glitches` is the backend
         // connection's glitch count (0: Alcyon counts no backend glitches). Both are absent
         // where there is no backend connection: both follow `bc_http_major`, so the request
         // path fills nothing for them.
         self.register_fetch(FetchDesc {
             name: "bc_settings_streams_limit",
             out_type: SampleType::Sint,
-            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(1)),
+            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(ctx.bc_streams_limit.map_or(1, i64::from))),
         });
         self.register_fetch(FetchDesc {
             name: "bc_glitches",
@@ -6734,6 +6738,11 @@ impl Registry {
             func: |smp, args| {
                 let mask1_str = args.first()?;
                 let mask2_str = args.get(1);
+                // An IPv6 address that carries an IPv4 one is masked as that one (`c_ipv62ip`).
+                let smp = match smp {
+                    Sample::Ipv6(ip) => crate::cast::v6tov4(ip).map_or(Sample::Ipv6(ip), Sample::Ipv4),
+                    other => other,
+                };
                 match smp {
                     Sample::Ipv4(ip) => {
                         let mask = if let Ok(prefix) = mask1_str.parse::<u32>() {
