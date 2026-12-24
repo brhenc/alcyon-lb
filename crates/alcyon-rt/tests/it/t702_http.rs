@@ -367,3 +367,36 @@ fn proto_h1_answers_the_h2_preface_405() {
     let got = exchange(fe, b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     assert!(got.starts_with("HTTP/1.1 200 "), "{got}");
 }
+
+/// `tune.alcyon.reported-name` (Alcyon only) is the `Name` of `show info`; without it the
+/// name is `Alcyon`, and what is not one short word is refused at load.
+#[test]
+fn reported_name_is_the_name_show_info_gives() {
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-name-{}.sock", std::process::id()));
+    for (global, want) in [("", "Alcyon"), ("  tune.alcyon.reported-name HAProxy\n", "HAProxy")] {
+        // Alcyon's own keyword: this test does not follow ALCYON_IT_ORACLE.
+        let path = std::env::temp_dir().join(format!("t702h-name-{}.cfg", std::process::id()));
+        let cfg = format!("global\n  stats socket {}\n{global}defaults\n  mode http\n  timeout client 1s\nfrontend f\n  bind {fe}\n", sock.display());
+        std::fs::write(&path, cfg).expect("write");
+        let mut child = common::Alcyon(Command::new(env!("CARGO_BIN_EXE_alcyon")).args(["-db", "-f"]).arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn"));
+        assert!(common::wait_listening(fe));
+        for command in ["show info", "show info json", "show info typed"] {
+            let mut c = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+            c.write_all(format!("{command}\n").as_bytes()).expect("write");
+            let mut out = String::new();
+            c.read_to_string(&mut out).expect("read");
+            assert!(out.contains(want), "{command}: {out}");
+        }
+        common::stop(&mut child.0);
+        let _ = std::fs::remove_file(&path);
+    }
+    let path = std::env::temp_dir().join(format!("t702h-badname-{}.cfg", std::process::id()));
+    for bad in ["", " two words", " \"a b\"", " \"a\\x01\"", &format!(" {}", "n".repeat(65))] {
+        std::fs::write(&path, format!("global\n  tune.alcyon.reported-name{bad}\n")).expect("write");
+        let out = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-c").arg("-f").arg(&path).output().expect("run");
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && said.contains("tune.alcyon.reported-name"), "{bad:?}: {said}");
+    }
+    let _ = std::fs::remove_file(path);
+}

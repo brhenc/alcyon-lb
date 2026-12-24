@@ -312,6 +312,13 @@ that ask HAProxy for its version need it: the Data Plane API adds a server at ru
 HAProxy 2.6 on, and takes Alcyon's own number for an older one. It then reloads for each change,
 or refuses the ones that have no reload to fall back to. It changes nothing else.
 
+## `tune.alcyon.reported-name <name>`: an Alcyon-only global keyword (T702)
+
+The `Name:` `show info` gives, in every format, instead of `Alcyon`. Off by default. One word of
+at most 64 bytes without control characters. For tools, and HAProxy reg-tests, that expect
+`Name: HAProxy`; `harness/vtc_runner.py` sets it for such a test and says so. It changes nothing
+else.
+
 ## Commands the Data Plane API and the ingress controller ask for (T685)
 
 - `acme status` is an empty table: Alcyon has no ACME client.

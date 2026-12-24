@@ -450,6 +450,8 @@ pub struct GlobalSection {
     /// `tune.alcyon.reported-version <x.y.z[-text]>`: the version `show info` and `show version`
     /// give; `None` is Alcyon's own.
     pub reported_version: Option<String>,
+    /// `tune.alcyon.reported-name <name>`: the `Name` `show info` gives; `None` is `Alcyon`.
+    pub reported_name: Option<String>,
     /// Maximum rewrite size in bytes.
     pub maxrewrite: Option<usize>,
     /// `tune.http.logurilen <n>`: how many bytes of the request line are kept for the log
@@ -1053,6 +1055,7 @@ impl Default for GlobalSection {
             peers_updates_at_once: Default::default(),
             peers_lanes: Default::default(),
             reported_version: Default::default(),
+            reported_name: Default::default(),
             maxrewrite: Default::default(),
             logurilen: Default::default(),
             cookielen: Default::default(),

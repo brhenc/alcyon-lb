@@ -397,6 +397,14 @@ pub fn set_reported_version(version: &str) {
     let _ = REPORTED_VERSION.set(version.into());
 }
 
+/// `tune.alcyon.reported-name`, set once at startup.
+static REPORTED_NAME: std::sync::OnceLock<Box<str>> = std::sync::OnceLock::new();
+
+/// Records `tune.alcyon.reported-name`: `show info` gives it as `Name` instead of `Alcyon`.
+pub fn set_reported_name(name: &str) {
+    let _ = REPORTED_NAME.set(name.into());
+}
+
 /// `tune.alcyon.reported-version`, if it was given.
 #[must_use]
 pub fn reported_version() -> Option<&'static str> {
@@ -795,7 +803,7 @@ fn fill_info_pairs(
         .map_or(0, |d| d.as_secs().saturating_sub(total_secs));
     let idle_pct = cpu::get_idle_pct();
     let (pool_alloc, pool_used) = alcyon_alloc::global_pool_registry().totals();
-    p.put("Name", format_args!("{}", "Alcyon"));
+    p.put("Name", format_args!("{}", REPORTED_NAME.get().map_or("Alcyon", |v| &**v)));
     p.put("Version", format_args!("{}", reported_version().unwrap_or(crate::version::VERSION)));
     p.put("Release_date", format_args!("{}", crate::version::DATE));
     p.put("Nbthread", format_args!("{}", nbthread));
