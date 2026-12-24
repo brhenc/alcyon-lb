@@ -12,7 +12,8 @@
 //! `Host` is rewritten to match, and an empty path becomes `/`.
 //!
 //! Every expected value below was measured, not derived (c32-c35, the empty-host cases and the
-//! `Host` added to a request without one: 3.5-dev11-ce79f339c, 2026-11-17; the rest on
+//! `Host` added to a request without one: 3.5-dev11-ce79f339c, 2026-11-17; c22, c23, c26 and c27,
+//! where 3.6 removes a default port that only `Host` carries: 3.6-dev1, 2026-12-24; the rest on
 //! `HAProxy` 3.5-dev8-885761-29
 //! (2026/10/02, `$ALCYON_REFERENCE/haproxy/haproxy`), on 2026-10-03, with
 //! `defaults mode http` / `frontend fe` / `default_backend be` / `backend be` / `server s1`,
@@ -293,6 +294,10 @@ fn an_absolute_target_is_normalised_by_its_scheme() {
             ok("c42", "GET", "http://hostname:81", &["hostname:81"], "GET http://hostname:81/ HTTP/1.1", &["hostname:81"]),
             ok("c43", "GET", "https://hostname:444", &["hostname:444"], "GET https://hostname:444/ HTTP/1.1", &["hostname:444"]),
             ok("c45", "GET", "http://hostname:80?c=d", &["hostname:80"], "GET http://hostname?c=d HTTP/1.1", &["hostname"]),
+            ok("c22", "GET", "http://hostname/c22", &["hostname:80"], "GET http://hostname/c22 HTTP/1.1", &["hostname"]),
+            ok("c23", "GET", "https://hostname/c23", &["hostname:443"], "GET https://hostname/c23 HTTP/1.1", &["hostname"]),
+            ok("c26", "GET", "http://hostname/c26", &["hostname:"], "GET http://hostname/c26 HTTP/1.1", &["hostname"]),
+            ok("c27", "GET", "https://hostname/c27", &["hostname:"], "GET https://hostname/c27 HTTP/1.1", &["hostname"]),
             ok("x1", "GET", "http://hostname:80/x1", &[], "GET http://hostname/x1 HTTP/1.1", &["hostname"]),
             ok("x4", "GET", "http://HostName:80/x4", &["hostname"], "GET http://HostName/x4 HTTP/1.1", &["HostName"]),
             ok("x5", "OPTIONS", "http://hostname:80", &["hostname"], "OPTIONS http://hostname HTTP/1.1", &["hostname"]),
@@ -303,8 +308,7 @@ fn an_absolute_target_is_normalised_by_its_scheme() {
     );
 }
 
-/// The controls: a non-default port for the scheme, a port only on `Host`, a path that is
-/// already there, a query with no path, and origin-form, all reach the server as sent.
+/// The controls: a non-default port for the scheme, a path that is already there, a query with no path, and origin-form, all reach the server as sent.
 /// Without these the normalisation could strip every port and still pass the test above.
 #[test]
 fn a_target_without_a_default_port_reaches_the_server_as_sent() {
@@ -312,10 +316,6 @@ fn a_target_without_a_default_port_reaches_the_server_as_sent() {
         &[
             ok("c2", "GET", "http://hostname:8080/c2", &["hostname:8080"], "GET http://hostname:8080/c2 HTTP/1.1", &["hostname:8080"]),
             ok("c4", "GET", "https://hostname:80/c4", &["hostname:80"], "GET https://hostname:80/c4 HTTP/1.1", &["hostname:80"]),
-            ok("c22", "GET", "http://hostname/c22", &["hostname:80"], "GET http://hostname/c22 HTTP/1.1", &["hostname:80"]),
-            ok("c23", "GET", "https://hostname/c23", &["hostname:443"], "GET https://hostname/c23 HTTP/1.1", &["hostname:443"]),
-            ok("c26", "GET", "http://hostname/c26", &["hostname:"], "GET http://hostname/c26 HTTP/1.1", &["hostname:"]),
-            ok("c27", "GET", "https://hostname/c27", &["hostname:"], "GET https://hostname/c27 HTTP/1.1", &["hostname:"]),
             ok("c44", "GET", "http://hostname?a=b", &["hostname"], "GET http://hostname?a=b HTTP/1.1", &["hostname"]),
             ok("x3", "GET", "/x3", &["hostname:80"], "GET /x3 HTTP/1.1", &["hostname:80"]),
         ],

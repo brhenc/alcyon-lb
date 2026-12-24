@@ -4,7 +4,7 @@
 //! The request authority against `Host`, checked and normalised as HAProxy's H1 parser
 //! does it (tasks/T93).
 //!
-//! Three steps, each from HAProxy 3.5:
+//! Three steps, each from HAProxy 3.5 unless it says otherwise:
 //!
 //! 1. A repeated `Host` with the same value (compared without case) is dropped; with a
 //!    different value the request is invalid (`src/h1.c`, `h1_parse_msg_hdrs`).
@@ -14,7 +14,8 @@
 //! 3. An absolute-form target is normalised by its scheme (`src/http_htx.c`,
 //!    `http_scheme_based_normalize`, RFC 3986 section 6.3.2): a default or empty port is
 //!    dropped from the authority and every `Host` is set to the authority's host, and an
-//!    empty path becomes `/` (except for OPTIONS).
+//!    empty path becomes `/` (except for OPTIONS). A `Host` that alone carries such a port
+//!    loses it too (3.6, T693).
 //!
 //! The helpers are transcriptions of `http_get_host_port`, `http_is_default_port`,
 //! `http_parse_scheme` and `http_parse_authority` in `src/http.c`.
@@ -349,6 +350,8 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, acc
     } else {
         path
     };
+    // The port may be on the `Host` alone (T693).
+    normalize |= host.as_deref().is_some_and(|h| h.len() != norm_host.len() && strip_default_port(scheme, h).eq_ignore_ascii_case(norm_host));
     // No `Host`: the authority of the target is the host, a default port removed (dev11).
     // `authority` is empty for a non-http(s) scheme such as `ftp:///x`: nothing to add then.
     if host.is_none() && !authority.is_empty() && !has_forbidden_char(authority.as_bytes()) {
