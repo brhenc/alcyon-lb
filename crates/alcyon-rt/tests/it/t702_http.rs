@@ -435,6 +435,15 @@ fn wait_srv_unknown_waits_for_a_scheduled_purge() {
     cli("disable server be/s");
     let said = cli("purge server be/s");
     assert!(said.contains("Server scheduled for purge."), "{said}");
+    // `disable`, `enable` or `set server state` call the purge off.
+    for command in ["disable server be/s", "enable server be/s", "set server be/s state maint"] {
+        cli("disable server be/s");
+        assert!(cli("purge server be/s").contains("Server scheduled for purge."));
+        cli(command);
+        let said = cli("wait 300ms srv-unknown be/s");
+        assert!(said.contains("Failed. Server not scheduled for purge."), "{command}: {said}");
+    }
+    assert!(cli("purge server be/s").contains("Server scheduled for purge."));
     let ender = thread::spawn(move || {
         thread::sleep(Duration::from_millis(500));
         release.send(()).expect("release");

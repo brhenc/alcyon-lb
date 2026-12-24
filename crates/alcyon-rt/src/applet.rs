@@ -5464,6 +5464,8 @@ impl CliApplet {
             }
         }
         for (p_idx, s_idx, st) in track_changes {
+            // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
@@ -5506,6 +5508,8 @@ impl CliApplet {
             }
         }
         for (p_idx, s_idx, st) in track_changes {
+            // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
@@ -5784,6 +5788,8 @@ impl CliApplet {
                     self.finish_err("The server is being deleted; its state cannot be changed.");
                     return;
                 }
+                // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
+                ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
                 crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, status, crate::srvlog::Cause::Cli);
                 self.finish_msg("");
             }
