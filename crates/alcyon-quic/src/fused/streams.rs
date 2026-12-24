@@ -273,7 +273,8 @@ impl StreamState {
 
     #[inline]
     fn tx_complete(&self) -> bool {
-        self.tx_fin_acked || self.tx_reset
+        // An acknowledged FIN says nothing of the bytes before it: they may be lost (T687).
+        (self.tx_fin_acked && self.tx_unacked_len() == 0) || self.tx_reset
     }
 
     #[inline]
@@ -1301,11 +1302,10 @@ impl StreamTable {
         let mut finished_now = false;
         let mut released = 0u64;
         if let Some(st) = self.get_mut(sf.stream_id) {
+            let before = st.tx_complete();
             released = st.mark_tx_acked(sf.offset, u64::from(sf.len));
-            if sf.fin && !st.tx_fin_acked {
-                st.tx_fin_acked = true;
-                finished_now = true;
-            }
+            st.tx_fin_acked |= sf.fin;
+            finished_now = !before && st.tx_complete();
         }
         if released > 0 {
             self.tx_buffered = self.tx_buffered.saturating_sub(released);
@@ -1436,6 +1436,37 @@ mod tests {
         assert_eq!(finished, vec![StreamId(0)]);
         // Slot should be reaped now.
         assert!(tbl.client_bidi[0].is_none());
+    }
+
+    /// The packet with the FIN is acknowledged while an earlier one is lost: the stream was
+    /// forgotten then with the lost bytes, and the client waited for them for ever (T687).
+    #[test]
+    fn a_fin_acknowledged_before_the_data_does_not_end_the_stream() {
+        let tp = test_params();
+        let mut tbl = StreamTable::new(&tp);
+        tbl.apply_peer_params(&tp);
+        let _ = tbl.on_stream(StreamFrame { stream_id: 0, offset: 0, fin: true, has_len: true, data: b"req" }).expect("rx");
+        let _ = tbl.drain_stream_direct(StreamId(0), 16, |_, _| {}).expect("drain");
+        let mut wire = [0u8; 256];
+        let _ = tbl.write_stream(StreamId(0), b"lost", false).expect("write");
+        let first = tbl.encode_frames_tracked(&mut wire).stream_frames[0];
+        let _ = tbl.write_stream(StreamId(0), b"last", true).expect("write");
+        let last = tbl.encode_frames_tracked(&mut wire).stream_frames[0];
+        assert!(!first.fin && last.fin);
+
+        let mut finished = Vec::new();
+        tbl.on_stream_frame_acked(last, &mut finished);
+        assert!(finished.is_empty(), "the client lacks the first bytes");
+        tbl.on_stream_frame_lost(first);
+        assert!(tbl.has_pending_tx(), "they are sent again");
+        let again = tbl.encode_frames_tracked(&mut wire).stream_frames[0];
+        assert_eq!((again.offset, again.len, again.fin), (0, 4, false));
+        tbl.on_stream_frame_acked(again, &mut finished);
+        assert_eq!(finished, vec![StreamId(0)]);
+        assert!(tbl.client_bidi[0].is_none());
+        // An acknowledgement of the first copy after all: nothing ends twice.
+        tbl.on_stream_frame_acked(first, &mut finished);
+        assert_eq!(finished.len(), 1);
     }
 
     /// A reset that comes once the response's FIN is acknowledged, or just before, is read
