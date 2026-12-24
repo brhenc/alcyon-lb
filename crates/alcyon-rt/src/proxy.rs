@@ -6582,9 +6582,10 @@ impl TcpSession {
                     Err(e) if e.kind() == io::ErrorKind::InvalidData && self.srv_xprt.is_ready() => Io::Closed,
                     r => r?,
                 };
-                // Not for h2 either: the codec may hold frames that a full response text
-                // left unread, which no socket event announces.
-                self.srv_cant_recv = self.facts.mode == Mode::Http && !self.srv_xprt.is_tls() && !self.srv_xprt.is_h2() && drained(r, asked);
+                // TLS and h2 too (T708): the transport says whether its layers hold anything
+                // no socket event announces (plaintext, frames a full response text left
+                // unread, an error or an end kept for the next read).
+                self.srv_cant_recv = self.facts.mode == Mode::Http && self.core.srv_xprt.drained(r, asked);
                 r
             };
             match r {
@@ -7067,18 +7068,6 @@ impl TcpSession {
             }
             _ => Want::default(),
         }
-    }
-}
-
-/// Whether a read that asked for `asked` bytes and got `r` left the socket drained, so
-/// that reading it again before the poller reports it readable would only return
-/// `EAGAIN`. A short read is enough: `HAProxy` stops there too (`raw_sock_to_buf`), and an
-/// EOF behind the data is announced by `EPOLLRDHUP`.
-fn drained(r: Io, asked: usize) -> bool {
-    match r {
-        Io::WouldBlock => true,
-        Io::Done(n) => n < asked,
-        Io::Eof | Io::Closed => false,
     }
 }
 

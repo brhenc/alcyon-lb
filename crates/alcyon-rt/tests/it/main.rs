@@ -571,6 +571,7 @@ mod proxy_v2_unique_id;
 mod content_rules_whole_head;
 mod content_rules_when_decided;
 mod reads_per_request;
+mod srv_h2_reads;
 mod stream_object;
 mod redispatch;
 mod res_hdr_names;
