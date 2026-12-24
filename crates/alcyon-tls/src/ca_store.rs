@@ -326,3 +326,17 @@ pub fn file(path: &Path, kind: Kind) -> Option<(Arc<CaFile>, bool)> {
     let content = store().files.get(path).filter(|e| e.kind == kind).map(|e| Arc::clone(&e.content))?;
     Some((content, provider::uses(path).is_some_and(|n| n > 0)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CaFile, Kind};
+    use std::path::Path;
+
+    #[test]
+    fn what_cannot_be_read_is_refused() {
+        let broken = "-----BEGIN CERTIFICATE-----\n!!\n-----END CERTIFICATE-----\n";
+        assert!(!CaFile::default().extend(broken));
+        let none = Path::new("/nonexistent/crl");
+        assert!(CaFile::read(none, Kind::Crl).unwrap_err().starts_with("Couldn't open the crl-file '/nonexistent/crl' ("));
+    }
+}

@@ -444,6 +444,11 @@ fn t655_a_dynamic_server_gets_the_committed_files() {
     assert!(p.cli("show ssl ca-file /x/ca").starts_with("Filename: /x/ca\nStatus: Used\n"));
     assert!(del("d").ends_with("Server deleted.\n\n"));
     until("unused", || p.cli("show ssl ca-file /x/ca").starts_with("Filename: /x/ca\nStatus: Unused\n"));
+    // One with checks lets go of it too.
+    assert_eq!(add("c", "crt {d}/c.pem ca-file /x/ca verify required check"), new);
+    assert!(p.cli("show ssl ca-file /x/ca").starts_with("Filename: /x/ca\nStatus: Used\n"));
+    assert!(del("c").ends_with("Server deleted.\n\n"));
+    until("unused", || p.cli("show ssl ca-file /x/ca").starts_with("Filename: /x/ca\nStatus: Unused\n"));
     // Without a certificate of its own a server does not keep the file, and goes on without it.
     assert_eq!(add("e", "ca-file /x/ca verify required"), new);
     assert_eq!(p.cli("del ssl ca-file /x/ca"), "CA file '/x/ca' deleted!\n\n");
@@ -541,6 +546,11 @@ fn t655_a_commit_that_fails_changes_nothing() {
         assert_eq!((accepts(a, &pki.client_a), accepts(a, &pki.client_b)), (true, false));
         assert!(p.cli(&format!("show ssl {kind} {file}:1")).contains("#1:\n"), "the old one is shown");
     }
+    let (p, at, _, _) = servers(&pki, &[("ca", &pki.a.pem)], &["ssl ca-file {d}/ca verify required"]);
+    assert!(payload(&p, "set ssl ca-file {d}/ca", &pki.a.crl(&[])).starts_with("transaction created"));
+    let out = p.cli("commit ssl ca-file {d}/ca");
+    assert!(out.contains("'server k0/s'") && out.ends_with("\nFailed!\n\n"), "{out:?}");
+    assert_eq!(status(at[0]), "200");
 }
 
 /// Every answer, with its severity.
