@@ -436,22 +436,40 @@ fn announced(c: &Client) -> String {
 
 #[test]
 fn active_migration_is_announced() {
-    let s = Server::start(1, "", "");
-    let p = announced(&Client::connect(s.quic));
-    eprintln!("{p}");
-    assert!(p.contains("disable_active_migration: false"), "{p}");
+    for transport in ["", "  tune.alcyon.quic-transport quinn\n"] {
+        for (setting, want) in [("", false), ("  tune.alcyon.quic-migration off\n", true)] {
+            let s = Server::start(1, &format!("{transport}{setting}"), "");
+            let p = announced(&Client::connect(s.quic));
+            assert!(p.contains(&format!("disable_active_migration: {want}")), "{transport}{setting}{p}");
+        }
+    }
 }
 
 /// The address a later request sees after a move, and what the CLI says of the connection.
 #[test]
 fn src_after_a_move() {
-    let s = Server::start(1, "", "");
+    let syslog = UdpSocket::bind("127.0.0.1:0").expect("syslog");
+    syslog.set_read_timeout(Some(T)).expect("timeout");
+    let to = syslog.local_addr().expect("addr");
+    let s = Server::start(1, "", &format!("  log {to} local0\n  log-format \"from=%ci:%cp\"\n"));
+    let logged = || loop {
+        let mut buf = [0u8; 2048];
+        let n = syslog.recv(&mut buf).expect("a log line");
+        let line = String::from_utf8_lossy(&buf[..n]).trim_end().to_string();
+        // (The probe for the listener is logged as well.)
+        if !line.contains("BADREQ") {
+            return line;
+        }
+    };
     let mut c = Client::connect(s.quic);
+    let line = logged();
+    assert!(line.ends_with(&format!("from={}", c.at())), "{line}");
     assert_eq!(c.get("/src", "before"), format!("127.0.0.1 {}", c.at().port()));
     c.rebind("127.0.0.2");
-    let got = c.get("/src", "after");
-    eprintln!("after: {got}; now at {}; show quic:\n{}", c.at(), s.cli("show quic"));
-    assert_eq!(got, format!("127.0.0.2 {}", c.at().port()));
+    assert!(logged().contains("from=127.0.0.1:"));
+    assert_eq!(c.get("/src", "after"), format!("127.0.0.2 {}", c.at().port()));
+    let line = logged();
+    assert!(line.ends_with(&format!("from={}", c.at())), "{line}");
     assert!(s.cli("show quic").contains(&c.at().to_string()));
 }
 

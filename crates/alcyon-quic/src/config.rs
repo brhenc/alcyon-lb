@@ -235,6 +235,7 @@ impl QuicConfig {
         let token_key = crate::crypto::TokenKey::new().map_err(QuicError::Tls)?;
         let mut server_config = quinn_proto::ServerConfig::new(Arc::new(quic_crypto), Arc::new(token_key));
         server_config.transport_config(Arc::new(self.build_transport_config()));
+        server_config.migration(self.migration);
         // `QUIC_RETRY_DURATION_SEC`: a Retry token is good for 10 s (quinn-proto's default 15).
         server_config.retry_token_lifetime(RETRY_TOKEN_LIFETIME);
 

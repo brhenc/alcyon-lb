@@ -149,7 +149,7 @@ HTX conversion, and the response path back. Oracle: `curl --http3-only ... ` aga
 returns 200 with the backend's body — byte-identical to what `run_oracle.sh` gets from
 HAProxy.
 
-**Later, not now.** Dynamic QPACK, 0-RTT, connection migration, GSO/GRO batching, retry
+**Later, not now.** Dynamic QPACK, 0-RTT, GSO/GRO batching, retry
 tokens under load, the unified connection abstraction, `alt-svc` advertisement from an H1/H2
 listener.
 
