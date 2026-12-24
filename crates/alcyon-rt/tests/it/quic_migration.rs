@@ -515,7 +515,11 @@ fn the_connection_rules_judge_a_new_address() {
             assert_ne!(c.done.get(&id), Some(&true), "{rule}: answered an address its rule refuses");
         }
         assert!(c.lost.as_deref().is_some_and(|l| l.contains("ApplicationClosed")), "{rule}: {:?}", c.lost);
-        assert!(!s.cli("show table fe").contains("conn_cur=1"), "{rule}: a slot is still held");
+        // The session of the connection ends right after it.
+        let end = Instant::now() + Duration::from_secs(2);
+        while s.cli("show table fe").contains("conn_cur=1") {
+            assert!(Instant::now() < end, "{rule}: a slot is still held");
+        }
     }
 }
 

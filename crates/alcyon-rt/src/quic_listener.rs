@@ -419,6 +419,8 @@ pub struct QuicListener {
     steering: Option<(Arc<crate::quic_steer::Steering>, usize)>,
     /// Something is in this worker's lane.
     steered: bool,
+    /// The last `send_batch` ended a connection, which `serve` has to hear of (T687).
+    ended: bool,
     /// The lane's queue while it is served: the two are exchanged.
     steered_in: VecDeque<crate::quic_steer::Steered>,
     steered_to: Vec<u16>,
@@ -702,6 +704,7 @@ impl QuicListener {
             dirty: false,
             steering: None,
             steered: false,
+            ended: false,
             steered_in: VecDeque::new(),
             steered_to: Vec::new(),
             moved: Vec::new(),
@@ -1244,7 +1247,7 @@ impl QuicListener {
     /// sleep, the socket may have nothing left to wake it (T560).
     #[must_use]
     pub fn has_backlog(&self) -> bool {
-        self.rx_len > 0 || self.steered || self.endpoint.has_deferred()
+        self.rx_len > 0 || self.steered || self.ended || self.endpoint.has_deferred()
     }
 
     /// Receives incoming datagrams and passes them to the QUIC transport, `RX_PER_PASS` at
@@ -1401,6 +1404,12 @@ impl QuicListener {
                 break;
             }
         }
+        // The last datagram of a connection ended it. Left in the queue, that waited for an
+        // unrelated datagram, and the owner session with what it tracks waited with it.
+        if matches!(&self.endpoint, QuicBackend::Fused(ep) if ep.has_events()) {
+            self.ended = true;
+            self.ready = true;
+        }
 
         Ok(total_sent)
     }
@@ -1476,6 +1485,7 @@ impl QuicListener {
         if self.frontend.is_none() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "QUIC listener has no frontend"));
         }
+        self.ended = false;
         self.recv_batch(now)?;
         self.dirty = true;
 

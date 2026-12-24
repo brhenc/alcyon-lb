@@ -1243,6 +1243,12 @@ impl FusedEndpoint {
         self.deferring = true;
     }
 
+    /// Whether [`QuicTransport::poll_event`] has something.
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.event_queue.is_empty()
+    }
+
     /// Whether a new connection waits for [`Self::accept_deferred`].
     #[must_use]
     pub fn has_deferred(&self) -> bool {
@@ -1796,6 +1802,9 @@ impl QuicTransport for FusedEndpoint {
 
                             let handle = if let Some(h) = handle {
                                 h
+                            } else if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
+                                // The rest of a handshake whose client a NAT gave another address.
+                                return Ok(DatagramOutcome::Elsewhere(w));
                             } else {
                                 if total_dgram_len < MIN_INITIAL_DGRAM_LEN {
                                     offset = pkt_end;
@@ -1891,6 +1900,9 @@ impl QuicTransport for FusedEndpoint {
                         }
                         LongPacketType::Handshake => {
                             let Some(handle) = self.find_cid(dcid.as_bytes()) else {
+                                if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
+                                    return Ok(DatagramOutcome::Elsewhere(w));
+                                }
                                 offset = pkt_end;
                                 continue;
                             };
@@ -1966,7 +1978,7 @@ impl QuicTransport for FusedEndpoint {
                     let known = self.cids.get(&cid).copied();
                     if known.is_none() && !any_accepted {
                         // Another worker's: the client's new address hashes to this socket.
-                        if let Some(w) = self.cid_key.worker_of(cid).filter(|w| *w != self.worker) {
+                        if let Some(w) = self.elsewhere(sh.dcid) {
                             return Ok(DatagramOutcome::Elsewhere(w));
                         }
                     }

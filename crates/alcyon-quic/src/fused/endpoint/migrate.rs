@@ -72,6 +72,12 @@ impl FusedEndpoint {
         self.cids.get(&cid_key(dcid)?).copied()
     }
 
+    /// The other worker that made the ID `dcid`, which is none of ours.
+    #[cold]
+    pub(super) fn elsewhere(&self, dcid: &[u8]) -> Option<u16> {
+        self.cid_key.worker_of(cid_key(dcid)?).filter(|w| *w != self.worker)
+    }
+
     /// An ID nobody has, for `handle`.
     pub(super) fn new_cid(&mut self, handle: ConnHandle) -> u64 {
         loop {
@@ -720,5 +726,153 @@ mod tests {
         let got = t.recv();
         t.answer("10.0.0.1:2000", cid, &got);
         assert_eq!(t.settled(), Some(addr("10.0.0.1:2000")));
+    }
+
+    /// What a round of [`far_and_wide`] does to the client's packets.
+    #[derive(Clone, Copy, Debug)]
+    enum Trouble {
+        /// The client stays where it is.
+        Still,
+        /// Somebody else's copy arrives in place of the client's packets of the first moment.
+        Copied,
+        /// A NAT gives the client another port, or another address.
+        Rebound,
+        /// The client moves on purpose.
+        Moved,
+    }
+
+    /// Five responses of 500 kB to a client quinn plays, one packet in `loss` lost on each way,
+    /// 1 ms apart, in made-up time. How long the slowest took.
+    fn far_and_wide(seed: u64, trouble: Trouble, loss: u64) -> Result<Duration, String> {
+        const SIZE: usize = 500_000;
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut dice = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (mut now, mut at, server) = (Instant::now(), addr("10.0.0.1:1000"), addr("10.0.0.9:443"));
+        let mut s = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("endpoint");
+        let (mut cep, ch, mut cc) = make_client(server, now);
+        pump(now, &mut s, &mut cep, ch, &mut cc, at, server);
+        while s.poll_event().is_some() {}
+        let h = s.slots.iter().find_map(|x| x.live.as_ref()).expect("a connection").handle;
+        // (When it arrives, to the server or not, the client's address, the bytes.)
+        let mut wire: std::collections::VecDeque<(Instant, bool, SocketAddr, Vec<u8>)> = std::collections::VecDeque::new();
+        let (mut slowest, mut buf, mut out) = (Duration::ZERO, vec![0u8; 2048], Vec::new());
+        // As browsers do while they wait: only the client can tell that it has moved.
+        const ALIVE: Duration = Duration::from_millis(300);
+        let mut ping = now + ALIVE;
+        for round in 0..5u16 {
+            let id = s.open_stream(h, StreamDirection::Unidirectional).map_err(|e| format!("{e:?}"))?;
+            let (start, mut written, mut read, mut done) = (now, 0, 0, false);
+            let thief = addr("10.6.6.6:666");
+            let theft = now + Duration::from_millis(3);
+            let mut moves = 3 + dice(4) as u16;
+            let mut next_move = now + Duration::from_millis(1 + dice(10));
+            let mut fin = false;
+            while !done {
+                if now - start > Duration::from_secs(8) {
+                    let known = s.conn_ref(h).map(|c| (c.remote, c.address_validated, c.recovery.pto_count, c.streams.has_pending_tx()));
+                    return Err(format!("seed {seed} {trouble:?} round {round}: {read} of {written} bytes arrived; the client is at {at}, the server has {known:?}"));
+                }
+                if written < SIZE {
+                    written += s.write_stream(h, id, &[7; 16_384][..(SIZE - written).min(16_384)], false).unwrap_or(0);
+                } else if !fin {
+                    fin = s.write_stream(h, id, &[], true).is_ok();
+                }
+                if moves > 0 && now >= next_move && !matches!(trouble, Trouble::Copied | Trouble::Still) {
+                    moves -= 1;
+                    next_move = now + Duration::from_millis(1 + dice(40));
+                    at = addr(&format!("10.0.0.{}:{}", 1 + dice(2), 1000 + dice(50_000)));
+                    if matches!(trouble, Trouble::Moved) {
+                        cc.local_address_changed();
+                    }
+                }
+                if now >= ping {
+                    cc.ping();
+                    ping = now + ALIVE;
+                }
+                while let Some(t) = cc.poll_transmit(now, 1, &mut out) {
+                    let from = if matches!(trouble, Trouble::Copied) && now < theft { thief } else { at };
+                    if dice(loss) != 0 {
+                        wire.push_back((now + Duration::from_millis(1), true, from, out[..t.size].to_vec()));
+                    }
+                    out.clear();
+                }
+                while let Some(tx) = s.poll_transmit(now, &mut buf) {
+                    if dice(loss) != 0 {
+                        wire.push_back((now + Duration::from_millis(1), false, tx.destination, buf[..tx.size].to_vec()));
+                    }
+                }
+                while let Some(ev) = s.poll_event() {
+                    if let TransportEvent::ConnectionClosed { .. } = ev {
+                        return Err(format!("seed {seed} {trouble:?} round {round}: closed, {ev:?}"));
+                    }
+                }
+                let next = [wire.front().map(|w| w.0), cc.poll_timeout(), s.poll_timeout(), Some(ping), (moves > 0).then_some(next_move)];
+                now = next.into_iter().flatten().min().unwrap_or(now + Duration::from_millis(100)).max(now + Duration::from_micros(10));
+                while wire.front().is_some_and(|w| w.0 <= now) {
+                    let Some((_, to_server, client, data)) = wire.pop_front() else { break };
+                    if to_server {
+                        s.handle_datagram(now, client, Some(server.ip()), &data).expect("handled");
+                    } else if client == at {
+                        let mut resp = Vec::new();
+                        if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, e)) = cep.handle(now, server, None, None, data[..].into(), &mut resp) {
+                            cc.handle_event(e);
+                        }
+                    }
+                }
+                if cc.poll_timeout().is_some_and(|t| t <= now) {
+                    cc.handle_timeout(now);
+                }
+                if s.poll_timeout().is_some_and(|t| t <= now) {
+                    s.handle_timeout(now);
+                }
+                while let Some(ev) = cc.poll_endpoint_events() {
+                    if let Some(e) = cep.handle_event(ch, ev) {
+                        cc.handle_event(e);
+                    }
+                }
+                while let Some(ev) = cc.poll() {
+                    if let quinn_proto::Event::ConnectionLost { reason } = ev {
+                        return Err(format!("seed {seed} {trouble:?} round {round}: the client lost it, {reason:?}"));
+                    }
+                }
+                let qid = quinn_proto::StreamId::new(quinn_proto::Side::Server, quinn_proto::Dir::Uni, round.into());
+                let mut rs = cc.recv_stream(qid);
+                let chunks = rs.read(true);
+                if let Ok(mut chunks) = chunks {
+                    loop {
+                        match chunks.next(usize::MAX) {
+                            Ok(Some(c)) => read += c.bytes.len(),
+                            Ok(None) => {
+                                done = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = chunks.finalize();
+                }
+            }
+            slowest = slowest.max(now - start);
+        }
+        Ok(slowest)
+    }
+
+    #[test]
+    fn every_response_arrives_whatever_the_address_does() {
+        let mut bad = Vec::new();
+        for trouble in [Trouble::Still, Trouble::Copied, Trouble::Rebound, Trouble::Moved] {
+            for seed in 0..8 {
+                match far_and_wide(seed, trouble, if seed % 2 == 0 { 1_000_000 } else { 30 }) {
+                    Ok(t) => assert!(t < Duration::from_secs(8)),
+                    Err(e) => bad.push(e),
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} failed:\n{}", bad.len(), bad.join("\n"));
     }
 }
