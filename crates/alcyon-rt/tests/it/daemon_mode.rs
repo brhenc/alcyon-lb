@@ -205,3 +205,23 @@ fn the_command_line_pidfile_wins() {
     assert!(!lab.path("pid").exists());
     is_background(lab.pid("other").expect("a pid"));
 }
+
+/// No process left for the user: the start fails and says so. (Root has no such limit.)
+#[test]
+fn a_fork_that_fails_is_reported() {
+    if rustix::process::getuid().is_root() {
+        return;
+    }
+    let lab = Lab::new("nofork", "  pidfile DIR/pid", None);
+    let out = Command::new("bash")
+        .args(["-c", "ulimit -u 1; exec \"$0\" -D -f \"$1\""])
+        .arg(bin())
+        .arg(lab.path("c.cfg"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let err = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("Cannot fork") || err.contains("Failed to daemonize"), "{err}");
+    assert!(!lab.serves());
+}

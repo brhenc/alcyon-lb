@@ -6649,7 +6649,7 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
 
 /// A `server` line's load error with the line in front, as `[{at:<line>}]`: the printer turns
 /// that into the file and its line.
-pub(crate) fn server_error(extras: &alcyon_config::ast::ServerExtras, id: &str, e: &io::Error) -> io::Error {
+fn server_error(extras: &alcyon_config::ast::ServerExtras, id: &str, e: &io::Error) -> io::Error {
     let place = extras.name_lines.get(id).map(|line| format!("[{{at:{line}}}] : ")).unwrap_or_default();
     io::Error::new(e.kind(), format!("{place}{e}"))
 }
@@ -8337,14 +8337,14 @@ impl Engine {
     for (i, listen) in config.listens.iter().enumerate().filter(|(_, l)| !l.disabled) {
         let fullconn = effective_fullconn(listen.fullconn, fe_maxconn.get(&listen.name).copied());
         let mut p = init_proxy_from_listen(proxies.len(), ids.listens[i], listen, fullconn)?;
-        p.srv_set_mut().attach_tls(&listen.servers, &listen.server_extras, listen.mode == Mode::Http, &listen.name)?;
+        p.srv_set_mut().attach_tls(&listen.servers, listen.mode == Mode::Http, &listen.name)?;
         proxies.push(p);
     }
     for (i, backend) in config.backends.iter().enumerate() {
         if !backend.disabled {
             let fullconn = effective_fullconn(backend.fullconn, fe_maxconn.get(&backend.name).copied());
             let mut p = init_proxy_from_backend(proxies.len(), ids.backends[i], backend, fullconn)?;
-            p.srv_set_mut().attach_tls(&backend.servers, &backend.server_extras, backend.mode == Mode::Http, &backend.name)?;
+            p.srv_set_mut().attach_tls(&backend.servers, backend.mode == Mode::Http, &backend.name)?;
             proxies.push(p);
         }
     }

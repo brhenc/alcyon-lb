@@ -4234,12 +4234,7 @@ impl CliApplet {
             CommitCert::Committed { dots } => {
                 self.finish_raw(&format!("Committing {path}{}\nSuccess!", ".".repeat(dots)));
             }
-            CommitCert::NoKey => self.finish_raw(&format!(
-                "Committing {path}\nunable to load SSL private key into SSL Context '{path}': passed a null parameter.\nFailed!"
-            )),
-            CommitCert::Failed(e) => {
-                self.finish_raw(&format!("Committing {path}\nunable to load SSL certificate from file '{path}': {e}.\nFailed!"));
-            }
+            CommitCert::Failed(why) => self.finish_raw(&format!("Committing {path}\n{why}.\nFailed!")),
             CommitCert::NoTransaction => {
                 self.finish_err(&format!("No ongoing transaction! !\nCan't commit {path}!"));
             }
@@ -5264,7 +5259,7 @@ impl CliApplet {
                     Err(msg) => self.finish_err(msg),
                 }
             }
-            _ => self.finish_err("No such target or invalid maxconn."),
+            _ => self.unknown_command(&format!("set maxconn {rest}")),
         }
     }
 
@@ -5731,7 +5726,7 @@ impl CliApplet {
             Some("addr") => {
                 // No address, so no family to keep (`srv_update_addr_port`, measured).
                 if ctx.proxies[p_idx].server_rmaint(s_idx) {
-                    self.finish_err("Update for the current server address family is only supported through configuration file.");
+                    self.finish_warning("Update for the current server address family is only supported through configuration file.");
                     return;
                 }
                 let Some(&ip_s) = parts.get(2) else {

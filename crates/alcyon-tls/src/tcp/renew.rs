@@ -48,6 +48,7 @@ impl BindCert {
         let names = match (&line, &*creds.identity) {
             (Some(l), _) if !l.filters.is_empty() => Arc::clone(&l.filters),
             (_, Identity::X509(id)) => crate::config::cert_names(std::slice::from_ref(&id.end_entity)).into(),
+            // A raw public key, which no file here holds, has no names.
             _ => Arc::new([]),
         };
         let sig = sig_of(&creds);

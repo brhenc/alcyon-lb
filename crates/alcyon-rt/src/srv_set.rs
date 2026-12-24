@@ -2928,7 +2928,7 @@ impl ServerSetMut<'_> {
     ///
     /// # Errors
     /// The first server whose TLS cannot be set up.
-    pub fn attach_tls(&mut self, servers: &[alcyon_config::Server], extras: &alcyon_config::ast::ServerExtras, mode_http: bool, section: &str) -> std::io::Result<()> {
+    pub fn attach_tls(&mut self, servers: &[alcyon_config::Server], mode_http: bool, section: &str) -> std::io::Result<()> {
         self.0.srv.server_tls.clear();
         self.0.srv.server_check_tls.clear();
         // A backend with no TLS server anywhere keeps both maps empty; indexing is by
@@ -2944,9 +2944,9 @@ impl ServerSetMut<'_> {
                 continue;
             }
             let who = format!("'server {}/{}'", section, s.id);
-            let placed = |e| crate::engine::server_error(extras, &s.id, &e);
-            self.0.srv.server_tls[i] = crate::srv_tls::ServerTls::from_server(s, mode_http, &who).map_err(placed)?.map(Arc::new);
-            self.0.srv.server_check_tls[i] = crate::srv_tls::CheckTls::from_server(s, &who).map_err(placed)?.map(Arc::new);
+            // `validate_tls` built them once already, and said which line an error is on.
+            self.0.srv.server_tls[i] = crate::srv_tls::ServerTls::from_server(s, mode_http, &who)?.map(Arc::new);
+            self.0.srv.server_check_tls[i] = crate::srv_tls::CheckTls::from_server(s, &who)?.map(Arc::new);
         }
         Ok(())
     }

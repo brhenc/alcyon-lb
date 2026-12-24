@@ -39,6 +39,7 @@ fn t685_a_bad_crt_list_is_refused_with_its_line() {
         ("{d}/a.pem ]\n", "'crt-list' : parsing [{d}/l:1]: missing '['"),
         ("# x\n\n{d}/a.pem", "'crt-list' : parsing [{d}/l:3]: Missing LF on last line, file might have been truncated at position "),
         ("{d}/none.pem\n", "{d}/none.pem"),
+        ("# nothing\n", ""),
     ] {
         let (ok, text) = check("", list);
         assert!(!ok && text.contains(why), "{list:?}: {text}");
@@ -46,7 +47,21 @@ fn t685_a_bad_crt_list_is_refused_with_its_line() {
 }
 
 #[test]
+fn t685_a_crt_list_that_is_not_there_is_refused() {
+    let dir = Proxy::dir();
+    let (list, cfg) = (dir.join("none"), dir.join("c.cfg"));
+    std::fs::write(&cfg, format!("defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\nfrontend f\n  bind 127.0.0.1:1 ssl crt-list {}\n", list.display())).unwrap();
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let out = common::alcyon_command(&bin).arg("-c").arg("-f").arg(&cfg).stdin(Stdio::null()).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && text.contains(&format!("'crt-list' : cannot open file '{}' : No such file or directory", list.display())), "{text}");
+}
+
+#[test]
 fn t685_a_good_crt_list_passes_with_its_warnings() {
+    let (ok, text) = check("", "{d}/a.pem [ca-file {d}/a.pem ca-verify-file {d}/a.pem verify optional] x.test\n");
+    assert!(ok, "{text}");
     let (ok, text) = check("", "# a comment\n\n   \n{d}/a.pem [] x.test\n");
     assert!(ok && !text.contains("crt-list"), "{text}");
     let (ok, text) = check("", "{d}/a.pem !x.test\n");
@@ -206,6 +221,7 @@ fn t685_a_crt_list_changes_at_runtime() {
 
     let add = |line: &str| p.cli(&format!("add ssl crt-list {{d}}/l <<\n{line}\n"));
     // What is refused.
+    assert_eq!(p.cli("add ssl crt-list"), "'add ssl crtlist' expects a filename and a certificate name\n\n");
     assert_eq!(p.cli("add ssl crt-list {d}/l"), "'add ssl crtlist' expects a filename and a certificate name\n\n");
     assert_eq!(p.cli("add ssl crt-list nope new.pem"), "Can't edit the crt-list: crt-list 'nope' does not exist!\n\n");
     assert_eq!(p.cli("add ssl crt-list {d}/l new.pem"), "Can't edit the crt-list: certificate '{d}/new.pem' does not exist!\n\n");
@@ -213,6 +229,15 @@ fn t685_a_crt_list_changes_at_runtime() {
     assert_eq!(add("b.pem [ ["), "Can't edit the crt-list: parsing [CLI:1]: too many '['\n\n");
     assert_eq!(p.cli("new ssl cert {d}/new.pem"), "New empty certificate store '{d}/new.pem'!\n\n");
     assert_eq!(add("new.pem x.test"), "Can't edit the crt-list: certificate '{d}/new.pem' is empty!\n\n");
+
+    // One without its key cannot be served, and the list stays as it was.
+    assert_eq!(p.cli("new ssl cert {d}/nokey.pem"), "New empty certificate store '{d}/nokey.pem'!\n\n");
+    p.set("{d}/nokey.pem", &new.pem);
+    assert_eq!(p.cli("commit ssl cert {d}/nokey.pem"), "Committing {d}/nokey.pem\nSuccess!\n\n");
+    let failed = add("nokey.pem x.test");
+    assert!(failed.starts_with("Inserting certificate '{d}/nokey.pem' in crt-list '{d}/l'") && failed.ends_with("Failed!\n\n"), "{failed}");
+    assert!(failed.contains("unable to load SSL private key into SSL Context '{d}/nokey.pem'"), "{failed}");
+    assert!(!p.cli("show ssl crt-list {d}/l").contains("nokey"));
 
     // A certificate the binds never had, from the runtime only.
     assert!(p.set("{d}/new.pem", &new.full()).starts_with("Transaction created"));
@@ -475,4 +500,47 @@ fn t685_options_alcyon_does_not_have_are_refused() {
     assert!(!ok && text.contains("error processing line 1 in file '{d}/l' : 'allow-0rtt' needs the session cache"), "{text}");
     let (ok, text) = check("", "{d}/a.pem [allow-0rtt]\n");
     assert!(ok, "{text}");
+}
+
+/// Alcyon only: a swap of the crypto provider keeps a certificate that a list got from what
+/// another bind has loaded, also an Ed25519 one.
+#[test]
+fn t685_a_provider_swap_keeps_what_came_from_another_bind() {
+    if on_haproxy() {
+        return;
+    }
+    let a = Cert::new("a.own", &["a.own"]);
+    let other = Cert::over("other.own", &["other.own"], &rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap());
+    let all = [("a", &a), ("other", &other)];
+    let dir = Proxy::dir();
+    let d = dir.display().to_string();
+    std::fs::write(dir.join("a.pem"), a.full()).unwrap();
+    std::fs::write(dir.join("other.pem"), other.full()).unwrap();
+    for l in ["l1", "l3"] {
+        std::fs::write(dir.join(l), format!("{d}/a.pem\n")).unwrap();
+    }
+    let addrs = [common::reserve_addr(), common::reserve_addr(), common::reserve_addr()];
+    let [one, two, three] = addrs;
+    let p = Proxy::start(
+        dir,
+        "",
+        &format!(
+            "frontend f1\n  bind {one} ssl crt-list {{d}}/l1\n{OK}\
+             frontend f2\n  bind {two} ssl crt {{d}}/other.pem\n{OK}\
+             frontend f3\n  bind {three} ssl crt-list {{d}}/l3\n{OK}"
+        ),
+        three,
+    );
+    for l in ["l1", "l3"] {
+        let added = p.cli(&format!("add ssl crt-list {{d}}/{l} {{d}}/other.pem"));
+        assert!(added.ends_with("Success!\n\n"), "{l}: {added}");
+    }
+    for provider in ["ring-alcyon", "ring"] {
+        let swapped = p.cli(&format!("set ssl crypto-provider {provider}"));
+        assert!(swapped.contains(&format!("is now '{provider}'")), "{swapped}");
+        for addr in addrs {
+            assert_eq!(served(addr, "other.own", &all), Some("other"), "{addr} on {provider}");
+        }
+        assert_eq!(served(one, "a.own", &all), Some("a"), "{provider}");
+    }
 }

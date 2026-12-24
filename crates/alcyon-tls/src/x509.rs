@@ -916,6 +916,25 @@ fn escape_2253(tag: u8, v: &[u8], out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
+    /// The names `openssl x509 -text` prints.
+    #[test]
+    fn the_signature_algorithms_have_openssls_long_names() {
+        let rsa = |n: u8| [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, n];
+        for (n, name) in [
+            (4, "md5WithRSAEncryption"),
+            (5, "sha1WithRSAEncryption"),
+            (10, "rsassaPss"),
+            (11, "sha256WithRSAEncryption"),
+            (12, "sha384WithRSAEncryption"),
+            (13, "sha512WithRSAEncryption"),
+            (14, "sha224WithRSAEncryption"),
+            (99, "undefined"),
+        ] {
+            assert_eq!(sig_alg_long_name(&rsa(n)), name);
+        }
+        assert_eq!(sig_alg_long_name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 3, 2]), "ecdsa-with-SHA256");
+    }
+
     #[test]
     fn times_are_shown_as_openssl_shows_them() {
         assert_eq!(time_text((0x17, b"330917162600Z")), Some(&b"330917162600Z"[..]));

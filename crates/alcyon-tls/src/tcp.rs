@@ -484,7 +484,7 @@ pub fn from_bind_config_with_stores(
         Some(l) => l,
         None => SESSION_LIFETIME,
     };
-    let mut built = build_bind(bind, kind, stores, cache_size, lifetime)?;
+    let built = build_bind(bind, kind, stores, cache_size, lifetime)?;
     built.add_line(bind.line);
     let built = Arc::new(built);
     renew::register(&built);
