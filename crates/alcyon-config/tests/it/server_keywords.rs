@@ -501,7 +501,7 @@ fn socks4_port_is_mandatory_and_not_zero() {
     }
 }
 
-/// `server ... http-hardening <name>` (NEW-IN-3.6, slice 3): the profile index is kept
+/// `server ... http-hardening <name>` (new in 3.5.0, slice 3): the profile index is kept
 /// sparsely in `server_extras`, inherited from `default-server`, and `auto` is refused on
 /// a server (it only means something on a bind, from the client address).
 #[test]
