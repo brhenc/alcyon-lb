@@ -9,7 +9,7 @@
 //!
 //! | what the waiting client sent | closes | line |
 //! |------------------------------|--------|------|
-//! | a whole request              | RST    | `400 CL--`, server `s` chosen, never connected |
+//! | a whole request              | RST    | `400 CH--` (3.6-dev1; `CL--` on 3.5-dev8), server `s` chosen, never connected |
 //! | a whole request              | FIN    | `400 CH--` |
 //! | part of a request            | FIN or RST | `400 CR--` `<BADREQ>` |
 //! | nothing                      | FIN or RST | `400 CR--` `<BADREQ>` |
@@ -96,8 +96,8 @@ fn waiting_client(sent: &[u8], how: Leave) -> Option<String> {
 const REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
 #[test]
-fn a_whole_request_and_a_reset_while_waiting_is_cl() {
-    assert_eq!(waiting_client(REQ, Leave::Rst).as_deref(), Some("CL 400 GET / HTTP/1.1"));
+fn a_whole_request_and_a_reset_while_waiting_is_ch() {
+    assert_eq!(waiting_client(REQ, Leave::Rst).as_deref(), Some("CH 400 GET / HTTP/1.1"));
 }
 
 #[test]

@@ -1162,8 +1162,6 @@ pub mod sess_flags {
     pub const H2_OUT_WAITED: u32 = 1 << 16;
     /// H2 request head was partly received when the timer was last set.
     pub const H2_HEAD_PARTIAL: u32 = 1 << 17;
-    /// Client reset was reported with the first bytes of its request.
-    pub const RESET_WITH_REQUEST: u32 = 1 << 18;
     /// The `socks4` tunnel's 16-byte request is not yet fully written (`CO_FL_SOCKS4_SEND`).
     pub const SOCKS4_SEND: u32 = 1 << 19;
     /// The `socks4` tunnel's 8-byte reply is not yet read (`CO_FL_SOCKS4_RECV`).
@@ -3370,7 +3368,6 @@ impl TcpSession {
     #[must_use]
     pub fn h2_child_of(owner: &mut TcpSession, owner_ref: (u32, alcyon_sched::TaskRef), stream: H2ActiveStream) -> TcpSession {
         const INHERIT_CONN_FLAGS: u32 = sess_flags::DROP_RSP_TRAILERS
-            | sess_flags::RESET_WITH_REQUEST
             | sess_flags::KEEP_REQUEST_LINE;
         let mut c = TcpSession::new_with_mode(ClientSide::H2Child, owner.facts.mode, Vec::new(), Vec::new(), owner.local.timeouts, owner.max_retries, Tick::ETERNITY);
         c.local.cli_exp = Tick::ETERNITY;
@@ -3506,7 +3503,6 @@ impl TcpSession {
             | sess_flags::DROP_RSP_TRAILERS
             | sess_flags::RARE_ARMED
             | sess_flags::TCP_INSPECT_DONE
-            | sess_flags::RESET_WITH_REQUEST
             | sess_flags::KEEP_REQUEST_LINE
             | sess_flags::CLI_UNIX;
         let TcpSession {

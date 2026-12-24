@@ -897,7 +897,7 @@ pub fn stream_is_reset(h2: &H2MuxContext, id: u32) -> bool {
 
 /// The transaction of a stream that was reset ends here: nothing more is sent on the
 /// stream, the server connection is reset, and the log reads `400 ... CH--` waiting for
-/// the response head with the request not all in (`400 ... CD--` with it all in, T521),
+/// the response head (3.6-dev1, T693),
 /// `CD--` during the body, `CQ` queued (`HAProxy` 3.5-dev8, T273 B), `CL--` after it when the
 /// client had not ended its request (`open`, T682; `CD--` in a tunnel, T692).
 /// What is left in either buffer is dropped, as it would be taken for the next stream's.
@@ -908,10 +908,6 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     };
     let response_done = txn.rsp.is_done();
     let waiting = txn.rsp == MsgState::Waiting;
-    // A request the client had sent whole is aborted in the data phase (`CD--`), one it was
-    // still sending in the headers phase (`CH--`); both 400 while no response head came
-    // (`HAProxy` 3.5-dev8 on h2, 3.5-dev7 on h2 and h3, T521).
-    let request_done = txn.req.is_done();
     let tunnel = txn.req == MsgState::Tunnel;
     txn.srv_reusable = false;
     txn.rsp = MsgState::Done;
@@ -927,7 +923,7 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
             core.strm.log.status = Some(400);
-            core.strm.log.term = Some(if request_done { *b"CD" } else { *b"CH" });
+            core.strm.log.term = Some(*b"CH");
         } else {
             core.strm.log.term = Some(*b"CD");
         }

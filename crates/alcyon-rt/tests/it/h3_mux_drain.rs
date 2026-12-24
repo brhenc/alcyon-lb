@@ -17,7 +17,7 @@
 //! | client GOAWAY(0) or (4) during /slow, then a GET on stream 4 | stream 4 served (200); close at keep-alive after /slow |
 //! | SIGUSR1 during /slow, a GET on stream 4 after it | GOAWAY(4) at once; stream 4 RESET_STREAM 0x10b; /slow's response; close 0x100; exit |
 //! | the same, the response's datagrams dropped for 1.3 s | retransmitted: the response arrives at 3.7 s, then the close |
-//! | RESET_STREAM + STOP_SENDING 0x10c (or STOP_SENDING alone) 0.5 s into /slow | RESET_STREAM 0x10c; server connection reset; `400 0 - - CD--`; next stream 200 |
+//! | RESET_STREAM + STOP_SENDING 0x10c (or STOP_SENDING alone) 0.5 s into /slow | RESET_STREAM 0x10c; server connection reset; `400 0 - - CD--` (`CH--` in 3.6); next stream 200 |
 //! | 20 GET /slow at once on one connection | all 20 answered at 2.0 s; descriptors 10 -> 31 |
 //!
 //! `HAProxy`'s client GOAWAY only marks the connection (`QC_CF_CONN_SHUT`, read for backend
@@ -662,8 +662,8 @@ fn log_line_with(collector: &UdpSocket, what: &str) -> String {
 /// Row 4: the client resets a request it sent whole while the server has not answered
 /// (RESET_STREAM and STOP_SENDING H3_REQUEST_CANCELLED, or STOP_SENDING alone): `HAProxy`
 /// 3.5-dev7 resets the stream with the client's code, resets the server connection, logs
-/// `400 0 - - CD--` (h2 RST_STREAM the same, on 3.5-dev8 as well), counts `cli_abrt` twice,
-/// and serves the connection's next stream. Alcyon logged `CH--` on h2 and h3 alike.
+/// `400 0 - - CD--` and serves the connection's next stream; 3.6 logs `CH--` for every client
+/// that leaves before the response head (h1 and h2 measured, T693).
 #[test]
 fn a_reset_from_the_client_aborts_its_stream_as_on_h2() {
     common::on_h3_path("mux", || {
@@ -685,7 +685,7 @@ fn a_reset_from_the_client_aborts_its_stream_as_on_h2() {
             // is quinn's to absorb.)
             cl.run_until(Duration::from_millis(300), |_| false);
             let line = log_line_with(&collector, std::str::from_utf8(path).expect("path"));
-            assert!(line.contains(" 400 0 - - CD-- "), "{line}");
+            assert!(line.contains(" 400 0 - - CH-- "), "{line}");
         }
         let id = cl.open(&get(b"/after"), true);
         let o = cl.outcome(id);

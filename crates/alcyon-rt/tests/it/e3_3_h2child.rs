@@ -439,7 +439,7 @@ fn h2_orphan_close_logs_addr_timings_and_pp2_tlvs() {
 }
 
 /// H3 client aborts mid-request (orphan): access log must record `%ci:%cp`, `%fi`,
-/// `%Th`, `%Ti`, `%U`, and `ts=CD`, matching `/home/bhenc/reference/haproxy-quic/haproxy`.
+/// `%Th`, `%Ti`, `%U`, and `ts=CH` (`CD` in `HAProxy` 3.5; one rule for every client side in 3.6, T693).
 #[test]
 fn h3_orphan_close_logs_addr_and_timings() {
     let ok = Command::new("curl")
@@ -489,7 +489,7 @@ fn h3_orphan_close_logs_addr_and_timings() {
         let line = &logs[0];
         assert!(line.contains("ci=127.0.0.1:"), "H3 orphan log missing ci: {line}");
         assert!(line.contains("fi=127.0.0.1"), "H3 orphan log missing fi: {line}");
-        assert!(line.contains("ts=CD"), "H3 orphan log expected ts=CD: {line}");
+        assert!(line.contains("ts=CH"), "H3 orphan log expected ts=CH: {line}");
         assert!(!line.contains("Th=-1"), "H3 orphan log Th must be >= 0: {line}");
         assert!(!line.contains("Ti=-1"), "H3 orphan log Ti must be >= 0: {line}");
         assert!(!line.contains("U=0 "), "H3 orphan log U must be > 0: {line}");
