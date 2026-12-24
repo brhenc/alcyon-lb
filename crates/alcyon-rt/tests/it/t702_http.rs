@@ -400,3 +400,48 @@ fn reported_name_is_the_name_show_info_gives() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+/// `wait <time> srv-unknown` waits for a server `purge server` has scheduled, until its last
+/// request ends (`server/cli_purge_server`).
+#[test]
+fn wait_srv_unknown_waits_for_a_scheduled_purge() {
+    let origin = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let srv = origin.local_addr().expect("addr");
+    let (release, held) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (mut s, _) = origin.accept().expect("accept");
+        let mut b = [0u8; 4096];
+        let _ = s.read(&mut b);
+        let _ = held.recv();
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let fe = common::reserve_addr();
+    let sock = std::env::temp_dir().join(format!("t702h-purge-{}.sock", std::process::id()));
+    let _p = proxy(
+        "purge",
+        &format!("global\n  stats socket {} level admin\nfrontend f\n  bind {fe}\n  default_backend be\nbackend be\n  server s {srv}\n", sock.display()),
+        fe,
+    );
+    let cli = |command: &str| {
+        let mut c = std::os::unix::net::UnixStream::connect(&sock).expect("stats socket");
+        c.write_all(format!("{command}\n").as_bytes()).expect("write");
+        let mut out = String::new();
+        c.read_to_string(&mut out).expect("read");
+        out
+    };
+    let mut client = TcpStream::connect(fe).expect("connect");
+    client.write_all(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n").expect("request");
+    thread::sleep(Duration::from_millis(300));
+    cli("disable server be/s");
+    let said = cli("purge server be/s");
+    assert!(said.contains("Server scheduled for purge."), "{said}");
+    let ender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        release.send(()).expect("release");
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).expect("response");
+    });
+    let said = cli("wait 5s srv-unknown be/s");
+    assert!(said.contains("Done."), "{said}");
+    ender.join().expect("client");
+}

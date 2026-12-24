@@ -2269,7 +2269,8 @@ impl CliApplet {
         let Some(srv) = px.srv_set().find(sv_name) else {
             return WaitResult::Done;
         };
-        if srv.raw_status() == Some(crate::check::RETIRING) {
+        // Gone soon: retiring, or `purge server` waits for its streams to end.
+        if srv.raw_status() == Some(crate::check::RETIRING) || px.srv_set().to_purge(srv.index()) {
             WaitResult::Wait("(null)")
         } else {
             WaitResult::Fail("Server not scheduled for purge.")
