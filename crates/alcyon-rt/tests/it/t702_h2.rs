@@ -222,3 +222,17 @@ fn the_schemes_default_port_leaves_host() {
         assert_eq!(hosts, [want], "{i}: {head}");
     }
 }
+
+/// A request head or trailer block the mux refuses is one glitch of its connection
+/// (`h2c_dec_hdrs`, `connection/h2_glitches`): at the threshold the connection goes.
+#[test]
+fn a_refused_head_is_a_glitch() {
+    let srv = server();
+    let (_p, fe) = proxy("glitch", "  tune.h2.fe.glitches-threshold 2\n", "", srv.addr);
+    let bad_path = |sid| frame(1, 5, sid, &block("GET", "hello-world", &[]));
+    let got = exchange(fe, &[bad_path(1), bad_path(3), bad_path(5)]);
+    assert!(got.contains(&"GOAWAY:11".to_string()), "{got:?}");
+    let bad_trailer = |sid| [frame(1, 4, sid, &block("POST", "/", &[])), frame(1, 5, sid, &lit(b":path", b"/"))].concat();
+    let got = exchange(fe, &[bad_trailer(1), bad_trailer(3), bad_trailer(5)]);
+    assert!(got.contains(&"GOAWAY:11".to_string()), "{got:?}");
+}

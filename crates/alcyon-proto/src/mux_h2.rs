@@ -1097,6 +1097,14 @@ impl H2MuxContext {
         false
     }
 
+    /// A stream error that is also a glitch (a refused head or body, `h2c_dec_hdrs`): the
+    /// `RST_STREAM`, unless the glitch is the one that kills the connection.
+    fn refuse_stream(&mut self, stream_id: u32, error_code: H2Error) {
+        if !self.report_glitch() {
+            self.send_rst_stream(stream_id, error_code);
+        }
+    }
+
     /// Sends a RST_STREAM frame to terminate an individual stream.
     pub fn send_rst_stream(&mut self, stream_id: u32, error_code: H2Error) {
         let frame = Frame::RstStream {
@@ -1894,7 +1902,7 @@ impl MuxH2 {
                 || ctx.streams.get(&stream_id).is_some_and(|s| s.req_body_left.is_some_and(|l| l > 0))
                 || (ctx.hardening != 0 && crate::harden::harden_trailers(decoded, ctx.hardening).is_err())
             {
-                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+                ctx.refuse_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
             ctx.streams.entry(stream_id).and_modify(|stream| {
@@ -1926,7 +1934,7 @@ impl MuxH2 {
             // frontend did not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` (the global
             // `h2-workaround-bogus-websocket-clients`): it never reaches the backend.
             if !ctx.enable_connect_protocol && decoded.iter().any(|(n, _)| n == b":protocol") {
-                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
+                ctx.refuse_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
             let head = if hardened.is_err() { HeadOut::Refused } else { write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed) };
@@ -1958,7 +1966,7 @@ impl MuxH2 {
             crate::htx::pseudo_headers_to_htx(decoded.to_fields(), HttpVersion::Http20).map(|blocks| blocks.into_iter().for_each(|b| stream.rx_htx.push(b))).map_err(|_| H2Error::ProtocolError)
         };
         if let Err(code) = converted {
-            ctx.send_rst_stream(stream_id, code);
+            ctx.refuse_stream(stream_id, code);
             return;
         }
         stream.bad_request |= hardened == Ok(true);
@@ -1966,9 +1974,7 @@ impl MuxH2 {
         // The head ends the request and announces a body: a stream error before anything is
         // dispatched (`h2c_dec_hdrs`, "ES on HEADERS before end of content-length").
         if (flags & frame_flags::END_STREAM) != 0 && stream.req_body_left.is_some_and(|l| l > 0) {
-            if !ctx.report_glitch() {
-                ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
-            }
+            ctx.refuse_stream(stream_id, H2Error::ProtocolError);
             return;
         }
 
@@ -2197,9 +2203,7 @@ impl MuxH2 {
                     // More DATA than the `content-length`, or the end before it
                     // (`h2c_handle_data`, T702): that stream's error, and the bytes are
                     // not forwarded.
-                    if !ctx.report_glitch() {
-                        ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
-                    }
+                    ctx.refuse_stream(stream_id, H2Error::ProtocolError);
                 } else if let Some(stream) = ctx.streams.get_mut(&stream_id) {
                     stream.recv_window = stream.recv_window.saturating_sub(data_len);
                     // Kept while the stream receives, its response over or not: the server
