@@ -2688,6 +2688,10 @@ impl StreamCore {
             self.conn_exp = Tick::ETERNITY;
             if self.conn_timer_live() {
                 self.srv_state = ScState::Error;
+                // A `mode tcp` client that left behind what it sent has not ended the stream.
+                if self.strm.txn.is_none() && self.ending == Some(Ending::ClientAbort) {
+                    self.ending = None;
+                }
                 self.ending.get_or_insert(Ending::Timeout(Which::Connect));
                 return true;
             }
@@ -2761,22 +2765,24 @@ impl StreamCore {
         let head_only = facts.mode == Mode::Http
             && self.strm.txn.as_ref().is_some_and(|t| matches!(t.req, txn::MsgState::Head { body: txn::Framing::None, .. }) && !t.local && t.error.is_none())
             && !(self.has_pending_output(facts) || mux_pending);
-        // So is one whose `Content-Length` body is all in the buffer, only waiting for the
-        // server connection to forward it (T501; HAProxy: a complete POST to an unreachable
-        // server is `sC--` at the connect timeout, not `cC--` at the client's).
+        // So is one whose body is all in the buffer, only waiting for the server connection to
+        // forward it (T501; HAProxy: a complete POST to an unreachable server is `sC--` at the
+        // connect timeout, not `cC--` at the client's).
         let body_buffered = facts.mode == Mode::Http
             && !(self.has_pending_output(facts) || mux_pending)
-            && self.strm.txn.as_ref().is_some_and(|t| match t.req {
-                txn::MsgState::Head { body: txn::Framing::Length(n), .. } if !t.local && t.error.is_none() => {
-                    let data = self.req.readable();
-                    find_eoh(data).is_some_and(|(h, e)| (data.len() - (h + e)) as u64 >= n)
+            && self.strm.txn.as_ref().is_some_and(|t| {
+                let mut whole = t.req;
+                matches!(whole, txn::MsgState::Head { .. }) && !t.local && t.error.is_none() && {
+                    whole.advance(self.req.readable());
+                    whole.is_done()
                 }
-                _ => false,
             });
         let awaiting_server = awaiting_server || head_only || body_buffered;
-        // So is the turnaround before a retry (`SC_ST_TAR`).
+        // In `mode tcp`, bytes held until a connection is made owe nothing more; a request
+        // that is not all here does, and so does a client that sent none (T704).
+        let connecting = self.srv_state == ScState::Connecting || self.retry_after.is_set();
         !awaiting_server
-            && !self.retry_after.is_set()
+            && !(connecting && facts.mode != Mode::Http && !self.req.is_empty())
             && matches!(
                 self.cli_state,
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
@@ -4239,6 +4245,10 @@ impl TcpSession {
         } else {
             self.srv_state = ScState::Error;
             self.retry_after = Tick::ETERNITY;
+            // In `mode tcp` a client that left behind what it sent has not ended the stream.
+            if self.facts.mode != Mode::Http && self.ending == Some(Ending::ClientAbort) {
+                self.ending = None;
+            }
             self.ending.get_or_insert(Ending::ConnectFailed);
             false
         }
@@ -4802,7 +4812,7 @@ impl TcpSession {
     /// went to the server without it (`HttpTxn::req_body_dropped`), once the head has gone.
     pub(crate) fn drain_request(&mut self) {
         let dropped = |t: &HttpTxn| t.req_body_dropped && !matches!(t.req, txn::MsgState::Head { .. });
-        if let Some(t) = self.core.strm.txn.as_mut().filter(|t| ((t.local && !t.close_after) || dropped(t)) && !t.req.is_done()) {
+        if let Some(t) = self.core.strm.txn.as_mut().filter(|t| (t.local || dropped(t)) && !t.req.is_done()) {
             let data = self.core.req.readable();
             let n = t.req.window(data);
             t.request_consumed(data, n);
@@ -5264,6 +5274,35 @@ impl TcpSession {
         true
     }
 
+    /// In `mode tcp`, a client that sent nothing left (`reset`: by a reset) while a server is
+    /// being connected to, or between two attempts: the stream is over (measured on HAProxy
+    /// 3.6-dev1, T704). One that had left by the time it was accepted gets its first attempt:
+    /// only a reset ends that one. A client that sent something is still connected for.
+    #[cold]
+    #[inline(never)]
+    fn client_left_connecting(&mut self, reset: bool) {
+        let queued = self.core.queue.is_some();
+        let connecting = queued || self.core.srv_state == ScState::Connecting || self.core.retry_after.is_set();
+        if self.facts.mode == Mode::Http || !connecting || !(self.core.req.is_empty() || queued && reset) {
+            return;
+        }
+        let at_accept = self.core.strm.log.start == crate::txnlog::loop_now();
+        if at_accept && !reset {
+            return;
+        }
+        self.core.queue.leave();
+        self.core.strm.log.term.get_or_insert(match (reset, at_accept) {
+            (false, _) if queued => *b"CQ",
+            (false, _) => *b"CC",
+            (true, false) => *b"CD",
+            (true, true) => *b"CR",
+        });
+        self.core.retry_after = Tick::ETERNITY;
+        self.core.conn_exp = Tick::ETERNITY;
+        self.core.srv_state = ScState::Closed;
+        self.core.ending.get_or_insert(Ending::ClientAbort);
+    }
+
     /// The client connection failed: it is closed, as one the client reset.
     fn client_conn_failed(&mut self) {
         self.flags.set(sess_flags::CLI_FAILED);
@@ -5588,10 +5627,12 @@ impl TcpSession {
                             ScState::ShutW => ScState::Closed,
                             other => other,
                         };
+                        self.client_left_connecting(false);
                         changed = true;
                     }
                     Io::Closed => {
                         self.cli_state = ScState::Closed;
+                        self.client_left_connecting(true);
                         self.ending.get_or_insert(Ending::ClientAbort);
                         changed = true;
                     }
@@ -5634,10 +5675,12 @@ impl TcpSession {
                             ScState::ShutW => ScState::Closed,
                             other => other,
                         };
+                        self.client_left_connecting(false);
                         changed = true;
                     }
                     Io::Closed => {
                         self.cli_state = ScState::Closed;
+                        self.client_left_connecting(true);
                         self.ending.get_or_insert(Ending::ClientAbort);
                         changed = true;
                     }
@@ -6250,8 +6293,10 @@ impl TcpSession {
                 // sending side (`ShutR` here) with nothing to forward still gets its first
                 // connect: `HAProxy` forwards the close and relays a server that speaks
                 // first (measured on 3.5-dev8, T305 item 6), as Alcyon's own connect at
-                // accept does. Only its retries are dropped (`--`, one retry counted).
-                let cli_done = matches!(self.cli_state, ScState::Closed | ScState::Error | ScState::ShutW)
+                // accept does. Only its retries are dropped (`--`, one retry counted). What a
+                // client sent before it left still goes to the server, retries and all (T704).
+                let cli_done = matches!(self.cli_state, ScState::Error | ScState::ShutW)
+                    || (self.cli_state == ScState::Closed && (self.req.is_empty() || !self.retry_after.is_set()))
                     || (self.cli_state == ScState::ShutR && self.req.is_empty() && self.conn_retries < self.max_retries);
                 if cli_done {
                     self.srv_state = ScState::Closed;
@@ -6745,7 +6790,9 @@ impl TcpSession {
                 // `h2c_timeout` in `src/mux_h2.c`).
                 if let Some(h2) = self.h2_ctx.as_mut() {
                     let last = h2.last_client_stream_id;
-                    if self.core.flags.has(sess_flags::H2_IDLE_GOAWAY) {
+                    // Of a connection with a part of a frame or of a head in, the first one is
+                    // the last (measured on HAProxy 3.6-dev1, T704).
+                    if self.core.flags.has(sess_flags::H2_IDLE_GOAWAY) || !h2.rx_buf.is_empty() || h2.continuation_stream != 0 {
                         // The second expiry: the GOAWAY is written if the socket takes it at
                         // once, and the connection is let go, as `h2_timeout_task` does ("try
                         // to send but no need to insist", then `h2_release`). Left to close
@@ -6777,23 +6824,74 @@ impl TcpSession {
                     self.arm_client(now);
                     return false;
                 }
+                if self.expire_body_wait(now) || self.expire_silent_client() {
+                    return false;
+                }
                 self.core.fail_client_timeout();
                 return true;
             }
             self.local.cli_exp = Tick::ETERNITY;
         }
-        if self.req_exp.is_expired(now) && self.expire_request() {
+        if self.req_exp.is_expired(now) && self.expire_request(now) {
             return true;
         }
         self.core.expire_server(&self.facts, now)
     }
 
+    /// `timeout client` is over while the request is held for its body: that is the end of the
+    /// wait, as its own time limit is (`http_wait_for_msg_body`), and the request is answered
+    /// for it by the pass that resumes its rules. Not a wait for the handshake of early data.
+    #[cold]
+    #[inline(never)]
+    fn expire_body_wait(&mut self, now: Tick) -> bool {
+        if self.early_pending() {
+            return false;
+        }
+        let Some(txn) = self.core.strm.txn.as_mut().filter(|t| !t.local) else { return false };
+        let Some(wait) = txn.body_wait.as_mut().filter(|w| !w.tarpit && !w.inspect && !w.resolve) else { return false };
+        wait.deadline = now;
+        txn.wait_client_gone = true;
+        // The next `timeout client` is that of the answer, and of the body still to come.
+        self.arm_client(now);
+        true
+    }
+
+    /// `timeout client` is over in `mode tcp` while a server is being connected to, for a client
+    /// that sent nothing: it is taken as done sending, and the attempts go on (`sc_abort` of the
+    /// client's side; measured on HAProxy 3.6-dev1, T704). The stream is logged `cC` however it
+    /// ends: a server that answers is still heard. In the queue the same goes for a client that
+    /// sent something, logged `cQ`; one that sent nothing is let go there.
+    #[cold]
+    #[inline(never)]
+    fn expire_silent_client(&mut self) -> bool {
+        let queued = self.core.queue.is_some();
+        if self.facts.mode == Mode::Http || !(queued || self.core.srv_state == ScState::Connecting) {
+            return false;
+        }
+        self.core.strm.log.term.get_or_insert(if queued { *b"cQ" } else { *b"cC" });
+        if queued && self.core.req.is_empty() {
+            return false;
+        }
+        self.local.cli_exp = Tick::ETERNITY;
+        self.cli_state = ScState::ShutR;
+        true
+    }
+
     /// `timeout http-request` is over: if the head is still not complete, that is the
     /// client's timeout, `408` and all. Whether it fired.
-    fn expire_request(&mut self) -> bool {
+    fn expire_request(&mut self, now: Tick) -> bool {
         self.req_exp = Tick::ETERNITY;
         // Armed before the connection was known to be HTTP/2: its waits are its own now.
-        if self.h2_ctx.is_some() || self.h2_preface_pending() {
+        if self.h2_ctx.is_some() {
+            return false;
+        }
+        if self.h2_preface_pending() {
+            // One whose preface came in part is a mux idle since: this is the first of its two
+            // waits, `timeout client` the next (`h2_timeout_task`, T704).
+            if !self.req.is_empty() && !self.flags.has(sess_flags::H2_IDLE_GOAWAY) {
+                self.flags.set(sess_flags::H2_IDLE_GOAWAY);
+                self.arm_client(now);
+            }
             return false;
         }
         let live = (self.head_pending() || self.idle_wait()) && self.cli_timer_live();

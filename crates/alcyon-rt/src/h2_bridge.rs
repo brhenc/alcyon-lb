@@ -916,14 +916,10 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
         if let Some(srv) = core.srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
-        if core.queue.leave() {
-            core.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
-            core.strm.log.term = Some(*b"CQ");
-        } else if txn.local {
+        if txn.local {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
-            core.strm.log.status = Some(400);
-            core.strm.log.term = Some(*b"CH");
+            log_left_waiting(core);
         } else {
             core.strm.log.term = Some(*b"CD");
         }
@@ -939,19 +935,37 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     true
 }
 
-/// The HTTP/2 client's connection ended under a stream's transaction: a request all sent
-/// and a response not all delivered is aborted (`CH--` with a 400 waiting for the response
-/// head, `CD--` during the body), its server connection reset; so is one whose response is
-/// all delivered and whose request the client had not ended (`open`; `CL--`, T682). `true`
-/// when it was; the caller then closes the session.
+/// The client left a request no response came for: `400 ... CH--` once a server was connected
+/// to, `400 ... CR--` while the request was held for its body, and before a server took it
+/// `-1 ... CQ--` from the queue, `-1 ... CC--` otherwise (3.6-dev1, T704).
+fn log_left_waiting(core: &mut StreamCore) {
+    let held = core.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some());
+    let queued = core.queue.leave();
+    let log = &mut core.strm.log;
+    if queued {
+        log.queue.get_or_insert_with(crate::txnlog::loop_now);
+    }
+    let (status, term) = match (log.connect.is_some(), held, queued) {
+        (true, ..) => (Some(400), *b"CH"),
+        (_, true, _) => (Some(400), *b"CR"),
+        (.., true) => (None, *b"CQ"),
+        _ => (None, *b"CC"),
+    };
+    (log.status, log.term) = (status, Some(term));
+}
+
+/// The HTTP/2 client's connection ended under a stream's transaction: one whose response is not
+/// all delivered is aborted (`CH--` with a 400 waiting for the response head, `CD--` during the
+/// body), its server connection reset; so is one whose response is all delivered and whose
+/// request the client had not ended (`open`; `CL--`, T682). `true` when it was; the caller then
+/// closes the session.
 pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
-    // A request still coming with no whole response is cut short by the caller; a reply of
-    // the proxy's own, or one already ending, has nothing to abort.
+    // A reply of the proxy's own, or one already ending, has nothing to abort.
     let Some(txn) = core
         .strm
         .txn
         .as_ref()
-        .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel) && if t.rsp.is_done() { open } else { t.req.is_done() })
+        .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel) && (open || !t.rsp.is_done()))
     else {
         return false;
     };
@@ -962,8 +976,7 @@ pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
     if answered {
         core.strm.log.term.get_or_insert(*b"CL");
     } else if waiting {
-        core.strm.log.status = Some(400);
-        core.strm.log.term = Some(*b"CH");
+        log_left_waiting(core);
     } else {
         core.strm.log.term = Some(*b"CD");
     }

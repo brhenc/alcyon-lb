@@ -468,17 +468,14 @@ in HAProxy).
 | | HAProxy | Alcyon | what to do |
 |---|---|---|---|
 | `maxconnrate`, `maxsessrate`, `maxsslrate` (global) | accepted; the listeners stop when the per-second rate is reached | implemented (T349): see the `maxcomprate` section below |
-| `rate-limit sessions` (frontend) | accepted | **refused at load** (unknown keyword) | limit per source with a stick table (`sc_conn_rate`) until implemented (T349) |
-| `timeout client-fin` | accepted | **refused at load** | remove it; half-closed clients wait for `timeout client` (T349) |
-| Idle HTTP/2 connection after a request | GOAWAY after `timeout http-keep-alive` (else `http-request`, else `client`) | GOAWAY after `timeout client` only: an idle h2 connection lives longer (5.7 s vs 1.7 s with client 6s, http-request 4s, keep-alive 2s) | set `timeout client` close to the keep-alive you want for h2 until fixed (T349) |
+| `timeout client-fin`, `timeout server-fin` in `mode http` | accepted | **refused at load** (they work in `mode tcp`) | remove them; half-closed clients wait for `timeout client` (T349) |
 | `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | implemented (C0236): a fetch that may still change is a MISS until the delay expires; `req.proto_http` parses a complete buffered head in TCP mode | — |
 | A content `reject` after the inspect delay | FIN after the inspect delay | FIN at the inspect delay (C0236) | — |
-| h2 HEADERS without END_HEADERS at `timeout http-request` | GOAWAY, then close | close without GOAWAY | none needed |
-| After a `wait-for-body` 408 | keeps the connection | closes it | none needed |
-| Stalled HTTP/1 upload | 400 at 2x `timeout client` | 400 at 1x `timeout client` (stricter) (VV-9) | none needed |
+| Upload that stalls behind a server's whole response (HTTP/1) | logged `cL--` at `timeout client`, the connection closed at the end of a second one | logged the same, closed at the end of the first (VV-9) | none needed |
+| A client's FIN while the server has not answered | `timeout server` goes on from where it was | it starts again (the end comes up to the time already waited later) | none needed |
+| HTTP/1 text, a part of the preface's length, on a `proto h2` bind | no answer, closed at the end of the timeout | closed at once (VV-5) | none needed |
 | TLS handshake that stalls | `timeout client` only | also `timeout http-request` (stricter) | none needed |
 | `timeout client-hs` on a QUIC bind | applies to the QUIC handshake (`quic_conn.c`) | not implemented (out of scope): QUIC handshakes are not timed by `timeout client-hs` | none needed |
-| h2 connection that never sends a request | GOAWAY at `timeout http-request` | close at `timeout http-request` without GOAWAY | none needed |
 
 ## Request-head violations that dev11 refuses and its `http-hardening` can accept
 

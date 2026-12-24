@@ -112,3 +112,52 @@ fn an_idle_h2_connection_gets_two_goaways_then_closes() {
 fn the_goaway_names_the_last_stream_the_client_opened() {
     check(true, 1);
 }
+
+/// What a connection that stops after `bytes` gets: each GOAWAY, then `end`, with the time in
+/// tenths of a second. `timeout http-request` is 0.5 s, `timeout client` 1 s.
+fn stops_after(fe: std::net::SocketAddr, bytes: &[u8]) -> Vec<(&'static str, u128)> {
+    let t = Instant::now();
+    let mut c = TcpStream::connect(fe).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    c.write_all(bytes).expect("send");
+    let mut seen = Vec::new();
+    let mut h = [0u8; 9];
+    while c.read_exact(&mut h).is_ok() {
+        let mut p = vec![0; usize::from(h[1]) << 8 | usize::from(h[2])];
+        c.read_exact(&mut p).expect("payload");
+        if h[3] == 7 {
+            seen.push(("goaway", (t.elapsed().as_millis() + 50) / 100));
+        }
+    }
+    seen.push(("end", (t.elapsed().as_millis() + 50) / 100));
+    seen
+}
+
+/// Set `T281_ORACLE=/path/to/haproxy` to run this against the HAProxy oracle (3.6-dev1).
+#[test]
+fn a_part_of_a_preface_or_of_a_head_ends_the_connection_sooner() {
+    let fe = common::reserve_addr();
+    let mut f = NamedTempFile::new().expect("tmp");
+    write!(f, "defaults\n  mode http\n  timeout client 1s\n  timeout http-request 500ms\n  timeout connect 5s\n  timeout server 5s\nfrontend f\n  bind {fe} proto h2\n  http-request return status 200\n")
+        .expect("write cfg");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(bin).arg("-db").arg("-f").arg(f.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    let _alcyon = Alcyon { child, _cfg: f };
+    assert!(common::wait_listening(fe), "never listened");
+    let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec();
+    let near = |got: &[(&str, u128)], want: &[(&str, u128)]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (w.1..=w.1 + 4).contains(&g.1));
+    std::thread::scope(|t| {
+        for (name, bytes, want) in [
+            ("nothing more", preface.clone(), &[("goaway", 5), ("goaway", 15), ("end", 15)][..]),
+            ("half a preface", preface[..9].to_vec(), &[("end", 15)]),
+            ("a head to be continued", [&preface[..], b"\0\0\x02\x01\x01\0\0\0\x01\x82\x86"].concat(), &[("goaway", 5), ("end", 5)]),
+            ("a frame in part", [&preface[..], b"\0\0\x06\x01\x05\0\0\0\x01\x82\x86"].concat(), &[("goaway", 5), ("end", 5)]),
+            ("a frame header in part", [&preface[..], b"\0\0\x06"].concat(), &[("goaway", 5), ("end", 5)]),
+        ] {
+            t.spawn(move || {
+                let got = stops_after(fe, &bytes);
+                assert!(near(&got, want), "{name}: {got:?}, not {want:?}");
+            });
+        }
+    });
+}
