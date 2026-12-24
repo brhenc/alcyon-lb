@@ -136,6 +136,8 @@ fn seal_token(now: Instant, ip: IpAddr) -> Option<[u8; TOKEN_LEN]> {
 }
 
 /// Whether `token` is one this process gave the address `ip` in a `NEW_TOKEN`.
+#[cold]
+#[inline(never)]
 pub(super) fn opens_token(now: Instant, ip: IpAddr, token: &[u8]) -> bool {
     let Ok(mut t) = <[u8; TOKEN_LEN]>::try_from(token) else { return false };
     let Some((key, secs)) = new_tokens(now) else { return false };
@@ -147,6 +149,8 @@ pub(super) fn opens_token(now: Instant, ip: IpAddr, token: &[u8]) -> bool {
 }
 
 /// The 1-RTT packet of a due `NEW_TOKEN`, alone in its datagram.
+#[cold]
+#[inline(never)]
 pub(super) fn token_packet(conn: &mut FusedConn, now: Instant, out: &mut [u8]) -> Option<(usize, SentPacket)> {
     let early = conn.early.as_deref_mut().filter(|e| e.token_due)?;
     if conn.recovery.cc.available_window() < 64 {
@@ -172,6 +176,8 @@ pub(super) fn token_packet(conn: &mut FusedConn, now: Instant, out: &mut [u8]) -
 
 /// Whether a 0-RTT packet may carry all of `payload` (RFC 9000 §12.4, table 3). Each frame is
 /// named: a new one has to be put on its side.
+#[cold]
+#[inline(never)]
 fn frames_allowed(payload: &[u8]) -> bool {
     FrameIter::new(payload).all(|f| match f {
         Ok(
@@ -206,6 +212,8 @@ impl EarlyState {
 impl FusedEndpoint {
     /// A 0-RTT packet (`rx_scratch[at..end]`) for `dcid`: read, held until its `ClientHello` is,
     /// or dropped. Whether it was taken.
+    #[cold]
+    #[inline(never)]
     pub(super) fn on_zero_rtt(&mut self, now: Instant, dcid: ConnectionId, pn_offset: usize, at: usize, end: usize) -> bool {
         let handle = self.decode_scid(dcid.as_bytes()).or_else(|| self.initial_dcids.get(&dcid).copied());
         let decided = match handle.and_then(|h| self.conn_ref(h)) {
@@ -223,6 +231,8 @@ impl FusedEndpoint {
     }
 
     /// Decrypts and processes one 0-RTT packet of `handle`, if it has the keys.
+    #[cold]
+    #[inline(never)]
     fn read_early(&mut self, handle: ConnHandle, now: Instant, pn_offset: usize, pkt: &mut [u8]) -> bool {
         let Some(conn) = self.conn_mut(handle) else { return false };
         let largest = conn.app.rx_acks.largest;
@@ -255,6 +265,8 @@ impl FusedEndpoint {
 
     /// TLS read more of the client's flight: early data is accepted or not with the
     /// `ClientHello`, and its keys go some time after the handshake.
+    #[cold]
+    #[inline(never)]
     pub(super) fn early_after_tls(&mut self, handle: ConnHandle, now: Instant) {
         let Some(conn) = self.conn_mut(handle) else { return };
         if conn.closing.is_some() {
@@ -307,6 +319,8 @@ impl FusedEndpoint {
     }
 
     /// The 0-RTT keys whose time has come go, and held packets nobody claimed.
+    #[cold]
+    #[inline(never)]
     pub(super) fn expire_early(&mut self, now: Instant) {
         if let Some(e) = self.early.as_mut() {
             e.held.retain(|h| h.until > now);

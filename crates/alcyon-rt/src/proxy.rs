@@ -6813,7 +6813,7 @@ impl TcpSession {
             // client owes its `Finished`.
             || (self.cli_xprt.early_pending()
                 && (self.has_pending_output() || self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect))))
-            || (self.h3_early_pending() && self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)))
+            || (self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)) && self.h3_early_pending())
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.
