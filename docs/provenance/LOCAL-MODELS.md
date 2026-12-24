@@ -59,6 +59,7 @@ How the code came in:
 | gemini-4-carbon-medium | 2 |
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
+| Gemini Neon | 1 |
 
 ## Commits
 
@@ -548,3 +549,4 @@ How the code came in:
 | 2026-12-23 | C0416-BINDPORTZERO | Ternary-Bonsai-2.5-27B | `57830a962b` | not recorded | unmodified model output |
 | 2026-12-23 | C0417-SPOPDEFAULTBE | Ternary-Bonsai-2.5-27B | `8a3048b7ff` | not recorded | unmodified model output |
 | 2026-12-23 | C0418-TCPNOSRVTW | Ternary-Bonsai-2.5-27B | `cadf749c4d` | not recorded | unmodified model output |
+| 2026-12-24 | High | Gemini Neon | `c3bef38b7a` | not recorded | unmodified model output |

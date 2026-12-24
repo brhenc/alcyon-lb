@@ -12,7 +12,7 @@ if d=$(git describe --tags --match 'alcyon-*' --abbrev=8 2>/dev/null); then
 else
     version="$pkg-g$commit"
 fi
-date=$(git log -1 --format=%cd --date=format:%Y/%m/%d)
+date=$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y/%m/%d)
 image=${1:-alcyon:$version}
 nice -n 19 "$engine" build -f packaging/container/Dockerfile -t "$image" \
     --build-arg JOBS="${JOBS:-16}" \

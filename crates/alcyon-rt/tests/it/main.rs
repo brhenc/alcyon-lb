@@ -898,4 +898,5 @@ mod spoe_types_1221;
 mod zero_rtt;
 mod quic_0rtt;
 mod quic_ssl_fc;
+mod build_date_epoch;
 mod h2_server_tunnels;
