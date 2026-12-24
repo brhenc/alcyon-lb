@@ -10172,9 +10172,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
-            self.admit_quic_connections();
-            self.adopt_quic_owners();
-            self.adopt_quic_streams();
+            // Asked after the serves above, which make the news; what the admission makes
+            // (`new_owned`, `accepted`) the two calls after it take in this same pass.
+            if self.quic_listeners.iter().any(crate::quic_listener::QuicListener::has_engine_news) {
+                self.admit_quic_connections();
+                self.adopt_quic_owners();
+                self.adopt_quic_streams();
+            }
             self.sync_quic_backend_fds();
             let mut quic_wake = std::mem::take(&mut self.wake_scratch);
             for ql in &mut self.quic_listeners {

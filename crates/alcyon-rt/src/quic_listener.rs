@@ -1087,6 +1087,14 @@ impl QuicListener {
         self.dirty = true;
     }
 
+    /// Whether the engine has a connection or a stream of this listener to admit, count or
+    /// adopt: a pass that only carries a request or an ACK of a connection already served has
+    /// none, and skips the walks that would find that out list by list (T672).
+    #[must_use]
+    pub fn has_engine_news(&self) -> bool {
+        !(self.closed.is_empty() && self.handshaken.is_empty() && self.waiting.is_empty() && self.new_owned.is_empty() && self.accepted.is_empty())
+    }
+
     /// Connections that ended since the last call, with whether each had been admitted.
     pub fn take_closed(&mut self) -> Vec<(ConnHandle, bool)> {
         std::mem::take(&mut self.closed)
