@@ -112,6 +112,7 @@ pub(crate) mod ring;
 pub(crate) mod resolvers;
 pub(crate) mod crt_store;
 pub(crate) mod mailers;
+pub(crate) mod names;
 pub(crate) mod peers;
 pub(crate) mod http_hardening;
 pub(crate) use http_hardening::*;
@@ -227,6 +228,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // numbering of the others (`Config::proxy_ids`) and for refusing a reused one.
     let mut proxy_order: Vec<(ProxyKind, usize)> = Vec::new();
     let mut proxy_lines: Vec<usize> = Vec::new();
+    let mut names = names::Names::default();
     // The line of each proxy's `guid`, by its place in `proxy_order`.
     let mut guid_lines: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
     let mut explicit_ids: Vec<(u32, &'static str, String, usize)> = Vec::new();
@@ -297,6 +299,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
+                names.defaults(tokens, kw)?;
                 check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if tokens.len() >= 2 && !tokens[1].text.is_empty() && tokens[1].text != "from" {
                     defaults_lines.insert(tokens[1].text.clone(), kw.line);
@@ -378,6 +381,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
+                names.proxy(names::Kind::Listen, tokens, kw)?;
                 check_inheritance(Inheritor::Listen, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Listen, listens.len()));
                 proxy_lines.push(kw.line);
@@ -411,6 +415,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
+                names.proxy(names::Kind::Frontend, tokens, kw)?;
                 check_inheritance(Inheritor::Frontend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 proxy_order.push((ProxyKind::Frontend, frontends.len()));
                 proxy_lines.push(kw.line);
@@ -444,6 +449,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
+                names.proxy(names::Kind::Backend, tokens, kw)?;
                 check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
                 if !tokens.iter().any(|t| t.text == "from") {
                     if let Some(d) = anon_defaults.last_mut() {
@@ -505,7 +511,8 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                cur_section = Some(CurrentSection::LogForward(ring::parse_log_forward_header(tokens, kw, &log_forwards)?));
+                names.log_forward(tokens, kw)?;
+                cur_section = Some(CurrentSection::LogForward(ring::parse_log_forward_header(tokens, kw)?));
             }
             "log-profile" => {
                 flush_current_section(

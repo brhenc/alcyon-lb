@@ -23,13 +23,13 @@ pub(crate) fn parse_mailers_header(
     };
     if let Some(prev) = existing.iter().find(|m| m.name == name.text) {
         // The duplicate is reported as an alert that names where it was seen and where the
-        // first section was declared (`{at}` and `{file}` are filled in by the alert
+        // first section was declared (`{at}` and `{at:<line>}` are filled in by the alert
         // printer, matching HAProxy's own "declared at <file>:<line>").
         return Err(ConfigError::alerts(vec![(
             kw.line,
             format!(
-                "Parsing {{at}}: mailers section '{}' has the same name as another mailers \
-                 section declared at {{file}}:{}.",
+                "config : Parsing {{at}}: mailers section '{}' has the same name as another mailers \
+                 section declared at {{at:{}}}.",
                 name.text, prev.line
             ),
         )]));

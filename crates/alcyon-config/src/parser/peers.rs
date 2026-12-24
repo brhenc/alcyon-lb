@@ -112,7 +112,7 @@ pub(crate) fn parse_header(tokens: &[Token], kw: &Token, done: &[Reading]) -> Re
     if let Some(first) = done.iter().find(|p| p.name == name) {
         return Err(ConfigError::alerts(vec![(
             kw.line,
-            format!("Parsing {{at}}: peers section '{name}' has the same name as another peers section declared at {{file}}:{}.", first.line),
+            format!("config : Parsing {{at}}: peers section '{name}' has the same name as another peers section declared at {{at:{}}}.", first.line),
         )]));
     }
     Ok(Reading {
