@@ -301,7 +301,7 @@ impl StatRow {
 
     /// The columns `HAProxy` prints for an object and Alcyon does not track: the per-protocol
     /// and TLS module counters (`h1_*`, `h2_*`, `ssl_*`),
-    /// the connection-pool gauges of a server, `lastsess`, `srid`, the session and request
+    /// `lastsess`, `srid`, the session and request
     /// counts by protocol and the backend's `agg_*`. They get what `HAProxy`
     /// prints for an object that has seen nothing (0, `lastsess` -1), so a consumer that
     /// reads them by name finds them (T245). `obj` is `F`, `B` or `S`.
@@ -345,9 +345,7 @@ impl StatRow {
                     self.default_to(n, "0");
                 }
                 self.default_to("lastsess", "-1");
-                for n in ["srid", "priv_idle_cur", "srv_icur", "idle_conn_cur", "safe_conn_cur", "used_conn_cur", "need_conn_est"] {
-                    self.default_to(n, "0");
-                }
+                self.default_to("srid", "0");
             }
         }
     }
@@ -836,7 +834,7 @@ fn fill_info_pairs(
     p.put("Idle_pct", format_args!("{}", idle_pct));
     crate::stats::with_node(|n| p.put("node", format_args!("{n}")));
     crate::stats::with_description(|d| if let Some(d) = d { p.put("description", format_args!("{d}")) });
-    p.put("Stopping", format_args!("{}", "0"));
+    p.put("Stopping", format_args!("{}", u8::from(alcyon_sample::STOPPING.load(std::sync::atomic::Ordering::Relaxed))));
     p.put("Jobs", format_args!("{}", "0"));
     p.put("Unstoppable Jobs", format_args!("{}", "0"));
     p.put("Listeners", format_args!("{}", crate::globalconn::listeners()));
@@ -1079,7 +1077,7 @@ pub(crate) fn write_server_row(
     proxy: &Proxy,
     s_idx: usize,
     check_state: Option<crate::check::CheckView<'_>>,
-    _pid: u32,
+    conns: crate::engine::SrvConns,
     iid: u32,
     sid: u32,
     legends: bool,
@@ -1171,7 +1169,7 @@ pub(crate) fn write_server_row(
     r.set("svname", srv_name);
     let c = proxy.srv_counters_if_init(s_idx).unwrap_or(&EMPTY);
     let n = crate::statcnt::snapshot(proxy, crate::statcnt::SRV + s_idx);
-    r.set("qcur", 0);
+    r.set("qcur", proxy.srv_set().queue_len(s_idx));
     r.set("qmax", 0);
     r.set("scur", scur);
     r.set("smax", {
@@ -1179,6 +1177,12 @@ pub(crate) fn write_server_row(
         if proxy.calculate_max_counters { m.max(scur) } else { m }
     });
     r.set("slim", slim);
+    r.set("srv_icur", conns.icur());
+    r.set("idle_conn_cur", conns.idle);
+    r.set("safe_conn_cur", conns.safe);
+    r.set("used_conn_cur", conns.used);
+    r.set("need_conn_est", conns.need);
+    r.set("priv_idle_cur", conns.own);
     r.set("stot", n.stot);
     // `http-response deny` counts in the hot row, `tcp-response reject` in the transaction counters.
     r.set("dresp", n.dresp + c.denied_resp.load(std::sync::atomic::Ordering::Relaxed));
@@ -1644,7 +1648,7 @@ impl StatCursor {
                             continue;
                         }
                     }
-                    write_server_row(out, self.fmt, p, s, crate::stats_html::check_of(p, checks, i, s), pid, p.ids.iid, sid, self.legends, self.desc);
+                    write_server_row(out, self.fmt, p, s, crate::stats_html::check_of(p, checks, i, s), proxies.srv_conns(i, s), p.ids.iid, sid, self.legends, self.desc);
                     break;
                 }
                 ST_BACKEND => {

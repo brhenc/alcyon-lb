@@ -434,6 +434,7 @@ mod htx_byte_counts;
 mod htx_primary_body;
 mod htx_primary_response;
 mod idle_conn_events;
+mod idle_conn_gauges;
 mod idle_pool_fd_ratio;
 mod idle_pool_shared;
 mod invented_timeout_fetches;

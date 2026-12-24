@@ -2855,35 +2855,18 @@ impl CliApplet {
                 let addr_str = addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "-".to_string());
                 let port_str = addr.map(|a| a.port().to_string()).unwrap_or_else(|| "-".to_string());
                 let purge_delay = p.ids.server_pool(s_idx).purge_delay_ms;
-                // `served` and `used_cur` both read the number of streams in flight on the
-                // server (`actconn`): `served` is the stream count, `used_cur` the connection
-                // count, and both are 1 on the oracle while a request is held open.
                 let served = p.srv_set().actconn_at(s_idx);
-                let used_cur = served;
-                let (idle_cur, used_max, need_est): (usize, u32, u32) = match ctx.idle_pools {
-                    Some(pools) => {
-                        let (idle, peak, est) = pools.srv_need_read(Some(&ctx.proxies), (p_idx, s_idx), used_cur);
-                        (idle, peak, est)
-                    }
-                    None => (0, used_cur, used_cur),
-                };
-                let (unsafe_nb, safe_nb) = match ctx.idle_pools {
-                    Some(pools) => {
-                        let safe: usize = pools.per_thread_safe((p_idx, s_idx)).iter().sum();
-                        (idle_cur.saturating_sub(safe), safe)
-                    }
-                    None => (idle_cur, 0),
-                };
+                let c = ctx.proxies.srv_conns(p_idx, s_idx);
                 let idle_lim = p.ids.server_pool(s_idx).max_conn;
                 let idle_per_thr = match ctx.idle_pools {
                     Some(pools) => pools.per_thread_idle((p_idx, s_idx)),
                     None => vec![0; nbthread],
                 };
                 let mut row = format!(
-                    "{}/{} {}/{} {} {} - {} {} {} {} {} 0 {} {} {} {}",
+                    "{}/{} {}/{} {} {} - {} {} {} {} {} {} {} {} {} {}",
                     p.name, srv.name(), p.ids.iid, s_idx + 1, addr_str, port_str,
-                    purge_delay, served, used_cur, used_max, need_est,
-                    unsafe_nb, safe_nb, idle_lim, idle_cur,
+                    purge_delay, served, c.used, c.used_max, c.need, c.own,
+                    c.idle, c.safe, idle_lim, c.icur(),
                 );
                 if idle_lim != 0 {
                     for v in &idle_per_thr {

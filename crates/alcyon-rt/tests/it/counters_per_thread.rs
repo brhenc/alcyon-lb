@@ -229,11 +229,13 @@ fn traffic(d: &Daemon) {
 }
 
 /// `show stat` as `(proxy, server, column) -> value`, without the columns that depend on
-/// when they are read: rates, ages, the timing averages and maxima.
+/// when they are read: rates, ages, the timing averages and maxima; and without the connection
+/// gauges, which depend on the threads that happened to take the clients (T667).
 fn stat(d: &Daemon) -> BTreeMap<(String, String, String), String> {
     const VOLATILE: &[&str] = &[
         "rate", "rate_max", "req_rate", "req_rate_max", "conn_rate", "conn_rate_max", "lastsess", "lastchg", "qtime",
         "ctime", "rtime", "ttime", "qtime_max", "ctime_max", "rtime_max", "ttime_max", "downtime", "check_duration",
+        "srv_icur", "idle_conn_cur", "safe_conn_cur", "used_conn_cur", "need_conn_est", "priv_idle_cur",
     ];
     let out = cli(d, "show stat");
     let mut lines = out.lines();
@@ -267,7 +269,7 @@ fn info(d: &Daemon) -> BTreeMap<String, String> {
 
 /// The Prometheus scrape as `metric{labels} -> value`, the same families left out.
 fn metrics(d: &Daemon) -> BTreeMap<String, String> {
-    const VOLATILE: &[&str] = &["rate", "time", "uptime", "last_", "pool", "memory", "idle", "tasks", "run_queue", "pid", "limit", "max_", "worker_id", "process_bytes_out"];
+    const VOLATILE: &[&str] = &["rate", "time", "uptime", "last_", "pool", "memory", "idle", "tasks", "run_queue", "pid", "limit", "max_", "worker_id", "process_bytes_out", "used_connections", "need_connections"];
     let mut c = TcpStream::connect(("127.0.0.1", d.prom)).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(10))).ok();
     c.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("write");
