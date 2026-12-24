@@ -330,46 +330,17 @@ fn validate(hdr: &str) -> Option<Forwarded<'_>> {
     (f.steps != 0).then_some(f)
 }
 
-/// What `HAProxy`'s `req.hdr()` would hand the converter for the value `s`: the last
-/// comma-separated value (`http_find_hdr_value_end()`: commas inside a quoted string, with
-/// its backslash pairs, do not count), without its surrounding whitespace. A value without a
-/// comma is left as it is.
-///
-/// Alcyon's `req.hdr()` returns the whole line, so the converters pick the last value here to
-/// keep `req.hdr(forwarded),rfc7239_field(for)` answering as on `HAProxy`. The cost is
-/// `req.fhdr()`: `HAProxy` validates the whole line there, and any comma before the fourth
-/// parameter makes it invalid. Remove this once `req.hdr()` splits values itself.
-fn last_value(s: &str) -> &str {
-    let (mut quoted, mut qdpair, mut last) = (false, false, None);
-    for (at, c) in s.bytes().enumerate() {
-        if qdpair {
-            qdpair = false;
-        } else if quoted {
-            match c {
-                b'\\' => qdpair = true,
-                b'"' => quoted = false,
-                _ => {}
-            }
-        } else if c == b'"' {
-            quoted = true;
-        } else if c == b',' {
-            last = Some(at);
-        }
-    }
-    last.map_or(s, |at| s[at + 1..].trim_matches([' ', '\t']))
-}
-
 /// `rfc7239_is_valid`: whether `s` is a well formed `Forwarded` value.
 #[must_use]
 pub fn is_valid(s: &str) -> bool {
-    validate(last_value(s)).is_some()
+    validate(s).is_some()
 }
 
 /// `rfc7239_field(<name>)`: the raw value of `name` (for, by, host or proto), unquoted, when it
 /// was validated.
 #[must_use]
 pub fn field(s: &str, name: &str) -> Option<String> {
-    let f = validate(last_value(s))?;
+    let f = validate(s)?;
     let (step, value) = match name {
         "for" => (FWD_FOR, f.nfor),
         "by" => (FWD_BY, f.nby),

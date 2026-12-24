@@ -3689,38 +3689,20 @@ impl Registry {
             |ctx, args| header_all(ctx, args, true, false).into_iter().map(strl2ic_sample).collect(),
         );
 
-        let hdr_ip_fetch: FetchFn = |ctx, args| {
-            let name = args.first()?;
-            let val = get_req_header(ctx, name)?;
-            parse_ip_str(&val)
-        };
-        self.register_fetch(FetchDesc {
-            name: "req.hdr_ip",
-            out_type: SampleType::Ipv4,
-            func: hdr_ip_fetch,
-        });
-        self.register_fetch(FetchDesc {
-            name: "hdr_ip",
-            out_type: SampleType::Ipv4,
-            func: hdr_ip_fetch,
-        });
-
-        let res_hdr_ip_fetch: FetchFn = |ctx, args| {
-            let name = args.first()?;
-            let val = get_res_header(ctx, name)?;
-            parse_ip_str(&val)
-        };
-        // T326: res.hdr_ip registered once with a named FetchFn so the deprecated alias shdr_ip below shares it
-        self.register_fetch(FetchDesc {
-            name: "res.hdr_ip",
-            out_type: SampleType::Ipv4,
-            func: res_hdr_ip_fetch,
-        });
-        self.register_fetch(FetchDesc {
-            name: "shdr_ip",
-            out_type: SampleType::Ipv4,
-            func: res_hdr_ip_fetch,
-        });
+        // T694: `smp_fetch_hdr_ip`: the value `smp_fetch_hdr` gives, when it is an address; an ACL
+        // tries each value that is one. `shdr_ip` is the deprecated alias of `res.hdr_ip` (T326).
+        self.register_iterating(
+            &["req.hdr_ip", "hdr_ip"],
+            SampleType::Ipv4,
+            |ctx, args| header_one_b(ctx, args, false, false).and_then(|v| header_ip(&v)),
+            |ctx, args| header_ips(ctx, args, false),
+        );
+        self.register_iterating(
+            &["res.hdr_ip", "shdr_ip"],
+            SampleType::Ipv4,
+            |ctx, args| header_one_b(ctx, args, true, false).and_then(|v| header_ip(&v)),
+            |ctx, args| header_ips(ctx, args, true),
+        );
 
         // T337: `smp_fetch_cookie`: the last cookie of that name (the first cookie when no name
         // is given) as a sample, every one in an ACL.
@@ -3835,18 +3817,13 @@ impl Registry {
 
         // T326: req.body_param, `smp_fetch_body_param`: a raw (not URL-decoded) parameter of the
         // request body, binary like HAProxy's (SMP_T_BIN), so a non-UTF-8 value keeps its bytes.
-        self.register_fetch(FetchDesc {
-            name: "req.body_param",
-            out_type: SampleType::Bin,
-            func: |ctx, args| {
-                let body = ctx.req_body().or_else(|| ctx.htx_slice().map(|h| h.body_bytes().into()))?;
-                let name = args.first().map_or(&b""[..], |s| s.as_bytes());
-                // HAProxy looks only at the flag's first character (`*area == 'i'`).
-                let insensitive = args.get(1).is_some_and(|s| s.starts_with('i'));
-                // `smp_fetch_body_param` is `smp_fetch_param` with `&` as the delimiter (T337).
-                url_param_values(&body, name, b'&', insensitive).first().map(|v| Sample::Bin(v.to_vec()))
-            },
-        });
+        // An ACL tries each one.
+        self.register_iterating(
+            &["req.body_param"],
+            SampleType::Bin,
+            |ctx, args| body_params(ctx, args).into_iter().next(),
+            |ctx, args| body_params(ctx, args),
+        );
 
         self.register_fetch(FetchDesc {
             name: "res.body",
@@ -9175,38 +9152,15 @@ fn get_req_header(ctx: &SampleContext, name: &str) -> Option<String> {
     None
 }
 
-/// T327: the end of the header value starting at `s` in `b`: the next comma outside a quoted
-/// string, or the end. A port of `http_find_hdr_value_end` in the oracle (a backslash inside
-/// quotes escapes the next byte).
-fn hdr_value_end(b: &[u8], s: usize) -> usize {
-    let (mut quoted, mut qdpair) = (false, false);
-    for (i, &c) in b.iter().enumerate().skip(s) {
-        if qdpair {
-            qdpair = false;
-        } else if quoted {
-            match c {
-                b'\\' => qdpair = true,
-                b'"' => quoted = false,
-                _ => {}
-            }
-        } else if c == b'"' {
-            quoted = true;
-        } else if c == b',' {
-            return i;
-        }
-    }
-    b.len()
-}
-
 /// T327: the comma-separated values of one header line as `http_find_header(full=0)` walks
 /// them: split at commas outside quoted strings, each trimmed of blanks. An empty line or an
 /// empty element is one (empty) value, so `"a,,b,"` gives four.
 fn hdr_values(v: &str) -> Vec<&str> {
     let b = v.as_bytes();
     let mut out = Vec::new();
-    let mut s = 0;
+    let (mut s, mut ends) = (0, alcyon_proto::value_ends::ValueEnds::default());
     loop {
-        let n = hdr_value_end(b, s);
+        let n = ends.end(b, s);
         out.push(v[s..n].trim_matches([' ', '\t']));
         if n >= b.len() {
             return out;
@@ -9269,6 +9223,48 @@ fn header_visit_b<'c>(ctx: &'c SampleContext<'_>, args: &[String], res: bool, fu
             go = f(Smp::Str(v));
         }
     });
+}
+
+/// The address a header value is for `smp_fetch_hdr_ip`: an IPv4 one, alone or with a port, or an
+/// IPv6 one, alone or in brackets.
+fn header_ip(v: &[u8]) -> Option<Sample> {
+    let (v4, rest) = url2ipv4(v).unzip();
+    match (v4, rest) {
+        (Some(ip), Some([])) => return Some(Sample::Ipv4(ip)),
+        (Some(ip), Some([b':', port @ ..])) if !port.is_empty() && port.iter().all(u8::is_ascii_digit) => {
+            let n = port.iter().fold(0u32, |n, c| n.saturating_mul(10).saturating_add(u32::from(c - b'0')));
+            return (n <= 65535).then_some(Sample::Ipv4(ip));
+        }
+        _ => {}
+    }
+    let v6 = v.strip_prefix(b"[").and_then(|v| v.strip_suffix(b"]")).unwrap_or(v);
+    std::str::from_utf8(v6).ok()?.parse().ok().map(Sample::Ipv6)
+}
+
+/// `url2ipv4` (`src/tools.c`): the four decimal numbers that `v` starts with, whatever zeros are in
+/// front of them, and what follows.
+fn url2ipv4(v: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
+    let len = v.iter().position(|c| !c.is_ascii_digit() && *c != b'.').unwrap_or(v.len());
+    let (text, rest) = v.split_at(len);
+    let mut octets = [0u8; 4];
+    let mut parts = text.split(|&c| c == b'.');
+    for octet in &mut octets {
+        let part = parts.next().filter(|p| !p.is_empty())?;
+        *octet = part.iter().try_fold(0u8, |n, c| n.checked_mul(10)?.checked_add(c - b'0'))?;
+    }
+    parts.next().is_none().then_some((Ipv4Addr::from(octets), rest))
+}
+
+/// The addresses of a header an ACL tries: the values that are none are passed over.
+fn header_ips(ctx: &SampleContext, args: &[String], res: bool) -> Vec<Sample> {
+    let mut out = Vec::new();
+    header_visit_b(ctx, args, res, false, &mut |v| {
+        if let Smp::Str(b) = v {
+            out.extend(header_ip(&b));
+        }
+        true
+    });
+    out
 }
 
 fn header_all(ctx: &SampleContext, args: &[String], res: bool, full: bool) -> Vec<String> {
@@ -9359,9 +9355,9 @@ fn visit_header_values_b<'c>(ctx: &'c SampleContext<'_>, name: &str, res: bool, 
             f(sub_trimmed(&line, 0..line.len()));
             return;
         }
-        let mut s = 0;
+        let (mut s, mut ends) = (0, alcyon_proto::value_ends::ValueEnds::default());
         loop {
-            let n = hdr_value_end(&line, s);
+            let n = ends.end(&line, s);
             f(sub_trimmed(&line, s..n));
             if n >= line.len() {
                 return;
@@ -9445,6 +9441,16 @@ fn url_param_fetch(ctx: &SampleContext, args: &[String], iterate: bool) -> Vec<S
     vals.into_iter().map(|v| String::from_utf8_lossy(v).into_owned()).collect()
 }
 
+/// The parameters `smp_fetch_body_param` gives (`req.body_param([<name>[,i]])`): `smp_fetch_param`
+/// on the request body with `&` as the delimiter (T337).
+fn body_params(ctx: &SampleContext, args: &[String]) -> Vec<Sample> {
+    let Some(body) = ctx.req_body().or_else(|| ctx.htx_slice().map(|h| h.body_bytes().into())) else { return Vec::new() };
+    let name = args.first().map_or(&b""[..], |s| s.as_bytes());
+    // HAProxy looks only at the flag's first character (`*area == 'i'`).
+    let insensitive = args.get(1).is_some_and(|s| s.starts_with('i'));
+    url_param_values(&body, name, b'&', insensitive).into_iter().map(|v| Sample::Bin(v.to_vec())).collect()
+}
+
 /// T337: every value `http_find_next_url_param` (`src/http.c`) finds in the parameter list
 /// `qs`, in order, each search starting where the last value ended. `&`, `;` and `delim` end a
 /// parameter (`http_is_param_delimiter`); a name matches only at the start of a parameter and
@@ -9491,7 +9497,10 @@ fn url_param_values<'a>(qs: &'a [u8], name: &[u8], delim: u8, insensitive: bool)
             }
         };
         let stop = qs[start..].iter().position(|&c| is_delim(c)).map_or(end, |p| start + p);
-        out.push(&qs[start..stop]);
+        // A string sample cannot contain a NUL: the search goes on (T694).
+        if !qs[start..stop].contains(&0) {
+            out.push(&qs[start..stop]);
+        }
         // `smp_fetch_param` sets `SMP_F_NOT_LAST` only while the list goes on.
         if stop >= end {
             break;
@@ -12136,7 +12145,8 @@ fn pb_convert(buf: &[u8], args: &[String], grpc: bool) -> Option<Sample> {
         return pb_lookup(buf, &mut pos, &mut left, &ids, ty);
     }
     while left > 5 {
-        let flag = *buf.get(pos)?;
+        // The Compressed-Flag is 0 or 1, or this is no gRPC message.
+        let flag = *buf.get(pos).filter(|f| **f <= 1)?;
         let size = buf.get(pos.checked_add(1)?..pos.checked_add(5)?)?;
         let msg_len = usize::try_from(u32::from_be_bytes(size.try_into().ok()?)).ok()?;
         pos += 5;
@@ -12144,16 +12154,15 @@ fn pb_convert(buf: &[u8], args: &[String], grpc: bool) -> Option<Sample> {
         if left < msg_len {
             return None;
         }
-        if flag != 0 {
-            // A compressed gRPC frame is never parsed: skip it and try the next one.
-            pos += msg_len;
-            left -= msg_len;
-            continue;
+        // A compressed message cannot be read: it is skipped. A failed lookup stops anywhere in the
+        // message, and the next one starts where this one ends (T694).
+        let (mut at, mut msg_left) = (pos, msg_len);
+        if flag == 0 {
+            if let Some(s) = pb_lookup(buf, &mut at, &mut msg_left, &ids, ty) {
+                return Some(s);
+            }
         }
-        let mut msg_left = msg_len;
-        if let Some(s) = pb_lookup(buf, &mut pos, &mut msg_left, &ids, ty) {
-            return Some(s);
-        }
+        pos += msg_len;
         left -= msg_len;
     }
     None
@@ -12305,28 +12314,7 @@ fn h1_htx_headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>, request
 fn clean_header_list(value: &str, mut drop: impl FnMut(&str) -> bool) -> std::borrow::Cow<'_, str> {
     let bytes = value.as_bytes();
     let lws = |ch: u8| matches!(ch, b' ' | b'\t' | b'\r' | b'\n');
-    // The end of the element starting at `at`: the next comma outside quotes (`http_find_hdr_value_end`).
-    let elem_end = |mut at: usize| {
-        let (mut quoted, mut qdpair) = (false, false);
-        while at < bytes.len() {
-            let ch = bytes[at];
-            if qdpair {
-                qdpair = false;
-            } else if quoted {
-                if ch == b'\\' {
-                    qdpair = true;
-                } else if ch == b'"' {
-                    quoted = false;
-                }
-            } else if ch == b'"' {
-                quoted = true;
-            } else if ch == b',' {
-                return at;
-            }
-            at += 1;
-        }
-        at
-    };
+    let mut ends = alcyon_proto::value_ends::ValueEnds::default();
     let (mut start, mut elem_start, mut kept) = (0, 0, 0);
     let mut rewritten: Option<String> = None;
     while start < bytes.len() {
@@ -12334,7 +12322,7 @@ fn clean_header_list(value: &str, mut drop: impl FnMut(&str) -> bool) -> std::bo
             start += 1;
             continue;
         }
-        let end = elem_end(start);
+        let end = ends.end(bytes, start);
         let mut word_end = end;
         while word_end > start && lws(bytes[word_end - 1]) {
             word_end -= 1;

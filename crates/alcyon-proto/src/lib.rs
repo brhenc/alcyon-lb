@@ -94,6 +94,7 @@ pub mod session;
 pub mod stream;
 pub mod transport;
 pub mod upgrade;
+pub mod value_ends;
 pub mod vio;
 
 pub use actions::{

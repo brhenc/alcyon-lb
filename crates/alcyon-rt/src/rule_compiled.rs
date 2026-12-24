@@ -157,6 +157,23 @@ pub struct Format {
     /// It reads the stream's measures ([`LogFormat::needs_stream`]) / the request line.
     stream: bool,
     line: bool,
+    /// How many back-references its text has ([`count_backrefs`]).
+    backrefs: usize,
+}
+
+/// `exp_replace_count_backrefs` (`src/regex.c`): the `\0`..`\9` in a replacement. A backslash before
+/// anything else is a plain character.
+#[must_use]
+pub fn count_backrefs(text: &str) -> usize {
+    let (mut n, mut b) = (0, text.as_bytes());
+    while let Some(at) = b.iter().position(|&c| c == b'\\') {
+        b = &b[at + 1..];
+        if let [b'0'..=b'9', rest @ ..] = b {
+            n += 1;
+            b = rest;
+        }
+    }
+    n
 }
 
 /// What a format with only text and samples is given in place of the stream's data.
@@ -203,7 +220,7 @@ impl Format {
         let stream = lf.needs_stream();
         let line = note_request_line(lf.uses_request_line());
         let parts = lf.parts().filter(|_| literal.is_none());
-        Ok(Self { lf: Some(lf), literal, parts, http, alias, stream, line })
+        Ok(Self { lf: Some(lf), literal, parts, http, alias, stream, line, backrefs: count_backrefs(fmt) })
     }
 
     /// `fmt` compiled; `http` is whether a sample is written `%XX`-encoded, as a header's or a
@@ -217,7 +234,7 @@ impl Format {
         let stream = lf.as_ref().is_some_and(LogFormat::needs_stream);
         let line = note_request_line(lf.as_ref().is_some_and(LogFormat::uses_request_line));
         let parts = lf.as_ref().and_then(LogFormat::parts).filter(|_| literal.is_none());
-        Self { lf, literal, parts, http, alias, stream, line }
+        Self { lf, literal, parts, http, alias, stream, line, backrefs: count_backrefs(fmt) }
     }
 
     /// Rendered and appended to `out`. `data` is what the caller knows of the stream; without
@@ -259,6 +276,18 @@ impl Format {
         } else {
             self.render_into(out, ctx, registry, None);
         }
+    }
+
+    /// The replacement of a `replace-*` rule, rendered to `out` (of a response rule when `status` is
+    /// given). False when the rewrite must fail: a sample added a back-reference or took one away,
+    /// and only the configuration may name what the regex caught (T694).
+    #[must_use]
+    pub fn render_replacement(&self, out: &mut String, ctx: &SampleContext, registry: &Registry, status: Option<u16>) -> bool {
+        match status {
+            Some(status) => self.render_response_into(out, ctx, registry, status),
+            None => self.render_into(out, ctx, registry, None),
+        }
+        self.literal.is_some() || count_backrefs(out) == self.backrefs
     }
 
     /// Whether the format reads the request line ([`LogFormat::uses_request_line`]).

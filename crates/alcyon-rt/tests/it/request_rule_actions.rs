@@ -349,7 +349,7 @@ fn set_header_replace_header_and_replace_value() {
 /// does not match, and `del-header`. Measured (what the server received):
 ///
 /// ```text
-/// a: <A.q0>          "v",           replace-header "v" '<\x41\.\q\x2g>'  (\x2g is 0x30, as HAProxy computes it)
+/// a: <\x41\.\q\x2g>   "v",      replace-header "v" '<\x41\.\q\x2g>'  (3.6; `<A.q0>` up to 3.5)
 /// b: "x,1",[y]       '"x,1", y1',   replace-value '^(.)1$' '[\1]'
 /// q: <|z>            'z',           replace-value '^(z)(w)?$' '<\2|\1>'
 /// x-srv: 1           replace-header X-Srv nomatch z
@@ -376,24 +376,24 @@ fn replacement_escapes_quoted_values_and_misses() {
     let resp = one(fe, "GET / HTTP/1.1\r\nHost: x\r\nX-Srv: 1\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n");
     assert_eq!(
         seen(&resp),
-        ["host: x", "x-srv: 1", "a: <A.q0>", "b: \"x,1\",[y]", "q: <|z>", "b2: \"x\\\",1\",[y]"],
+        ["host: x", "x-srv: 1", r"a: <\x41\.\q\x2g>", "b: \"x,1\",[y]", "q: <|z>", "b2: \"x\\\",1\",[y]"],
         "{resp:?}"
     );
 }
 
-/// A replacement that ends inside an escape fails the rewrite (`exp_replace` returns -1),
-/// which in strict mode is the 500. Measured with `add-header x v` then `replace-header x v
-/// 'a\'` (or `'a\x4'`): `HTTP/1.1 500 Internal Server Error`.
+/// A backslash that no digit follows is a plain character, at the end too, since `HAProxy` 3.6
+/// (T694; up to 3.5 `\x4` or a last backslash failed the rewrite). Measured with `add-header x v`
+/// then `replace-header x v 'a\'` (or `'a\x4'`).
 #[test]
-fn a_replacement_cut_short_fails_the_rewrite() {
-    for repl in ["'a\\'", "'a\\x4'"] {
+fn a_backslash_without_a_digit_is_kept() {
+    for (repl, want) in [("'a\\'", "x: a\\"), ("'a\\x4'", "x: a\\x4")] {
         let cfg = format!(
             "{DEFAULTS}listen l\n  bind {{fe}}\n  http-request add-header x v\n  \
              http-request replace-header x v {repl}\n  server s {{srv}}\n"
         );
         let (_alcyon, fe) = start(&cfg, Some(echo_server()));
         let resp = one(fe, G);
-        assert!(resp.starts_with("HTTP/1.1 500 "), "{repl}: {resp:?}");
+        assert!(resp.lines().any(|l| l == want), "{repl}: {resp:?}");
     }
 }
 

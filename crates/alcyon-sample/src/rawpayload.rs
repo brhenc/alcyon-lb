@@ -31,6 +31,11 @@ impl<T> Raw<T> {
     }
 }
 
+/// A string sample, which cannot contain a NUL: a match would see only what is before it (T694).
+fn no_nul(v: Vec<u8>) -> Raw<Vec<u8>> {
+    if v.contains(&0) { Raw::No } else { Raw::Found(v) }
+}
+
 /// The room the buffer leaves for incoming data (`channel_recv_limit` for the default
 /// `tune.bufsize` of 16384 and `tune.maxrewrite` of 1024): `req.ssl_ver` does not wait for
 /// a record longer than that.
@@ -378,7 +383,7 @@ pub fn sni(d: &[u8]) -> Raw<Vec<u8>> {
                 return Raw::No;
             }
             if name_type == 0 {
-                return Raw::Found(slice(d, p + 9, name_len));
+                return no_nul(slice(d, p + 9, name_len));
             }
         }
         hs_len -= 4 + l;
@@ -405,7 +410,10 @@ pub fn alpn(d: &[u8]) -> Raw<Vec<Vec<u8>>> {
                 if name_len + off - 3 > l {
                     break;
                 }
-                names.push(slice(d, ext + off + 1, name_len));
+                let name = slice(d, ext + off + 1, name_len);
+                if !name.contains(&0) {
+                    names.push(name);
+                }
                 if name_len + off - 3 < l {
                     off += name_len + 1;
                 } else {
@@ -480,7 +488,7 @@ pub fn rdp_cookie(d: &[u8], name: Option<&str>) -> Raw<Vec<u8>> {
     if b(d, p + 1) != i64::from(b'\n') {
         return Raw::No;
     }
-    Raw::Found(slice(d, start, p - start))
+    no_nul(slice(d, start, p - start))
 }
 
 /// `req.rdp_cookie_cnt`: 1 if the cookie is there, 0 if it cannot be, nothing while unsure.

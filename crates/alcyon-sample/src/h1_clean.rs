@@ -17,30 +17,6 @@ fn is_lws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-/// The end of the element that starts at `s` (`http_find_hdr_value_end`, `src/http.c`): the
-/// next comma outside a quoted string, or the end of the value.
-fn value_end(v: &[u8], mut s: usize) -> usize {
-    let (mut quoted, mut qdpair) = (false, false);
-    while s < v.len() {
-        let c = v[s];
-        if qdpair {
-            qdpair = false;
-        } else if quoted {
-            if c == b'\\' {
-                qdpair = true;
-            } else if c == b'"' {
-                quoted = false;
-            }
-        } else if c == b'"' {
-            quoted = true;
-        } else if c == b',' {
-            return s;
-        }
-        s += 1;
-    }
-    s
-}
-
 /// `value` without the elements `drop` selects, rewritten the way `HAProxy` rewrites it in
 /// place (`http_remove_header_value`, `include/haproxy/http.h`, and the same loop in
 /// `h1_parse_connection_header`/`h1_parse_upgrade_header`): until the first dropped element
@@ -54,12 +30,13 @@ pub fn drop_items(value: &str, mut drop: impl FnMut(&str) -> bool) -> String {
     // `p`: the end of the last element seen. `out.len() == p` is the C's
     // `hv->ptr + hv->len == p`: no rewrite done till now.
     let (mut p, mut w) = (0, 0);
+    let mut ends = alcyon_proto::value_ends::ValueEnds::default();
     while w < v.len() {
         if is_lws(v[w]) {
             w += 1;
             continue;
         }
-        let n = value_end(v, w);
+        let n = ends.end(v, w);
         let mut len = n - w;
         while len > 0 && is_lws(v[w + len - 1]) {
             len -= 1;

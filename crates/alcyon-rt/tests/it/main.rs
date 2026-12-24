@@ -255,6 +255,7 @@ mod cli_unknown_command;
 mod cli_startup_logs;
 mod cli_socket_prebind;
 mod cli_src_dst;
+mod client_bytes_in_rules;
 mod client_gone_while_blocked;
 mod client_keepalive;
 mod keepalive_prefer_last;

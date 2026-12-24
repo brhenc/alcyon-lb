@@ -21150,7 +21150,8 @@ impl EngineDispatcher<'_> {
                         };
                         match step {
                             None => {}
-                            Some(Err(())) => return Err(500),
+                            Some(Err(())) if STRICT_MODE.get() => return Err(500),
+                            Some(Err(())) => {}
                             Some(Ok(rebuilt)) => {
                                 if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                                     return Err(500);
@@ -21179,7 +21180,8 @@ impl EngineDispatcher<'_> {
                         };
                         match step {
                             None => {}
-                            Some(Err(())) => return Err(500),
+                            Some(Err(())) if STRICT_MODE.get() => return Err(500),
+                            Some(Err(())) => {}
                             Some(Ok(rebuilt)) => {
                                 if !req_set_uri(&mut entry.sess, rebuilt) && STRICT_MODE.get() {
                                     return Err(500);
@@ -21195,7 +21197,8 @@ impl EngineDispatcher<'_> {
                         };
                         match step {
                             None => {}
-                            Some(Err(())) => return Err(500),
+                            Some(Err(())) if STRICT_MODE.get() => return Err(500),
+                            Some(Err(())) => {}
                             Some(Ok(rebuilt)) => {
                                 if !(req_set_uri(&mut entry.sess, rebuilt) && req_update_host(&mut entry.sess)) && STRICT_MODE.get() {
                                     return Err(500);
@@ -21548,8 +21551,8 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::ReplaceHeader { name, regex, .. } => {
                         let mut repl = crate::reuse::string();
-                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(&entry.sess), registry, None));
-                        let failed = replace_req_header(&mut entry.sess, name, regex, &repl).is_err();
+                        let ours = rc.fmt.as_ref().is_none_or(|f| f.render_replacement(&mut repl, &make_ctx!(&entry.sess), registry, None));
+                        let failed = if ours { replace_req_header(&mut entry.sess, name, regex, &repl).is_err() } else { STRICT_MODE.get() };
                         crate::reuse::give(repl);
                         if failed {
                             return Err(500);
@@ -21557,8 +21560,8 @@ impl EngineDispatcher<'_> {
                     }
                     alcyon_config::HttpReqAction::ReplaceValue { name, regex, .. } => {
                         let mut repl = crate::reuse::string();
-                        rc.fmt.iter().for_each(|f| f.render_into(&mut repl, &make_ctx!(&entry.sess), registry, None));
-                        let failed = replace_req_value(&mut entry.sess, name, regex, &repl).is_err();
+                        let ours = rc.fmt.as_ref().is_none_or(|f| f.render_replacement(&mut repl, &make_ctx!(&entry.sess), registry, None));
+                        let failed = if ours { replace_req_value(&mut entry.sess, name, regex, &repl).is_err() } else { STRICT_MODE.get() };
                         crate::reuse::give(repl);
                         if failed {
                             return Err(500);
@@ -25824,8 +25827,8 @@ fn res_htx_resize(free: usize, take: usize) -> bool {
 /// `http_action_replace_uri` (`src/http_act.c`) on `part` (the path, the path and query, or
 /// the whole target): `None` when `part` is empty or the regex does not match it; otherwise
 /// the replacement, a log-format string, expanded by [`exp_replace`] -- *all* of `part`
-/// becomes that, not only the matched text. `Err` for a replacement `exp_replace` cannot
-/// expand (a backslash cut short).
+/// becomes that, not only the matched text. `Err` for a rewrite that fails: a back-reference
+/// that is not the configuration's, whether the regex matches or not, or a line break.
 fn replace_uri_part(
     part: &str,
     regex: &str,
@@ -25833,65 +25836,36 @@ fn replace_uri_part(
     ctx: &SampleContext,
     registry: &Registry,
 ) -> Option<Result<String, ()>> {
+    if part.is_empty() {
+        return None;
+    }
     let re = alcyon_regex::UserRegex::cached(regex).ok()?;
-    let caps = re.captures(part)?;
     let mut fmt = crate::reuse::string();
-    repl.iter().for_each(|f| f.render_into(&mut fmt, ctx, registry, None));
-    let out = exp_replace(&fmt, &caps).ok_or(());
+    let ours = repl.is_none_or(|f| f.render_replacement(&mut fmt, ctx, registry, None));
+    let out = if ours { re.captures(part).map(|caps| exp_replace(&fmt, &caps).ok_or(())) } else { Some(Err(())) };
     crate::reuse::give(fmt);
-    Some(out)
+    out
 }
 
-/// `exp_replace` (`src/regex.c`): `repl` with `\0`..`\9` replaced by that group of the
-/// match (nothing for a group that did not take part), `\xHH` by that byte -- computed as
-/// `HAProxy` computes it, which takes any two characters -- and a backslash before
-/// anything else dropped. `None`, a failed rewrite, for a backslash or `\x` cut short.
+/// `exp_replace` (`src/regex.c`, with `EXP_REPL_F_BACKREF_ONLY`): `repl` with `\0`..`\9` replaced
+/// by that group of the match (nothing for a group that did not take part); a backslash before
+/// anything else is a plain character. `None`, a failed rewrite, when the result has a line break
+/// or a NUL (`http_header_has_forbidden_char`).
 fn exp_replace(repl: &str, caps: &alcyon_regex::Captures<'_>) -> Option<String> {
-    let nibble = |c: u8| {
-        let n = c.to_ascii_uppercase().wrapping_sub(b'0');
-        if n > 9 { n.wrapping_sub(b'A' - b'9' - 1) } else { n }
-    };
-    let mut out = Vec::with_capacity(repl.len());
-    let mut s = repl.as_bytes();
-    while let Some((&c, rest)) = s.split_first() {
-        s = rest;
-        if c != b'\\' {
-            out.push(c);
-            continue;
-        }
-        let (&e, rest) = s.split_first()?;
-        s = rest;
-        if e.is_ascii_digit() {
-            if let Some(m) = caps.get(usize::from(e - b'0')) {
-                out.extend_from_slice(m.as_bytes());
-            }
-        } else if e == b'x' {
-            let (&[h1, h2], rest) = s.split_first_chunk::<2>()?;
-            out.push((nibble(h1) << 4).wrapping_add(nibble(h2)));
-            s = rest;
+    let mut out = String::with_capacity(repl.len());
+    let mut rest = repl;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(&d @ b'0'..=b'9') = rest.as_bytes().first() {
+            out.push_str(caps.get(usize::from(d - b'0')).unwrap_or(""));
+            rest = &rest[1..];
         } else {
-            out.push(e);
+            out.push('\\');
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
-}
-
-/// Where the header value starting `v` ends: the first comma outside a quoted string
-/// (`http_find_hdr_value_end`, `src/http.c`).
-fn hdr_value_end(v: &str) -> usize {
-    let b = v.as_bytes();
-    let mut i = 0;
-    let mut quoted = false;
-    while i < b.len() {
-        match b[i] {
-            b'\\' if quoted => i += 1,
-            b'"' => quoted = !quoted,
-            b',' if !quoted => return i,
-            _ => {}
-        }
-        i += 1;
-    }
-    b.len()
+    out.push_str(rest);
+    (!out.bytes().any(|c| matches!(c, b'\r' | b'\n' | 0))).then_some(out)
 }
 
 /// `replace-value`'s rewrite of one header line: each comma-separated value that `re`
@@ -25900,20 +25874,20 @@ fn hdr_value_end(v: &str) -> usize {
 /// `full` unset, `http_replace_header_value`). `None` when [`exp_replace`] fails.
 fn replace_each_value(v: &str, re: &alcyon_regex::UserRegex, repl: &str) -> Option<String> {
     let mut out = String::with_capacity(v.len());
-    let mut rest = v;
+    let mut ends = alcyon_proto::value_ends::ValueEnds::default();
+    let mut start = 0;
     loop {
-        let before = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-        let end = before + hdr_value_end(&rest[before..]);
-        let value = rest[before..end].trim_end_matches([' ', '\t']);
-        match re.captures(value) {
+        let end = ends.end(v.as_bytes(), start);
+        match re.captures(v[start..end].trim_matches([' ', '\t'])) {
             Some(caps) => out.push_str(&exp_replace(repl, &caps)?),
-            None => out.push_str(&rest[..end]),
+            None => out.push_str(&v[start..end]),
         }
-        let Some(next) = rest[end..].strip_prefix(',') else { break };
+        if end == v.len() {
+            return Some(out);
+        }
         out.push(',');
-        rest = next;
+        start = end + 1;
     }
-    Some(out)
 }
 
 /// One `http-response`/`http-after-response` action on the response head being rewritten:
@@ -26083,7 +26057,9 @@ fn res_action(
         let Some((re_str, _)) = act_fmt.split_once('\t') else { return Ok(true) };
         let Ok(re) = alcyon_regex::UserRegex::cached(re_str) else { return Ok(true) };
         return crate::reuse::with_string(|repl| {
-            rc.fmt.iter().for_each(|f| f.render_response_into(repl, ctx, registry, *status));
+            if !rc.fmt.as_ref().is_none_or(|f| f.render_replacement(repl, ctx, registry, Some(*status))) {
+                return failed();
+            }
             let mut h = rh.htx.borrow_mut();
             for i in 0..h.num_blocks() {
                 let new_v = match crate::txn::htx_header_at(&h, i) {
