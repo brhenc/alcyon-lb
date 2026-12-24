@@ -6066,6 +6066,18 @@ impl Registry {
         });
 
         self.register_converter(ConvDesc {
+            name: "tr",
+            in_type: TypeSpec::Exact(SampleType::Bin),
+            out_type: TypeSpec::Exact(SampleType::Bin),
+            func: |smp, args| {
+                let Sample::Bin(mut b) = smp else { return None };
+                // The arguments were checked when the configuration was read.
+                crate::tr::Table::new(args).ok()?.apply(&mut b);
+                Some(Sample::Bin(b))
+            },
+        });
+
+        self.register_converter(ConvDesc {
             name: "regsub",
             in_type: TypeSpec::Exact(SampleType::Str),
             out_type: TypeSpec::Exact(SampleType::Str),

@@ -34,6 +34,7 @@ pub mod rfc7239;
 pub mod registry;
 pub mod sample;
 pub mod spare;
+mod tr;
 pub mod vars;
 pub mod work;
 
