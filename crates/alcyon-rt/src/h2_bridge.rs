@@ -78,9 +78,9 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
     // come (`pump_request_body`): with the length the client gave, else chunked, as
     // `HAProxy` writes it.
     let has_data = stream.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Data(_) | HtxBlock::RawData(_) | HtxBlock::Trailer(_)));
-    // An extended CONNECT's DATA are the tunnel's, which no framing goes with.
+    // A CONNECT's DATA are the tunnel's, which no framing goes with (T692).
     // Every `content-length` the mux took is one length (E1), which it keeps.
-    let chunked = !stream.ext_connect && stream.req_content_length.is_none() && (has_data || !stream.rx_htx.is_eom());
+    let chunked = !stream.tunnel && stream.req_content_length.is_none() && (has_data || !stream.rx_htx.is_eom());
     let first_body = stream.rx_htx.blocks().iter().position(|b| matches!(b, HtxBlock::Eoh)).map_or(stream.rx_htx.blocks().len(), |i| i + 1);
     // `%U`, and the line `%r` prints, are those of the message the client sent:
     // `transfer-encoding: chunked` is added on output only, so the rules do not see it
@@ -211,6 +211,7 @@ pub fn start_request(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Opt
             start_adopted(core, h2_child.as_deref_mut(), rx, facts, abs_len, version, chunked);
             let no_mem = !core.req.alloc_if_needed();
             start_txn(core, conn, h2_child, adopted_framing(facts, chunked), adopted_req_htx(d.req_htx, facts), d.bad_request, no_mem);
+            note_connect(core, facts);
         }
         DispatchHead::Text(head) => start_text(core, conn, h2_child, &head, d.request_line.as_deref(), chunked, d.req_htx, d.bad_request, d.no_memory),
         DispatchHead::None => {
@@ -229,6 +230,7 @@ pub fn start_request(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Opt
 fn adopted_framing(facts: HeadFacts, chunked: bool) -> txn::Framing {
     match facts.content_length {
         _ if chunked => txn::Framing::Chunked,
+        _ if facts.tunnel => txn::Framing::None,
         Some(len) if len > 0 => txn::Framing::Length(len as u64),
         _ => txn::Framing::None,
     }
@@ -357,8 +359,9 @@ fn start_text(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Option<&mu
     let n = copy_into(core.req.writable(), &wire);
     core.req.commit(n);
     let wire_req = core.req.readable();
-    let framing = find_eoh(wire_req).map_or(txn::Framing::None, |(h, e)| txn::request_framing(&wire_req[..h + e]));
+    let framing = find_eoh(wire_req).filter(|_| !head.facts.tunnel).map_or(txn::Framing::None, |(h, e)| txn::request_framing(&wire_req[..h + e]));
     start_txn(core, conn, h2_child, framing, req_htx, bad_request, no_mem);
+    note_connect(core, head.facts);
 }
 
 /// The transaction of a stream whose head [`start_request`] took: framed by `framing`, `%U`
@@ -381,6 +384,16 @@ fn start_txn(core: &mut StreamCore, conn: ConnRef<'_>, h2_child: Option<&mut H2C
         core.fail_request(400, h2_child.is_some());
     } else if no_mem {
         core.fail_alloc(conn, h2_child);
+    }
+}
+
+/// The transaction of a CONNECT (T692): what the client sends before the answer is tunnel data,
+/// never a body nor a request. A `content-length` it has goes with it and frames nothing, so the
+/// server connection closes after it ("C-L without data", as an HTTP/1 client's).
+fn note_connect(core: &mut StreamCore, facts: HeadFacts) {
+    if let Some(txn) = core.strm.txn.as_mut().filter(|_| facts.tunnel) {
+        txn.tunnel_attempt = true;
+        txn.req_len_hdrs = Some(txn::LenHdrs { clen: facts.content_length.is_some(), chnk: false });
     }
 }
 
@@ -781,8 +794,8 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         }
         return false;
     }
-    if txn.rsp == MsgState::Tunnel && h2.streams.get(&stream_id).is_some_and(|s| s.ext_connect) {
-        // The tunnel of an extended CONNECT (RFC 8441): what the server sends goes as
+    if txn.rsp == MsgState::Tunnel && h2.streams.get(&stream_id).is_some_and(|s| s.tunnel) {
+        // The tunnel of a CONNECT, plain (T692) or extended (RFC 8441): what the server sends goes as
         // DATA as the windows take it, and its close ends the stream.
         let n = h2.data_budget(stream_id).min(data.len()).min(cap);
         let sent = h2.send_data(stream_id, &data[..n], false);
@@ -800,8 +813,8 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         return false;
     }
     if !matches!(txn.rsp, MsgState::Body(_)) {
-        // A body that broke its framing, or a tunnel (101, CONNECT) of a request that is
-        // no extended CONNECT, which this conversion does not carry: the stream is reset
+        // A body that broke its framing, or a tunnel (101) of a request that is
+        // no CONNECT, which this conversion does not carry: the stream is reset
         // and the server is let go.
         h2.send_rst_stream(stream_id, alcyon_proto::h2::H2Error::InternalError);
         txn.srv_reusable = false;
@@ -886,7 +899,7 @@ pub fn stream_is_reset(h2: &H2MuxContext, id: u32) -> bool {
 /// stream, the server connection is reset, and the log reads `400 ... CH--` waiting for
 /// the response head with the request not all in (`400 ... CD--` with it all in, T521),
 /// `CD--` during the body, `CQ` queued (`HAProxy` 3.5-dev8, T273 B), `CL--` after it when the
-/// client had not ended its request (`open`, T682).
+/// client had not ended its request (`open`, T682; `CD--` in a tunnel, T692).
 /// What is left in either buffer is dropped, as it would be taken for the next stream's.
 /// The caller ends the transaction. `false` when there is none.
 pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
@@ -899,6 +912,7 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     // still sending in the headers phase (`CH--`); both 400 while no response head came
     // (`HAProxy` 3.5-dev8 on h2, 3.5-dev7 on h2 and h3, T521).
     let request_done = txn.req.is_done();
+    let tunnel = txn.req == MsgState::Tunnel;
     txn.srv_reusable = false;
     txn.rsp = MsgState::Done;
     if !response_done {
@@ -921,7 +935,7 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
         if let Some(srv) = core.srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
-        core.strm.log.term.get_or_insert(*b"CL");
+        core.strm.log.term.get_or_insert(if tunnel { *b"CD" } else { *b"CL" });
     }
     core.rep.clear();
     core.req.clear();

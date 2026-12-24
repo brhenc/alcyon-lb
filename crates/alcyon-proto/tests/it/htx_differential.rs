@@ -1164,7 +1164,7 @@ mod request_head_writer {
             }
         }
         assert_eq!(want.next(), None, "the golden file has rows the corpus lost");
-        assert!(n >= 20, "{n}");
+        assert!(n >= 16, "{n}");
     }
 
     /// The blocks writer and the text writer scan the same fields: one refuses what the other
@@ -1180,7 +1180,7 @@ mod request_head_writer {
             (Ok(f), Ok(t)) => {
                 let g = &t.facts;
                 assert_eq!((f.method_len, f.uri_len, f.path_raw, f.has_abs, f.fields, f.field_bytes, f.cl_bytes), (g.method_len, g.uri_len, g.path_raw, g.has_abs, g.fields, g.field_bytes, g.cl_bytes), "{ctx}");
-                assert_eq!((f.bad_request, f.content_length, f.ext_connect), (g.bad_request, g.content_length, g.ext_connect), "{ctx}");
+                assert_eq!((f.bad_request, f.content_length, f.ext_connect, f.tunnel), (g.bad_request, g.content_length, g.ext_connect, g.tunnel), "{ctx}");
                 assert_eq!(f.wire_len(), t.wire.len(), "{ctx}");
             }
             (Err(HeadError::Invalid | HeadError::NoRoom), Ok(_)) => {}
@@ -1217,8 +1217,10 @@ mod request_head_writer {
             assert_eq!(written.is_ok(), parse_ok, "{name}: {shown}");
             if written.is_ok() {
                 // `Invalid` is where the parser refuses; a head the parser takes has the same
-                // blocks. (The cookie's blanks are kept by the writer, the parser trims them.)
-                if !shown.contains("cookie") {
+                // blocks. (The cookie's blanks are kept by the writer, the parser trims them; the
+                // parser takes the default port off a CONNECT's `Host`, `HAProxy`'s HTTP/2 mux
+                // does not, T692.)
+                if !shown.contains("cookie") && !shown.starts_with("CONNECT ") {
                     assert_eq!(put.to_blocks(), parsed.to_blocks(), "{name}: {shown}");
                     assert_eq!(put.to_h1_wire(), parsed.to_h1_wire(), "{name}: {shown}");
                     compared += 1;

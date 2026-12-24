@@ -202,7 +202,12 @@ pub(crate) fn parse_http_hardening_directive(
             return Err(ConfigError::new(
                 kw.line,
                 kw.col,
-                format!("unknown keyword '{}' in http-hardening '{}'.", kw.text, profile.name),
+                format!(
+                    "unknown keyword '{}' in http-hardening '{}'.{}",
+                    kw.text,
+                    profile.name,
+                    alcyon_proto::option_hint(&kw.text)
+                ),
             ))
         }
     };
@@ -308,6 +313,10 @@ mod tests {
 
         for (tokens, message) in [
             (toks(&["nosuch", "on"]), "unknown keyword 'nosuch' in http-hardening 'p'."),
+            (
+                toks(&["reject-lowercase-meth", "on"]),
+                "unknown keyword 'reject-lowercase-meth' in http-hardening 'p'. Maybe you meant 'reject-lowercase-method' ?",
+            ),
             (toks(&["reject-lowercase-method"]), "'reject-lowercase-method' expects 'on' or 'off'."),
             (toks(&["reject-lowercase-method", "yes"]), "'reject-lowercase-method' expects 'on' or 'off'."),
             (toks(&["reject-lowercase-method", "on", "x"]),

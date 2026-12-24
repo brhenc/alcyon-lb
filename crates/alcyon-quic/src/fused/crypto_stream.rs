@@ -3,12 +3,13 @@
 
 //! CRYPTO frame reassembly, send buffer, and `rustls24::quic::ServerHandshake` driver.
 //!
-//! No 0-RTT support: early data is neither accepted nor negotiated.
+//! Early data is the bind's to allow (`allow-0rtt`); its keys are read by `early.rs`.
 
 use std::sync::Arc;
 
 use alcyon_config::TlsCryptoProvider;
 use alcyon_tls::provider;
+use alcyon_tls::quic_facts::QuicFacts;
 use alcyon_tls::tcp::BindTls;
 use rustls24::error::AlertDescription;
 use rustls24::quic::{self as rq, KeyChange, QuicEvent, Secrets, ServerHandshake, Version};
@@ -317,18 +318,15 @@ pub struct FusedTls {
     tx_level: Level,
     input: TlsInput,
     server_name: Option<String>,
+    /// For the `ssl_fc*` fetches; `None` once they were read after the handshake.
+    facts: Option<Box<QuicFacts>>,
 }
 
 impl FusedTls {
     /// Starts a new QUIC v1 TLS 1.3 server handshake on the bind's active provider.
     #[must_use]
-    pub fn new(bind: &Arc<BindTls>, local_params: Vec<u8>) -> Self {
+    pub fn new(bind: &Arc<BindTls>, local_params: Vec<u8>, capture: (usize, bool)) -> Self {
         let cur = Arc::clone(bind).into_current();
-        // N4: 0-RTT is explicitly disabled by design in FusedEndpoint.
-        assert_eq!(
-            cur.config.max_early_data_size, 0,
-            "0-RTT early data must remain disabled on FusedEndpoint"
-        );
         Self {
             state: HsState::Hs(ServerHandshake::start(Version::V1)),
             config: Arc::clone(&cur.config),
@@ -337,6 +335,7 @@ impl FusedTls {
             tx_level: Level::Initial,
             input: TlsInput::default(),
             server_name: None,
+            facts: Some(QuicFacts::new(cur, capture)),
         }
     }
 
@@ -346,14 +345,37 @@ impl FusedTls {
         matches!(self.state, HsState::Done(_))
     }
 
+    /// What the handshake settled so far.
+    fn outputs(&self) -> Option<&rustls24::ConnectionOutputs> {
+        match &self.state {
+            HsState::Hs(n) => Some(n),
+            HsState::Done(c) => Some(c),
+            HsState::Failed => None,
+        }
+    }
+
+    /// The keys of the client's 0-RTT packets, once its `ClientHello` is read and only if its
+    /// early data was accepted. Asked once, before the client's `Finished` can be in.
+    pub(super) fn zero_rtt_keys(&self) -> Option<rq::DirectionalKeys> {
+        let HsState::Hs(n) = &self.state else { return None };
+        n.zero_rtt_keys()
+    }
+
+    /// The session as the `ssl_fc*` fetches read it. Given once after the handshake: nothing of
+    /// it changes any more, and the reader keeps it.
+    pub(super) fn facts(&mut self) -> Option<alcyon_tls::RustlsTlsInfo> {
+        let done = self.is_complete().then(|| self.facts.take()).flatten();
+        let (outputs, sni) = (self.outputs()?, self.server_name.clone());
+        match done {
+            Some(f) => Some(f.finish(outputs, sni)),
+            None => self.facts.as_ref().map(|f| f.info(outputs, sni)),
+        }
+    }
+
     /// Negotiated ALPN protocol, if any.
     #[must_use]
     pub fn alpn(&self) -> Option<Vec<u8>> {
-        let outputs: &rustls24::ConnectionOutputs = match &self.state {
-            HsState::Hs(n) => n,
-            HsState::Done(c) => c,
-            HsState::Failed => return None,
-        };
+        let outputs = self.outputs()?;
         outputs.alpn_protocol().map(|p| p.as_ref().to_vec())
     }
 
@@ -379,14 +401,22 @@ impl FusedTls {
     #[inline(never)]
     pub fn read_crypto(&mut self, data: &[u8]) -> Result<TlsStepOut, TlsFailure> {
         let was_handshaking = !self.is_complete();
-        let res = self.read_crypto_inner(data);
+        // Taken out for the step, which needs `self` too.
+        let res = match if was_handshaking { self.facts.take() } else { None } {
+            Some(mut f) => {
+                let r = f.step(data, |f| self.read_crypto_inner(data, Some(f)));
+                self.facts = Some(f);
+                r
+            }
+            None => self.read_crypto_inner(data, None),
+        };
         if was_handshaking {
             alcyon_alloc::scrub_stack();
         }
         res
     }
 
-    fn read_crypto_inner(&mut self, data: &[u8]) -> Result<TlsStepOut, TlsFailure> {
+    fn read_crypto_inner(&mut self, data: &[u8], mut facts: Option<&mut QuicFacts>) -> Result<TlsStepOut, TlsFailure> {
         self.input.push(data);
         let mut events = Vec::new();
         let mut step = TlsStepOut::default();
@@ -397,7 +427,11 @@ impl FusedTls {
                 // `rustls24::quic::ServerHandshake` is `#[non_exhaustive]`; only
                 // `NeedsInput`, `Accepted`, and `Complete` exist for QUIC v1 servers.
                 while let ServerHandshake::Accepted(a) = next {
-                    self.server_name = a.client_hello().server_name().map(|d| d.as_ref().to_owned());
+                    let hello = a.client_hello();
+                    self.server_name = hello.server_name().map(|d| d.as_ref().to_owned());
+                    if let Some(f) = facts.as_deref_mut() {
+                        f.hello(&hello);
+                    }
                     next = a
                         .choose_config(Arc::clone(&self.config), self.local_params.clone(), &mut events)
                         .map_err(tls_failure)?;
@@ -527,7 +561,7 @@ mod tests {
         ))
         .expect("parse bind");
         let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
-        let mut tls = FusedTls::new(&bind, vec![]);
+        let mut tls = FusedTls::new(&bind, vec![], (0, false));
         assert_eq!(tls.alpn(), None);
         // 2-byte partial handshake header triggers NeedsInput.
         let step = tls.read_crypto(&[0x01, 0x00]).expect("partial");

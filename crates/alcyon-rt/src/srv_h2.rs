@@ -40,13 +40,15 @@ pub struct H2Layer {
     /// The last request bytes could not go: the server's window is spent. Cleared by any
     /// read, which may carry its WINDOW_UPDATE: until then the session does not ask to write.
     blocked: bool,
+    /// The server's `http-hardening` profile (T691); its mask is read live.
+    hardening: Option<u32>,
 }
 
 impl H2Layer {
-    /// `inner` speaking h2 from now on; `None` when the `h2c_srv` pool has no memory.
+    /// `inner` speaking h2 from now on, to a server of `http-hardening` profile `hardening`; `None` when the `h2c_srv` pool has no memory.
     #[must_use]
-    pub fn new(inner: ServerXprt) -> Option<Self> {
-        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false })
+    pub fn new(inner: ServerXprt, hardening: Option<u32>) -> Option<Self> {
+        Some(Self { inner, codec: H2SrvCodec::take()?, err: None, eof: false, blocked: false, hardening })
     }
 
     /// Frames still to write, or the transport's own bytes.
@@ -78,6 +80,12 @@ impl H2Layer {
     #[must_use]
     pub fn bad_response(&self) -> bool {
         self.err == Some(SrvH2Error::BadResponse)
+    }
+
+    /// The response's trailers were refused ([`H2SrvCodec::bad_trailers`]).
+    #[must_use]
+    pub fn bad_trailers(&self) -> bool {
+        self.codec.bad_trailers()
     }
 
     /// The 32-bit H2 error code of the `RST_STREAM` that ended the stream (`bs.rst_code`):
@@ -205,6 +213,7 @@ impl H2Layer {
                 }
                 Io::Done(n) => {
                     self.blocked = false;
+                    self.codec.hardening = crate::http_hardening::response_mask(self.hardening);
                     if let Err(e) = self.codec.receive(&dst[..n]) {
                         self.fail(e);
                     }

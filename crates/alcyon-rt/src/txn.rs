@@ -703,6 +703,52 @@ impl MsgState {
         None
     }
 
+    /// The `http-hardening` rows that refuse a trailer (4, 10 and 11 of `hardening`), on a
+    /// trailer section that is whole in `data`, which starts at this message's current
+    /// position: a refused section is made one [`Self::check_body`] and [`Self::window`]
+    /// refuse, by a NUL where its first name was, so nothing of it is ever forwarded and the
+    /// message ends as one whose trailers do not parse does.
+    pub fn refuse_trailers(&self, data: &mut [u8], hardening: u32) {
+        use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
+        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) == 0 {
+            return;
+        }
+        let (mut i, mut c) = match *self {
+            MsgState::Head { left, body: Framing::Chunked } => {
+                let head = if left == 0 { find_eoh(data).map(|(h, e)| h + e) } else { Some(left) };
+                let Some(head) = head else { return };
+                (head, CHUNK_START)
+            }
+            MsgState::Body(Body::Chunked(c)) => (0, c),
+            _ => return,
+        };
+        while i < data.len() && !matches!(c, Chunk::Trailer { len: 0, fields: 0 }) {
+            if let Chunk::Data(n) = c {
+                let take = usize::try_from(n).unwrap_or(usize::MAX).min(data.len() - i);
+                i += take;
+                c = if take as u64 == n { Chunk::DataCr } else { Chunk::Data(n - take as u64) };
+                continue;
+            }
+            let (1, Ok(Some(next))) = c.scan(&data[i..=i], &mut 0, false) else { return };
+            c = next;
+            i += 1;
+        }
+        let Some((n, Ok(None))) = data.get(i..).map(|d| c.scan(d, &mut 0, false)) else { return };
+        let refused = data[i..i + n].split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if matches!(line.first(), Some(b' ' | b'\t')) && hardening & HTTP_HRD_REJ_HDR_FOLD != 0 {
+                return true;
+            }
+            // (A fold is all value; a name holds no control byte.)
+            let name = if matches!(line.first(), Some(b' ' | b'\t')) { 0 } else { line.iter().position(|&b| b == b':').unwrap_or(0) };
+            hardening & HTTP_HRD_REJ_USCORE_TLR_NAM != 0 && line[..name].contains(&b'_')
+                || hardening & HTTP_HRD_REJ_CTL_IN_HDR != 0 && line.iter().any(|&b| b != b'\t' && b.is_ascii_control())
+        });
+        if refused {
+            data[i] = 0;
+        }
+    }
+
     /// Rewrites in place each whole chunk-size line of `data` -- which starts at this
     /// message's current position -- the way `HAProxy` writes it out of HTX: the size in
     /// upper-case hex without leading zeros, no blanks, no extension (`0005;a=b` is `5`,
@@ -847,8 +893,8 @@ fn normalize_trailer_section(data: &mut [u8], from: usize, len: usize, to: usize
             return w + n - to;
         }
         let name_len = data[r..end].iter().position(|&b| b == b':').unwrap_or(0);
-        // A trailer the hardening mask deletes (rows 6, 8, 9) is cut whole; row 4's
-        // refusal has no channel here, as `canonical_chunk_lines` only rewrites.
+        // A trailer the hardening mask deletes (rows 6, 8, 9) is cut whole; the rows that
+        // refuse one are `MsgState::refuse_trailers`'s.
         if hardening != 0
             && (hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_ALL_TLR != 0
                 || hardening & alcyon_proto::http_hardening::HTTP_HRD_DEL_USCORE_TLR_NAM != 0
@@ -2096,6 +2142,20 @@ fn conn_lens_of(value: &[u8]) -> (Option<usize>, Option<usize>) {
     conn_htx_lens(value.len(), dropped, kept, chars, upg, upg_chars)
 }
 
+/// Whether a request head asks for an upgrade (`H1_MF_CONN_UPG`): an `upgrade` token in
+/// `Connection` and an `Upgrade` header that names a protocol.
+#[must_use]
+pub fn asks_upgrade(head: &[u8]) -> bool {
+    let (mut token, mut proto) = (false, false);
+    for l in head.split(|&b| b == b'\n').skip(1) {
+        let Some(c) = memchr::memchr(b':', l) else { continue };
+        let (name, value) = (&l[..c], &l[c + 1..]);
+        token |= name.eq_ignore_ascii_case(b"connection") && value.split(|&b| b == b',').any(|t| ascii_trim(t).eq_ignore_ascii_case(b"upgrade"));
+        proto |= name.eq_ignore_ascii_case(b"upgrade") && upgrade_value_kept(value);
+    }
+    token && proto
+}
+
 /// Whether an `Upgrade` value names a protocol `HAProxy`'s H1 parser keeps (`h2c` and `h2`
 /// are skipped, `h1_parse_upgrade_header`): with one, a request's `Connection: upgrade` stays.
 fn upgrade_value_kept(value: &[u8]) -> bool {
@@ -2300,6 +2360,9 @@ impl ClientMethod {
 pub struct HttpTxn {
     pub req: MsgState,
     pub rsp: MsgState,
+    /// The `http-hardening` mask of the server the response in `rsp` comes from, for the
+    /// trailers that arrive after its head; 0 until the head is processed.
+    pub rsp_hardening: u32,
     /// The response in flight is interim (1xx other than 101); a final one follows it.
     pub rsp_interim: bool,
     /// The final response's status, 0 before there is one.
@@ -2387,6 +2450,9 @@ pub struct HttpTxn {
     /// connection is not used again, or the server reads the next request as the rest of the
     /// body (`HAProxy` closes it, T442).
     pub req_len_long: bool,
+    /// A client's `CONNECT` or upgrade request, as it was sent: what follows it before
+    /// the answer is tunnel data ([`Self::refuse_early_data`]).
+    pub tunnel_attempt: bool,
     /// The chunked response body is forwarded without its framing, at this point of it: a
     /// rule removed its `Transfer-Encoding` (`h1_process_emit_headers` writes no
     /// `H1_MF_CHNK`, T442). Boxed: few responses have it, and a transaction is held per
@@ -2518,6 +2584,7 @@ impl HttpTxn {
         HttpTxn {
             req: MsgState::head(req_body),
             rsp: MsgState::Waiting,
+            rsp_hardening: 0,
             rsp_interim: false,
             status: 0,
             req_rules_done: false,
@@ -2548,6 +2615,7 @@ impl HttpTxn {
             close_opt: false,
             srv_kal_rule: false,
             req_len_long: false,
+            tunnel_attempt: false,
             rsp_dechunk: None,
             wait_client_gone: false,
             l7: L7Retry::Off,
@@ -2569,6 +2637,16 @@ impl HttpTxn {
     #[must_use]
     pub fn res_out(&self) -> u64 {
         if self.rsp_htx == HTX_NONE { 0 } else { self.rsp_htx.saturating_add_signed(self.res_adj) }
+    }
+
+    /// Before an answer that opens no tunnel: with `more` bytes behind a request that asked for
+    /// one, the client connection closes after the answer, as those bytes are tunnel data and
+    /// never a request (`h1s_is_tunnel_attempt`, `H1S_F_WANT_CLO`, T690).
+    pub fn refuse_early_data(&mut self, more: bool) {
+        if self.tunnel_attempt && more && self.req.is_done() {
+            self.close_after = true;
+            self.close_opt = false;
+        }
     }
 
     /// Records that the first `n` bytes of `data` -- the request, from its current position --

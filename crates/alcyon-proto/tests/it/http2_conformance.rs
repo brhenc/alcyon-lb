@@ -629,6 +629,11 @@ fn test_stream_reset_rst_stream_handling_and_graceful_shutdown() {
     mux.parse(&mut ctx, &s1_open.encode()).expect("open 1");
     mux.parse(&mut ctx, &s3_open.encode()).expect("open 3");
     assert_eq!(mux.used_streams(&ctx), 2);
+    // Each stream's window opens with its head (HAProxy 3.6-dev1, T690).
+    let opened = mux.pending_output(&ctx).to_vec();
+    let grants: Vec<(FrameType, u32)> = opened.chunks(13).map(|f| FrameHeader::decode(f).expect("a frame")).map(|h| (h.frame_type, h.stream_id)).collect();
+    assert_eq!(grants, [(FrameType::WindowUpdate, 1), (FrameType::WindowUpdate, 3)]);
+    mux.consume_output(&mut ctx, opened.len());
     // Both are being served: a reset stream no transaction has taken is let go at once
     // instead (T235, rapid reset), and there would be no state left to check.
     for id in [1, 3] {

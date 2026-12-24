@@ -89,6 +89,9 @@ pub struct H2StreamCtx {
     /// The request is an extended CONNECT (RFC 8441, [`crate::h2::HeadFacts::ext_connect`]): the
     /// server's `101` is a `200` to the client, and what follows a tunnel.
     pub ext_connect: bool,
+    /// The request is a CONNECT, plain or extended ([`crate::h2::HeadFacts::tunnel`]): what
+    /// follows its head is no body.
+    pub tunnel: bool,
     /// CP2: the request head of a stream of a server connection as the HTX blocks
     /// ([`crate::h2::write_request_htx`]) of the memory the stream's buffer adopts, written
     /// once from the decoded fields; `rx_htx` then holds the end of the head and what follows.
@@ -133,6 +136,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
             stream.bad_request = facts.bad_request;
             stream.req_content_length = facts.content_length;
             stream.ext_connect = facts.ext_connect;
+            stream.tunnel = facts.tunnel;
             stream.head_facts = facts;
             stream.abs_len = abs_len;
             stream.rx_head = Some(rx);
@@ -143,6 +147,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
             stream.bad_request = t.facts.bad_request;
             stream.req_content_length = t.facts.content_length;
             stream.ext_connect = t.facts.ext_connect;
+            stream.tunnel = t.facts.tunnel;
             stream.text_head = Some(t);
             stream.rx_htx.push(HtxBlock::Eoh);
             Ok(())
@@ -471,6 +476,7 @@ impl H2StreamCtx {
             text_head: None,
             req_content_length: None,
             ext_connect: false,
+            tunnel: false,
             rx_head: None,
             head_facts: crate::h2::HeadFacts::default(),
             abs_len: 0,
@@ -531,6 +537,7 @@ impl H2StreamCtx {
             text_head,
             req_content_length,
             ext_connect,
+            tunnel,
             rx_head,
             head_facts,
             abs_len,
@@ -552,6 +559,7 @@ impl H2StreamCtx {
         *bad_request = false;
         *req_content_length = None;
         *ext_connect = false;
+        *tunnel = false;
         *head_facts = crate::h2::HeadFacts::default();
         *abs_len = 0;
         *no_memory = false;
@@ -681,6 +689,8 @@ pub struct H2MuxContext {
     /// The frontend's `option accept-unsafe-violations-in-http-request`: a request's
     /// `:path` gets the relaxed check of `h2_make_htx_request(.., relaxed)` (T451).
     pub relaxed_path: bool,
+    /// The `http-hardening` mask of this connection's requests, as of the last read (T691).
+    pub hardening: u32,
     /// Whether this HTTP/2 frontend announces `SETTINGS_ENABLE_CONNECT_PROTOCOL` (RFC 8441,
     /// id 8) and accepts an extended `CONNECT` from the client. Off when the global
     /// `h2-workaround-bogus-websocket-clients` is set: the setting is omitted from the first
@@ -801,6 +811,7 @@ impl H2MuxContext {
             rx_frame_len: 0,
             flood_config: H2FloodConfig::default(),
             relaxed_path: false,
+            hardening: 0,
             enable_connect_protocol: true,
             total_streams: 0,
             glitch_count: 0,
@@ -1036,8 +1047,8 @@ impl H2MuxContext {
     #[inline(never)]
     pub fn retry_head(&mut self) {
         let Some((stream_id, flags)) = self.head_wait.take() else { return };
-        let decoded = std::mem::take(&mut self.decoded);
-        MuxH2::decoded_head(self, stream_id, flags, &decoded);
+        let mut decoded = std::mem::take(&mut self.decoded);
+        MuxH2::decoded_head(self, stream_id, flags, &mut decoded);
         self.decoded = decoded;
         if self.head_wait.is_none() {
             self.resume();
@@ -1091,6 +1102,9 @@ impl H2MuxContext {
         let at = self.begin_frame(FrameType::Headers, flags, stream_id);
         let mut digits = [0u8; 5];
         self.encoder.encode_field(":status", status_text(status, &mut digits), &mut self.tx_buf);
+        // The answer that opens a CONNECT's tunnel has no length (RFC 9110 9.3.6): a client that
+        // read one would find the tunnel's DATA too long for it (T692).
+        let opens_tunnel = matches!(status, 200..=299) && self.streams.get(&stream_id).is_some_and(|s| s.tunnel);
         let mut lower = std::mem::take(&mut self.lower_name);
         for (name, val) in headers {
             let name = name.as_ref();
@@ -1102,7 +1116,7 @@ impl H2MuxContext {
                 lower.make_ascii_lowercase();
                 lower.as_slice()
             };
-            if matches!(name, b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade") {
+            if matches!(name, b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade") || (opens_tunnel && name == b"content-length") {
                 continue;
             }
             self.encoder.encode_field_bytes(name, val, &mut self.tx_buf);
@@ -1797,7 +1811,7 @@ impl MuxH2 {
     /// A header block of `stream_id` decoded into `decoded`: a stream opened, its trailers, or
     /// (no memory for a request head) the demux set waiting ([`H2MuxContext::retry_head`] is
     /// here again with the same fields).
-    fn decoded_head(ctx: &mut H2MuxContext, stream_id: u32, flags: u8, decoded: &DecodedFields) {
+    fn decoded_head(ctx: &mut H2MuxContext, stream_id: u32, flags: u8, decoded: &mut DecodedFields) {
         if !ctx.streams.contains_key(&stream_id) {
             let active = ctx
                 .streams
@@ -1830,7 +1844,12 @@ impl MuxH2 {
             // with CR or LF would end the chunked body early for the server.
             // A name or value that is not UTF-8 reads as a NUL here, and is refused (T451).
             let malformed = crate::h2::check_trailer_fields(decoded.iter_text()).is_err();
-            if (flags & frame_flags::END_STREAM) == 0 || too_big || malformed || decoded.iter().any(|(n, _)| n.starts_with(b":")) {
+            if (flags & frame_flags::END_STREAM) == 0
+                || too_big
+                || malformed
+                || decoded.iter().any(|(n, _)| n.starts_with(b":"))
+                || (ctx.hardening != 0 && crate::harden::harden_trailers(decoded, ctx.hardening).is_err())
+            {
                 ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
@@ -1848,8 +1867,13 @@ impl MuxH2 {
         // A client connection's response gets the name and value checks of
         // `h2_make_htx_response` (no runtime path speaks h2 to a server yet: `proto h2` on
         // a server is refused by the parser).
-        let checked = if ctx.is_server { Ok(()) } else { crate::h2::check_response_fields(decoded.iter_text()) };
+        let checked = if ctx.is_server { Ok(()) } else { crate::h2::check_response_fields(decoded.iter()) };
         let (take_rx, ws_key, relaxed) = (ctx.take_rx_head, ctx.ws_key, ctx.relaxed_path);
+        // The `http-hardening` rows, before the head is written: a field they delete is not in it.
+        let mut hardened = Ok(false);
+        if ctx.is_server && ctx.hardening != 0 {
+            hardened = crate::harden::harden_request(decoded, ctx.hardening, (flags & frame_flags::END_STREAM) == 0);
+        }
         // A server connection's request head: written once, as the HTX blocks of the memory
         // the stream's buffer adopts (CP2a), checked and limited as it is written; asked for
         // before the stream is made, so that with no memory to be had nothing is (T615).
@@ -1861,7 +1885,7 @@ impl MuxH2 {
                 ctx.send_rst_stream(stream_id, H2Error::ProtocolError);
                 return;
             }
-            let head = write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed);
+            let head = if hardened.is_err() { HeadOut::Refused } else { write_head(decoded, HeadHooks { take_rx, ws_key }, relaxed) };
             if matches!(head, HeadOut::NoMemory) {
                 ctx.head_wait = Some((stream_id, flags));
                 return;
@@ -1893,10 +1917,15 @@ impl MuxH2 {
             ctx.send_rst_stream(stream_id, code);
             return;
         }
+        stream.bad_request |= hardened == Ok(true);
 
         if (flags & frame_flags::END_STREAM) != 0 {
             stream.rx_htx.push(HtxBlock::Eom);
             stream.state = H2StreamState::HalfClosedRemote;
+        } else if ctx.is_server {
+            // A body is to come: its window opens with the head (`H2_SF_EXPECT_RXDATA`), so
+            // the client need not stop at the initial window to be given more.
+            ctx.grow_rx_window(stream_id);
         }
     }
 
@@ -2777,7 +2806,7 @@ mod tests {
     }
 
     /// `HAProxy` 3.5-dev8 (measured, one POST and 64 KB of DATA): the stream's window grows
-    /// by 1409024 at the first DATA, and the connection's opens by 2147434496 at the first
+    /// by 1409024 at the request's head (3.6-dev1, T690), and the connection's opens by 2147434496 at the first
     /// update. The initial stream window is HAProxy's 16384 (T505; it was 65535): the
     /// grown window is 88 buffers, so the stream is granted 88 x 16384 - 16384, one buffer
     /// more than `HAProxy`'s first update (whose window then slides as DATA are received,
@@ -2785,10 +2814,12 @@ mod tests {
     #[test]
     fn a_receiving_stream_is_granted_its_share_and_the_connection_window_opens_wide() {
         let (mux, mut ctx) = open_conn();
+        let before = ctx.tx_buf.len();
         mux.parse(&mut ctx, &post_headers(1)).expect("open");
+        assert_eq!(wu_sent(&ctx, before, 1), vec![88 * 16384 - 16384], "granted with the head, before any DATA");
         let before = ctx.tx_buf.len();
         mux.parse(&mut ctx, &data(1, 16384, 0)).expect("data");
-        assert_eq!(wu_sent(&ctx, before, 1), vec![88 * 16384 - 16384]);
+        assert_eq!(wu_sent(&ctx, before, 1), Vec::<u64>::new());
         assert!(wu_sent(&ctx, before, 0).iter().sum::<u64>() < 65536, "the connection window is not opened before a byte is taken");
         let before = ctx.tx_buf.len();
         let open_from = ctx.conn_recv_window;
@@ -3486,7 +3517,7 @@ mod tests {
             assert_eq!(s, vec![(3, 1, 1)], "{scheme} {path} {auth} {proto:?}");
         }
         let (mut ctx, s) = answer(&ext(true, true, true, b"websocket"));
-        assert_eq!(s, vec![]);
+        assert_eq!(s.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(), vec![(8, 1)], "the window only (T690): {s:?}");
         let from = ctx.tx_buf.len();
         assert!(ctx.send_h1_head(1, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n", false));
         let block = &ctx.tx_buf[from + 9..];
@@ -3518,7 +3549,7 @@ mod tests {
             format!(
                 "{:?} {:?}",
                 (s.state, s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched, s.rx_buffered, s.rx_fill, s.rx_limit),
-                (s.bad_request, s.text_head.is_none(), s.req_content_length, s.ext_connect, s.request_uri(), &s.head_facts, s.abs_len, s.no_memory, s.rx_htx.blocks())
+                (s.bad_request, s.text_head.is_none(), s.req_content_length, (s.ext_connect, s.tunnel), s.request_uri(), &s.head_facts, s.abs_len, s.no_memory, s.rx_htx.blocks())
             )
         };
         mux.parse(&mut ctx, &[get(1), get(3)].concat()).expect("streams 1 and 3");
@@ -3534,7 +3565,7 @@ mod tests {
             (0..64).for_each(|_| s.rx_htx.push(HtxBlock::Eoh));
             (s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched) = (1, 2, Some(H2Error::Cancel), true, true);
             (s.rx_buffered, s.rx_fill, s.rx_limit, s.bad_request, s.req_content_length, s.ext_connect) = (3, 4, 5, true, Some(6), true);
-            (s.abs_len, s.no_memory) = (7, true);
+            (s.abs_len, s.no_memory, s.tunnel) = (7, true, true);
             s.rx_htx.capacity()
         };
         ctx.streams.remove(&3);

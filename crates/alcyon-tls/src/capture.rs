@@ -343,6 +343,17 @@ impl HelloTap {
         self.rec.drain(..used.min(self.rec.len()));
     }
 
+    /// Feeds handshake messages that come without records: QUIC's `CRYPTO` bytes, in order.
+    pub fn feed_messages(&mut self, bytes: &[u8]) {
+        if self.done {
+            return;
+        }
+        self.hs.extend_from_slice(bytes);
+        if !self.messages() {
+            self.stop();
+        }
+    }
+
     /// Parses the complete handshake messages in `hs`. `false` when the stream cannot be TLS.
     fn messages(&mut self) -> bool {
         let mut used = 0usize;
@@ -448,6 +459,23 @@ mod tests {
         assert_eq!(hex(c.ec()), "001D");
         assert!(c.ec_formats().is_empty());
         assert_eq!(c.ec_formats, 30..30, "the offset is set even with no room");
+    }
+
+    /// QUIC's `CRYPTO` bytes: handshake messages with no record around them, cut anywhere.
+    #[test]
+    fn messages_without_records() {
+        let m = unhex(HELLO1);
+        let mut t = HelloTap::new(96).unwrap();
+        t.feed_messages(&m[..50]);
+        assert!(t.capture().is_none());
+        t.feed_messages(&m[50..]);
+        assert_eq!(hex(t.capture().unwrap().ciphersuite()), "13011303");
+        // A length no handshake message has: the tap keeps what it has and reads no more.
+        t.feed_messages(&[1, 1, 0, 0]);
+        assert!(t.done && t.hs.is_empty());
+        t.feed_messages(&m);
+        assert!(t.hs.is_empty());
+        assert_eq!(hex(t.into_capture().unwrap().ciphersuite()), "13011303");
     }
 
     #[test]

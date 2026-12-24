@@ -554,6 +554,8 @@ pub struct H3MuxContext {
     pub error: Option<H3Error>,
     /// The frontend's `option accept-unsafe-violations-in-http-request` (`:path` check).
     pub relaxed_path: bool,
+    /// The `http-hardening` mask of this connection's requests, as of the last read (T691).
+    pub hardening: u32,
     signals: VecDeque<H3Signal>,
     decoded: DecodedFields,
     /// Where a request head is written (CP2b, [`H3StreamCtx::rx_head`]): memory for a head of
@@ -616,6 +618,7 @@ impl H3MuxContext {
             last_client_stream_id: None,
             error: None,
             relaxed_path: false,
+            hardening: 0,
             signals: VecDeque::new(),
             decoded: DecodedFields::default(),
             take_rx_head: crate::mux_h2::heap_rx_head,
@@ -712,9 +715,9 @@ impl H3MuxContext {
 
     /// Frames what stream `id` holds.
     fn demux_req(&mut self, id: u64) -> Result<(), H3Error> {
-        let Self { streams, decoded, relaxed_path, take_rx_head, .. } = self;
+        let Self { streams, decoded, relaxed_path, hardening, take_rx_head, .. } = self;
         let Some(st) = streams.get_mut(&id) else { return Ok(()) };
-        let mut shared = Shared { decoded, take_rx: *take_rx_head, relaxed: *relaxed_path };
+        let mut shared = Shared { decoded, take_rx: *take_rx_head, relaxed: *relaxed_path, hardening: *hardening };
         if let Some(code) = demux(st, &mut shared)? {
             if code != REQUEST_REJECTED {
                 self.glitch_count += 1;
@@ -977,6 +980,7 @@ struct Shared<'a> {
     decoded: &'a mut DecodedFields,
     take_rx: fn(usize) -> Option<RxHead>,
     relaxed: bool,
+    hardening: u32,
 }
 
 /// Frames what `st.rx` holds into `st.rx_htx`, as `h3_rcv_buf`: `Ok(Some(code))` is a
@@ -1134,6 +1138,19 @@ fn on_headers(st: &mut H3StreamCtx, payload: &[u8], rest: &[u8], last: bool, sh:
     if last && cl.is_some_and(|c| c != 0) {
         return Ok(Some(MESSAGE_ERROR));
     }
+    // The `http-hardening` rows, before the head is written: a field they delete is not in it. A
+    // pseudo-header after a regular field is refused here, as a deleted one would hide it.
+    if sh.hardening != 0 {
+        if sh.decoded.iter().skip_while(|(n, _)| n.starts_with(b":")).any(|(n, _)| n.starts_with(b":")) {
+            return Ok(Some(MESSAGE_ERROR));
+        }
+        match crate::harden::harden_request(sh.decoded, sh.hardening, !last) {
+            Ok(false) => {}
+            Ok(true) | Err(crate::harden::Refusal::Malformed) => return Ok(Some(MESSAGE_ERROR)),
+            Err(crate::harden::Refusal::Rejected) => return Ok(Some(REQUEST_REJECTED)),
+        }
+    }
+    let f = &*sh.decoded;
     // Written once, as the blocks of the memory the stream's buffer adopts (CP2b). A head the
     // HTTP/1 checks refuse (a `:path` that is not UTF-8), and no memory for the blocks, are kept
     // as their fields; there is no extended CONNECT over h3 (`:protocol` is refused above).
@@ -1181,7 +1198,9 @@ fn on_headers(st: &mut H3StreamCtx, payload: &[u8], rest: &[u8], last: bool, sh:
 fn on_trailers(st: &mut H3StreamCtx, payload: &[u8], last: bool, sh: &mut Shared) -> Result<Option<u64>, H3Error> {
     decode_qpack_static_into(payload, sh.decoded)?;
     // A name or value that is not UTF-8 reads as a NUL here, and is refused (T454).
-    if check_trailer_fields(sh.decoded.iter_text()).is_err() {
+    if check_trailer_fields(sh.decoded.iter_text()).is_err()
+        || (sh.hardening != 0 && crate::harden::harden_trailers(sh.decoded, sh.hardening).is_err())
+    {
         return Ok(Some(MESSAGE_ERROR));
     }
     for (name, value) in sh.decoded.iter_text() {

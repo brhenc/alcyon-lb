@@ -9,7 +9,8 @@
 //! - `CRYPTO` reassembly into `rustls24::quic::ServerHandshake`.
 //! - Transport parameters encode/decode and RFC 9000 §8.1 anti-amplification budget.
 //! - `quic-force-retry` and `tune.quic.fe.sec.retry-threshold` with stateless Retry tokens.
-//! - No 0-RTT, no connection migration, no GSO, no ECN.
+//! - 0-RTT on a bind with `allow-0rtt` (`early.rs`).
+//! - No connection migration, no GSO, no ECN.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -38,11 +39,15 @@ use crate::fused::protect::{
     seal_in_place,
 };
 use crate::fused::recovery::{
-    AckTracker, RecoveryState, SentPacket, CTRL_ACK_FREQUENCY, CTRL_HANDSHAKE_DONE, CTRL_PING,
+    AckTracker, RecoveryState, SentPacket, CTRL_ACK_FREQUENCY, CTRL_HANDSHAKE_DONE, CTRL_NEW_TOKEN,
+    CTRL_PING,
 };
 use crate::fused::retry::build_retry_packet;
 use crate::fused::streams::StreamTable;
 use crate::transport::{DatagramOutcome, QuicTransport, TransportEvent, Transmit};
+
+#[path = "early.rs"]
+mod early;
 
 /// Fixed length of server-generated Connection IDs encoding `(slot_idx, gen)`.
 const SCID_LEN: usize = 8;
@@ -58,6 +63,7 @@ const ERR_NO_ERROR: u64 = 0x00;
 const ERR_PROTOCOL_VIOLATION: u64 = 0x0a;
 const ERR_TRANSPORT_PARAMETER_ERROR: u64 = 0x08;
 const ERR_CRYPTO_BUFFER_EXCEEDED: u64 = 0x0d;
+const ERR_APPLICATION: u64 = 0x0c;
 
 /// One QUIC packet number space (Initial, Handshake, or 1-RTT Application Data).
 struct PacketSpace {
@@ -153,6 +159,8 @@ struct FusedConn {
     app_key_phase: bool,
     app_prev_remote: Option<Box<dyn rq::PacketKey>>,
     app_next_keys: Option<rq::PacketKeySet>,
+    /// Early data, on a bind that takes it, once the `ClientHello` is read.
+    early: Option<Box<early::EarlyState>>,
 }
 
 impl FusedConn {
@@ -192,7 +200,8 @@ impl FusedConn {
                 && (self.handshake_done_queued
                     || self.ack_freq_to_send.is_some()
                     || self.app.crypto_tx.has_unsent()
-                    || self.streams.has_pending_tx())
+                    || self.streams.has_pending_tx()
+                    || self.early.as_deref().is_some_and(|e| e.token_due))
             {
                 return true;
             }
@@ -208,6 +217,7 @@ impl FusedConn {
             .into_iter()
             .chain(self.app.rx_acks.ack_deadline)
             .chain(self.idle_deadline)
+            .chain(self.early.as_deref().and_then(early::EarlyState::deadline))
             .min()
     }
 }
@@ -271,6 +281,8 @@ pub struct FusedEndpoint {
     /// Cached earliest timeout across active connections.
     next_timeout: Option<Instant>,
     timeout_dirty: bool,
+    /// Early data that came before its `ClientHello`; `None` when the bind takes none.
+    early: Option<Box<early::EarlyHold>>,
     /// Diagnostic counter matching `QuicEndpoint::transmit_polls`.
     transmit_polls: u64,
     /// Process-wide ACK compliance sink (Q-4).
@@ -297,6 +309,7 @@ impl FusedEndpoint {
         let reset_key = ResetKey::new().map_err(QuicError::Tls)?;
         let mut cid_mask = [0u8; SCID_LEN];
         provider::fill_random(provider::active(), &mut cid_mask).map_err(|e| QuicError::Tls(format!("QUIC CID mask: {e:?}")))?;
+        let early = (bind.config.max_early_data_size != 0).then(Box::default);
         Ok(Self {
             config,
             bind,
@@ -319,6 +332,7 @@ impl FusedEndpoint {
             deferred: VecDeque::new(),
             next_timeout: None,
             timeout_dirty: false,
+            early,
             transmit_polls: 0,
             ack_sink: None,
             scratch_acked: Vec::with_capacity(16),
@@ -434,7 +448,7 @@ impl FusedEndpoint {
         let tp = TransportParams::for_server(&self.config, odcid, scid, rscid, reset_token);
         let mut streams = StreamTable::new(&tp);
         streams.set_send_window(self.config.send_window);
-        let tls = FusedTls::new(&self.bind, tp.encode());
+        let tls = FusedTls::new(&self.bind, tp.encode(), self.config.hello_capture);
 
         let suite = Self::initial_suite();
         let initial_keys = initial_keys_v1(&suite, pkt_dcid.as_bytes(), rq::Side::Server);
@@ -485,6 +499,7 @@ impl FusedEndpoint {
             app_key_phase: false,
             app_prev_remote: None,
             app_next_keys: None,
+            early: None,
         };
 
         self.slots[idx as usize].live = Some(conn);
@@ -956,8 +971,11 @@ impl FusedEndpoint {
         }
         self.timeout_dirty = true;
 
+        if self.early.is_some() {
+            self.early_after_tls(handle, now);
+        }
         if discard_initial_cid {
-            self.initial_dcids.retain(|_, h| *h != handle);
+            self.forget_initial_dcid(handle);
         }
         if let Some(ev) = completed_event {
             self.event_queue.push_back(ev);
@@ -1103,6 +1121,15 @@ impl FusedEndpoint {
                 if app_probe {
                     conn.recovery.loss_probes[2] -= 1;
                 }
+            }
+        }
+
+        // 4. Nothing else to send: the client's token for its next connection.
+        if pos == 0 && conn.handshake_complete && conn.early.is_some() {
+            if let Some((n, pkt)) = early::token_packet(conn, now, &mut buf[..max_dgram]) {
+                pos = n;
+                let evicted = conn.recovery.on_packet_sent(2, pkt);
+                requeue_lost_packets(conn, 2, evicted.as_slice(), cfg_af, pkt_thresh);
             }
         }
 
@@ -1386,6 +1413,11 @@ fn requeue_lost_packets(
                     conn.ack_freq_to_send = Some((u64::from(thresh), delay_us, pkt_thresh));
                 }
             }
+            if (pkt.ctrl_flags & CTRL_NEW_TOKEN) != 0 {
+                if let Some(e) = conn.early.as_deref_mut() {
+                    e.token_due = true;
+                }
+            }
             conn.streams.on_control_lost(pkt);
             for &sf in pkt.stream_slice() {
                 conn.streams.on_stream_frame_lost(sf);
@@ -1666,6 +1698,11 @@ fn encode_short_packet(
 
 fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8]) -> Option<usize> {
     let mut payload = [0u8; 256];
+    // Early data closed the connection before the client answered our first flight: it may have
+    // no key but the Initial ones, and an Initial says nothing of the application (RFC 9000 §10.2.3).
+    let first = conn.early.is_some() && !conn.initial.discarded;
+    let hidden = PendingClose { error_code: ERR_APPLICATION, application: false, reason: Vec::new() };
+    let close = if first && close.application { &hidden } else { close };
     let frame = Frame::ConnectionClose(crate::fused::frame::ConnectionCloseFrame {
         error_code: close.error_code,
         frame_type: if close.application && conn.app.keys.is_some() { None } else { Some(0) },
@@ -1673,7 +1710,7 @@ fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8
     });
     let p_len = encode_frame(&frame, &mut payload).ok()?;
 
-    if let Some(keys) = conn.app.keys.as_ref() {
+    if let Some(keys) = conn.app.keys.as_ref().filter(|_| !first) {
         let pn = conn.app.next_tx_pn;
         let pn_len = encode_pn_len(pn, conn.app.largest_acked);
         // Application CONNECTION_CLOSE is >= 3 bytes (`0x1d`, error, reason_len) and `pn_len >= 1`.
@@ -1686,7 +1723,7 @@ fn encode_close_packet(conn: &mut FusedConn, close: &PendingClose, out: &mut [u8
         return Some(n);
     }
 
-    let (pkt_type, space) = if !conn.handshake.discarded && conn.handshake.keys.is_some() {
+    let (pkt_type, space) = if !first && !conn.handshake.discarded && conn.handshake.keys.is_some() {
         (LongPacketType::Handshake, &mut conn.handshake)
     } else if !conn.initial.discarded && conn.initial.keys.is_some() {
         (LongPacketType::Initial, &mut conn.initial)
@@ -1791,7 +1828,24 @@ impl QuicTransport for FusedEndpoint {
                                     offset = pkt_end;
                                     continue;
                                 }
-                                let (odcid, rscid, address_validated) = if token.is_empty() {
+                                let retry = crate::fused::retry::open_retry_token(
+                                    &self.token_key,
+                                    self.now_secs(now),
+                                    RETRY_TOKEN_LIFETIME.as_secs(),
+                                    remote.ip(),
+                                    &token,
+                                );
+                                let (odcid, rscid, address_validated) = if let Some((odcid, rscid)) = retry {
+                                    if rscid != dcid {
+                                        offset = pkt_end;
+                                        continue;
+                                    }
+                                    (odcid, Some(rscid), true)
+                                } else if self.early.is_some() && early::opens_token(now, remote.ip(), &token) {
+                                    (dcid, None, true)
+                                } else {
+                                    // No token, or one that proves nothing (of the process before,
+                                    // say): the same (RFC 9000 §8.1.3).
                                     let need_retry = self.config.require_retry
                                         || (self.config.retry_threshold > 0
                                             && self.half_open_count() >= self.config.retry_threshold);
@@ -1800,23 +1854,6 @@ impl QuicTransport for FusedEndpoint {
                                         return Ok(DatagramOutcome::Accepted);
                                     }
                                     (dcid, None, false)
-                                } else {
-                                    let max_age = RETRY_TOKEN_LIFETIME.as_secs();
-                                    let Some((odcid, rscid)) = crate::fused::retry::open_retry_token(
-                                        &self.token_key,
-                                        self.now_secs(now),
-                                        max_age,
-                                        remote.ip(),
-                                        &token,
-                                    ) else {
-                                        offset = pkt_end;
-                                        continue;
-                                    };
-                                    if rscid != dcid {
-                                        offset = pkt_end;
-                                        continue;
-                                    }
-                                    (odcid, Some(rscid), true)
                                 };
 
                                 if self.deferring {
@@ -1917,7 +1954,7 @@ impl QuicTransport for FusedEndpoint {
                                 if became_validated {
                                     self.dec_half_open();
                                 }
-                                self.initial_dcids.retain(|_, h| *h != handle);
+                                self.forget_initial_dcid(handle);
                                 if is_new {
                                     let p_start = offset + op.header_len;
                                     let p_end = p_start + op.payload_len;
@@ -1927,9 +1964,13 @@ impl QuicTransport for FusedEndpoint {
                                 }
                             }
                         }
-                        LongPacketType::ZeroRtt | LongPacketType::Retry => {
-                            // No 0-RTT ever; servers never process Retry.
+                        LongPacketType::ZeroRtt => {
+                            if self.early.is_some() && self.on_zero_rtt(now, dcid, pn_offset, offset, pkt_end) {
+                                any_accepted = true;
+                            }
                         }
+                        // Servers never process Retry.
+                        LongPacketType::Retry => {}
                     }
                     offset = pkt_end;
                 }
@@ -1945,6 +1986,12 @@ impl QuicTransport for FusedEndpoint {
                             .filter(|s| s.gen == handle.generation())
                             .and_then(|s| s.live.as_mut())
                         {
+                            // RFC 9001 §5.7: no 1-RTT packet is read before the client's `Finished`,
+                            // which may bring the certificate the bind requires. The client sends
+                            // it again.
+                            if !conn.handshake_complete {
+                                break;
+                            }
                             let Some(keys) = conn.app.keys.as_mut() else {
                                 break;
                             };
@@ -2132,6 +2179,9 @@ impl QuicTransport for FusedEndpoint {
 
         for handle in expired.drain(..) {
             self.remove_connection(handle, ERR_NO_ERROR, b"idle timeout".to_vec());
+        }
+        if self.early.is_some() {
+            self.expire_early(now);
         }
         self.scratch_handles = handles;
         self.scratch_expired = expired;

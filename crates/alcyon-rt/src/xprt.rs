@@ -225,6 +225,8 @@ pub struct TlsConn {
     /// handshake. `prefix_sent` is how much of it is out.
     prefix: Vec<u8>,
     prefix_sent: usize,
+    /// The server's `http-hardening` profile, for the h2 layer ALPN may put on (T691).
+    pub hardening: Option<u32>,
     /// The last read of the socket left it empty (a read shorter than asked, or
     /// `EAGAIN`). With no plaintext left either, there is nothing to read until the poller
     /// says so, as for a plaintext socket (`fd_cant_recv`). Not knowing this, the TLS side
@@ -271,6 +273,7 @@ impl TlsConn {
             ossl_text: None,
             prefix: Vec::new(),
             prefix_sent: 0,
+            hardening: None,
             sock_drained: false,
             notified: false,
             tap: Vec::new(),
@@ -1012,14 +1015,15 @@ impl ServerXprt {
         }
     }
 
-    /// This transport speaking HTTP/2 from now on (`proto h2`, or `h2` selected in ALPN).
+    /// This transport speaking HTTP/2 from now on (`proto h2`, or `h2` selected in ALPN);
+    /// `hardening`: the server's `http-hardening` profile.
     ///
     /// # Errors
     /// Out of memory: the `h2c_srv` pool has no codec to give.
-    pub fn into_h2(self) -> io::Result<Self> {
+    pub fn into_h2(self, hardening: Option<u32>) -> io::Result<Self> {
         // Called on a fresh connection only (the connect, `upgrade_if_h2`): one layer.
         debug_assert!(!matches!(self, ServerXprt::H2(_)), "an h2 layer on an h2 layer");
-        crate::srv_h2::H2Layer::new(self).map(|h| ServerXprt::H2(Box::new(h))).ok_or_else(crate::buf::oom)
+        crate::srv_h2::H2Layer::new(self, hardening).map(|h| ServerXprt::H2(Box::new(h))).ok_or_else(crate::buf::oom)
     }
 
     /// [`Self::recv`] for the transport under the h2 layer: the TLS connection's own, which
@@ -1043,11 +1047,12 @@ impl ServerXprt {
     /// Installs the h2 layer once the TLS handshake is done with `h2` selected. True when it
     /// did.
     fn upgrade_if_h2(&mut self) -> io::Result<bool> {
-        if !matches!(self, ServerXprt::Tls(t) if t.handshake_done() && t.alpn() == Some(b"h2".as_slice())) {
-            return Ok(false);
-        }
+        let hardening = match self {
+            ServerXprt::Tls(t) if t.handshake_done() && t.alpn() == Some(b"h2".as_slice()) => t.hardening,
+            _ => return Ok(false),
+        };
         let tls = std::mem::replace(self, ServerXprt::Plain);
-        *self = tls.into_h2()?;
+        *self = tls.into_h2(hardening)?;
         Ok(true)
     }
 
@@ -1081,6 +1086,12 @@ impl ServerXprt {
     #[must_use]
     pub fn bad_response(&self) -> bool {
         matches!(self, ServerXprt::H2(h) if h.bad_response())
+    }
+
+    /// The h2 server's response was refused for its trailers.
+    #[must_use]
+    pub fn bad_trailers(&self) -> bool {
+        matches!(self, ServerXprt::H2(h) if h.bad_trailers())
     }
 
     /// The trailers an h2 server sent after a content-length body, as a trailer section;

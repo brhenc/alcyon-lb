@@ -357,6 +357,16 @@ is still keyed by `127.0.0.1` for reuse, as HAProxy keys it (a Host `127.0.0.2` 
 it). Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/it/server_tls.rs`
 (`a_tls_connection_whose_sni_is_an_ip_address_*`).
 
+## CONNECT over HTTP/2 (T692)
+
+A plain CONNECT over HTTP/2 goes to an HTTP/1.1 server as `CONNECT <:authority> HTTP/1.1`, as in
+HAProxy: no body, the client's DATA held until the server answers, a tunnel after a 2xx answer, and
+the data dropped after any other. Measured on 3.6-dev1; what differs:
+
+- a `host` field that is not the `:authority` is refused (`RST_STREAM` PROTOCOL_ERROR), for a CONNECT
+  as for any request; HAProxy sends the server the authority in its place;
+- `%U` does not count tunnel data the client sent to a server that refused; HAProxy counts it.
+
 ## HTTP/2 to servers: one stream per connection (T540)
 
 `server ... proto h2` (h2c, and h2 over `ssl` whatever ALPN selects) and `ssl alpn h2` /
@@ -489,16 +499,23 @@ empty host alone. Pinned in
 The 3.6 `http-hardening` table (19 rows, the `trusted`, `untrusted` and `basic-web` profiles,
 `bind`/`server`/`default-server ... http-hardening <profile>|auto`, `show`/`set http-hardening`)
 parses and shows as HAProxy 3.6 does, and `auto` classifies a bind's client by source address
-with HAProxy's `is_ip_untrusted` table. Enforcement is narrower than HAProxy's:
+with HAProxy's `is_ip_untrusted` table. Enforcement:
 
-- **HTTP/1 requests**: every row except row 4 (`reject-underscore-in-trailer-name`).
-- **HTTP/1 responses** (the serving server's profile): rows 15 and 16, and the trailer deletes
-  (rows 6, 8, 9) when the whole trailer section arrives with the head; a trailer section
-  that arrives in a later read is forwarded unfiltered. Rows 3, 5, 7 and 10 to 13 are not
-  applied to responses.
-- **Row 4** rejects nothing on the forwarded chunked path, in either direction.
-- **HTTP/2 and HTTP/3**: no row is applied, on either side (HAProxy applies the header rows
-  there too).
+- **Which profile**: as HAProxy. A `bind` without one takes `untrusted` for a client whose
+  address (after a PROXY header or `set-src`) is not local, `trusted` otherwise; a `server`
+  without one takes `trusted` (T690). So an HTTP/1 client from the Internet loses its
+  `x_y: ...` headers without a word in the configuration, as on HAProxy 3.6.
+- **HTTP/1**: every row, on requests (the bind's profile) and responses (the serving server's),
+  on the head and on the trailers of a chunked body, whichever read they come in (T691). A
+  refused trailer section is never forwarded: 400 or 502 while nothing of the message has
+  gone, the message cut short after that.
+- **HTTP/2 and HTTP/3** requests, and the responses of a `proto h2` server: every row that
+  applies there (T691). A refused request is `RST_STREAM` PROTOCOL_ERROR on HTTP/2 (400 for
+  `reject-lowercase-method`), `H3_MESSAGE_ERROR` or `H3_REQUEST_REJECTED` on HTTP/3. The
+  `relay` path of HTTP/3 (`tune.alcyon.h3-path relay`) applies none, nor do the health checks
+  of a `proto h2` server.
+- A request trailer value that is not UTF-8 is refused on HTTP/2 and HTTP/3, whatever the
+  profile (HAProxy forwards the bytes).
 - `fs.hdng.found`, `fs.hdng.fixed`, `bs.hdng.found`, `bs.hdng.fixed` and `hdng_rej_name` are
   refused at load (`unknown fetch method`), and `add server ... http-hardening` is refused.
 
@@ -636,6 +653,12 @@ Measured on HAProxy 3.5-dev7 with QUIC (aioquic client) and, for h2, 3.5-dev8 (c
 - **CONNECT** under the mux is reset with `H3_REQUEST_REJECTED` (0x10b), extended CONNECT and a
   `te` other than `trailers` with `H3_MESSAGE_ERROR` (0x10e), the connection staying usable, as
   HAProxy. The relay answers a CONNECT with a 400 and no reset.
+
+## The HTTP/3 relay has no TLS session for the `ssl_fc*` fetches (T686, until H5)
+
+On an HTTP/3 connection `ssl_fc`, the other `ssl_fc*` fetches and the `ssl_f_*` ones answer as in
+HAProxy 3.5-dev11. With `tune.alcyon.h3-path relay` they do not: `ssl_fc` is 0 and the others give no
+sample, so do not use `redirect ... unless { ssl_fc }` with it.
 
 ## The HTTP/3 relay has no connection timers (T521, until H5)
 
@@ -1022,9 +1045,9 @@ and socket-per-connection are not exposed).
 | `tune.quic.fe.tx.pacing`, `tune.quic.fe.tx.udp-gso` | pacing, GSO | not switchable |
 | `tune.quic.mem.tx-max`, `tune.quic.sec.stateless-reset-rate`, `tune.quic.zero-copy-fwd-send` | memory cap, reset rate limit, zero copy | not implemented |
 | `tune.quic.be.*` (`cc.*`, `max-idle-timeout`, `sec.glitches-threshold`, `stream.data-ratio`, `stream.max-concurrent`, `stream.rxbuf`, `tx.pacing`, `tx.udp-gso`) | QUIC to servers | no QUIC backend (T461) |
-| bind `quic-cc-algo`, `quic-socket`, `allow-0rtt` (on a QUIC bind) | congestion algorithm, socket mode, 0-RTT | refused as before |
+| bind `quic-cc-algo`, `quic-socket` | congestion algorithm, socket mode | refused as before |
 
-## TLS 1.3 early data: `allow-0rtt` (C0357)
+## TLS 1.3 early data: `allow-0rtt` (C0357, T686)
 
 `allow-0rtt` works on a TCP `bind ... ssl` as in HAProxy: the same limit (`tune.bufsize` less
 `tune.maxrewrite`), the request goes to the server before the handshake is over with
@@ -1045,6 +1068,18 @@ and socket-per-connection are not exposed).
   finishes gets the 408 of `timeout client`.
 * `tune.bufsize` above 34 kB does not raise the limit past 33792 bytes.
 * `allow-0rtt` on a `server` line stays refused.
+
+On a QUIC bind (HTTP/3) it works as in HAProxy 3.5-dev11 too. A client that shows an address token
+of an earlier connection, or that answers a Retry, has its request served before its `Finished`,
+marked `Early-Data: 1`; without one the request waits for the end of the handshake and is an
+ordinary one. What differs, besides the single use above:
+
+* **0-RTT packets that arrive before the `ClientHello` are kept** (at most 32 an endpoint, 2 s) and
+  served early. HAProxy drops them, and the client sends them again after the handshake.
+* It needs the default transport: with `tune.alcyon.quic-transport quinn` or
+  `tune.alcyon.h3-path relay` the keyword is refused at load.
+* A client that never finishes its handshake loses the connection after `timeout client`; its
+  request held by `wait-for-handshake` never runs.
 
 ## `del backend` answers one line (T637, decision D3)
 
@@ -1405,7 +1440,7 @@ plaintext of a record can be 2 bytes under the limit (AES-GCM, whose records car
 nonce) or 1 byte over it (ChaCha20-Poly1305). A limit of 1 to 9 gives records of 10 bytes, the
 smallest rustls makes.
 
-## `tune.ssl.keylog`: the front connection over TCP only
+## `tune.ssl.keylog`: the front connection only
 
 `tune.ssl.keylog on` gives the seven `ssl_fc_*_secret*` fetches the front connection's TLS 1.3
 secrets, as HAProxy does; off, the default, they load and give no sample. These secrets decrypt
@@ -1413,7 +1448,7 @@ the connection: whoever can read the log or header they are written to can read 
 
 - `ssl_fc_client_early_traffic_secret` and `ssl_fc_early_exporter_secret` never give a sample:
   the early secrets are not kept, also with `allow-0rtt`.
-- **A QUIC connection gives no sample.**
+- An HTTP/3 connection gives them too (T686), but not with `tune.alcyon.h3-path relay`.
 - The `ssl_bc_*` fetches of the same names (towards the server) are refused.
 - **`ssl_fc_session_key` and `ssl_fc_client_random` are refused at load without
   `tune.ssl.keylog on`**, where HAProxy answers them. The session key decrypts the connection,

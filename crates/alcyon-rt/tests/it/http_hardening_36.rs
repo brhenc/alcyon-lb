@@ -569,3 +569,28 @@ fn traffic_server_hardening_is_per_server() {
     codes.sort_unstable();
     assert_eq!(codes, vec![502, 502, 999, 999], "the profile must be per server (2x502 from s1, 2x999 from s2): {codes:?}");
 }
+
+/// The listing order, measured on 3.6-dev1 (`cli_io_handler_show_http_hardening`): the
+/// implicit profiles no section redefined come first, in their own order, then the
+/// configured ones by name, a redefined implicit profile among them.
+#[test]
+fn show_lists_implicit_profiles_first_then_the_configured_by_name() {
+    let sections = "http-hardening zeta\nhttp-hardening trusted\nhttp-hardening alpha\n";
+    let h = Harness::start("http-hardening zeta", sections);
+    let _ = h.cli("expert-mode on");
+    assert_eq!(h.cli("show http-hardening"), "untrusted (implicit)\nbasic-web (implicit)\nalpha\ntrusted\nzeta\n\n");
+}
+
+/// An option name close to a known one is offered back, on the CLI and in the
+/// configuration, and the option is judged before `on`/`off` (`find_word_index_in_array`,
+/// measured on 3.6-dev1).
+#[test]
+fn a_misspelt_option_gets_a_hint() {
+    let h = Harness::start("", "");
+    let _ = h.cli("expert-mode on");
+    let hint = "Unknown http-hardening option. Maybe you meant 'reject-lowercase-method' ?\n\n";
+    assert_eq!(h.cli("set http-hardening trusted reject-lowercase-meth on"), hint);
+    assert_eq!(h.cli("set http-hardening trusted reject-lowercase-meth maybe"), hint);
+    assert_eq!(h.cli("set http-hardening trusted zz on"), "Unknown http-hardening option.\n\n");
+    assert_eq!(h.cli("set http-hardening trusted all maybe"), "Expects 'on' or 'off'.\n\n");
+}

@@ -102,6 +102,8 @@ enum Rsp {
 /// The h2 codec of one connection to a server, one stream at a time.
 #[derive(Debug)]
 pub struct H2SrvCodec {
+    /// The `http-hardening` mask of the server's responses, as of the last read (T691).
+    pub hardening: u32,
     /// Frames to write, from `out_off`.
     out: Vec<u8>,
     out_off: usize,
@@ -119,6 +121,8 @@ pub struct H2SrvCodec {
     scratch: Vec<u8>,
     dec: HpackDecoder,
     fields: DecodedFields,
+    /// The response in progress, or the last one, was given up for its trailers.
+    bad_trailers: bool,
     /// The next stream id, the stream in progress (0: none), streams opened.
     next_id: u32,
     cur: u32,
@@ -134,10 +138,7 @@ pub struct H2SrvCodec {
     /// DATA bytes read and not yet granted back: on the stream, on the connection.
     rx_strm: u32,
     rx_conn: u32,
-    /// What the server may still send: on the stream (our SETTINGS, 16384, and our grants),
-    /// on the connection (65535 and our grants).
-    strm_rx_win: i64,
-    conn_rx_win: i64,
+    /// The connection's window was opened (with its first grant).
     conn_window_opened: bool,
     goaway: Option<u32>,
     /// A connection error was sent; nothing more is read or written but the GOAWAY.
@@ -261,6 +262,7 @@ impl H2SrvCodec {
     #[must_use]
     pub fn new() -> Self {
         let mut c = Self {
+            hardening: 0,
             out: Vec::with_capacity(512),
             out_off: 0,
             inb: Vec::new(),
@@ -272,6 +274,7 @@ impl H2SrvCodec {
             scratch: Vec::new(),
             dec: HpackDecoder::new(),
             fields: DecodedFields::default(),
+            bad_trailers: false,
             next_id: 1,
             cur: 0,
             opened: 0,
@@ -284,8 +287,6 @@ impl H2SrvCodec {
             peer_max_frame: DEFAULT_MAX_FRAME_SIZE as usize,
             rx_strm: 0,
             rx_conn: 0,
-            strm_rx_win: i64::from(OUR_INITIAL_WINDOW),
-            conn_rx_win: 65_535,
             conn_window_opened: false,
             goaway: None,
             conn_error: None,
@@ -309,6 +310,8 @@ impl H2SrvCodec {
 
     /// Back to a new connection's state, the memory kept.
     fn restart(&mut self) {
+        self.hardening = 0;
+        self.bad_trailers = false;
         self.out.clear();
         self.out_off = 0;
         self.inb.clear();
@@ -337,8 +340,6 @@ impl H2SrvCodec {
         self.peer_max_frame = DEFAULT_MAX_FRAME_SIZE as usize;
         self.rx_strm = 0;
         self.rx_conn = 0;
-        self.strm_rx_win = i64::from(OUR_INITIAL_WINDOW);
-        self.conn_rx_win = 65_535;
         self.conn_window_opened = false;
         self.goaway = None;
         self.conn_error = None;
@@ -404,7 +405,6 @@ impl H2SrvCodec {
         if self.rx_strm > 0 && self.cur != 0 && !matches!(self.rsp_state, Rsp::Done) {
             push_frame_header(&mut self.out, 4, FrameType::WindowUpdate, 0, self.cur);
             self.out.extend_from_slice(&self.rx_strm.to_be_bytes());
-            self.strm_rx_win += i64::from(self.rx_strm);
         }
         self.rx_strm = 0;
         if self.rx_conn > 0 {
@@ -415,7 +415,6 @@ impl H2SrvCodec {
             }
             push_frame_header(&mut self.out, 4, FrameType::WindowUpdate, 0, 0);
             self.out.extend_from_slice(&inc.to_be_bytes());
-            self.conn_rx_win += i64::from(inc);
             self.rx_conn = 0;
         }
     }
@@ -675,9 +674,9 @@ impl H2SrvCodec {
         self.opened += 1;
         self.strm_win = self.peer_init_win;
         self.rx_strm = 0;
-        self.strm_rx_win = i64::from(OUR_INITIAL_WINDOW);
         self.head_req = method == b"HEAD";
         self.failed = false;
+        self.bad_trailers = false;
         self.held = None;
         self.late.clear();
         self.rsp_state = Rsp::Waiting;
@@ -902,19 +901,13 @@ impl H2SrvCodec {
                 if h.stream_id == 0 {
                     return Err(self.conn_fail(0x1));
                 }
+                // The windows announced are not enforced, as `h2c_handle_data` does not (T690):
+                // what is held is bounded by `RSP_ROOM`, past which the socket is not read.
                 self.rx_conn = self.rx_conn.saturating_add(h.length);
-                self.conn_rx_win -= i64::from(h.length);
-                if self.conn_rx_win < 0 {
-                    return Err(self.conn_fail(0x3));
-                }
                 if h.stream_id != self.cur {
                     return self.closed_stream(h.stream_id);
                 }
                 self.rx_strm = self.rx_strm.saturating_add(h.length);
-                self.strm_rx_win -= i64::from(h.length);
-                if self.strm_rx_win < 0 {
-                    return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x3)));
-                }
                 let mut d = p;
                 if h.flags & frame_flags::PADDED != 0 {
                     let Some((&pad, rest)) = d.split_first() else { return Err(self.conn_fail(0x6)) };
@@ -1084,12 +1077,16 @@ impl H2SrvCodec {
             Rsp::Waiting | Rsp::Done => self.on_response_head(es),
             Rsp::Body { chunked, .. } => {
                 // Trailers: END_STREAM, no pseudo-header.
-                if !es || crate::h2::check_trailer_fields(self.fields.iter_text()).is_err() {
+                if !es
+                    || crate::h2::check_trailer_fields(self.fields.iter()).is_err()
+                    || (self.hardening != 0 && crate::harden::harden_trailers(&mut self.fields, self.hardening).is_err())
+                {
+                    self.bad_trailers = true;
                     return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x1)));
                 }
                 if chunked {
                     self.rsp.extend_from_slice(b"0\r\n");
-                    for (n, v) in self.fields.iter_text() {
+                    for (n, v) in self.fields.iter() {
                         push_field(&mut self.rsp, n, v);
                     }
                     self.rsp.extend_from_slice(b"\r\n");
@@ -1099,7 +1096,7 @@ impl H2SrvCodec {
                 // last body byte goes out only now, so they are known before the body is.
                 if !chunked {
                     self.late.clear();
-                    for (n, v) in self.fields.iter_text() {
+                    for (n, v) in self.fields.iter() {
                         push_field(&mut self.late, n, v);
                     }
                     self.late.extend_from_slice(b"\r\n");
@@ -1115,18 +1112,21 @@ impl H2SrvCodec {
         let mut status: Option<u16> = None;
         let mut regular = false;
         let mut cl: Option<u64> = None;
-        let mut bad = crate::h2::check_response_fields(self.fields.iter_text()).is_err();
-        for (n, v) in self.fields.iter_text() {
-            if let Some(p) = n.strip_prefix(':') {
-                bad |= p != "status" || regular || status.is_some();
-                let b = v.as_bytes();
-                status = (b.len() == 3 && b.iter().all(u8::is_ascii_digit)).then(|| v.parse().unwrap_or(0));
+        let mut bad = crate::h2::check_response_fields(self.fields.iter()).is_err();
+        // The `http-hardening` rows, before the head is written: a field they delete is not in it.
+        if self.hardening != 0 {
+            bad |= crate::harden::harden_response(&mut self.fields, self.hardening).is_err();
+        }
+        for (n, v) in self.fields.iter() {
+            if let Some(p) = n.strip_prefix(b":") {
+                bad |= p != b"status" || regular || status.is_some();
+                status = (v.len() == 3 && v.iter().all(u8::is_ascii_digit)).then(|| v.iter().fold(0, |s, d| s * 10 + u16::from(d - b'0')));
                 continue;
             }
             regular = true;
-            bad |= matches!(n, "connection" | "proxy-connection" | "keep-alive" | "upgrade" | "transfer-encoding");
-            if n == "content-length" {
-                match parse_u64(v.as_bytes()) {
+            bad |= matches!(n, b"connection" | b"proxy-connection" | b"keep-alive" | b"upgrade" | b"transfer-encoding");
+            if n == b"content-length" {
+                match std::str::from_utf8(v).ok().and_then(crate::h2::content_length_value) {
                     Some(l) if cl.is_none_or(|c| c == l) => cl = Some(l),
                     _ => bad = true,
                 }
@@ -1159,13 +1159,14 @@ impl H2SrvCodec {
         // (Every reason phrase is a non-empty ASCII word: the start line is canonical.)
         debug_assert!(15 + reason.len() == r.len() - base && !reason.is_empty() && reason.is_ascii());
         let mut cls = 0;
-        for (n, v) in self.fields.iter_text().filter(|(n, _)| !n.starts_with(':')) {
+        for (n, v) in self.fields.iter().filter(|(n, _)| !n.starts_with(b":")) {
             let at = r.len() - base;
+            // A list of one repeated length (`2, 2`) is written as that length, once.
+            let v = if n == b"content-length" { v.split(|&b| b == b',').next().unwrap_or(v).trim_ascii() } else { v };
             push_field(r, n, v);
-            if n == "content-length" {
+            if n == b"content-length" {
                 cls += 1;
-                let b = v.as_bytes();
-                if cls > 1 || b.len() > 1 && b[0] == b'0' {
+                if cls > 1 || v.len() > 1 && v[0] == b'0' {
                     ix = None;
                 }
             }
@@ -1249,6 +1250,13 @@ impl H2SrvCodec {
         }
     }
 
+    /// Whether the last response was refused for its trailers, its head and body having been
+    /// taken: `HAProxy` holds it malformed as a whole while none of it has gone.
+    #[must_use]
+    pub const fn bad_trailers(&self) -> bool {
+        self.bad_trailers
+    }
+
     /// X3b-2: the index of the final response head last written into the response bytes,
     /// once (see [`Self::head_ix`]); `None` for a head the caller must parse.
     pub fn take_head_index(&mut self) -> Option<crate::response_head::RspHead> {
@@ -1290,19 +1298,18 @@ impl H2SrvCodec {
 
 /// A field line [`push_field`] writes is one `check_response_head` indexes as it is: a token
 /// name, a value of visible ASCII and blanks with none at either end.
-fn written_field_canonical(n: &str, v: &str) -> bool {
-    let v = v.as_bytes();
+fn written_field_canonical(n: &[u8], v: &[u8]) -> bool {
     !n.is_empty()
-        && n.bytes().all(crate::h1::tchar)
+        && n.iter().copied().all(crate::h1::tchar)
         && v.iter().all(|&c| c == b'\t' || (b' '..=b'~').contains(&c))
         && v.first().is_none_or(|&c| c != b' ' && c != b'\t')
         && v.last().is_none_or(|&c| c != b' ' && c != b'\t')
 }
 
-fn push_field(out: &mut Vec<u8>, n: &str, v: &str) {
-    out.extend_from_slice(n.as_bytes());
+fn push_field(out: &mut Vec<u8>, n: &[u8], v: &[u8]) {
+    out.extend_from_slice(n);
     out.extend_from_slice(b": ");
-    out.extend_from_slice(v.as_bytes());
+    out.extend_from_slice(v);
     out.extend_from_slice(b"\r\n");
 }
 

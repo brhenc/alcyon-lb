@@ -187,6 +187,15 @@ pub fn option_by_name(name: &str) -> Option<&'static HttpHardeningOption> {
     HTTP_HARDENING_OPTIONS.iter().find(|o| o.name == name)
 }
 
+/// ` Maybe you meant '<name>' ?` when an option (or one of the `all` shorthands) is close
+/// to `word`, an unknown one; empty when none is.
+#[must_use]
+pub fn option_hint(word: &str) -> String {
+    let mut names: Vec<&str> = HTTP_HARDENING_OPTIONS.iter().map(|o| o.name).collect();
+    names.extend(["all-reject", "all-delete", "all"]);
+    crate::fuzzy::closest_keyword(&names, word).map_or(String::new(), |n| format!(" Maybe you meant '{n}' ?"))
+}
+
 /// The option with the given 1-based row number, if any.
 pub fn option_by_number(number: u32) -> Option<&'static HttpHardeningOption> {
     HTTP_HARDENING_OPTIONS.iter().find(|o| o.number == number)

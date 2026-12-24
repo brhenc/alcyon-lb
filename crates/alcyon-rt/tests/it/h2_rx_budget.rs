@@ -180,6 +180,36 @@ fn a_receiving_stream_gets_a_wide_window_and_the_connection_an_open_one() {
     assert!(conn_wu >= 1 << 30, "connection window grants {conn_wu} bytes (HAProxy: 2147434496+), want at least 1 GiB");
 }
 
+/// The stream's window opens with the request's head, without waiting for its DATA: a POST and
+/// a CONNECT whose client sends nothing yet get the update, a GET and a body that fits the
+/// initial window do not (measured on HAProxy 3.6-dev1; T690).
+#[test]
+fn the_stream_window_opens_with_the_head() {
+    let p = start(spawn_reading_backend());
+    let mut s = connect(p.port);
+    let lit = |n: &str, v: &str| {
+        let mut o = vec![0, n.len() as u8];
+        o.extend_from_slice(n.as_bytes());
+        o.push(v.len() as u8);
+        o.extend_from_slice(v.as_bytes());
+        o
+    };
+    let head = |m: &str| [lit(":method", m), lit(":scheme", "http"), lit(":path", "/"), lit(":authority", "a")].concat();
+    s.write_all(&frame(0x01, 0x04, 1, &head("POST"))).expect("POST");
+    s.write_all(&frame(0x01, 0x04, 3, &[lit(":method", "CONNECT"), lit(":authority", "a:443")].concat())).expect("CONNECT");
+    s.write_all(&frame(0x01, 0x04, 5, &[head("POST"), lit("content-length", "10")].concat())).expect("short POST");
+    s.write_all(&frame(0x01, 0x05, 7, &head("GET"))).expect("GET");
+    let mut wu = [0u64; 4];
+    read_frames(&mut s, Duration::from_millis(400), |ty, _, sid, pl| {
+        if ty == 0x08 && sid % 2 == 1 && sid < 8 {
+            wu[(sid / 2) as usize] += wu_increment(pl);
+        }
+    });
+    assert!(wu[0] >= 1 << 20, "POST: {wu:?}");
+    assert!(wu[1] >= 1 << 19, "CONNECT: {wu:?}");
+    assert_eq!(wu[2..], [0, 0], "a short body and no body need no more: {wu:?}");
+}
+
 /// The VV-11 round: `streams` POSTs of 256 KB on one h2c connection, each sent as its
 /// stream and connection windows allow; the time until every stream is answered.
 fn upload_round(s: &mut TcpStream, buf: &mut Vec<u8>, first_id: u32, streams: u32) -> Duration {

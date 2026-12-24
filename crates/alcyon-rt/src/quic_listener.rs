@@ -23,6 +23,10 @@ use alcyon_quic::{
 
 /// Batch size for datagram I/O.
 const BATCH_SIZE: usize = 32;
+/// Datagrams the first `recvmmsg` of a pass asks for, unless the last pass had that many
+/// (T672): the message headers are filled for every datagram asked for, and a pass with one
+/// request or one ACK in it paid for `BATCH_SIZE` of them.
+const FIRST_READ: usize = 4;
 /// Datagrams the receive ring holds (T560): about what `HAProxy`'s 256 KiB datagram ring per
 /// thread (`QUIC_RX_BUFSZ`) holds of 1200-byte Initials.
 const RX_RING: usize = 6 * BATCH_SIZE;
@@ -359,6 +363,9 @@ pub struct QuicListener {
     rx_meta: Vec<RxMeta>,
     rx_head: usize,
     rx_len: usize,
+    /// The last pass read `FIRST_READ` datagrams or more: the next one asks for `BATCH_SIZE`
+    /// at once, so a loaded socket costs no second system call.
+    rx_burst: bool,
     send_raw_bufs: Vec<Vec<u8>>,
     tx_heads: Vec<TxHead>,
     /// Each connection's state, in the slot of its handle's index (Q1, design
@@ -367,6 +374,8 @@ pub struct QuicListener {
     conns: Vec<Option<ConnSlot>>,
     /// Set by the engine: each request is handed to the frontend's stream engine.
     frontend: Option<usize>,
+    /// The bind's `http-hardening` profile (`AUTO_PROFILE` when it names none).
+    http_hardening_profile: u32,
     /// `stats calculate-max-counters` of the frontend this listener hands requests to.
     calculate_max_counters: bool,
     /// Whether the configuration reads the `alcyon_fc_quic_ack_*` fetches: without them a
@@ -398,6 +407,8 @@ pub struct QuicListener {
     gated: bool,
     /// Connections whose handshake completed since the engine last counted them.
     handshaken: Vec<ConnHandle>,
+    /// Of the connections accepted with their early data, those whose handshake ended.
+    early_done: Vec<ConnHandle>,
     /// Counted by the engine, held by `maxconn` until it admits them, oldest first.
     waiting: VecDeque<ConnHandle>,
     /// Connections that ended since the engine last looked, and whether each was admitted.
@@ -425,6 +436,8 @@ struct ConnSlot {
     h3: Option<H3State>,
     /// Handshaken or waiting: not served yet.
     pending: bool,
+    /// Accepted with its early data, before the end of its handshake (`allow-0rtt`).
+    early: bool,
     /// Admitted as a session.
     admitted: bool,
     /// Stream events while it was not admitted yet, replayed when it is.
@@ -438,7 +451,7 @@ struct ConnSlot {
 
 impl ConnSlot {
     const fn new(conn: ConnHandle) -> Self {
-        Self { conn, peer: None, h3: None, pending: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
+        Self { conn, peer: None, h3: None, pending: false, early: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
     }
 }
 
@@ -485,6 +498,11 @@ struct OwnedConn {
     /// the connection only once this is empty, for quinn retransmits nothing after a close
     /// (T521; `HAProxy` keeps a stream until its FIN is acknowledged, `qcc_streams_sent_done`).
     unacked: Vec<u64>,
+    /// The owner has work the acknowledgement of a FIN lets on: output the transport did not
+    /// take, or a request head still arriving (its `timeout client` runs from the owner's last
+    /// step). Otherwise only the drain of a soft stop looks at `unacked`, and an owner woken
+    /// for each acknowledgement stepped once a request to find nothing (T672).
+    ack_wakes: bool,
 }
 
 /// What an owner's read of its connection found ([`QuicListener::owner_recv`]).
@@ -658,10 +676,12 @@ impl QuicListener {
             rx_meta: vec![RxMeta::default(); RX_RING],
             rx_head: 0,
             rx_len: 0,
+            rx_burst: false,
             send_raw_bufs,
             tx_heads: Vec::with_capacity(BATCH_SIZE),
             conns: Vec::new(),
             frontend: None,
+            http_hardening_profile: crate::http_hardening::AUTO_PROFILE,
             calculate_max_counters: true,
             ack_fetches: true,
             relays: Vec::new(),
@@ -674,6 +694,7 @@ impl QuicListener {
             released: Vec::new(),
             gated: false,
             handshaken: Vec::new(),
+            early_done: Vec::new(),
             waiting: VecDeque::new(),
             closed: Vec::new(),
             mux: false,
@@ -887,6 +908,9 @@ impl QuicListener {
                 break;
             }
         }
+        if let Some(oc) = owned_of(&mut self.conns, conn_id).filter(|oc| !oc.unacked.is_empty()) {
+            oc.ack_wakes = alcyon_proto::htx_mux::HtxMux::tx_pending(mux) || mux.head_partial().is_some();
+        }
     }
 
     /// Whether a FIN written on connection `conn_id` waits for its acknowledgement.
@@ -941,6 +965,17 @@ impl QuicListener {
     pub fn set_frontend(&mut self, proxy_idx: usize) {
         self.frontend = Some(proxy_idx);
         self.endpoint.set_ack_sink(crate::stats::fe_ack_totals(proxy_idx));
+    }
+
+    /// Sets the `http-hardening` profile of the bind; `None` when its line names none.
+    pub fn set_http_hardening(&mut self, profile: Option<u32>) {
+        self.http_hardening_profile = profile.unwrap_or(crate::http_hardening::AUTO_PROFILE);
+    }
+
+    /// The `http-hardening` profile the sessions of this listener take.
+    #[must_use]
+    pub const fn http_hardening_profile(&self) -> u32 {
+        self.http_hardening_profile
     }
 
     /// The frontend (proxy index) the requests are handed to, if any.
@@ -1043,6 +1078,26 @@ impl QuicListener {
         self.endpoint.close_connection(conn_id, H3_NO_ERROR, b"");
     }
 
+    /// A connection of an `allow-0rtt` bind accepted before the end of its handshake whose
+    /// handshake ended since: its owner, and what its TLS session is now.
+    pub fn take_early_done(&mut self) -> Option<((u32, alcyon_sched::TaskRef), alcyon_tls::RustlsTlsInfo)> {
+        while let Some(conn) = self.early_done.pop() {
+            // One not admitted yet reads them when it is.
+            let Some(owner) = owned_of(&mut self.conns, conn).and_then(|oc| oc.owner) else { continue };
+            let Some(info) = self.tls_facts(conn) else { continue };
+            return Some((owner, info));
+        }
+        None
+    }
+
+    /// The TLS session of `conn` for the `ssl_fc*` fetches. Given once after the handshake.
+    pub fn tls_facts(&mut self, conn: ConnHandle) -> Option<alcyon_tls::RustlsTlsInfo> {
+        match &mut self.endpoint {
+            QuicBackend::Fused(e) => e.tls_facts(conn),
+            QuicBackend::Quinn(e) => e.tls_facts(conn),
+        }
+    }
+
     /// Whether a connection waits for admission.
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -1077,6 +1132,14 @@ impl QuicListener {
         self.flush_out();
         // Sent with the rest of the pass's datagrams (Q1: one send per pass).
         self.dirty = true;
+    }
+
+    /// Whether the engine has a connection or a stream of this listener to admit, count or
+    /// adopt: a pass that only carries a request or an ACK of a connection already served has
+    /// none, and skips the walks that would find that out list by list (T672).
+    #[must_use]
+    pub fn has_engine_news(&self) -> bool {
+        !(self.closed.is_empty() && self.handshaken.is_empty() && self.early_done.is_empty() && self.waiting.is_empty() && self.new_owned.is_empty() && self.accepted.is_empty())
     }
 
     /// Connections that ended since the last call, with whether each had been admitted.
@@ -1137,25 +1200,35 @@ impl QuicListener {
             self.rx_head = 0;
         }
         let mut got = 0;
+        let mut ask = if self.rx_burst { BATCH_SIZE } else { FIRST_READ };
         while self.rx_len < RX_RING {
             let tail = (self.rx_head + self.rx_len) % RX_RING;
-            let room = (RX_RING - self.rx_len).min(RX_RING - tail).min(BATCH_SIZE);
-            // On the stack, not a `Vec` per call (T512: one allocation a pass).
-            let mut lent = self.recv_raw_bufs[tail..tail + room].iter_mut().zip(self.recv_cmsg_bufs[tail..tail + room].iter_mut());
-            let mut dgram_bufs: [DgramBuf; BATCH_SIZE] = std::array::from_fn(|_| {
-                lent.next().map_or_else(|| DgramBuf::new(&mut [], &mut []), |(buf, cmsg_buf)| DgramBuf::new(buf.as_mut_slice(), cmsg_buf.as_mut_slice()))
-            });
-            let n = self.socket.recv_batch(&mut dgram_bufs[..room])?;
-            for (meta, d) in self.rx_meta[tail..tail + n].iter_mut().zip(&dgram_bufs) {
-                *meta = RxMeta { len: d.len, src: d.src_addr, dst: d.dst_addr, truncated: d.truncated };
-            }
+            let room = (RX_RING - self.rx_len).min(RX_RING - tail).min(ask);
+            let n = if room <= FIRST_READ { self.read_into_ring::<FIRST_READ>(tail, room)? } else { self.read_into_ring::<BATCH_SIZE>(tail, room)? };
             self.rx_len += n;
             got += n;
             if n < room {
                 break;
             }
+            ask = BATCH_SIZE;
         }
+        self.rx_burst = got >= FIRST_READ;
         Ok(got)
+    }
+
+    /// One `recvmmsg` of at most `room` (`N` at most) datagrams into the ring's buffers from
+    /// `tail` on: how many came.
+    fn read_into_ring<const N: usize>(&mut self, tail: usize, room: usize) -> io::Result<usize> {
+        // On the stack, not a `Vec` per call (T512: one allocation a pass).
+        let mut lent = self.recv_raw_bufs[tail..tail + room].iter_mut().zip(self.recv_cmsg_bufs[tail..tail + room].iter_mut());
+        let mut dgram_bufs: [DgramBuf; N] = std::array::from_fn(|_| {
+            lent.next().map_or_else(|| DgramBuf::new(&mut [], &mut []), |(buf, cmsg_buf)| DgramBuf::new(buf.as_mut_slice(), cmsg_buf.as_mut_slice()))
+        });
+        let n = self.socket.recv_batch(&mut dgram_bufs[..room])?;
+        for (meta, d) in self.rx_meta[tail..tail + n].iter_mut().zip(&dgram_bufs) {
+            *meta = RxMeta { len: d.len, src: d.src_addr, dst: d.dst_addr, truncated: d.truncated };
+        }
+        Ok(n)
     }
 
     /// Whether datagrams read from the socket wait in the receive ring: the loop must not
@@ -1398,7 +1471,10 @@ impl QuicListener {
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
-                    if alpn.as_deref() == Some(b"h3".as_slice()) {
+                    if slot_of(&mut self.conns, conn).is_some_and(|s| s.early) {
+                        // Accepted as its early data was.
+                        self.early_done.push(conn);
+                    } else if alpn.as_deref() == Some(b"h3".as_slice()) {
                         // `HAProxy` accepts a QUIC connection once, after its handshake
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
@@ -1412,6 +1488,17 @@ impl QuicListener {
                             crate::engine::count_global_sess(calculate_max);
                             self.open_control_stream(conn);
                         }
+                    }
+                }
+                TransportEvent::EarlyData { conn, alpn, serve } => {
+                    let Some(slot) = slot_of(&mut self.conns, conn) else { continue };
+                    // Its streams wait: for its admission if it is accepted now, else for the
+                    // end of its handshake.
+                    slot.pending = true;
+                    if serve && self.gated && alpn.as_deref() == Some(b"h3".as_slice()) {
+                        slot.early = true;
+                        crate::engine::count_global_conn(calculate_max);
+                        self.handshaken.push(conn);
                     }
                 }
                 TransportEvent::NewConnection { conn, remote, .. } => {
@@ -1448,7 +1535,8 @@ impl QuicListener {
                         slot.streams_done += 1;
                         close = slot.streams_done >= self.stream_max_total;
                     }
-                    let acked = slot.owned.as_mut().is_some_and(|oc| Self::acked(oc, stream_id.0));
+                    let stopping = self.stopping;
+                    let wakes = slot.owned.as_mut().is_some_and(|oc| Self::acked(oc, stream_id.0) && (stopping || oc.ack_wakes));
                     if let Some(st) = slot.h3.as_mut() {
                         st.req.remove(&stream_id);
                         st.unacked.retain(|s| *s != stream_id);
@@ -1458,7 +1546,7 @@ impl QuicListener {
                     if close {
                         self.endpoint.close_connection(conn, H3_NO_ERROR, b"");
                     }
-                    if acked {
+                    if wakes {
                         self.owned_news(conn, None, None);
                     }
                 }
@@ -1646,11 +1734,15 @@ impl QuicListener {
         std::mem::take(&mut self.released)
     }
 
-    /// Whether this listener still has work a soft stop must wait for: a connection that has
-    /// not yet finished closing, or a backend request in flight.
+    /// Whether this listener still has work a soft stop must wait for: a connection that is
+    /// open or has yet to send its close, or a backend request in flight.
     #[must_use]
     pub fn is_busy(&self) -> bool {
-        !self.relays.is_empty() || self.endpoint.connection_count() > 0
+        !self.relays.is_empty()
+            || match &self.endpoint {
+                QuicBackend::Quinn(e) => e.is_busy(),
+                QuicBackend::Fused(e) => e.connection_count() > 0,
+            }
     }
 
     /// Sends GOAWAY once on a connection's control stream.
@@ -2050,6 +2142,32 @@ mod fused_backend_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
+    /// T672: the first read of a pass asks for `FIRST_READ` datagrams and goes on with
+    /// `BATCH_SIZE` when that many came, so a burst still arrives whole, in order, in one pass;
+    /// the pass after a burst asks for `BATCH_SIZE` at once, the one after a short read does not.
+    #[test]
+    fn a_short_first_read_still_takes_a_burst_whole() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n")).expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let mut ql = QuicListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), &bind, None).expect("bind");
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
+        let (to, from) = (ql.addr(), client.local_addr().expect("addr"));
+        for (count, burst_after) in [(1, false), (FIRST_READ - 1, false), (FIRST_READ, true), (3, false), (FIRST_READ + 1, true), (BATCH_SIZE + FIRST_READ + 7, true), (2, false), (0, false)] {
+            for i in 0..count {
+                client.send_to(&[u8::try_from(i).expect("small"); 5], to).expect("send");
+            }
+            assert_eq!(ql.fill_ring().expect("read"), count);
+            assert_eq!((ql.rx_len, ql.rx_burst), (count, burst_after), "{count} datagrams");
+            for i in 0..count {
+                let meta = ql.rx_meta[i];
+                assert_eq!((meta.len, meta.src, meta.truncated), (5, Some(from), false));
+                assert_eq!(ql.recv_raw_bufs[i][..5], [u8::try_from(i).expect("small"); 5], "datagram {i} of {count}");
+            }
+            ql.rx_len = 0;
+        }
+    }
+
     #[test]
     fn quic_backend_fused_forwarding_surface() {
         let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
@@ -2113,6 +2231,7 @@ mod fused_backend_tests {
             peer: None,
             admitted: true,
             pending: false,
+            early: false,
             held: Vec::new(),
             h3: None,
             owned: Some(OwnedConn {
@@ -2121,6 +2240,7 @@ mod fused_backend_tests {
                 read: vec![0, 4],
                 stopped: Vec::new(),
                 unacked: Vec::new(),
+                ack_wakes: false,
                 closed: false,
             }),
             streams_done: 0,
@@ -2206,6 +2326,7 @@ mod fused_backend_tests {
             peer: Some(peer),
             admitted: true,
             pending: false,
+            early: false,
             held: Vec::new(),
             h3: None,
             owned: Some(OwnedConn {
@@ -2214,6 +2335,7 @@ mod fused_backend_tests {
                 read: vec![0],
                 stopped: Vec::new(),
                 unacked: Vec::new(),
+                ack_wakes: false,
                 closed: false,
             }),
             streams_done: 0,

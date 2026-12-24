@@ -1,9 +1,5 @@
-no path	false	CONNECT / HTTP/1.1\r\nhost: a.test:443\r\n\r\n	7	1	14
-no path	true	CONNECT / HTTP/1.1\r\nhost: a.test:443\r\n\r\n	7	1	14
 extended connect	false	GET /chat HTTP/1.1\r\nhost: a.test\r\nsec-websocket-version: 13\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n	3	5	66
 extended connect	true	GET /chat HTTP/1.1\r\nhost: a.test\r\nsec-websocket-version: 13\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n	3	5	66
-connect	false	CONNECT / HTTP/1.1\r\nhost: a.test:443\r\n\r\n	7	1	14
-connect	true	CONNECT / HTTP/1.1\r\nhost: a.test:443\r\n\r\n	7	1	14
 method with a blank	false	GE T / HTTP/1.1\r\n\r\n	4	1	0
 method with a blank	true	GE T / HTTP/1.1\r\n\r\n	4	1	0
 empty method	false	 / HTTP/1.1\r\n\r\n	0	1	0

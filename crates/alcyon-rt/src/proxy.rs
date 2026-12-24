@@ -3062,6 +3062,13 @@ impl TcpSession {
         self.res_inspect.as_ref().is_some_and(|r| r.pending)
     }
 
+    /// The `http-hardening` mask of this session's requests. The source is the session's: what
+    /// a PROXY header or `tcp-request session set-src` made it, else the connection's.
+    #[must_use]
+    pub fn request_hardening(&self) -> u32 {
+        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_src().or(self.facts.fc_src))
+    }
+
     /// The session's source address (`sess->src`), `None` when not set at session level.
     #[inline]
     pub fn sess_src(&self) -> Option<SocketAddr> {
@@ -4314,12 +4321,10 @@ impl TcpSession {
         let Some(t) = &self.strm.txn else { return };
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
-        let hardening = match self.facts.http_hardening_profile {
-            crate::http_hardening::NO_PROFILE => 0,
-            idx => crate::http_hardening::mask_at(idx),
-        };
-        let n = self
-            .req_msg(t)
+        let hardening = self.request_hardening();
+        let msg = self.req_msg(t);
+        msg.refuse_trailers(self.core.req.readable_mut(), hardening);
+        let n = msg
             .canonical_chunk_lines(self.core.req.readable_mut(), self.core.drop_req_trailers, hardening);
         self.core.req.cut(n, self.core.req.len());
     }
@@ -4330,7 +4335,9 @@ impl TcpSession {
         if self.facts.mode != Mode::Http {
             return;
         }
-        let Some(t) = &self.core.strm.txn else { return };
+        let Some(t) = &mut self.core.strm.txn else { return };
+        t.rsp_hardening = hardening;
+        t.rsp.refuse_trailers(self.core.rep.readable_mut(), hardening);
         let n = t
             .rsp
             .canonical_chunk_lines(self.core.rep.readable_mut(), self.core.flags.has(sess_flags::DROP_RSP_TRAILERS), hardening);
@@ -4566,6 +4573,7 @@ impl TcpSession {
         let n = txn.req.window(data);
         txn.request_consumed(data, n);
         self.core.req.consume(n);
+        txn.refuse_early_data(!self.core.req.is_empty());
         let head_len = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
         let head = String::from_utf8_lossy(&raw[..head_len]);
         txn.local = true;
@@ -5021,12 +5029,8 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
-        // No profile (`NO_PROFILE`) keeps `hdng` at `None`: `found` records only when a
-        // profile is set, as `fs.hdng.found` logs `-` without one.
-        let hardening = match self.facts.http_hardening_profile {
-            crate::http_hardening::NO_PROFILE => None,
-            idx => Some(crate::http_hardening::mask_at(idx)),
-        };
+        // With nothing to enforce `hdng` stays `None`, and the parser looks at no field twice.
+        let hardening = Some(self.request_hardening()).filter(|&m| m != 0);
         let mut h1_parser = new_parser(self.facts.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names
@@ -5220,6 +5224,7 @@ impl TcpSession {
                 h2.header_table_size = flood.header_table_size;
                 h2.decoder.set_advertised_table_size(flood.header_table_size as usize);
                 h2.relaxed_path = self.facts.accept_unsafe_request;
+                h2.hardening = self.request_hardening();
                 // The global `h2-workaround-bogus-websocket-clients` is fixed at load
                 // (`crate::engine::h2_workaround_bogus_websocket_clients`); when set, the
                 // mux does not announce `SETTINGS_ENABLE_CONNECT_PROTOCOL` and refuses an
@@ -5549,6 +5554,10 @@ impl TcpSession {
         if is_h2 {
             // A head that waited for memory is written again first (T615), in a run after the
             // one it was refused in: the connection is woken for a buffer given back.
+            let hardening = self.request_hardening();
+            if let Some(h2) = self.h2_ctx.as_mut() {
+                h2.hardening = hardening;
+            }
             if let Some(h2) = self.h2_ctx.as_mut().filter(|h| h.head_waiting()) {
                 h2.retry_head();
                 changed |= !h2.head_waiting();
@@ -5991,6 +6000,8 @@ impl TcpSession {
                 // A trailer section past its cap is refused too, but `HAProxy` writes nothing
                 // back then: it logs a 400 `PR` and closes (3.5-dev8, T281).
                 if framing == txn::Framing::Chunked {
+                    let hardening = self.request_hardening();
+                    txn::MsgState::head(framing).refuse_trailers(self.req.readable_mut(), hardening);
                     match txn::MsgState::head(framing).check_body(self.req.readable()) {
                         txn::BodyCheck::Broken | txn::BodyCheck::TooLarge { trailer: false } => {
                             self.fail_request(400);
@@ -6057,6 +6068,9 @@ impl TcpSession {
                 txn.req_version = txn::version_digits(ver).unwrap_or(txn.req_version);
                 // The client's own method: rules that rewrite it have not run yet.
                 txn.client_head = self.req_method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
+                // Only a `Connection` header that is not plain can hold `upgrade`.
+                txn.tunnel_attempt = self.req_method.as_deref() == Some("CONNECT")
+                    || (conn_scan.is_none_or(|c| !c.plain) && self.req.eoh().is_some_and(|(h, e)| txn::asks_upgrade(&self.req.readable()[..h + e])));
                 self.strm.txn = Some(txn);
                 self.drop_req_trailers = false;
                 self.rewrite_req_chunk_framing();
@@ -6543,10 +6557,9 @@ impl TcpSession {
                 Io::Done(n) if n > 0 => {
                     self.rep.commit(n);
                     self.dechunk_rep(self.rep.len() - n);
-                    // No hardening mask here: the read loop has no access to the serving
-                    // server's profile (the engine computes it at the head). Trailer deletes
-                    // on a response apply when the section is whole at head processing.
-                    self.rewrite_rep_chunk_framing(0);
+                    // The mask of the server the head came from, which the engine set there.
+                    let hardening = self.strm.txn.as_ref().map_or(0, |t| t.rsp_hardening);
+                    self.rewrite_rep_chunk_framing(hardening);
                     self.strm.log.bytes_from_server += n as u64;
                     // Trailers after a content-length body (T559): the codec has them when
                     // the body's last byte came; `h2_bridge` sends them to an h2/h3 client.
@@ -6788,6 +6801,19 @@ impl TcpSession {
         .is_some()
     }
 
+    /// The request, or what was read of it, is early data, and the handshake that proves its
+    /// client is not done: that of the connection, or of the HTTP/3 one the stream is on.
+    #[must_use]
+    #[inline]
+    pub fn early_pending(&self) -> bool {
+        self.cli_xprt.early_pending() || self.h3_early_pending()
+    }
+
+    #[inline]
+    fn h3_early_pending(&self) -> bool {
+        self.h2_child().is_some_and(|c| c.tls.as_deref().is_some_and(|i| i.early_pending))
+    }
+
     /// [`StreamCore::cli_timer_live`], with what the HTTP/2 mux owes it read here: whether this
     /// connection's streams are attached, and whether the mux holds output for the client.
     #[inline]
@@ -6798,6 +6824,7 @@ impl TcpSession {
             // client owes its `Finished`.
             || (self.cli_xprt.early_pending()
                 && (self.has_pending_output() || self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect))))
+            || (self.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some_and(|w| !w.tarpit && !w.inspect)) && self.h3_early_pending())
     }
 
     /// The earliest deadline across both sides, for the scheduler's wait queue.

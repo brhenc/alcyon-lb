@@ -73,6 +73,7 @@ pub mod fuzzy;
 pub mod h1;
 pub mod h1_encode;
 pub mod http_hardening;
+mod harden;
 pub mod parser;
 pub mod response_head;
 pub mod h2;
@@ -134,6 +135,7 @@ pub use http_hardening::{
     HTTP_HARDENING_OPTIONS,
     HttpHardeningOption,
     option_by_name,
+    option_hint,
     option_by_number,
 };
 pub use parser::{

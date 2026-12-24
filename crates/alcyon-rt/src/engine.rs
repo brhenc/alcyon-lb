@@ -1778,9 +1778,11 @@ fn attach_server_to(
     let tls = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i)));
     // `proto h2`: h2 from the first byte, over TLS whatever ALPN selects (T540).
     let h2 = s_idx.is_some_and(|i| proxies.get(be_idx).is_some_and(|p| p.ids.server_pool(i).h2));
+    // The rows an h2 connection applies to what the server sends (T691).
+    let hardening = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().http_hardening_at(i)));
     let Some(tls) = tls else {
         if h2 {
-            attach_h2(sess, srv_fd, crate::xprt::ServerXprt::Plain, now);
+            attach_h2(sess, srv_fd, crate::xprt::ServerXprt::Plain, hardening, now);
         } else {
             sess.attach_server(srv_fd, now);
         }
@@ -1811,8 +1813,11 @@ fn attach_server_to(
         });
     }
     if h2 {
-        attach_h2(sess, srv_fd, xprt, now);
+        attach_h2(sess, srv_fd, xprt, hardening, now);
         return;
+    }
+    if let crate::xprt::ServerXprt::Tls(t) = &mut xprt {
+        t.hardening = hardening;
     }
     sess.attach_server_with_xprt(srv_fd, xprt, now);
 }
@@ -1862,8 +1867,8 @@ pub fn h2_overcount_scans() -> u64 {
 
 /// Attaches a `proto h2` connection: `xprt` under the h2 layer. Without memory for its codec
 /// the connection fails as a connect failure does.
-fn attach_h2(sess: &mut TcpSession, srv_fd: OwnedFd, xprt: crate::xprt::ServerXprt, now: Tick) {
-    match xprt.into_h2() {
+fn attach_h2(sess: &mut TcpSession, srv_fd: OwnedFd, xprt: crate::xprt::ServerXprt, hardening: Option<u32>, now: Tick) {
+    match xprt.into_h2(hardening) {
         Ok(x) => sess.attach_server_with_xprt(srv_fd, x, now),
         Err(_) => {
             sess.attach_server(srv_fd, now);
@@ -7009,6 +7014,7 @@ fn open_quic_bind(
         streams = streams.min(total);
     }
     qc.max_concurrent_bidi_streams = u64::from(streams);
+    qc.hello_capture = (g.map_or(0, |g| g.tune_ssl_capture_buffer_size), g.is_some_and(|g| g.alcyon_ja4_compat_spec));
     let use_mux = h3_mux(g.and_then(|g| g.h3_mux));
     // Q-6: `fused` is the default QUIC transport in mux mode; `quinn` remains selectable via
     // `tune.alcyon.quic-transport quinn` or `ALCYON_QUIC_TRANSPORT=quinn`. Relay mode stays on
@@ -7034,6 +7040,14 @@ fn open_quic_bind(
     } else {
         requested_transport
     };
+    if b.allow_0rtt.is_some() && quic_transport == alcyon_config::QuicTransportMode::Quinn {
+        // The parser refuses the keywords; this is `ALCYON_QUIC_TRANSPORT` or `ALCYON_H3_PATH`.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("bind '{}' : 'allow-0rtt' needs the 'fused' QUIC transport", b.addr),
+        )
+        .into());
+    }
     let mut ql = crate::quic_listener::QuicListener::bind_for_worker_with_mode(
         b.addr,
         tls,
@@ -7042,6 +7056,7 @@ fn open_quic_bind(
         quic_transport,
     )?;
     ql.set_frontend(proxy_idx);
+    ql.set_http_hardening(b.http_hardening);
     ql.set_calculate_max_counters(config.global.as_ref().map_or(true, |g| g.stats_calculate_max_counters));
     // Only a configuration that reads them has each stream take the acknowledgement counts.
     ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
@@ -9738,6 +9753,27 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
     }
 
+    /// The handshake of a connection accepted with its early data ended: its streams see its
+    /// TLS session as it is now, and one held by `wait-for-handshake` goes on.
+    fn end_quic_early_data(&mut self) {
+        for ql in &mut self.quic_listeners {
+            while let Some(((idx, task), info)) = ql.take_early_done() {
+                let Some(o) = self.sessions.get_mut(idx).filter(|e| e.task == task).and_then(|e| e.sess.h2_owner_mut()) else { continue };
+                let info = Arc::new(info);
+                o.tls = Some(Arc::clone(&info));
+                for link in &o.children {
+                    let Some(child) = self.streams.get_mut(link.idx).filter(|e| e.task == link.task) else { continue };
+                    if let Some(c) = child.sess.h2_child_mut() {
+                        c.tls = Some(Arc::clone(&info));
+                    }
+                    if self.scheduler.is_live(link.task) {
+                        self.scheduler.tasklet_wakeup(link.task, Class::Urgent, state::WOKEN_IO);
+                    }
+                }
+            }
+        }
+    }
+
     /// The HTTP/3 connections admitted since the last pass get their owner sessions
     /// (`tune.alcyon.h3-path mux`, T509; design 2.2): an entry of the frontend with the
     /// connection's mux, whose request streams are its children as an h2 connection's are.
@@ -9760,6 +9796,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     }
                 };
                 let raw_fd = ql.raw_fd();
+                let hardening_profile = ql.http_hardening_profile();
                 let (proxies, now) = (&self.proxies, self.now);
                 let (bufsize, maxrewrite, flood, h1_glitch_threshold) = (self.global_bufsize, self.global_maxrewrite, Arc::clone(&self.global_h2_flood_config), self.global_h1_fe_glitches_threshold);
                 let lb_snap = &mut self.lb_snap;
@@ -9792,7 +9829,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         false,
                         (false, false, None),
                         0,
-                        0,
+                        hardening_profile,
                         None,
                         false,
                         lb_snap,
@@ -9821,6 +9858,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // connection).
                 sess.h2_role = Some(Box::new(crate::proxy::H2Role::Owner(crate::proxy::H2Owner {
                     h3: Some(Box::new(crate::proxy::H3Owner { mux, listener: usize_to_u32(q_idx), conn, body_scratch: Vec::new(), idle_start: self.now, closing: false, stop_grace: None, stop_read: false })),
+                    tls: self.quic_listeners[q_idx].tls_facts(conn).map(Arc::new),
                     ..Default::default()
                 })));
                 let entry = SessionEntry {
@@ -10454,9 +10492,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
-            self.admit_quic_connections();
-            self.adopt_quic_owners();
-            self.adopt_quic_streams();
+            // Asked after the serves above, which make the news; what the admission makes
+            // (`new_owned`, `accepted`) the two calls after it take in this same pass.
+            if self.quic_listeners.iter().any(crate::quic_listener::QuicListener::has_engine_news) {
+                self.admit_quic_connections();
+                self.adopt_quic_owners();
+                self.end_quic_early_data();
+                self.adopt_quic_streams();
+            }
             self.sync_quic_backend_fds();
             let mut quic_wake = std::mem::take(&mut self.wake_scratch);
             for ql in &mut self.quic_listeners {
@@ -10693,7 +10736,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 child.sess.h2_child_again(&mut owner.sess, (owner_idx, owner_task), d.stream);
                 h3_child_facts(&mut child.sess, &owner.sess, &self.quic_listeners);
                 child.task = task;
-                h2_child_start(owner, child, &mut self.fdtab, now, (owner_task, idx, task, stream_id), d, wake_queue);
+                h2_child_start(owner, child, &mut self.fdtab, now, (idx, task, stream_id), d, wake_queue);
                 continue;
             }
             let mut sess = TcpSession::h2_child_of(&mut owner.sess, (owner_idx, owner_task), d.stream);
@@ -10731,7 +10774,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let Some(task) = self.scheduler.create(WorkKind::new(Kind::MuxStream, child_idx)) else { self.streams.free(child_idx); return };
             let Some(child) = self.streams.get_mut(child_idx) else { return };
             child.task = task;
-            h2_child_start(owner, child, &mut self.fdtab, now, (owner_task, child_idx, task, stream_id), d, wake_queue);
+            h2_child_start(owner, child, &mut self.fdtab, now, (child_idx, task, stream_id), d, wake_queue);
         }
     }
 
@@ -12484,6 +12527,9 @@ fn eval_tcp_req_content_rules(
                 let val = resolve_gpt0_val(expr, rc.expr.as_ref(), registry, &ctx.as_ctx());
                 sc_gpc_rule(proxies, &sess.core.tracked_sc, *sc, Gpc::Idx(*idx), GpcOp::SetTag(val));
             }
+            // The rules run again for every request of the connection: one that is HTTP already
+            // has its request parsed, and there is nothing to switch (T690).
+            alcyon_config::TcpReqContentAction::SwitchModeHttp { .. } if sess.facts.mode == Mode::Http => {}
             alcyon_config::TcpReqContentAction::SwitchModeHttp { .. } => {
                 sess.facts.mode = Mode::Http;
                 sess.core.cli_state = ScState::Ready;
@@ -13210,20 +13256,11 @@ fn register_new_session(
     // The listener's `http-hardening` profile: the session carries the profile index, and
     // the mask is read from the in-memory registry (which `set http-hardening` mutates)
     // per request, so a flip takes effect on the next request of this connection.
-    // `auto` is resolved here, once per connection, from the source address --
-    // `untrusted` for a non-local client, `trusted` otherwise -- as the mux
-    // fallback does; the session then carries a real index, never the sentinel.
+    // A bind without one is `auto`, resolved with the request: a PROXY header or a session
+    // rule may still change the source it depends on (`TcpSession::request_hardening`).
     let http_hardening_profile = listener_idx
         .and_then(|i| engine.listeners.get(i))
-        .and_then(|l| l.http_hardening_profile)
-        .map(|idx| {
-            if idx == crate::http_hardening::AUTO_PROFILE {
-                crate::http_hardening::resolve_auto(fc_src)
-            } else {
-                idx
-            }
-        })
-        .unwrap_or(crate::http_hardening::NO_PROFILE);
+        .map_or(crate::http_hardening::NO_PROFILE, |l| l.http_hardening_profile.unwrap_or(crate::http_hardening::AUTO_PROFILE));
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -14577,6 +14614,13 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
 fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[crate::quic_listener::QuicListener]) {
     if owner.facts.client_proto == ClientProto::H3 {
         sess.facts.client_proto = ClientProto::H3;
+        // The TLS session the connection has now: a child that is used again has the last
+        // connection's, or the one from before the end of the handshake (`allow-0rtt`).
+        if let Some(tls) = owner.h2_owner().and_then(|o| o.tls.as_ref()) {
+            if let Some(c) = sess.h2_child_mut().filter(|c| !c.tls.as_ref().is_some_and(|t| Arc::ptr_eq(t, tls))) {
+                c.tls = Some(Arc::clone(tls));
+            }
+        }
     }
     // T569: the connection's acknowledgement counts as this request found them, for a
     // configuration that reads them (H3-E0): the response head refreshes them (T587) only
@@ -14591,17 +14635,17 @@ fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[c
 
 /// The stream `child` of `owner` starts (T280): the server connection the connection kept,
 /// the request head into the child, its client timer, its link, and what the owner would
-/// move first. `ids`: the owner's task, the child's entry, task and stream id.
+/// move first. `ids`: the child's entry, task and stream id.
 fn h2_child_start(
     owner: &mut SessionEntry,
     child: &mut SessionEntry,
     fdtab: &mut FdTab,
     now: Tick,
-    ids: (TaskRef, u32, TaskRef, u32),
+    ids: (u32, TaskRef, u32),
     d: crate::h2_bridge::H2Dispatch,
     wake_queue: &mut Vec<TaskRef>,
 ) {
-    let (owner_task, child_idx, task, stream_id) = ids;
+    let (child_idx, task, stream_id) = ids;
     // A server connection the last stream kept goes to this one, as the session
     // kept it for its next request.
     move_server(owner, child, fdtab);
@@ -14622,7 +14666,8 @@ fn h2_child_start(
     if owner.sess.h2_ctx.is_some() {
         let _ = h2_bridge_moves(owner, child, now);
     } else {
-        wake_queue.push(owner_task);
+        // As on HTTP/2: the stream's run wakes its HTTP/3 owner in the same pass (T672).
+        let _ = h3_bridge_moves(owner, child, now);
     }
     wake_queue.push(task);
 }
@@ -14662,7 +14707,7 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     if t.req_htx != crate::txn::HTX_NONE {
         t.req_htx += trailers;
     }
-    // The client's END_STREAM on an extended CONNECT's tunnel ends what the server is sent,
+    // The client's END_STREAM on a CONNECT's tunnel ends what the server is sent,
     // once what came before has gone: its FIN, as `HAProxy` sends it, and the stream ends
     // when the server closes (T505).
     if t.req == MsgState::Tunnel && ch.stream.body.done && cs.core.req.is_empty() && matches!(cs.core.srv_state, ScState::Ready | ScState::Established) {
@@ -14850,9 +14895,11 @@ fn h3_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, failed: bool) -> 
 /// sent after the whole response are counted in `%U`, the line is logged then, and nothing
 /// more is sent on the stream); ended here, the line went out without them, the stream was
 /// reset, and the trailers that came after were a `GOAWAY` for a frame on a closed stream.
-/// So too an extended CONNECT's tunnel the server ended first (T505).
+/// So too a CONNECT's tunnel the server ended first (T505); not a CONNECT the server refused,
+/// whose request ended at its head: the stream ends with the answer, and what the client sent for
+/// the tunnel is dropped (T692).
 fn h2_request_open(child: Option<&crate::proxy::H2Child>, txn: &crate::txn::HttpTxn) -> bool {
-    (txn.req.is_done() || txn.req == MsgState::Tunnel) && !txn.local && child.is_some_and(|c| !c.stream.body.done)
+    ((txn.req.is_done() && !txn.tunnel_attempt) || txn.req == MsgState::Tunnel) && !txn.local && child.is_some_and(|c| !c.stream.body.done)
 }
 
 /// A stream of an HTTP/2 connection whose reply the proxy made itself (`http-request
@@ -16406,6 +16453,11 @@ impl EngineDispatcher<'_> {
     ) -> bool {
         let cli_state = s.core().cli_state;
         let open = s.child().is_some_and(|c| !c.stream.body.done);
+        // A tunnel the client had not ended is cut by its leaving (`CD`, measured on 3.6-dev1);
+        // the caller ends it.
+        if open && cli_state == ScState::ShutR && s.core().strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel) {
+            s.core_mut().strm.log.term.get_or_insert(*b"CD");
+        }
         if cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(s.core_mut(), open) {
             return false;
         }
@@ -16799,9 +16851,11 @@ impl EngineDispatcher<'_> {
         if s.core().strm.txn.is_some() {
             set_stream_log(s, proxies, pid);
         }
-        let Some(txn) = s.core_mut().strm.txn.take() else {
+        let Some(mut txn) = s.core_mut().strm.txn.take() else {
             return;
         };
+        // What came while the answer was on its way.
+        txn.refuse_early_data(!s.core().req.is_empty());
         // Bytes after the end of the response are not the next response: the server broke
         // framing (a body after a HEAD answer, say), and its connection is not reused.
         let leftover = !s.core().rep.is_empty() && !txn.local;
@@ -17010,7 +17064,9 @@ impl EngineDispatcher<'_> {
         // `HAProxy`'s `conn_complete_session`, for a QUIC connection: the owner's session is
         // created once the connection is up, so its first pass stamps `t_handshake`, once.
         e.sess.handshake_done();
+        let hardening = e.sess.request_hardening();
         let Some(h3) = e.sess.h3_owner_mut() else { return Outcome::Done };
+        h3.mux.hardening = hardening;
         let (q_idx, conn) = (h3.listener as usize, h3.conn);
         let Some(ql) = self.quic_listeners.get_mut(q_idx) else { return Outcome::Done };
         if ql.owner_recv(conn, &mut h3.mux, u64::from(now.0)) == crate::quic_listener::OwnerConn::Closed {
@@ -17542,6 +17598,7 @@ impl EngineDispatcher<'_> {
                         entry.sess.strm.log.req_captures.clear();
                         entry.sess.strm.log.req_captures.resize(self.proxies[proxy_idx].req_capture_slots.len(), None);
                     }
+                    let was_tcp = entry.sess.facts.mode == Mode::Tcp;
                     crate::resolvers::dr_set_task(entry.task);
                     match eval_tcp_req_content_rules(
                         &self.proxies[proxy_idx],
@@ -17559,6 +17616,11 @@ impl EngineDispatcher<'_> {
                             // `switch-mode http` made the first request's head a thing to wait
                             // for: `timeout http-request` starts now, not at the next event.
                             entry.sess.arm_request(now);
+                            // What the rules looked at is that request, or its start: it is
+                            // parsed now, no other event may come (T690).
+                            if was_tcp && entry.sess.facts.mode == Mode::Http && !entry.sess.req.is_empty() {
+                                advance_entry(entry, &self.proxies, now);
+                            }
                         }
                         ContentEvalResult::Reject => {
                             // `HAProxy`'s `tcp_inspect_request` deny ends with `stream_abort`, and the
@@ -18345,15 +18407,13 @@ impl EngineDispatcher<'_> {
         let mut codec_indexed = false;
         // The `http-hardening` profile of the server this response came from (rows 15/16,
         // and the trailer deletes in `rewrite_rep_chunk_framing` below): its live mask, as
-        // for the frontend's profile. A server without a profile, or a response with no
-        // server behind it, has no hardening (mask 0). The codec branch below bypasses it:
-        // an h2 server's head was indexed by the codec that wrote it, and H2 enforcement
-        // is slice 5.
+        // for the frontend's profile. A server without a profile has `trusted`'s, a response
+        // with no server behind it no hardening (mask 0). An h2 server's head, taken by its
+        // index below, had the rules in the codec that wrote it (`H2SrvCodec::hardening`).
         let hardening = entry
             .route
             .target_server_idx
-            .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
-            .map_or(0, crate::http_hardening::mask_at);
+            .map_or(0, |srv| crate::http_hardening::response_mask(proxies[be_idx].srv_set().http_hardening_at(srv)));
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
             let acc_hres_vio = crate::engine::acc_hres_vio();
@@ -18538,6 +18598,7 @@ impl EngineDispatcher<'_> {
         // chunked_diff). Once the head has gone, an error closes the client connection
         // behind what was relayed (`http_server_side`).
         if framing == crate::txn::Framing::Chunked && entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
+            MsgState::head(framing).refuse_trailers(entry.sess.rep.readable_mut(), hardening);
             let check = MsgState::head(framing).check_body(entry.sess.rep.readable());
             if matches!(check, crate::txn::BodyCheck::Held { trailer: true, .. }) && entry.sess.rep.len() >= entry.sess.facts.bufsize {
                 // Held whole until the section is (`MsgState::holds_trailer`); refused in
@@ -18657,6 +18718,9 @@ impl EngineDispatcher<'_> {
             && (txn.srv_kal_rule || !server_close(proxies, entry.route.proxy_idx, entry.route.backend_idx))
             && !txn.req_len_long
             && !matches!(framing, crate::txn::Framing::UntilClose | crate::txn::Framing::Tunnel);
+        if framing != crate::txn::Framing::Tunnel {
+            txn.refuse_early_data(!entry.sess.core.req.is_empty());
+        }
         if framing == crate::txn::Framing::UntilClose {
             // The server's close is the only end the client can see.
             txn.close_after = true;
@@ -19017,6 +19081,8 @@ impl EngineDispatcher<'_> {
         };
         let rep_full = entry.sess.rep.len() >= limit;
         let rep_fits_large = rep_full && entry.sess.rep.fits_large();
+        // An h2 response refused for its trailers is malformed as a whole, held as it is.
+        let bad_trailers = has_wait && entry.sess.core.srv_xprt.bad_trailers();
         let srv_ended = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed | ScState::Error);
         let srv_timed_out = entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Server));
 
@@ -19314,7 +19380,7 @@ impl EngineDispatcher<'_> {
                     if large_buffer && more && rep_fits_large && body_progress == crate::txn::BodyProgress::Partial {
                         large_rep = crate::buf::Buf::try_large();
                     }
-                    let outcome = if body_progress == crate::txn::BodyProgress::Error {
+                    let outcome = if body_progress == crate::txn::BodyProgress::Error || bad_trailers {
                         BodyWait::Malformed
                     } else if body_progress == crate::txn::BodyProgress::Complete || enough || (rep_full && large_rep.is_none()) {
                         BodyWait::Ready
@@ -21632,7 +21698,7 @@ impl EngineDispatcher<'_> {
 
         // RFC 8470: the server is told that the request may be a replay. After the frontend's
         // rules, one of which may have waited for the handshake; a header the client sent stays.
-        if entry.sess.cli_xprt.early_pending() && !resume_be && !mark_early_request(&mut entry.sess) {
+        if entry.sess.early_pending() && !resume_be && !mark_early_request(&mut entry.sess) {
             return Self::request_no_room(entry, proxies, step_emit);
         }
 
@@ -21981,7 +22047,9 @@ impl EngineDispatcher<'_> {
         // `option http-server-close` (frontend or backend): this request has the server
         // connection to itself, and the server is asked to close it. A request that asks
         // for an upgrade keeps its `Connection` header.
-        if (!proxies[proxy_idx].http_req_rules.is_empty() || !proxies[be_idx].http_req_rules.is_empty()) && !reread_request_framing(&mut entry.sess) {
+        // (With rules, or for an HTTP/2 CONNECT's length, which no body follows: T692.)
+        let has_rules = !proxies[proxy_idx].http_req_rules.is_empty() || !proxies[be_idx].http_req_rules.is_empty();
+        if (has_rules || entry.sess.strm.txn.as_ref().is_some_and(|t| t.tunnel_attempt)) && !reread_request_framing(&mut entry.sess) {
             // A length the rules made shorter than the body: `HAProxy`'s mux fails the
             // request (500, `IH`) rather than send the rest as the next request (T442).
             entry.sess.strm.log.term = Some(*b"IH");
@@ -24146,7 +24214,7 @@ fn add_req_connection(sess: &mut crate::proxy::StreamCore, facts: &crate::proxy:
 #[cold]
 #[inline(never)]
 fn hold_for_handshake(sess: &mut TcpSession, backend: bool, rule: usize) -> bool {
-    let wait = sess.cli_xprt.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
+    let wait = sess.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
     if let Some(t) = sess.strm.txn.as_mut() {
         t.body_wait = wait;
     }

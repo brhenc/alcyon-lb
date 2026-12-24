@@ -346,7 +346,8 @@ fn a_tunnel_the_server_ended_first_ends_at_the_client_s_end_stream() {
     s.write_all(&ext_connect("websocket", Some("/close"))).expect("headers");
     assert!(matches!(rx.recv_timeout(Duration::from_secs(3)), Ok(Seen::Head(_))));
     let frames = read_frames(&mut s, Duration::from_secs(3), |f| f.iter().any(|f| f.ftype == 0 && f.flags & 1 == 1));
-    let ends: Vec<(u8, u8)> = frames.iter().filter(|f| f.stream == 1).map(|f| (f.ftype, f.flags & 1)).collect();
+    // The stream's WINDOW_UPDATE goes out with its head (T690): not what is looked at here.
+    let ends: Vec<(u8, u8)> = frames.iter().filter(|f| f.stream == 1 && f.ftype != 8).map(|f| (f.ftype, f.flags & 1)).collect();
     assert_eq!(ends, vec![(1, 0), (0, 1)], "HEADERS, then an empty DATA END_STREAM");
     if let Some(l) = next_log(&p, Duration::from_millis(300)) {
         panic!("not over while the client has not ended: {l}");

@@ -70,24 +70,24 @@ no authority	true	256	Ok	25 4 false None false 3 2 false false 1 10 33	[Some(Req
 no authority	true	400	Ok	25 4 false None false 3 2 false false 1 10 33	[Some(RequestLineView { method: "GET", uri: "/x", version: "HTTP/1.1" }), ("host", "h.test"), "Eoh", "Eom"]
 no authority	true	1024	Ok	25 4 false None false 3 2 false false 1 10 33	[Some(RequestLineView { method: "GET", uri: "/x", version: "HTTP/1.1" }), ("host", "h.test"), "Eoh", "Eom"]
 no authority	true	16384	Ok	25 4 false None false 3 2 false false 1 10 33	[Some(RequestLineView { method: "GET", uri: "/x", version: "HTTP/1.1" }), ("host", "h.test"), "Eoh", "Eom"]
-no path	false	64	Invalid
-no path	false	96	Invalid
-no path	false	128	Invalid
-no path	false	160	Invalid
-no path	false	200	Invalid
-no path	false	256	Invalid
-no path	false	400	Invalid
-no path	false	1024	Invalid
-no path	false	16384	Invalid
-no path	true	64	Invalid
-no path	true	96	Invalid
-no path	true	128	Invalid
-no path	true	160	Invalid
-no path	true	200	Invalid
-no path	true	256	Invalid
-no path	true	400	Invalid
-no path	true	1024	Invalid
-no path	true	16384	Invalid
+no path	false	64	NoRoom
+no path	false	96	NoRoom
+no path	false	128	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	160	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	200	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	256	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	400	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	1024	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	false	16384	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	64	NoRoom
+no path	true	96	NoRoom
+no path	true	128	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	160	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	200	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	256	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	400	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	1024	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+no path	true	16384	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
 empty path	false	64	Refused
 empty path	false	96	Refused
 empty path	false	128	Refused
@@ -556,24 +556,24 @@ protocol not text	true	256	Refused
 protocol not text	true	400	Refused
 protocol not text	true	1024	Refused
 protocol not text	true	16384	Refused
-connect	false	64	Invalid
-connect	false	96	Invalid
-connect	false	128	Invalid
-connect	false	160	Invalid
-connect	false	200	Invalid
-connect	false	256	Invalid
-connect	false	400	Invalid
-connect	false	1024	Invalid
-connect	false	16384	Invalid
-connect	true	64	Invalid
-connect	true	96	Invalid
-connect	true	128	Invalid
-connect	true	160	Invalid
-connect	true	200	Invalid
-connect	true	256	Invalid
-connect	true	400	Invalid
-connect	true	1024	Invalid
-connect	true	16384	Invalid
+connect	false	64	NoRoom
+connect	false	96	NoRoom
+connect	false	128	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	160	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	200	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	256	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	400	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	1024	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	false	16384	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	64	NoRoom
+connect	true	96	NoRoom
+connect	true	128	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	160	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	200	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	256	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	400	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	1024	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
+connect	true	16384	Ok	41 4 false None false 7 10 false false 1 14 49	[Some(RequestLineView { method: "CONNECT", uri: "a.test:443", version: "HTTP/1.1" }), ("host", "a.test:443"), "Eoh", "Eom"]
 lower case method	false	64	Ok	14 3 false None false 3 1 false false 0 0 18	[Some(RequestLineView { method: "get", uri: "/", version: "HTTP/1.1" }), "Eoh", "Eom"]
 lower case method	false	96	Ok	14 3 false None false 3 1 false false 0 0 18	[Some(RequestLineView { method: "get", uri: "/", version: "HTTP/1.1" }), "Eoh", "Eom"]
 lower case method	false	128	Ok	14 3 false None false 3 1 false false 0 0 18	[Some(RequestLineView { method: "get", uri: "/", version: "HTTP/1.1" }), "Eoh", "Eom"]

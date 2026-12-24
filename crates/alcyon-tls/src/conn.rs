@@ -38,6 +38,49 @@ use std::sync::Arc;
 
 pub use rustls24::TlsInputBuffer as InputBuffer;
 
+/// What a handshake settled, for the logs and the `ssl_*` fetches.
+pub(crate) fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<String>, is_server: bool) {
+    info.sni = sni;
+    info.cipher = outputs.negotiated_cipher_suite().map(|cs| format!("{:?}", cs.suite()));
+    info.curve = outputs.negotiated_key_exchange_group().map(|g| curve_name(g.name()));
+    info.keysize = outputs.negotiated_cipher_suite().and_then(|cs| keysize_of(cs.suite()));
+    // rustls 0.24 implements TLS 1.2 and 1.3 only: a session is one or the other.
+    info.protocol_version =
+        outputs.protocol_version().map(|pv| if pv == ProtocolVersion::TLSv1_3 { "TLSv1.3" } else { "TLSv1.2" }.to_string());
+    info.alpn = outputs.alpn_protocol().map(|p| p.as_ref().to_vec());
+    info.session_resumed =
+        matches!(outputs.handshake_kind(), Some(HandshakeKind::Resumed | HandshakeKind::ResumedWithHelloRetryRequest));
+    let has_peer = outputs.peer_identity().is_some();
+    info.peer_has_cert = has_peer;
+    // The client certificate the client presented (`cert-cn` PROXY v2 sub-TLV): keep the
+    // DER at the handshake, so the header build later only reads it (the CN is derived from
+    // it, zero-copy, only when the server asks for it).
+    if let Some(identity) = outputs.peer_identity() {
+        if let rustls24::crypto::Identity::X509(x) = identity.identity() {
+            info.client_cert = Some(x.end_entity.as_ref().to_vec());
+            // The chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it: on
+            // a bind the certificates the client sent after its leaf (`ssl_c_chain_der`;
+            // none when it sent only the leaf), towards a server the whole chain, leaf
+            // first, the order the handshake verified it in (`ssl_s_chain_der`).
+            let leaf = (!is_server).then_some(&x.end_entity);
+            if leaf.is_some() || !x.intermediates.is_empty() {
+                let total = leaf.map_or(0, |l| l.len()) + x.intermediates.iter().map(|i| i.len()).sum::<usize>();
+                let mut chain = Vec::with_capacity(total);
+                if let Some(l) = leaf {
+                    chain.extend_from_slice(l.as_ref());
+                }
+                for i in &x.intermediates {
+                    chain.extend_from_slice(i.as_ref());
+                }
+                info.client_chain = Some(chain);
+            }
+        }
+    }
+    if info.peer_verify == VerifyResult::NotRequested {
+        info.peer_verify = if has_peer { VerifyResult::Ok } else { VerifyResult::NotRequested };
+    }
+}
+
 /// The OpenSSL/IANA name of a negotiated key exchange group (`ssl_bc_curve`).
 fn curve_name(group: rustls24::crypto::kx::NamedGroup) -> &'static str {
     use rustls24::crypto::kx::NamedGroup;
@@ -742,48 +785,9 @@ impl TlsCtx {
         if self.early.as_ref().is_some_and(|b| b.read == b.data.len()) {
             self.early = None;
         }
-        let info = &mut self.tls_info;
-        info.early_pending = false;
-        info.sni = sni;
-        info.cipher = outputs.negotiated_cipher_suite().map(|cs| format!("{:?}", cs.suite()));
-        info.curve = outputs.negotiated_key_exchange_group().map(|g| curve_name(g.name()));
-        info.keysize = outputs.negotiated_cipher_suite().and_then(|cs| keysize_of(cs.suite()));
-        // rustls 0.24 implements TLS 1.2 and 1.3 only: a session is one or the other.
-        info.protocol_version =
-            outputs.protocol_version().map(|pv| if pv == ProtocolVersion::TLSv1_3 { "TLSv1.3" } else { "TLSv1.2" }.to_string());
+        self.tls_info.early_pending = false;
         self.tls12 = outputs.protocol_version() == Some(ProtocolVersion::TLSv1_2);
-        info.alpn = outputs.alpn_protocol().map(|p| p.as_ref().to_vec());
-        info.session_resumed =
-            matches!(outputs.handshake_kind(), Some(HandshakeKind::Resumed | HandshakeKind::ResumedWithHelloRetryRequest));
-        let has_peer = outputs.peer_identity().is_some();
-        info.peer_has_cert = has_peer;
-        // The client certificate the client presented (`cert-cn` PROXY v2 sub-TLV): keep the
-        // DER at the handshake, so the header build later only reads it (the CN is derived from
-        // it, zero-copy, only when the server asks for it).
-        if let Some(identity) = outputs.peer_identity() {
-            if let rustls24::crypto::Identity::X509(x) = identity.identity() {
-                info.client_cert = Some(x.end_entity.as_ref().to_vec());
-                // The chain the peer sent, as OpenSSL's `SSL_get_peer_cert_chain` gives it: on
-                // a bind the certificates the client sent after its leaf (`ssl_c_chain_der`;
-                // none when it sent only the leaf), towards a server the whole chain, leaf
-                // first, the order the handshake verified it in (`ssl_s_chain_der`).
-                let leaf = (!self.is_server).then_some(&x.end_entity);
-                if leaf.is_some() || !x.intermediates.is_empty() {
-                    let total = leaf.map_or(0, |l| l.len()) + x.intermediates.iter().map(|i| i.len()).sum::<usize>();
-                    let mut chain = Vec::with_capacity(total);
-                    if let Some(l) = leaf {
-                        chain.extend_from_slice(l.as_ref());
-                    }
-                    for i in &x.intermediates {
-                        chain.extend_from_slice(i.as_ref());
-                    }
-                    info.client_chain = Some(chain);
-                }
-            }
-        }
-        if info.peer_verify == VerifyResult::NotRequested {
-            info.peer_verify = if has_peer { VerifyResult::Ok } else { VerifyResult::NotRequested };
-        }
+        fill_info(&mut self.tls_info, &outputs, sni, self.is_server);
         // No ClientHello comes after the handshake (rustls does not renegotiate): the tap
         // and its buffers go now (`ssl_sock_capture_free_func` frees with the connection).
         if let Some(tap) = self.hello_tap.take() {

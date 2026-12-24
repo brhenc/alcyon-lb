@@ -371,6 +371,8 @@ impl<'a> FrameIter<'a> {
 impl<'a> Iterator for FrameIter<'a> {
     type Item = Result<Frame<'a>, WireError>;
 
+    // Into the loop over a packet's frames, which every request runs; the other caller is cold.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.pos >= self.buf.len() {
             return None;
