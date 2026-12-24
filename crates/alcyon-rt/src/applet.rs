@@ -520,7 +520,7 @@ impl CliLevel {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         for p in [
             "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
-            "show backend", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
+            "show backend", "show default-server", "show cli", "show resolvers", "show schema json", "show events", "show servers conn", "help", "prompt", "quit",
             "set severity-output", "set timeout", "user",
             // `set anon global-key` is not listed here, so it stays admin-only.
             "show anon", "set anon on", "set anon off", "debug dev hash",
@@ -786,6 +786,37 @@ enum SetDataType {
     HttpFailRate,
     GlitchCnt,
     GlitchRate,
+}
+
+/// The settings the `from <value>` of an `add server` in backend `own` names (`_srv_parse_from`,
+/// src/server.c): `None` for `from none` and for a backend without a `default-server`.
+fn dynamic_origin<'a>(
+    mut proxies: impl Iterator<Item = &'a crate::engine::Proxy>,
+    own: &'a crate::engine::Proxy,
+    value: &str,
+) -> Result<Option<alcyon_config::ast::DefaultServerConfig>, String> {
+    let mut find = |name: &str| if name.is_empty() { Some(own) } else { proxies.find(|p| p.has_backend && p.name == name) };
+    if value == "none" {
+        Ok(None)
+    } else if let Some(name) = value.strip_prefix("be:") {
+        let p = find(name).ok_or_else(|| format!("from: unknown backend or defaults instance '{name}'."))?;
+        Ok(p.ids.default_servers.as_deref().and_then(|d| d.unnamed.clone()))
+    } else if let Some(name) = value.strip_prefix("srv:") {
+        let (be, srv) = name.split_once('/').unwrap_or(("", name));
+        if srv.is_empty() {
+            return Err("from: require <backend>/<server>.".to_string());
+        }
+        let p = find(be).ok_or_else(|| format!("from: unknown backend or defaults '{be}'."))?;
+        // The server wins over a default-server of the same name (`server_find_by_name2`).
+        // What a `server` line said is not kept once the server runs.
+        if p.srv_set().find(srv).is_some() {
+            return Err(format!("from: '{srv}' is a server, only a default-server is supported for dynamic server"));
+        }
+        let named = p.ids.default_servers.as_deref().and_then(|d| d.named.get(srv));
+        named.cloned().map(Some).ok_or_else(|| format!("from: unknown server '{srv}' in backend '{}'.", p.name))
+    } else {
+        Err(format!("invalid '{value}' value for 'from' keyword."))
+    }
 }
 
 impl CliApplet {
@@ -1172,6 +1203,8 @@ impl CliApplet {
             self.handle_show_env(cmd);
         } else if cmd == "show errors" || cmd.starts_with("show errors ") {
             self.handle_show_errors(cmd, ctx);
+        } else if cmd == "show default-server" || cmd.starts_with("show default-server ") {
+            self.handle_show_default_server(cmd, ctx);
         } else if cmd == "show backend" || cmd.starts_with("show backend ") {
             self.out_buf.extend_from_slice(b"# name\n");
             // A deleted backend's slot is a tombstone: neither kind, no row (T637 S6a).
@@ -2433,7 +2466,7 @@ impl CliApplet {
         for w in &words[1..] {
             parse_args.push(w.as_str());
         }
-        let (mut server, extras) = match alcyon_config::parse_dynamic_server(be_name, &parse_args) {
+        let (mut server, extras) = match alcyon_config::parse_dynamic_server(&parse_args, &|from| dynamic_origin(ctx.proxies.iter(), px, from)) {
             Ok(res) => res,
             Err(msg) => {
                 self.finish_msg(&msg);
@@ -2631,6 +2664,32 @@ impl CliApplet {
             self.finish_msg(&format!("{}\nKey : {}", anon_mode, self.anon_key));
         } else {
             self.finish_msg(anon_mode);
+        }
+    }
+
+    /// `show default-server [<backend>]` (src/proxy.c `cli_io_handler_show_default_server`): what
+    /// `add server ... from` can name, a `*` before each backend's first line.
+    fn handle_show_default_server(&mut self, cmd: &str, ctx: &AppletContext) {
+        let only = cmd.split_whitespace().nth(2);
+        if only.is_some_and(|n| !ctx.proxies.iter().any(|p| p.has_backend && p.name == n)) {
+            self.finish_err("Can't find backend.");
+            return;
+        }
+        let mut out = String::new();
+        for p in ctx.proxies.iter().filter(|p| p.has_backend && only.is_none_or(|n| p.name == n)) {
+            let Some(d) = p.ids.default_servers.as_deref() else { continue };
+            let unnamed = d.unnamed.iter().map(|_| p.name.clone());
+            let named = d.named.keys().map(|n| format!("{}/{n}", p.name));
+            for (i, name) in unnamed.chain(named).enumerate() {
+                out.push_str(if i == 0 { "* " } else { "  " });
+                out.push_str(&name);
+                out.push('\n');
+            }
+        }
+        if out.is_empty() {
+            self.close_command();
+        } else {
+            self.finish_msg(&out);
         }
     }
 

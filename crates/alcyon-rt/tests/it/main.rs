@@ -825,6 +825,7 @@ mod cli_purge;
 mod cli_del_backend;
 mod cli_add_backend;
 mod cli_add_server;
+mod cli_add_server_from;
 mod tcp_info_fetches;
 mod option_allbackups;
 mod t653_dolog_followups;

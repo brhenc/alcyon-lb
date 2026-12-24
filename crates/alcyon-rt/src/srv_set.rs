@@ -3143,6 +3143,12 @@ impl ServerSetMut<'_> {
             port_ofst,
             hash_key,
         );
+        // Every added server is given a number; `srv_f_forced_id` is about the `id` keyword.
+        if dynamic && extras.puid.is_empty() {
+            if let Some(f) = self.0.ids.srv.server_forced_ids.get_mut(slot) {
+                *f = false;
+            }
+        }
         if slot >= base_len {
             if let Some(t) = self.0.ids.rows.as_deref() {
                 self.0.srv.cells.added_or_init(slot).ensure_per_thread(t.threads());

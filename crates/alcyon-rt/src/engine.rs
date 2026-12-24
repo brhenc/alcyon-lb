@@ -2115,6 +2115,8 @@ pub struct ProxyIdInfo {
     /// Backend/listen check rules (`option httpchk`, `http-check`, `tcp-check`, `option *chk`)
     /// retained so runtime `add server ... check` resolves the section's check definition.
     pub check_rules: Option<Arc<alcyon_config::ast::ProxyCheckTemplate>>,
+    /// The section's `default-server` lines, for `add server ... from` and `show default-server`.
+    pub default_servers: Option<Arc<alcyon_config::DefaultServers>>,
     /// Global unique identifier (`guid <val>`, Decision P3).
     pub guid: Option<Box<str>>,
     /// Per-worker backend counter rows for dynamically added backends under `per-thread`.
@@ -7134,6 +7136,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
                 listen.tcp_check,
             )
             .map(Arc::new),
+            default_servers: alcyon_config::DefaultServers::from_section(listen.default_server.as_ref(), &listen.named_default_servers).map(Arc::new),
             guid: listen.guid.clone(),
             bwlim_filters: listen.bwlim_filters.clone(),
             ..ProxyIdInfo::default()
@@ -7580,6 +7583,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
                 be.tcp_check,
             )
             .map(Arc::new),
+            default_servers: alcyon_config::DefaultServers::from_section(be.default_server.as_deref(), &be.named_default_servers).map(Arc::new),
             guid: be.guid.clone(),
             bwlim_filters: be.bwlim_filters.clone(),
             ..ProxyIdInfo::default()

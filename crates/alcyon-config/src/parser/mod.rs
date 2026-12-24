@@ -1280,10 +1280,19 @@ fn apply_ssl_bases(
             rebase_server_ssl(ssl, crt_base, ca_base);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
-    for ds in defaults {
+    for ds in default_servers_mut(listens, backends) {
         rebase_server_ssl(&mut ds.ssl, crt_base, ca_base);
     }
+}
+
+/// Every `default-server` of the configuration: the unnamed ones, and the named ones that
+/// `add server ... from srv:<name>` reads again at run time.
+fn default_servers_mut<'a>(
+    listens: &'a mut [ListenSection],
+    backends: &'a mut [BackendSection],
+) -> impl Iterator<Item = &'a mut crate::ast::DefaultServerConfig> {
+    let listens = listens.iter_mut().flat_map(|l| l.default_server.iter_mut().chain(l.named_default_servers.values_mut()));
+    listens.chain(backends.iter_mut().flat_map(|b| b.default_server.as_deref_mut().into_iter().chain(b.named_default_servers.values_mut())))
 }
 
 /// `ca-base` rewrites a ring server's `ca-file`, the same way it rewrites a server's.
@@ -1400,8 +1409,7 @@ fn resolve_ssl_paths(
             resolve_server_ssl(ssl);
         }
     }
-    let defaults = listens.iter_mut().filter_map(|l| l.default_server.as_mut()).chain(backends.iter_mut().filter_map(|b| b.default_server.as_deref_mut()));
-    for ds in defaults {
+    for ds in default_servers_mut(listens, backends) {
         resolve_server_ssl(&mut ds.ssl);
     }
 }

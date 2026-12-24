@@ -239,7 +239,7 @@ fn add_server_validation_keywords_and_algorithms() {
     let slash = cli(&sock, &format!("add server be/a/b 127.0.0.1:{o1}"));
     assert!(slash.contains("not permitted in server name"), "slash: {slash:?}");
 
-    // `from` refused until T641.
+    // `from` that names nothing (`cli_add_server_from.rs` has the rest).
     let from = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} from be/s1"));
     assert!(from.contains("'from'"), "from refused: {from:?}");
 
