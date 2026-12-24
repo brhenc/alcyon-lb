@@ -284,6 +284,10 @@ impl AckTracker {
         } else {
             0
         };
+        // Nothing missing, nearly every ACK: no table of ranges to clear (T672).
+        if self.len == 1 {
+            return encode_ack(hi_end, ack_delay, first_range, &[], None, out).ok();
+        }
         let mut additional = [(0u64, 0u64); MAX_ACK_RANGES];
         let mut add_len = 0usize;
         let mut prev_start = hi_start;
