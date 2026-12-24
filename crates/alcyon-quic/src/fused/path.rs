@@ -113,7 +113,8 @@ impl Hasher for CidHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.is_empty(), "only u64 keys");
+        // Only `u64` keys are looked up; anything else is folded into one.
+        self.0 = bytes.iter().fold(self.0, |h, b| h.rotate_left(8) ^ u64::from(*b));
     }
     fn write_u64(&mut self, v: u64) {
         self.0 = v;
@@ -461,6 +462,31 @@ mod tests {
 
     fn key() -> CidKey {
         CidKey::new(&rq::Suite::try_from(provider::quic_initial_suite(provider::active())).expect("suite")).expect("key")
+    }
+
+    #[test]
+    fn an_id_is_its_own_hash() {
+        let hash = |f: &dyn Fn(&mut CidHasher)| {
+            let mut h = CidHasher::default();
+            f(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&|h| h.write_u64(0x0102)), 0x0102);
+        assert_eq!(hash(&|h| h.write(&[1, 2])), 0x0102);
+    }
+
+    /// An ID given back twice is retired once, and a frame that does not fit goes later.
+    #[test]
+    fn an_id_is_given_back_once() {
+        let mut p = PathState::new(1);
+        assert!(p.give_back(3).is_ok() && p.give_back(3).is_ok());
+        let mut out = [0u8; 64];
+        assert_eq!(p.encode(7, &mut out[..1]), 0);
+        assert!(p.queued, "it did not fit");
+        assert_eq!(p.encode(8, &mut out), 2);
+        assert_eq!(&out[..2], [0x19, 3]);
+        assert!(!p.queued);
+        assert_eq!(p.encode(9, &mut out), 0);
     }
 
     #[test]

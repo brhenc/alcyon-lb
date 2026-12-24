@@ -9882,15 +9882,20 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// the connection is judged as a new one is: the `tcp-request connection` and `session`
     /// rules run again, so that nobody gets past them by moving, and what they track is tracked
     /// for the new address and no longer for the old.
+    /// The workers datagrams were left for are signalled first.
+    #[cold]
     fn follow_quic_moves(&mut self) {
+        for ql in &mut self.quic_listeners {
+            for w in ql.take_steered_to() {
+                self.mailboxes.signal(usize::from(w), crate::mailbox::Signal::QuicSteered);
+            }
+        }
         for q_idx in 0..self.quic_listeners.len() {
             let Some(proxy_idx) = self.quic_listeners[q_idx].frontend() else { continue };
             let local = self.quic_listeners[q_idx].addr();
             for (idx, conn, peer) in self.quic_listeners[q_idx].take_moved() {
-                let Some(e) = self.sessions.get_mut(idx) else { continue };
-                if e.sess.h3_owner().is_none_or(|h| h.conn != conn || h.listener as usize != q_idx) {
-                    continue;
-                }
+                let theirs = |h: &crate::proxy::H3Owner| h.conn == conn && h.listener as usize == q_idx;
+                let Some(e) = self.sessions.get_mut(idx).filter(|e| e.sess.h3_owner().is_some_and(theirs)) else { continue };
                 let sess = &mut e.sess;
                 let before = sess.facts.fc_src;
                 if before.is_some_and(|b| b.ip() == peer.ip()) {
@@ -10507,6 +10512,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         // The pass's clock: read once after the poller, as everything since.
         let inst = pass_start;
         if !self.quic_listeners.is_empty() {
+            let mut quic_moves = false;
             for ql in &mut self.quic_listeners {
                 let timer_due = ql.poll_timeout().is_some_and(|d| d <= inst);
                 if timer_due {
@@ -10515,16 +10521,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 // Sent at the end of the pass, with what the owner sessions write (Q1).
                 if ql.take_ready() || timer_due {
                     let _ = ql.serve(inst, ql.calculate_max_counters());
-                }
-            }
-            for ql in &mut self.quic_listeners {
-                for w in ql.take_steered_to() {
-                    self.mailboxes.signal(usize::from(w), crate::mailbox::Signal::QuicSteered);
+                    quic_moves |= ql.has_moves();
                 }
             }
             self.admit_quic_connections();
             self.adopt_quic_owners();
-            self.follow_quic_moves();
+            if quic_moves {
+                self.follow_quic_moves();
+            }
             self.adopt_quic_streams();
             self.sync_quic_backend_fds();
             let mut quic_wake = std::mem::take(&mut self.wake_scratch);

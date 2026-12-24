@@ -730,6 +730,13 @@ impl QuicListener {
         self.ready |= self.steered;
     }
 
+    /// Whether [`Self::take_steered_to`] or [`Self::take_moved`] has something: `serve` alone
+    /// fills them, and hardly ever does.
+    #[must_use]
+    pub fn has_moves(&self) -> bool {
+        !self.steered_to.is_empty() || !self.moved.is_empty()
+    }
+
     /// The workers left datagrams for since the last call, each to be signalled.
     pub fn take_steered_to(&mut self) -> std::vec::Drain<'_, u16> {
         self.steered_to.drain(..)

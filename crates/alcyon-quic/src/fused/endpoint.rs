@@ -1972,9 +1972,8 @@ impl QuicTransport for FusedEndpoint {
                 PacketHeader::Short(sh) => {
                     let pkt_end = offset + sh.packet_end;
                     let pn_offset = sh.pn_offset;
-                    let Some(cid) = cid_key(sh.dcid) else {
-                        break;
-                    };
+                    // Always of our length here; 0 is no ID of ours.
+                    let cid = cid_key(sh.dcid).unwrap_or(0);
                     let known = self.cids.get(&cid).copied();
                     if known.is_none() && !any_accepted {
                         // Another worker's: the client's new address hashes to this socket.

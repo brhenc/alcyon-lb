@@ -125,12 +125,12 @@ impl FusedEndpoint {
                     Err(e) => Some(e),
                 }
             }
-            Frame::PathResponse(data) => {
+            _ => {
+                let Frame::PathResponse(data) = *frame else { return None };
                 let full = conn.path.validation.answered_by(&data)?;
                 self.on_answer(handle, full, now);
                 None
             }
-            _ => None,
         }
     }
 
@@ -713,6 +713,17 @@ mod tests {
             s.handle_datagram(Instant::now(), addr("10.0.0.1:1"), None, &pkt).expect("handled")
         };
         assert_eq!(to(key.seal(5, 77)), DatagramOutcome::Elsewhere(5));
+        // A client's Handshake packet that comes alone, from another port of a NAT.
+        let mut long = [0u8; 60];
+        long[..6].copy_from_slice(&[0xe0, 0, 0, 0, 1, 8]);
+        long[6..14].copy_from_slice(&key.seal(4, 78).to_be_bytes());
+        long[15] = 40; // its length, after an empty source ID
+        assert_eq!(s.handle_datagram(Instant::now(), addr("10.0.0.1:1"), None, &long).expect("handled"), DatagramOutcome::Elsewhere(4));
+        let mut to = |cid: u64| {
+            let mut pkt = [0x40u8; 60];
+            pkt[1..9].copy_from_slice(&cid.to_be_bytes());
+            s.handle_datagram(Instant::now(), addr("10.0.0.1:1"), None, &pkt).expect("handled")
+        };
         assert_eq!(to(key.seal(2, 77)), DatagramOutcome::Ignored, "ours, and gone: sent on to nobody");
         assert!((0..1000u64).filter(|i| to(i.wrapping_mul(0x1234_5678_9abc_def1)) != DatagramOutcome::Ignored).count() <= 1);
     }
@@ -742,8 +753,8 @@ mod tests {
     }
 
     /// Five responses of 500 kB to a client quinn plays, one packet in `loss` lost on each way,
-    /// 1 ms apart, in made-up time. How long the slowest took.
-    fn far_and_wide(seed: u64, trouble: Trouble, loss: u64) -> Result<Duration, String> {
+    /// 1 ms apart, in made-up time.
+    fn far_and_wide(seed: u64, trouble: Trouble, loss: u64) {
         const SIZE: usize = 500_000;
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut dice = move |n: u64| {
@@ -760,12 +771,12 @@ mod tests {
         let h = s.slots.iter().find_map(|x| x.live.as_ref()).expect("a connection").handle;
         // (When it arrives, to the server or not, the client's address, the bytes.)
         let mut wire: std::collections::VecDeque<(Instant, bool, SocketAddr, Vec<u8>)> = std::collections::VecDeque::new();
-        let (mut slowest, mut buf, mut out) = (Duration::ZERO, vec![0u8; 2048], Vec::new());
+        let (mut buf, mut out) = (vec![0u8; 2048], Vec::new());
         // As browsers do while they wait: only the client can tell that it has moved.
         const ALIVE: Duration = Duration::from_millis(300);
         let mut ping = now + ALIVE;
         for round in 0..5u16 {
-            let id = s.open_stream(h, StreamDirection::Unidirectional).map_err(|e| format!("{e:?}"))?;
+            let id = s.open_stream(h, StreamDirection::Unidirectional).expect("stream");
             let (start, mut written, mut read, mut done) = (now, 0, 0, false);
             let thief = addr("10.6.6.6:666");
             let theft = now + Duration::from_millis(3);
@@ -773,10 +784,8 @@ mod tests {
             let mut next_move = now + Duration::from_millis(1 + dice(10));
             let mut fin = false;
             while !done {
-                if now - start > Duration::from_secs(8) {
-                    let known = s.conn_ref(h).map(|c| (c.remote, c.address_validated, c.recovery.pto_count, c.streams.has_pending_tx()));
-                    return Err(format!("seed {seed} {trouble:?} round {round}: {read} of {written} bytes arrived; the client is at {at}, the server has {known:?}"));
-                }
+                let known = s.conn_ref(h).map(|c| (c.remote, c.address_validated, c.recovery.pto_count, c.streams.has_pending_tx()));
+                assert!(now - start < Duration::from_secs(8), "seed {seed} {trouble:?} round {round}: {read} of {written} bytes arrived; the client is at {at}, the server has {known:?}");
                 if written < SIZE {
                     written += s.write_stream(h, id, &[7; 16_384][..(SIZE - written).min(16_384)], false).unwrap_or(0);
                 } else if !fin {
@@ -807,9 +816,7 @@ mod tests {
                     }
                 }
                 while let Some(ev) = s.poll_event() {
-                    if let TransportEvent::ConnectionClosed { .. } = ev {
-                        return Err(format!("seed {seed} {trouble:?} round {round}: closed, {ev:?}"));
-                    }
+                    assert!(!matches!(ev, TransportEvent::ConnectionClosed { .. }), "seed {seed} {trouble:?} round {round}: closed, {ev:?}");
                 }
                 let next = [wire.front().map(|w| w.0), cc.poll_timeout(), s.poll_timeout(), Some(ping), (moves > 0).then_some(next_move)];
                 now = next.into_iter().flatten().min().unwrap_or(now + Duration::from_millis(100)).max(now + Duration::from_micros(10));
@@ -836,9 +843,7 @@ mod tests {
                     }
                 }
                 while let Some(ev) = cc.poll() {
-                    if let quinn_proto::Event::ConnectionLost { reason } = ev {
-                        return Err(format!("seed {seed} {trouble:?} round {round}: the client lost it, {reason:?}"));
-                    }
+                    assert!(!matches!(ev, quinn_proto::Event::ConnectionLost { .. }), "seed {seed} {trouble:?} round {round}: the client lost it, {ev:?}");
                 }
                 let qid = quinn_proto::StreamId::new(quinn_proto::Side::Server, quinn_proto::Dir::Uni, round.into());
                 let mut rs = cc.recv_stream(qid);
@@ -857,9 +862,7 @@ mod tests {
                     let _ = chunks.finalize();
                 }
             }
-            slowest = slowest.max(now - start);
         }
-        Ok(slowest)
     }
 
     /// A client that is gone during a download gets a few probes until the idle timeout. All that
@@ -921,15 +924,10 @@ mod tests {
 
     #[test]
     fn every_response_arrives_whatever_the_address_does() {
-        let mut bad = Vec::new();
         for trouble in [Trouble::Still, Trouble::Copied, Trouble::Rebound, Trouble::Moved] {
             for seed in 0..8 {
-                match far_and_wide(seed, trouble, if seed % 2 == 0 { 1_000_000 } else { 30 }) {
-                    Ok(t) => assert!(t < Duration::from_secs(8)),
-                    Err(e) => bad.push(e),
-                }
+                far_and_wide(seed, trouble, if seed % 2 == 0 { 1_000_000 } else { 30 });
             }
         }
-        assert!(bad.is_empty(), "{} failed:\n{}", bad.len(), bad.join("\n"));
     }
 }

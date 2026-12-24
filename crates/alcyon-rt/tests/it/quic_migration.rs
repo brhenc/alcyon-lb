@@ -617,6 +617,23 @@ fn clients_that_vanish_do_not_keep_a_worker_busy() {
     }
 }
 
+/// The process is told to stop while a client's new address is not yet proven: the proof still
+/// reaches it, and the client's response the client.
+#[test]
+fn a_move_that_ends_while_the_process_stops() {
+    let s = Server::start(2, "", "");
+    let mut c = Client::connect(s.quic);
+    let id = c.open("/slow", 0);
+    c.run(Duration::from_millis(50));
+    c.rebind("127.0.0.2");
+    c.conn.ping();
+    c.step();
+    rustix::process::kill_process(rustix::process::Pid::from_child(&s.child), rustix::process::Signal::Usr1).expect("SIGUSR1");
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(c.wait(id, "from the stopping process"), b"ok");
+    drop(c);
+}
+
 /// The old process of a reload keeps a client that does not move. One that does reaches the
 /// new process, which knows nothing of the connection and says nothing: no reset, and the old
 /// process ends in its time.

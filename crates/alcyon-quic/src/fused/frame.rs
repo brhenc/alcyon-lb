@@ -380,6 +380,8 @@ impl<'a> FrameIter<'a> {
 impl<'a> Iterator for FrameIter<'a> {
     type Item = Result<Frame<'a>, WireError>;
 
+    // Once per frame of each packet: out of line it is 200 instructions a request more (T687).
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.pos >= self.buf.len() {
             return None;
