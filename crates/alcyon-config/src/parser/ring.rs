@@ -193,19 +193,12 @@ fn parse_ring_server(tokens: &[Token], kw: &Token) -> Result<RingServer, ConfigE
 pub(crate) fn parse_log_forward_header(
     tokens: &[Token],
     kw: &Token,
-    log_forwards: &[LogForwardSection],
 ) -> Result<LogForwardSection, ConfigError> {
     let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
         return Err(err(kw, "missing name for log-forward section."));
     };
     if let Some(c) = invalid_char(&name.text) {
         return Err(err(name, format!("character '{c}' is not permitted in 'log-forward' name '{}'.", name.text)));
-    }
-    if log_forwards.iter().any(|l| l.name == name.text) {
-        return Err(err(
-            name,
-            format!("log-forward section '{}' has the same name as another log-forward section.", name.text),
-        ));
     }
     Ok(LogForwardSection {
         name: name.text.clone(),

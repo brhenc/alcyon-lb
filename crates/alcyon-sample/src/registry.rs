@@ -644,6 +644,9 @@ pub struct PhaseCtx<'a> {
     pub bs_aborted: Option<bool>,
     /// T326: the 32-bit H2 error code of that `RST_STREAM` (`bs.rst_code`).
     pub bs_rst_code: Option<u32>,
+    /// The stream limit of an HTTP/2 server connection (`bc_settings_streams_limit`); an
+    /// HTTP/1 one has none here and answers 1.
+    pub bc_streams_limit: Option<u32>,
     /// The client connection's TLS session, for `ssl_fc*` and `ssl_c_used`; the default
     /// (`used` false, nothing else) for a plaintext one.
     pub ssl_fc: SslFacts<'a>,
@@ -764,6 +767,7 @@ impl PhaseCtx<'_> {
         fs_rst_code: None,
         bs_aborted: None,
         bs_rst_code: None,
+        bc_streams_limit: None,
         ssl_fc: SslFacts::NONE,
         ssl_fc_crt_name: None,
         ssl_bc: None,
@@ -3110,14 +3114,14 @@ impl Registry {
         });
         // `smp_fetch_fc_streams_limit` / `smp_fetch_fc_glitches` (src/connection.c), the
         // backend connection's half: `bc_settings_streams_limit` is 1 on an HTTP/1.1
-        // backend connection (the only one Alcyon makes) and `bc_glitches` is the backend
+        // backend connection, what the server's SETTINGS allow on an HTTP/2 one, and `bc_glitches` is the backend
         // connection's glitch count (0: Alcyon counts no backend glitches). Both are absent
         // where there is no backend connection: both follow `bc_http_major`, so the request
         // path fills nothing for them.
         self.register_fetch(FetchDesc {
             name: "bc_settings_streams_limit",
             out_type: SampleType::Sint,
-            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(1)),
+            func: |ctx, _args| ctx.bc_http_major.map(|_| Sample::Sint(ctx.bc_streams_limit.map_or(1, i64::from))),
         });
         self.register_fetch(FetchDesc {
             name: "bc_glitches",
@@ -4993,7 +4997,8 @@ impl Registry {
         self.register_fetch(FetchDesc {
             name: "ssl_c_used",
             out_type: SampleType::Bool,
-            func: |ctx, _args| (!early_pending(&ctx.ssl_fc())).then(|| Sample::Bool(ctx.ssl_fc().has_crt)),
+            // No value without TLS (`smp_fetch_ssl_c_used`: no session, no sample).
+            func: |ctx, _args| (ctx.ssl_fc().used && !early_pending(&ctx.ssl_fc())).then(|| Sample::Bool(ctx.ssl_fc().has_crt)),
         });
         self.register_fetch(FetchDesc {
             name: "ssl_c_san",
@@ -5751,11 +5756,11 @@ impl Registry {
         None
     }
 
-    /// T330: the big-endian value of the `n` bytes at `ofs` in `b`. The reference reads them whatever the
-    /// option's declared length; past the end of the input it would read out of bounds, here it
-    /// gives 0.
-    fn tcp_read_be(b: &[u8], ofs: usize, n: usize) -> i64 {
-        b.get(ofs..ofs + n).map_or(0, |d| d.iter().fold(0i64, |v, &x| v << 8 | i64::from(x)))
+    /// The first `n` bytes of the value of the option at `ofs` in `b`, big-endian; 0 when its length
+    /// is not `len`, the one its kind has (HAProxy 3.6, T696: it read past a shorter one).
+    fn tcp_opt_value(b: &[u8], ofs: usize, len: u8, n: usize) -> i64 {
+        let value = b.get(ofs + 2..ofs + 2 + n).filter(|_| b[ofs + 1] == len);
+        value.map_or(0, |v| v.iter().fold(0i64, |v, &x| v << 8 | i64::from(x)))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6057,6 +6062,18 @@ impl Registry {
                     Some(Sample::Sint(i64::from(port)))
                 }
                 _ => None,
+            },
+        });
+
+        self.register_converter(ConvDesc {
+            name: "tr",
+            in_type: TypeSpec::Exact(SampleType::Bin),
+            out_type: TypeSpec::Exact(SampleType::Bin),
+            func: |smp, args| {
+                let Sample::Bin(mut b) = smp else { return None };
+                // The arguments were checked when the configuration was read.
+                crate::tr::Table::new(args).ok()?.apply(&mut b);
+                Some(Sample::Bin(b))
             },
         });
 
@@ -6734,6 +6751,11 @@ impl Registry {
             func: |smp, args| {
                 let mask1_str = args.first()?;
                 let mask2_str = args.get(1);
+                // An IPv6 address that carries an IPv4 one is masked as that one (`c_ipv62ip`).
+                let smp = match smp {
+                    Sample::Ipv6(ip) => crate::cast::v6tov4(ip).map_or(Sample::Ipv6(ip), Sample::Ipv4),
+                    other => other,
+                };
                 match smp {
                     Sample::Ipv4(ip) => {
                         let mask = if let Ok(prefix) = mask1_str.parse::<u32>() {
@@ -7637,7 +7659,7 @@ impl Registry {
                 Sample::Bin(b) => {
                     let mut vlan = 0u16;
                     let mut idx = 12usize;
-                    while idx + 2 < b.len() {
+                    while idx + 2 <= b.len() {
                         if b.get(idx..idx + 2)? != [0x81, 0x00] {
                             return (vlan != 0).then_some(Sample::Sint(i64::from(vlan)));
                         }
@@ -7743,7 +7765,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 2).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 2));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 2).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 4, 2));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -7783,7 +7805,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 8).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 4));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 8).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 10, 4));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -7797,7 +7819,7 @@ impl Registry {
             func: |smp, _args| match smp {
                 Sample::Bin(b) => {
                     Self::tcp_fullhdr_length(&b)?;
-                    let v = Self::tcp_fullhdr_find_opt(&b, 3).map_or(0, |ofs| Self::tcp_read_be(&b, ofs + 2, 1));
+                    let v = Self::tcp_fullhdr_find_opt(&b, 3).map_or(0, |ofs| Self::tcp_opt_value(&b, ofs, 3, 1));
                     Some(Sample::Sint(v))
                 }
                 _ => None,
@@ -11101,7 +11123,7 @@ fn word_b<'a>(smp: Smp<'a>, args: &[String]) -> Option<Smp<'a>> {
 /// 802.1Q tag, or None when the frame ends first (the loop in `net_helper.c`'s `sample_conv_eth_*`).
 fn eth_hdr_len(b: &[u8]) -> Option<usize> {
     let mut idx = 12usize;
-    while idx + 2 < b.len() {
+    while idx + 2 <= b.len() {
         if b.get(idx..idx + 2)? != [0x81, 0x00] {
             return Some(idx + 2);
         }
@@ -12373,12 +12395,12 @@ mod ssl_c_verify_tests {
         let r = Registry::new();
         let none: &[(&str, Vec<String>)] = &[];
 
-        // Plaintext: ssl_c_verify/ssl_c_err/ssl_c_ca_err give no sample; ssl_c_used is false.
+        // Plaintext: ssl_c_verify/ssl_c_err/ssl_c_ca_err/ssl_c_used give no sample.
         let plain = PhaseCtx::EMPTY.as_ctx();
         assert_eq!(r.eval("ssl_c_verify", &[], none, &plain), None);
         assert_eq!(r.eval("ssl_c_err", &[], none, &plain), None);
         assert_eq!(r.eval("ssl_c_ca_err", &[], none, &plain), None);
-        assert_eq!(r.eval("ssl_c_used", &[], none, &plain), Some(Sample::Bool(false)));
+        assert_eq!(r.eval("ssl_c_used", &[], none, &plain), None);
 
         // TLS without client cert (verify optional or none): 0/0/0, used=0.
         let mut tls_no_cert = PhaseCtx::EMPTY;

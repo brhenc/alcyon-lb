@@ -188,7 +188,7 @@ pub fn response_part(fetch: &str) -> Option<&'static str> {
         "res.len" | "res.payload" | "res.payload_lv" | "res.ssl_hello_type" | "rep_ssl_hello_type" => Some("response buffer"),
         // `SMP_USE_RSFIN`: the response's final statistics, stamped when its stream is
         // logged -- a request rule or a `tcp-request` has not got them either.
-        "res.timer.data" => Some("response buffer statistics"),
+        "res.timer.data" | "bytes_out" | "res.bytes_in" | "res.bytes_out" => Some("response buffer statistics"),
         _ => None,
     }
 }
@@ -236,8 +236,7 @@ pub fn checkpoint_part(kw: &str, action: &str, fetch: &str, has_backend: bool) -
                 .or(request)
                 .or(client_side)
         }
-        "http-response" | "http-after-response" => request_part(fetch, false),
-        _ => request_part(fetch, true), // "tcp-response content", the last of the seven
+        _ => request_part(fetch, true), // a response's: `http-response`, `http-after-response`, `tcp-response content`
     }
 }
 

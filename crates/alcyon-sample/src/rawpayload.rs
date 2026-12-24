@@ -183,21 +183,22 @@ fn client_hello(d: &[u8], extensions: bool) -> Raw<(i64, i64)> {
     if bleft < 5 {
         return Raw::TooShort;
     }
-    let mut hs_len = be16(d, 3);
-    if hs_len < 1 + 3 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2 {
+    let rec_len = be16(d, 3);
+    if rec_len < 1 + 3 + 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2 {
         return Raw::No;
     }
     p += 5;
     bleft -= 5;
-    if bleft < hs_len {
+    if bleft < rec_len {
         return Raw::TooShort;
     }
     if b(d, p) != 0x01 {
         return Raw::No;
     }
     // (`HAProxy` tests `bleft < 4` here, which the record length check above rules out.)
-    hs_len = (b(d, p + 1) << 16) + (b(d, p + 2) << 8) + b(d, p + 3);
-    if hs_len < 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2 {
+    let mut hs_len = (b(d, p + 1) << 16) + (b(d, p + 2) << 8) + b(d, p + 3);
+    // Too short, or cut over several records.
+    if hs_len < 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + 2 || hs_len + 4 > rec_len {
         return Raw::No;
     }
     p += 4;
@@ -822,6 +823,22 @@ mod tests {
         assert_eq!(cipherlist(&d), Raw::Found(vec![0x13, 1, 0x13, 2, 0x13, 3]));
         // The same with an empty extension block: refused (HAProxy wants two bytes past the list).
         assert_eq!(sni(&raw_hello(0, &[0, 6, 0x13, 1, 0x13, 2, 0x13, 3, 1, 0, 0, 0])), Raw::No);
+    }
+
+    /// T696, HAProxy 3.6 (`smp_client_hello_parse`): the extensions of a hello cut over two records
+    /// are not read, the second record's header would be taken for one and what follows it for
+    /// another, which a client can fill with a name its server never sees
+    /// (`ssl_client_hello_frag.vtc`).
+    #[test]
+    fn a_hello_cut_over_two_records_has_no_name() {
+        let whole = hello(&[0, 0, 0, 0x0c, 0, 0x0a, 0, 0, 7, b'a', b'.', b'b', b'.', b'c', b'.', b'd']);
+        assert_eq!(sni(&whole), Raw::Found(b"a.b.c.d".to_vec()));
+        for at in 43..whole.len() - 5 {
+            let (one, two) = whole[5..].split_at(at);
+            let rec = |p: &[u8]| [&[0x16, 3, 1, 0, p.len() as u8][..], p].concat();
+            let cut = [rec(one), rec(two)].concat();
+            assert_eq!((sni(&cut), alpn(&cut), cipherlist(&cut)), (Raw::No, Raw::No, Raw::No), "cut at {at}");
+        }
     }
 
     #[test]

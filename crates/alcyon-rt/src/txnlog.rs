@@ -98,6 +98,8 @@ pub struct StreamLog {
     /// The status of the response a server sent for this stream (`txn->server_status`), 0 when
     /// none did: what `%[server_status]` reads at the end of the stream (T467).
     pub srv_status: u16,
+    /// That response was HTTP/1.0 (no `HTTP_MSGF_VER_11` in `txn->rsp.flags`).
+    pub srv_http10: bool,
 }
 
 /// Capture buffers let go of, at most this many kept per thread for the next captures.
@@ -280,6 +282,7 @@ impl StreamLog {
             applet: false,
             asap_done: false,
             srv_status: 0,
+            srv_http10: false,
             be_queue: 0,
             queue_is_srv: false,
         }
@@ -322,6 +325,7 @@ impl StreamLog {
             queue_is_srv,
             asap_done,
             srv_status,
+            srv_http10,
         } = self;
         *start = loop_now();
         *first_byte = None;
@@ -355,6 +359,7 @@ impl StreamLog {
         *queue_is_srv = false;
         *asap_done = false;
         *srv_status = 0;
+        *srv_http10 = false;
     }
 
     /// Initialises a child stream's log from its owner connection's next-stream log (E3-3):
@@ -399,6 +404,7 @@ impl StreamLog {
             queue_is_srv,
             asap_done,
             srv_status,
+            srv_http10,
         } = self;
         *start = src.start;
         let now = loop_now();
@@ -444,6 +450,7 @@ impl StreamLog {
         *queue_is_srv = false;
         *asap_done = false;
         *srv_status = 0;
+        *srv_http10 = false;
     }
 
     /// Milliseconds from the stream's start to `t`, -1 if it never happened.

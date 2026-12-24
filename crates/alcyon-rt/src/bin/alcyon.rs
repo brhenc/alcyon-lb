@@ -533,7 +533,7 @@ fn config_failed_kind(starts: &[(u32, String)], at: Option<usize>, msg: &str, fo
     }
     match at.map(|line| locate(starts, line)) {
         Some((file, line)) => {
-            config_alert(&format!("parsing [{file}:{line}] : {msg}"));
+            config_alert(&format!("parsing [{file}:{line}] : {}", name_places(starts, msg)));
             config_alert(&format!("Error(s) found in configuration file : {file}"));
         }
         None => {
@@ -786,7 +786,7 @@ fn main() {
             // buffer size for HTTP/2).
             for (line, text) in &err.alerts {
                 let (file, line) = locate(&config_starts, *line);
-                alcyon_rt::stderr_line!("[ALERT]    ({}) : {}", process::id(), text.replace("{at}", &format!("[{file}:{line}]")).replace("{file}", &file));
+                alcyon_rt::stderr_line!("[ALERT]    ({}) : {}", process::id(), name_places(&config_starts, &text.replace("{at}", &format!("[{file}:{line}]")).replace("{file}", file)));
             }
             process::exit(1);
         }
@@ -874,7 +874,7 @@ fn main() {
         let pid = process::id();
         match w.style {
             WarnStyle::Bare | WarnStyle::Notice => {
-                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", w.text.replace("{at}", &format!("[{file}:{line}]")).replace("{file}", &file));
+                alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : {}", name_places(&config_starts, &w.text.replace("{at}", &format!("[{file}:{line}]")).replace("{file}", file)));
             }
             WarnStyle::Spaced => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : {}", w.text),
             WarnStyle::SpacedQuote => alcyon_rt::startup_line!(quiet, "{sev} ({pid}) : config : parsing [{file}:{line}] : '{}'.", w.text),

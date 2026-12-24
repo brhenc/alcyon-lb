@@ -135,6 +135,8 @@ pub struct H2SrvCodec {
     strm_win: i64,
     peer_init_win: i64,
     peer_max_frame: usize,
+    /// The streams the server allows, up to our own limit ([`OUR_MAX_STREAMS`]).
+    streams_limit: u32,
     /// DATA bytes read and not yet granted back: on the stream, on the connection.
     rx_strm: u32,
     rx_conn: u32,
@@ -205,8 +207,10 @@ const MAX_HEADER_BLOCK: usize = 65_536;
 /// and its framing.
 const RSP_ROOM: usize = 32 * 1024;
 
+/// The most streams of one connection (`tune.h2.be.max-concurrent-streams`'s default).
+const OUR_MAX_STREAMS: u32 = 100;
 /// HAProxy's SETTINGS for a connection to a server, in its order.
-const SETTINGS: [(u16, u32); 4] = [(0x2, 0), (0x8, 1), (0x4, OUR_INITIAL_WINDOW), (0x3, 100)];
+const SETTINGS: [(u16, u32); 4] = [(0x2, 0), (0x8, 1), (0x4, OUR_INITIAL_WINDOW), (0x3, OUR_MAX_STREAMS)];
 const OUR_INITIAL_WINDOW: u32 = 16_384;
 
 /// `H2_INITIAL_WINDOW_INCREMENT`: the connection window's opening, added to the first
@@ -285,6 +289,7 @@ impl H2SrvCodec {
             strm_win: 65_535,
             peer_init_win: 65_535,
             peer_max_frame: DEFAULT_MAX_FRAME_SIZE as usize,
+            streams_limit: OUR_MAX_STREAMS,
             rx_strm: 0,
             rx_conn: 0,
             conn_window_opened: false,
@@ -338,6 +343,7 @@ impl H2SrvCodec {
         self.strm_win = 65_535;
         self.peer_init_win = 65_535;
         self.peer_max_frame = DEFAULT_MAX_FRAME_SIZE as usize;
+        self.streams_limit = OUR_MAX_STREAMS;
         self.rx_strm = 0;
         self.rx_conn = 0;
         self.conn_window_opened = false;
@@ -441,6 +447,18 @@ impl H2SrvCodec {
     #[must_use]
     pub fn streams(&self) -> u32 {
         self.opened
+    }
+
+    /// The id of the last stream opened (`bs.id`), 0 before the first.
+    #[must_use]
+    pub fn stream_id(&self) -> u32 {
+        self.next_id.saturating_sub(2)
+    }
+
+    /// The streams the server allows, up to our own limit (`bc_settings_streams_limit`).
+    #[must_use]
+    pub fn streams_limit(&self) -> u32 {
+        self.streams_limit
     }
 
     fn conn_fail(&mut self, code: u32) -> SrvH2Error {
@@ -1057,6 +1075,7 @@ impl H2SrvCodec {
                     }
                     self.peer_max_frame = v as usize;
                 }
+                0x3 => self.streams_limit = v.min(OUR_MAX_STREAMS),
                 0x2 if v > 1 => return Err(self.conn_fail(0x1)),
                 _ => {}
             }

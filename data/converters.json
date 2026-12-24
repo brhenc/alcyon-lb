@@ -1413,6 +1413,15 @@
     "line": 6070
   },
   {
+    "keyword": "tr",
+    "process": "sample_conv_tr",
+    "arg_mask": "ARG3(2,STR,STR,STR)",
+    "in_type": "SMP_T_BIN",
+    "out_type": "SMP_T_BIN",
+    "file": "src/sample.c",
+    "line": 6463
+  },
+  {
     "keyword": "json_query",
     "process": "sample_conv_json_query",
     "arg_mask": "ARG2(1,STR,STR)",

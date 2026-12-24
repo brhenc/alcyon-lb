@@ -2052,6 +2052,14 @@ fn sample(out: &mut Out, s: &Sample, o: Opts, cast: Cast, converted: bool) {
                 out.push('-');
             }
         }
+        // `+bin`: every byte, never quoted (`lf_encode_chunk` with a binary sample).
+        Sample::Bin(v) if o.bin => {
+            if o.esc {
+                escaped_5424(out, v);
+            } else {
+                out.0.extend_from_slice(v);
+            }
+        }
         // Written as text, a binary is cast with `c_bin2str`: it ends at the first NUL.
         Sample::Bin(v) => {
             let v = &v[..v.iter().position(|&c| c == 0).unwrap_or(v.len())];

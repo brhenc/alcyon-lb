@@ -93,7 +93,7 @@ fn what_haproxy_refuses() {
     refused("peers\n", "missing name for peers section.");
     refused("peers p q\n", "'peers' cannot handle unexpected argument 'q'.");
     refused("peers p/q\n", "character '/' is not permitted in 'peers' name 'p/q'.");
-    refused(&format!("{a}{a}"), "peers section 'p' has the same name as another peers section declared at {file}:3.");
+    refused(&format!("{a}{a}"), "peers section 'p' has the same name as another peers section declared at {at:3}.");
     refused(&format!("{a} foo\n"), "unknown keyword 'foo' in 'peers' section");
     refused(&format!("{a} bind 127.0.0.1:21002\n"), "mixing \"peer\" and \"bind\" line is forbidden");
     refused("peers p\n bind 127.0.0.1:21002\n peer A 127.0.0.1:21001\n", "mixing \"peer\" and \"bind\" line is forbidden");

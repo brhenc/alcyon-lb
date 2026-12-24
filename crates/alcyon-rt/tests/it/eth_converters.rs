@@ -134,7 +134,8 @@ fn eth_body(tag: &str, frames: &[(&str, &str)]) -> String {
 }
 
 /// T330 review A1/A3: frames too short for an `EtherType` give no sample (and must not panic);
-/// the 12- and 13-byte frames used to abort the process. Expected values from `HAProxy` 3.5-dev8.
+/// the 12- and 13-byte frames used to abort the process. A header with nothing after it is whole
+/// (`HAProxy` 3.6-dev1, T696; see `tcp_options::ethernet_header_converters`).
 #[test]
 fn eth_converters_short_frames() {
     let got = eth_body(
@@ -155,9 +156,9 @@ fn eth_converters_short_frames() {
          F11=[|||||020000000001]\n\
          F12=[||||020000000002|020000000001]\n\
          F13=[||||020000000002|020000000001]\n\
-         F14=[||||020000000002|020000000001]\n\
+         F14=[|0200000000010200000000020800|2048||020000000002|020000000001]\n\
          F16=[||||020000000002|020000000001]\n\
-         F18=[||||020000000002|020000000001]"
+         F18=[|0200000000010200000000028100002A0800|2048|42|020000000002|020000000001]"
     );
 }
 

@@ -1903,9 +1903,10 @@ fn with_server_sni<R>(
 
 /// The pool key of a connection to `addr` for server `s_idx` of backend `be_idx`, opened
 /// with `sni` (a plaintext connection has none) and the `pool-conn-name` sample's hash for
-/// `pool_key` (0: no `pool-conn-name`); none without a server.
+/// `pool_key` (0: no `pool-conn-name`); none without a server. A `pool-conn-name` stands in
+/// for the SNI (`server_parse_exprs`): connections of one name are shared whatever theirs.
 fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
-    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni, pool_key })
+    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni.filter(|_| pool_key == 0), pool_key })
 }
 
 /// The `pool-conn-name` sample's hash for the request `sess` carries to server `s_idx` of
@@ -4889,6 +4890,7 @@ fn stream_sample_ctx_of<'a>(
     let fc_fd = cc.fc_tcp_fd();
     let bc_fd = s.srv.as_ref().map(|f| f.as_raw_fd());
     let tcp_info_reader: Option<fn(i32, u8) -> Option<u32>> = (fc_fd.is_some() || bc_fd.is_some()).then_some(crate::raw::tcp_info_val);
+    let srv = s.strm.log.server.map(|i| i.get() as usize - 1);
     alcyon_sample::PhaseCtx {
         proxies: Some(view),
         stick: Some(stick),
@@ -4913,6 +4915,7 @@ fn stream_sample_ctx_of<'a>(
         fs_rst_code: child.and_then(|c| c.rst_code),
         bs_aborted: s.srv_xprt.h2().map(|h| h.aborted()),
         bs_rst_code: s.srv_xprt.h2().and_then(|h| h.rst_code()),
+        bc_streams_limit: s.srv_xprt.h2().map(|h| h.streams_limit()),
         req_version: s.client_version_with(facts.client_proto, cc.is_h2),
         request_line: s.strm.log.request_line.as_deref(),
         ssl_bc: s.srv_xprt.ssl_facts(),
@@ -4926,6 +4929,10 @@ fn stream_sample_ctx_of<'a>(
         fe_id: Some(fe.ids.iid),
         be_name: Some(&be.name),
         be_id: Some(be.ids.iid),
+        be_max_retries: Some(be.retries),
+        cur_max_retries: Some(s.max_retries),
+        srv_id: srv.map(|i| be.server_puid(i)),
+        srv_name: srv.and_then(|i| be.srv_set().name_at(i)),
         so_name: facts.so_name.as_deref(),
         so_id: facts.so_id_opt(),
         captures_req_hdr: Some(&s.strm.log.req_captures),
@@ -5865,7 +5872,14 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     let origin = stream_log_origin(entry, err);
     // `t_close` is the same value the line's `%Tt` prints (`session_log_data` stamped it
     // into `data`), so `fc.timer.total` in the log-format reads the log's number.
-    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, None) }, live: None };
+    // The version stays with the transaction (`HTTP_MSGF_VER_11`) once the response is gone,
+    // and so does the stream's place on the server connection.
+    let log = &entry.core().strm.log;
+    let res_version = txn_status.map(|_| if log.srv_http10 { "HTTP/1.0" } else { "HTTP/1.1" });
+    let bs_id = log.connect.map(|_| entry.core().srv_xprt.h2().map_or(i64::from(entry.route().bs_id), |h| i64::from(h.stream_id())));
+    // The one stream of an HTTP/1 connection; the others' count is their connection's.
+    let h1 = (entry.child().is_none() && entry.facts().mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
+    let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, res_version, bs_id, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, h1.as_ref()) }, live: None };
     let (line, sd) = with_sd(fe.log_format_sd(), fmt, &data, &ctx);
     fe.log_count.fetch_add(1, Ordering::Relaxed);
     Some((line, sd, err, level))
@@ -7383,7 +7397,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&listen.timeouts),
+            timeout_ms: timeouts_ms(&listen.timeouts, true),
             fin_ms: [
                 listen.timeouts.client_fin.map_or(0, millis_to_u32),
                 listen.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -7642,7 +7656,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&fe.timeouts),
+            timeout_ms: timeouts_ms(&fe.timeouts, false),
             fin_ms: [
                 fe.timeouts.client_fin.map_or(0, millis_to_u32),
                 fe.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -7832,7 +7846,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
     Ok(Proxy {
         id: usize_to_u32(proxy_idx),
         ids: Box::new(ProxyIdInfo {
-            timeout_ms: timeouts_ms(&be.timeouts),
+            timeout_ms: timeouts_ms(&be.timeouts, true),
             fin_ms: [
                 be.timeouts.client_fin.map_or(0, millis_to_u32),
                 be.timeouts.server_fin.map_or(0, millis_to_u32),
@@ -12392,8 +12406,22 @@ fn eval_tcp_req_content_rules(
     let stick = StickView::for_rules(proxies, &sess.tracked_sc);
     // Built from the fields, as the headers below are: the rules change `vars` while this borrows.
     let entity = ReqEntity { req: &sess.core.req, txn: sess.core.strm.txn.as_ref(), head_pending: sess.req_head_pending, htx_tail: sess.core.htx_tail };
+    // The one stream of an HTTP/1 connection; a view of the connection would borrow all of `sess`.
+    let fc = (sess.h2_child().is_none() && sess.facts.mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
+    let fe = proxies.get(fe_idx).unwrap_or(proxy);
+    let mut facts = stream_facts::<false>(sess, None, true);
+    // The frontend's rules run before the request's analyser (`http_wait_for_request`) stamps
+    // the end of the head: no `req.timer.tq` yet.
+    if let Some(t) = facts.timers.as_mut().filter(|_| std::ptr::eq(fe, proxy)) {
+        t[1] = -1;
+    }
     let mut ctx = alcyon_sample::PhaseCtx {
         proxies: Some(&ProxiesView(proxies)),
+        fe_name: Some(&fe.name),
+        fe_id: Some(fe.ids.iid),
+        fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+        sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
+        is_first_req: sess.local.is_first_req,
         stick: Some(&stick),
         client_addr: sess.local.client_addr,
         server_addr: sess.local.server_addr,
@@ -12435,7 +12463,7 @@ fn eval_tcp_req_content_rules(
         captures_res_hdr: Some(&sess.core.strm.log.res_captures),
         // The stream exists by the time these rules run: the timer fetches read its logs,
         // `-1` where nothing is stamped yet.
-        stream: Some(stream_facts::<false>(sess, None, true)),
+        stream: Some(facts),
         uniq_id: Some(sess.core.strm.log.uniq_id),
         ..Default::default()
     };
@@ -13163,10 +13191,13 @@ fn stream_timeouts(fe: &Proxy, be: &Proxy, set: Option<&crate::proxy::TimeoutsSe
 }
 
 /// [`Proxy::timeout_ms`] of a proxy's `timeouts`.
-fn timeouts_ms(t: &alcyon_config::TimeoutConfig) -> [u32; 6] {
+fn timeouts_ms(t: &alcyon_config::TimeoutConfig, backend: bool) -> [u32; 6] {
     #[cfg(debug_assertions)]
     alcyon_sample::work::note(alcyon_sample::work::Op::RunSetup, 1);
-    [t.client, t.server, t.connect, t.queue, t.tunnel, t.tarpit].map(|v| v.map_or(0, millis_to_u32))
+    // Without their own, the queue's and the tarpit's are `timeout connect`
+    // (`proxy_finalize`); a frontend has no `timeout connect`.
+    let connect = t.connect.filter(|_| backend);
+    [t.client, t.server, t.connect, t.queue.or(connect), t.tunnel, t.tarpit.or(connect)].map(|v| v.map_or(0, millis_to_u32))
 }
 
 /// Puts the timeouts of the stream that runs now where its fetches read them
@@ -14555,14 +14586,27 @@ fn release_server<S: StreamSlot>(
             });
         // Whether the server closes it later is an event on it while it is idle
         // (`IdlePool::idle_event`): nothing is probed, here or when it is taken (T434).
-        // The pool is keyed by server; a server that maps the destination may have been
-        // connected anywhere, so its connections are not pooled.
+        // The pool is keyed by server and address. A server that maps the destination is
+        // connected where its request said, so the key is the address the socket has (the
+        // request's destination may have changed since); behind a SOCKS4 proxy the socket
+        // does not say, and the connection is not pooled.
         let xprt = std::mem::replace(&mut s.core_mut().srv_xprt, crate::xprt::ServerXprt::Plain);
         // Only a server's connections are pooled (`srv_add_to_idle_list` needs one).
         let target_addr = s.core().target_addr;
         let (srv_backend_idx, target_server_idx) = (s.route().srv_backend_idx, s.route().target_server_idx);
         let key = target_addr
-            .filter(|&a| reusable && !maps_destination(a))
+            .filter(|_| reusable)
+            .and_then(|a| {
+                if !maps_destination(a) {
+                    return Some(a);
+                }
+                let direct = socks4_proxy_of(proxies, srv_backend_idx, target_server_idx).is_none();
+                match rustix::net::getpeername(&srv_fd).ok().flatten().filter(|_| direct)? {
+                    rustix::net::SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
+                    rustix::net::SocketAddrAny::V6(a) => Some(SocketAddr::V6(a)),
+                    _ => None,
+                }
+            })
             .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
         if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
@@ -18766,6 +18810,9 @@ impl EngineDispatcher<'_> {
         // The transaction is taken before the close line is built (`end_txn`), so the status
         // the close's `%ST` reads must live in the stream's log state too.
         entry.sess.core.strm.log.status = Some(status);
+        // What a log line reads of the server's response, with or without response rules.
+        entry.sess.core.strm.log.srv_status = status;
+        entry.sess.core.strm.log.srv_http10 = entry.sess.core.rep.readable().starts_with(b"HTTP/1.0");
         // A head back from a `wait-for-body` has lost the server's `close` (T439): what was
         // read of the head the server sent stands.
         txn.srv_reusable = (resume.is_none() || txn.srv_reusable)
@@ -19088,7 +19135,6 @@ impl EngineDispatcher<'_> {
 
         CURRENT_RES_STATUS.set(status);
         CURRENT_SRV_STATUS.set(status);
-        entry.sess.strm.log.srv_status = status;
         // `t_data - t_connect` (`smp_fetch_reX_timers`).
         let tr = entry.sess.strm.log.data.zip(entry.sess.strm.log.connect).map(|(d, c)| d.saturating_duration_since(c).as_millis());
         CURRENT_RES_TR.set(tr.map_or(-1, |ms| i64::try_from(ms).unwrap_or(i64::MAX)));
@@ -19145,6 +19191,7 @@ impl EngineDispatcher<'_> {
         // The keys of the request, and the response's own, wait for the server's id.
         let mut stick_stores = std::mem::take(&mut entry.sess.core.strm.stick_stores);
         let stick = StickView::for_rules(proxies, &entry.sess.tracked_sc);
+        let (child, srv_h2) = (entry.sess.h2_child(), entry.sess.core.srv_xprt.h2());
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&ProxiesView(proxies)),
             stick: Some(&stick),
@@ -19188,7 +19235,14 @@ impl EngineDispatcher<'_> {
             stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
             bc_err: entry.sess.core.bc_err.copied(),
             bc_reused: Some(entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.srv_reused)),
-            bs_id: Some(i64::from(entry.route.bs_id)),
+            // Both streams (`smp_fetch_sid`, `smp_fetch_strm_aborted`), as the log reads them.
+            sid: child.map(|c| i64::from(c.stream.id)).or(Some(i64::from(entry.sess.req_index))),
+            fs_aborted: child.map(|c| c.reset),
+            fs_rst_code: child.and_then(|c| c.rst_code),
+            bs_id: Some(srv_h2.map_or(i64::from(entry.route.bs_id), |h| i64::from(h.stream_id()))),
+            bs_aborted: srv_h2.map(|h| h.aborted()),
+            bs_rst_code: srv_h2.and_then(|h| h.rst_code()),
+            bc_streams_limit: srv_h2.map(|h| h.streams_limit()),
             term_state: Some(sess_term_state(&entry.sess.core, entry.sess.conn_ref())),
             bc_dst: entry.sess.bc_dst(|| {
                 let slot = entry.route.target_server_idx.or_else(|| entry.sess.strm.log.server.map(|i| i.get() as usize - 1));
@@ -22505,7 +22559,9 @@ impl EngineDispatcher<'_> {
         entry.sess.set_pool_conn_key(pkey);
         if proxies[be_idx].http_reuse != alcyon_config::HttpReuse::Never && idle_pool.may_find() {
             let sni = server_sni(&entry.sess, proxies, entry.route.proxy_idx, be_idx, s_idx);
-            let key = idle_key(target_addr, be_idx, s_idx, sni, pkey);
+            // (`real` and not the server's address: the two differ for a mapped destination.)
+            let at = if maps_destination(target_addr) { real } else { target_addr };
+            let key = idle_key(at, be_idx, s_idx, sni, pkey);
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);
@@ -26914,6 +26970,8 @@ fn after_res_on_reply<'r>(
         // The reply is the proxy's own, and the rules read the same state they read on a server's.
         let view = ProxiesView(proxies);
         let stick = StickView::new(proxies, &sess.tracked_sc);
+        // A stream of an HTTP/2 or HTTP/3 connection has no view of it here.
+        let fc = sess.h2_child().is_none().then_some(crate::proxy::ConnView::H1 { glitches: sess.h1_glitches });
         let mut ctx = alcyon_sample::PhaseCtx {
             proxies: Some(&view),
             stick: Some(&stick),
@@ -26949,6 +27007,9 @@ fn after_res_on_reply<'r>(
             be_id: Some(proxies[be_idx].ids.iid),
             be_max_retries: Some(proxies[be_idx].retries),
             cur_max_retries: Some(sess.max_retries),
+            fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
+            sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
+            act_conn: proxies[fe_idx].listener_act_conn(sess.so_id_opt()),
             res_version: Some(&version),
             res_htx: Some(&rh),
             unique_id: sess.strm.log.unique_id.as_deref(),

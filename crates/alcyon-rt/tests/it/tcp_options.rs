@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! T330: the `tcp.options.*` and `tcp.options_list` converters. Every expected row was measured on
-//! the reference (3.5-dev8) with the same lf-string.
+//! T330: the `tcp.options.*`, `tcp.options_list` and `eth.*` converters. Every expected row was
+//! measured on HAProxy with the same lf-string (3.6-dev1 on 2026-12-24, T696);
+//! `T330_ORACLE=/path/to/haproxy` runs these tests on it.
 
 use crate::common;
 
@@ -37,7 +38,7 @@ const CONVS: [&str; 7] = [
 #[test]
 fn tcp_options_converters() {
     // input hex -> mss|sack|tsopt|tsval|wscale|wsopt|options_list,hex
-    let rows: [(String, &str); 12] = [
+    let rows: [(String, &str); 13] = [
         // a full SYN: MSS, SACK-permitted, timestamps, NOP, wscale
         (format!("{H}a002faf000000000020405b40402080a112233440000000001030307"), "1460|1|1|287454020|7|1|0204080103"),
         // no options
@@ -54,23 +55,47 @@ fn tcp_options_converters() {
         (format!("{H}6002faf0000000000201ffff"), "0|0|0|0|0|0|02"),
         // MSS overrunning the header by one byte
         (format!("{H}6002faf00000000001010204"), "0|0|0|0|0|0|010102"),
-        // MSS with length 2: the value is read from the two bytes after it anyway
-        (format!("{H}6002faf00000000002020101"), "257|0|0|0|0|0|020101"),
-        // TS with length 4: TSval is read from the four bytes after kind and length
-        (format!("{H}6002faf0000000000804aabbccdd"), "0|0|1|2864434397|0|0|08"),
+        // MSS with length 2, TS with length 4, wscale with length 2: no value is read past them
+        (format!("{H}6002faf00000000002020101"), "0|0|0|0|0|0|020101"),
+        (format!("{H}6002faf0000000000804aabbccdd"), "0|0|1|0|0|0|08"),
+        (format!("{H}6002faf000000000010103020a"), "0|0|0|0|0|1|010103"),
         // NOP, then an option whose length (255) runs past the header
         (format!("{H}6002faf0000000000102ff00"), "0|0|0|0|0|0|0102"),
         // wscale 0 is present, and its shift count is 0
         (format!("{H}6002faf00000000001030300"), "0|0|0|0|0|1|0103"),
     ];
+    rows_are("tcp", &CONVS, &rows);
+}
+
+#[test]
+fn ethernet_header_converters() {
+    const ETH: [&str; 6] = ["eth.proto", "eth.vlan", "eth.hdr,hex", "eth.data,hex", "eth.src,hex", "eth.dst,hex"];
+    const M: &str = "0102030405060708090a0b0c";
+    let rows: [(String, &str); 8] = [
+        (format!("{M}08004500"), "2048||0102030405060708090A0B0C0800|4500|0708090A0B0C|010203040506"),
+        // The header alone, as `eth.hdr` gives it.
+        (format!("{M}0800"), "2048||0102030405060708090A0B0C0800||0708090A0B0C|010203040506"),
+        (format!("{M}810000640800"), "2048|100|0102030405060708090A0B0C810000640800||0708090A0B0C|010203040506"),
+        (format!("{M}81000064810000c886dd60"), "34525|200|0102030405060708090A0B0C81000064810000C886DD|60|0708090A0B0C|010203040506"),
+        // Cut inside the header.
+        (format!("{M}08"), "||||0708090A0B0C|010203040506"),
+        (format!("{M}8100"), "||||0708090A0B0C|010203040506"),
+        (format!("{M}81000064"), "||||0708090A0B0C|010203040506"),
+        (format!("{M}8100006408"), "||||0708090A0B0C|010203040506"),
+    ];
+    rows_are("eth", &ETH, &rows);
+}
+
+/// Each row's bytes through each converter, joined by `|`.
+fn rows_are(tag: &str, convs: &[&str], rows: &[(String, &str)]) {
     let lf = rows
         .iter()
-        .map(|(hex, _)| CONVS.iter().map(|c| format!("%[bin({hex}),{c}]")).collect::<Vec<_>>().join("|"))
+        .map(|(hex, _)| convs.iter().map(|c| format!("%[bin({hex}),{c}]")).collect::<Vec<_>>().join("|"))
         .collect::<Vec<_>>()
         .join(";");
 
     let a = common::reserve_addr();
-    let dir = std::env::temp_dir().join(format!("alcyon-tcp-options-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("alcyon-{tag}-options-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("c.cfg");
@@ -79,7 +104,8 @@ fn tcp_options_converters() {
          frontend fe\n  bind {a}\n  http-request return status 200 content-type text/plain lf-string \"{lf}\"\n"
     );
     std::fs::write(&path, cfg).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let bin = std::env::var("T330_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").into());
+    let child = Command::new(bin).arg("-db").arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let _alcyon = Alcyon(child, dir);
     assert!(common::wait_listening(a), "alcyon did not listen on {a}");
 

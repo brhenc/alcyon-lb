@@ -633,6 +633,10 @@ fn val_conv(name: &str, val: &str, args: &mut [Arg]) -> Result<(), ValErr> {
             "" | "ascii" | "utf8" | "utf8s" | "utf8p" | "utf8ps" => Ok(()),
             _ => inner("Unexpected input code type. Allowed value are 'ascii', 'utf8', 'utf8s', 'utf8p' and 'utf8ps'".to_string()),
         },
+        "sample_conv_tr_check" => {
+            let args: Vec<String> = args.iter().map(|a| a.str().to_string()).collect();
+            crate::tr::Table::new(&args).map(drop).or_else(inner)
+        }
         "sample_conv_regsub_check" => match args.get(2).map_or("", Arg::str).bytes().find(|c| !matches!(c, b'i' | b'g')) {
             Some(c) => inner(format!("invalid regex flag '{}', only 'i' and 'g' are supported", char::from(c))),
             None => Ok(()),

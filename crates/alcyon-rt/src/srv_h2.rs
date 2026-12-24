@@ -76,6 +76,18 @@ impl H2Layer {
         self.codec.streams()
     }
 
+    /// The id of the last stream opened ([`H2SrvCodec::stream_id`]).
+    #[must_use]
+    pub fn stream_id(&self) -> u32 {
+        self.codec.stream_id()
+    }
+
+    /// The streams the server allows ([`H2SrvCodec::streams_limit`]).
+    #[must_use]
+    pub fn streams_limit(&self) -> u32 {
+        self.codec.streams_limit()
+    }
+
     /// The server's response was malformed: `HAProxy` logs `PH--`.
     #[must_use]
     pub fn bad_response(&self) -> bool {

@@ -166,7 +166,7 @@ fn plain_frontend_has_no_tls_facts() {
     assert_eq!(hdr(&r, "x-sni"), "<none>", "{r}");
     assert_eq!(hdr(&r, "x-cipher"), "<none>", "{r}");
     assert_eq!(hdr(&r, "x-proto"), "<none>", "{r}");
-    assert_eq!(hdr(&r, "x-cused"), "0", "{r}");
+    assert_eq!(hdr(&r, "x-cused"), "<none>", "{r}");
 }
 
 #[test]
