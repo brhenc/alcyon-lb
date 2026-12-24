@@ -10454,9 +10454,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     let _ = ql.serve(inst, ql.calculate_max_counters());
                 }
             }
-            self.admit_quic_connections();
-            self.adopt_quic_owners();
-            self.adopt_quic_streams();
+            // Asked after the serves above, which make the news; what the admission makes
+            // (`new_owned`, `accepted`) the two calls after it take in this same pass.
+            if self.quic_listeners.iter().any(crate::quic_listener::QuicListener::has_engine_news) {
+                self.admit_quic_connections();
+                self.adopt_quic_owners();
+                self.adopt_quic_streams();
+            }
             self.sync_quic_backend_fds();
             let mut quic_wake = std::mem::take(&mut self.wake_scratch);
             for ql in &mut self.quic_listeners {
@@ -10693,7 +10697,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 child.sess.h2_child_again(&mut owner.sess, (owner_idx, owner_task), d.stream);
                 h3_child_facts(&mut child.sess, &owner.sess, &self.quic_listeners);
                 child.task = task;
-                h2_child_start(owner, child, &mut self.fdtab, now, (owner_task, idx, task, stream_id), d, wake_queue);
+                h2_child_start(owner, child, &mut self.fdtab, now, (idx, task, stream_id), d, wake_queue);
                 continue;
             }
             let mut sess = TcpSession::h2_child_of(&mut owner.sess, (owner_idx, owner_task), d.stream);
@@ -10731,7 +10735,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let Some(task) = self.scheduler.create(WorkKind::new(Kind::MuxStream, child_idx)) else { self.streams.free(child_idx); return };
             let Some(child) = self.streams.get_mut(child_idx) else { return };
             child.task = task;
-            h2_child_start(owner, child, &mut self.fdtab, now, (owner_task, child_idx, task, stream_id), d, wake_queue);
+            h2_child_start(owner, child, &mut self.fdtab, now, (child_idx, task, stream_id), d, wake_queue);
         }
     }
 
@@ -14591,17 +14595,17 @@ fn h3_child_facts(sess: &mut TcpSession, owner: &TcpSession, quic_listeners: &[c
 
 /// The stream `child` of `owner` starts (T280): the server connection the connection kept,
 /// the request head into the child, its client timer, its link, and what the owner would
-/// move first. `ids`: the owner's task, the child's entry, task and stream id.
+/// move first. `ids`: the child's entry, task and stream id.
 fn h2_child_start(
     owner: &mut SessionEntry,
     child: &mut SessionEntry,
     fdtab: &mut FdTab,
     now: Tick,
-    ids: (TaskRef, u32, TaskRef, u32),
+    ids: (u32, TaskRef, u32),
     d: crate::h2_bridge::H2Dispatch,
     wake_queue: &mut Vec<TaskRef>,
 ) {
-    let (owner_task, child_idx, task, stream_id) = ids;
+    let (child_idx, task, stream_id) = ids;
     // A server connection the last stream kept goes to this one, as the session
     // kept it for its next request.
     move_server(owner, child, fdtab);
@@ -14622,7 +14626,8 @@ fn h2_child_start(
     if owner.sess.h2_ctx.is_some() {
         let _ = h2_bridge_moves(owner, child, now);
     } else {
-        wake_queue.push(owner_task);
+        // As on HTTP/2: the stream's run wakes its HTTP/3 owner in the same pass (T672).
+        let _ = h3_bridge_moves(owner, child, now);
     }
     wake_queue.push(task);
 }
