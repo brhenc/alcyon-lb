@@ -3530,12 +3530,7 @@ impl CliApplet {
         };
         match table.get_entry(&key) {
             Ok(Some(_)) => {
-                // Only `operator` or higher may see an entry.
-                if self.level < CliLevel::Operator {
-                    self.finish_err("Permission denied");
-                    return;
-                }
-                // One entry: the dump streams it with the `key` filter.
+                // `CliLevel::required_for` has asked for `operator`. One entry: the dump streams it with the `key` filter.
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
