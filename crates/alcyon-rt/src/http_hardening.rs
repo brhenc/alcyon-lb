@@ -74,8 +74,8 @@ fn ipv4_trusted(v4: std::net::Ipv4Addr) -> bool {
     )
 }
 
-/// Resolve a bind's `http-hardening auto` to a profile index from the source
-/// address of the connection being set up, as the mux fallbacks do:
+/// Resolve a bind's `http-hardening auto`, or no profile, to a profile index from the
+/// source address of the session, as the mux fallbacks do:
 /// `untrusted` when a source address exists and is untrusted, `trusted`
 /// otherwise (including no source address, e.g. a unix socket).
 #[must_use]
@@ -145,6 +145,24 @@ pub fn mask_at(idx: u32) -> u32 {
 pub fn set_mask(idx: u32, mask: u32) {
     let entry = registry().and_then(|reg| reg.get(idx as usize)).expect("profile index is in range");
     entry.mask.store(mask, Ordering::Relaxed);
+}
+
+/// The mask for the requests of a session of profile `idx` whose source is `src`
+/// ([`resolve_auto`] when the bind names no profile). 0 with [`NO_PROFILE`].
+#[inline]
+pub fn request_mask(idx: u32, src: Option<std::net::SocketAddr>) -> u32 {
+    match idx {
+        NO_PROFILE => 0,
+        AUTO_PROFILE => mask_at(resolve_auto(src)),
+        idx => mask_at(idx),
+    }
+}
+
+/// The mask for the responses of a server of profile `idx`: `trusted` when it names none
+/// or `auto`, whatever its address.
+#[inline]
+pub fn response_mask(idx: Option<u32>) -> u32 {
+    mask_at(idx.filter(|&i| i != AUTO_PROFILE).unwrap_or(TRUSTED_PROFILE))
 }
 
 /// The options of profile `idx`, as `(number, name, dir, on)` rows in option order.

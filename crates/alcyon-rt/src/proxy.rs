@@ -3062,6 +3062,13 @@ impl TcpSession {
         self.res_inspect.as_ref().is_some_and(|r| r.pending)
     }
 
+    /// The `http-hardening` mask of this session's requests. The source is the session's: what
+    /// a PROXY header or `tcp-request session set-src` made it, else the connection's.
+    #[must_use]
+    pub fn request_hardening(&self) -> u32 {
+        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_src().or(self.facts.fc_src))
+    }
+
     /// The session's source address (`sess->src`), `None` when not set at session level.
     #[inline]
     pub fn sess_src(&self) -> Option<SocketAddr> {
@@ -4314,10 +4321,7 @@ impl TcpSession {
         let Some(t) = &self.strm.txn else { return };
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
-        let hardening = match self.facts.http_hardening_profile {
-            crate::http_hardening::NO_PROFILE => 0,
-            idx => crate::http_hardening::mask_at(idx),
-        };
+        let hardening = self.request_hardening();
         let n = self
             .req_msg(t)
             .canonical_chunk_lines(self.core.req.readable_mut(), self.core.drop_req_trailers, hardening);
@@ -5022,12 +5026,8 @@ impl TcpSession {
             p.set_hardening(hardening);
             p
         };
-        // No profile (`NO_PROFILE`) keeps `hdng` at `None`: `found` records only when a
-        // profile is set, as `fs.hdng.found` logs `-` without one.
-        let hardening = match self.facts.http_hardening_profile {
-            crate::http_hardening::NO_PROFILE => None,
-            idx => Some(crate::http_hardening::mask_at(idx)),
-        };
+        // With nothing to enforce `hdng` stays `None`, and the parser looks at no field twice.
+        let hardening = Some(self.request_hardening()).filter(|&m| m != 0);
         let mut h1_parser = new_parser(self.facts.accept_unsafe_request, hardening);
         // X2: the head is copied once, whole, to the front of the HTX buffer and indexed there
         // in place (`index_head_in_place`): its blocks are descriptors over those bytes, names

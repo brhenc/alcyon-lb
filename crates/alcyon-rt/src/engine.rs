@@ -13214,20 +13214,11 @@ fn register_new_session(
     // The listener's `http-hardening` profile: the session carries the profile index, and
     // the mask is read from the in-memory registry (which `set http-hardening` mutates)
     // per request, so a flip takes effect on the next request of this connection.
-    // `auto` is resolved here, once per connection, from the source address --
-    // `untrusted` for a non-local client, `trusted` otherwise -- as the mux
-    // fallback does; the session then carries a real index, never the sentinel.
+    // A bind without one is `auto`, resolved with the request: a PROXY header or a session
+    // rule may still change the source it depends on (`TcpSession::request_hardening`).
     let http_hardening_profile = listener_idx
         .and_then(|i| engine.listeners.get(i))
-        .and_then(|l| l.http_hardening_profile)
-        .map(|idx| {
-            if idx == crate::http_hardening::AUTO_PROFILE {
-                crate::http_hardening::resolve_auto(fc_src)
-            } else {
-                idx
-            }
-        })
-        .unwrap_or(crate::http_hardening::NO_PROFILE);
+        .map_or(crate::http_hardening::NO_PROFILE, |l| l.http_hardening_profile.unwrap_or(crate::http_hardening::AUTO_PROFILE));
     let cli_raw_fd = cli_fd.as_raw_fd();
     // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
     // reset with the request, and the stream's state tells it (`client_left`, T231).
@@ -18352,15 +18343,14 @@ impl EngineDispatcher<'_> {
         let mut codec_indexed = false;
         // The `http-hardening` profile of the server this response came from (rows 15/16,
         // and the trailer deletes in `rewrite_rep_chunk_framing` below): its live mask, as
-        // for the frontend's profile. A server without a profile, or a response with no
-        // server behind it, has no hardening (mask 0). The codec branch below bypasses it:
+        // for the frontend's profile. A server without a profile has `trusted`'s, a response
+        // with no server behind it no hardening (mask 0). The codec branch below bypasses it:
         // an h2 server's head was indexed by the codec that wrote it, and H2 enforcement
         // is slice 5.
         let hardening = entry
             .route
             .target_server_idx
-            .and_then(|srv| proxies[be_idx].srv_set().http_hardening_at(srv))
-            .map_or(0, crate::http_hardening::mask_at);
+            .map_or(0, |srv| crate::http_hardening::response_mask(proxies[be_idx].srv_set().http_hardening_at(srv)));
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.rsp_wait.is_none()) {
             let accept = proxies[be_idx].stats_config.accept_unsafe_response;
             let acc_hres_vio = crate::engine::acc_hres_vio();

@@ -27,12 +27,12 @@ fn invalid(what: &'static str) -> io::Error {
 }
 
 /// `http_authority_has_forbidden_char` (`include/haproxy/http.h`): a byte outside `!`..`~`,
-/// or one of `, # / ? @ \`, or a bracket that is not the delimiter of an IP literal (`[`
+/// or one of `, # % / ? @ \`, or a bracket that is not the delimiter of an IP literal (`[`
 /// first, `]` last or before a colon), or a bracket left open.
 pub(crate) fn has_forbidden_char(v: &[u8]) -> bool {
     let mut brackets = false;
     for (i, &c) in v.iter().enumerate() {
-        if c < 0x21 || c > 0x7e || matches!(c, b',' | b'#' | b'/' | b'?' | b'@' | b'[' | b'\\' | b']') {
+        if c < 0x21 || c > 0x7e || matches!(c, b',' | b'#' | b'%' | b'/' | b'?' | b'@' | b'[' | b'\\' | b']') {
             if (c == b'[' && i == 0) || (c == b']' && (i == v.len() - 1 || v[i + 1] == b':')) {
                 brackets = !brackets;
             } else {

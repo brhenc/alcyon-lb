@@ -18,6 +18,10 @@
 use std::borrow::Cow;
 
 use crate::h1::tchar;
+use crate::http_hardening::{
+    HTTP_HRD_DEL_UNREG_HDR, HTTP_HRD_DEL_USCORE_HDR_NAM, HTTP_HRD_REJ_CL_DUP, HTTP_HRD_REJ_CL_LEAD_ZERO, HTTP_HRD_REJ_CL_TE,
+    HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_HDR_NAM,
+};
 
 /// What the response head is.
 // `Valid` carries the index on the stack (E2): a box would be an allocation a response.
@@ -256,6 +260,8 @@ struct Header<'a> {
     name: &'a [u8],
     value: Cow<'a, [u8]>,
     canonical: bool,
+    /// The value went on over a line that starts with a blank.
+    folded: bool,
 }
 
 /// The pieces of a parsed head.
@@ -456,7 +462,9 @@ fn parse<'a>(h: &'a [u8], acc: u32, mut header: impl FnMut(Option<Header<'a>>)) 
         if lines > max_headers {
             return None;
         }
-        header(if bad_name { None } else { Some(Header { at: n0, colon, end: i, name, value, canonical }) });
+        // `parse_value` owns only what it joins.
+        let folded = matches!(value, Cow::Owned(_));
+        header(if bad_name { None } else { Some(Header { at: n0, colon, end: i, name, value, canonical, folded }) });
     }
     Some(Parsed { version, code, status: u16::try_from(status).ok()?, reason, canonical_start, glitch })
 }
@@ -551,6 +559,38 @@ pub fn is_http11(head: &[u8]) -> bool {
         && (v[5] > b'1' || (v[5] == b'1' && v[7] >= b'1'))
 }
 
+/// What a server's `http-hardening` mask says of one field line (`h1_headers_to_hdr_list`).
+#[derive(PartialEq, Eq)]
+enum Harden {
+    Keep,
+    Delete,
+    Refuse,
+}
+
+/// The rows of the mask that look at the field lines.
+const FIELD_ROWS: u32 = HTTP_HRD_REJ_USCORE_HDR_NAM
+    | HTTP_HRD_DEL_USCORE_HDR_NAM
+    | HTTP_HRD_DEL_UNREG_HDR
+    | HTTP_HRD_REJ_HDR_FOLD
+    | HTTP_HRD_REJ_CTL_IN_HDR;
+
+fn harden_field(h: &Header<'_>, mask: u32) -> Harden {
+    if mask & FIELD_ROWS == 0 {
+        return Harden::Keep;
+    }
+    let underscore = mask & (HTTP_HRD_REJ_USCORE_HDR_NAM | HTTP_HRD_DEL_USCORE_HDR_NAM) != 0 && h.name.contains(&b'_');
+    if underscore && mask & HTTP_HRD_REJ_USCORE_HDR_NAM != 0
+        || h.folded && mask & HTTP_HRD_REJ_HDR_FOLD != 0
+        || mask & HTTP_HRD_REJ_CTL_IN_HDR != 0 && h.value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Harden::Refuse;
+    }
+    if underscore || mask & HTTP_HRD_DEL_UNREG_HDR != 0 && matches!(h.name, [b'x' | b'X', b'-', ..]) {
+        return Harden::Delete;
+    }
+    Harden::Keep
+}
+
 /// The common case without allocating: a well-formed head `HAProxy` writes as it came.
 /// `Some(Valid { rewrite: None, .. })` only when `check_response_head`'s full pass would say
 /// the same; `None` for anything else (refused, rewritten, or in doubt), which the full pass
@@ -568,7 +608,7 @@ fn fast_check(head: &[u8], acc: u32, hardening: u32, mut field: impl FnMut(usize
         if give_up {
             return;
         }
-        let Some(h) = h.filter(|h| h.canonical) else {
+        let Some(h) = h.filter(|h| h.canonical && harden_field(h, hardening) == Harden::Keep) else {
             give_up = true;
             return;
         };
@@ -719,6 +759,15 @@ fn full_check(head: &[u8], acc: u32, hardening: u32) -> ResponseHead {
             out.push(None);
             continue;
         };
+        match harden_field(h, hardening) {
+            Harden::Keep => {}
+            Harden::Refuse => return ResponseHead::Invalid,
+            Harden::Delete => {
+                dirty = true;
+                out.push(None);
+                continue;
+            }
+        }
         if !h.canonical {
             dirty = true;
         }
@@ -733,6 +782,12 @@ fn full_check(head: &[u8], acc: u32, hardening: u32) -> ResponseHead {
             let Ok(n) = parse_cl(&h.value, cl) else {
                 return ResponseHead::Invalid;
             };
+            let zero = |w: &[u8]| matches!(w.trim_ascii(), [b'0', _, ..]);
+            if hardening & HTTP_HRD_REJ_CL_DUP != 0 && (cl.is_some() || h.value.contains(&b','))
+                || hardening & HTTP_HRD_REJ_CL_LEAD_ZERO != 0 && h.value.split(|&c| c == b',').any(zero)
+            {
+                return ResponseHead::Invalid;
+            }
             if cl.is_some() {
                 // A duplicate that agrees: dropped.
                 dirty = true;
@@ -767,6 +822,9 @@ fn full_check(head: &[u8], acc: u32, hardening: u32) -> ResponseHead {
         return ResponseHead::Invalid;
     }
     if p.status == 101 && conn_upg && upg_ws && !ws_accept && acc & crate::vio::VIO_WEBSOCKET_KEY == 0 {
+        return ResponseHead::Invalid;
+    }
+    if hardening & HTTP_HRD_REJ_CL_TE != 0 && xfer_enc && cl.is_some() {
         return ResponseHead::Invalid;
     }
     // Rows 15/16: a status outside 100..=599, and a payload on a 1xx or 204, when the

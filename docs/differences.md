@@ -491,11 +491,14 @@ The 3.6 `http-hardening` table (19 rows, the `trusted`, `untrusted` and `basic-w
 parses and shows as HAProxy 3.6 does, and `auto` classifies a bind's client by source address
 with HAProxy's `is_ip_untrusted` table. Enforcement is narrower than HAProxy's:
 
+- **Which profile**: as HAProxy. A `bind` without one takes `untrusted` for a client whose
+  address (after a PROXY header or `set-src`) is not local, `trusted` otherwise; a `server`
+  without one takes `trusted` (T690). So an HTTP/1 client from the Internet loses its
+  `x_y: ...` headers without a word in the configuration, as on HAProxy 3.6.
 - **HTTP/1 requests**: every row except row 4 (`reject-underscore-in-trailer-name`).
-- **HTTP/1 responses** (the serving server's profile): rows 15 and 16, and the trailer deletes
-  (rows 6, 8, 9) when the whole trailer section arrives with the head; a trailer section
-  that arrives in a later read is forwarded unfiltered. Rows 3, 5, 7 and 10 to 13 are not
-  applied to responses.
+- **HTTP/1 responses** (the serving server's profile): every row on the head (T690), and the
+  trailer deletes (rows 6, 8, 9) when the whole trailer section arrives with the head; a
+  trailer section that arrives in a later read is forwarded unfiltered.
 - **Row 4** rejects nothing on the forwarded chunked path, in either direction.
 - **HTTP/2 and HTTP/3**: no row is applied, on either side (HAProxy applies the header rows
   there too).
