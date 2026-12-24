@@ -189,3 +189,36 @@ fn data_that_breaks_the_content_length_resets_only_its_stream() {
     let got = exchange(fe, &[bad(1), bad(3), bad(5)]);
     assert!(got.contains(&"GOAWAY:11".to_string()), "{got:?}");
 }
+
+/// The `host` the server gets has no default port of the request's scheme
+/// (`http_scheme_based_normalize`, `http-messaging/scheme_based_normalize`).
+#[test]
+fn the_schemes_default_port_leaves_host() {
+    let srv = server();
+    let (_p, fe) = proxy("norm", "", "  option http-server-close\n", srv.addr);
+    for (i, (scheme, authority, host, want)) in [
+        ("http", Some("a.test:80"), None, "a.test"),
+        ("https", Some("a.test:443"), None, "a.test"),
+        ("http", Some("a.test:443"), None, "a.test:443"),
+        ("https", Some("a.test:80"), None, "a.test:80"),
+        ("http", Some("a.test:80"), Some("A.test:80"), "a.test"),
+        ("http", None, Some("a.test:80"), "a.test:80"),
+        // A path that is not ASCII: the head goes as text.
+        ("http", Some("t.test:80"), Some("t.test:80"), "t.test"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = if i == 6 { "/caf\u{e9}-6".to_string() } else { format!("/{i}") };
+        let mut fields = vec![(":method", "GET"), (":scheme", scheme), (":path", &path)];
+        fields.extend(authority.map(|a| (":authority", a)));
+        fields.extend(host.map(|h| ("host", h)));
+        let b: Vec<u8> = fields.iter().flat_map(|(n, v)| lit(n.as_bytes(), v.as_bytes())).collect();
+        let got = exchange(fe, &[frame(1, 5, 1, &b)]);
+        assert_eq!(got, ["200@1"], "{i}");
+        let seen = srv.all();
+        let head = seen.split("GET ").find(|h| h.starts_with(&path)).unwrap_or_else(|| panic!("{i}: {seen}"));
+        let hosts: Vec<&str> = head.split("\r\n").filter_map(|l| l.strip_prefix("host: ")).collect();
+        assert_eq!(hosts, [want], "{i}: {head}");
+    }
+}
