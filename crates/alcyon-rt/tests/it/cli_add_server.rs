@@ -81,6 +81,7 @@ backend be_tcp
   server t1 127.0.0.1:{o1}
 listen li
   bind {li}
+  balance roundrobin
   server l1 127.0.0.1:{o1}
 "####;
 

@@ -445,3 +445,29 @@ fn stats_post_incomplete_body_logs_stats_server_with_minus_one_timers_and_zero_b
     assert_eq!(kv.get("B"), Some(&"0"), "{line}");
     assert_eq!(kv.get("ts"), Some(&"LR"), "{line}");
 }
+
+/// A scrape of the Prometheus exporter is answered by its applet, `<PROMEX>` in `%s`
+/// (HAProxy 3.5-dev11 built with the exporter), and `when(forwarded)` is not true of it.
+#[test]
+fn a_prometheus_scrape_logs_the_exporter_as_its_server() {
+    let addr = common::reserve_addr();
+    let cfg = format!(
+        "global\n\
+         \tnbthread 1\n\
+         defaults\n\
+         \tmode http\n\
+         \ttimeout connect 2s\n\
+         \ttimeout client 3s\n\
+         \ttimeout server 3s\n\
+         \tlog LOG_ADDR local0\n\
+         \toption dontlognull\n\
+         \tlog-format \"b=%b s=%s ST=%ST ts=%ts fwd=%[int(1),when(forwarded)] app=%[int(1),when(toapplet)]\"\n\
+         frontend fe\n\
+         \tbind {addr}\n\
+         \thttp-request use-service prometheus-exporter if {{ path /metrics }}\n"
+    );
+    let run = Running::start(&cfg, &[addr]);
+    let resp = exchange(addr, b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    assert!(resp.starts_with(b"HTTP/1.1 200 "), "{:?}", String::from_utf8_lossy(&resp[..resp.len().min(80)]));
+    assert_eq!(run.next_log(), "b=fe s=<PROMEX> ST=200 ts=LR fwd=- app=1");
+}

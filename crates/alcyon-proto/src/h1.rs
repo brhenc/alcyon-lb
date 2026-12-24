@@ -1541,7 +1541,7 @@ impl H1Parser {
             }
         }
         if self.is_response {
-            // NEW-IN-3.6: the server's `http-hardening` mask refuses a status outside
+            // new in 3.5.0: the server's `http-hardening` mask refuses a status outside
             // 100-599, and a 1xx or 204 carrying a `Transfer-Encoding` or a non-zero
             // `Content-Length` (`h1_postparse_res_hdrs`).
             if let Some(status) = htx.res_line().map(|r| r.status) {

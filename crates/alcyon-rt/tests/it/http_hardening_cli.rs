@@ -97,7 +97,7 @@ fn start() -> (Engine, PathBuf, SocketAddr, SocketAddr, std::sync::MutexGuard<'s
 /// The expected rows of the `untrusted` profile, as `(number, name, direction, state)`.
 /// Measured on HAProxy 3.6-dev1: rows 1, 2, 17, 18, 19 are `req`, rows 15, 16 are
 /// `res`, the rest `-`; rows 2, 5, 6, 10, 11, 12, 13, 14, 15, 16 on (rows 5, 6, 14,
-/// 15, 16 added in 3.6).
+/// 15, 16 added in 3.5.0).
 const UNTRUSTED_ROWS: [(u32, &str, &str, &str); 19] = [
     (1, "reject-duplicate-host-header", "req", "off"),
     (2, "reject-lowercase-method", "req", "on"),

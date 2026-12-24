@@ -69,9 +69,12 @@ fn test_version_flags() {
         stdout_vv.contains("Available polling systems"),
         "-vv should display available polling systems"
     );
+    // The text names the two crates with unsafe code and does not claim there is none.
     assert!(
-        stdout_vv.contains("Memory Safety Guarantee"),
-        "-vv should state memory safety guarantee"
+        stdout_vv.contains("except in alcyon-alloc")
+            && stdout_vv.contains("alcyon-mmsg")
+            && !stdout_vv.contains("100%"),
+        "{stdout_vv}"
     );
 }
 

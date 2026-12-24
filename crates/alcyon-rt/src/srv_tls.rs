@@ -266,7 +266,29 @@ impl Configs {
 pub struct ServerTls {
     configs: Configs,
     /// The `sni` expression, or the automatic one in `mode http`.
-    sni: Option<Expr>,
+    sni: Sni,
+}
+
+/// The name a server connection sends in SNI.
+#[derive(Debug)]
+enum Sni {
+    /// None: no `sni`, and no automatic one (`no-sni-auto`, or not `mode http`).
+    None,
+    /// The automatic `req.hdr(host),field(1,:)` (`srv_configure_auto_sni`).
+    Auto(Expr),
+    /// The server's `sni` expression.
+    Expr(Expr),
+}
+
+/// What the SNI expression of a server reads ([`ServerTls::sni_reads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SniReads {
+    /// Nothing: the connection sends no SNI.
+    Nothing,
+    /// The request's headers only (the automatic SNI): a context with only those answers it.
+    ReqHeaders,
+    /// Anything of the stream.
+    Stream,
 }
 
 impl ServerTls {
@@ -280,6 +302,7 @@ impl ServerTls {
             return Ok(None);
         };
         let configs = Configs::build(ssl, &ssl.alpn, ws_alpn(server.ws(), &ssl.alpn), who, true)?;
+        let auto = ssl.sni.is_none();
         let sni = match ssl.sni.as_deref() {
             Some(e) => Some(e),
             None if mode_http && !ssl.no_sni_auto => Some("req.hdr(host),field(1,:)"),
@@ -301,7 +324,24 @@ impl ServerTls {
             Ok(expr)
         })
         .transpose()?;
+        let sni = match sni {
+            None => Sni::None,
+            Some(e) if auto => Sni::Auto(e),
+            Some(e) => Sni::Expr(e),
+        };
         Ok(Some(Self { configs, sni }))
+    }
+
+    /// What the SNI expression reads, for the context it is evaluated over: none for no SNI,
+    /// only the request's headers for the automatic one (T708: the full stream context
+    /// costs more than the fetch, at every request).
+    #[must_use]
+    pub fn sni_reads(&self) -> SniReads {
+        match self.sni {
+            Sni::None => SniReads::Nothing,
+            Sni::Auto(_) => SniReads::ReqHeaders,
+            Sni::Expr(_) => SniReads::Stream,
+        }
     }
 
     /// `f` of the name this connection sends in SNI, from the `sni` expression over the
@@ -309,7 +349,11 @@ impl ServerTls {
     /// only, so a text sample is lent to `f` and its string given back to the sample
     /// engine's spares afterwards: the automatic SNI allocates nothing per request.
     pub fn with_sni<R>(&self, registry: &Registry, ctx: &SampleContext<'_>, f: impl FnOnce(Option<&str>) -> R) -> R {
-        let Some(smp) = self.sni.as_ref().and_then(|e| e.eval_sample(registry, ctx)) else {
+        let expr = match &self.sni {
+            Sni::None => return f(None),
+            Sni::Auto(e) | Sni::Expr(e) => e,
+        };
+        let Some(smp) = expr.eval_sample(registry, ctx) else {
             return f(None);
         };
         let r = match &smp {
@@ -390,15 +434,16 @@ fn strip_port(host: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_port, Configs, ServerTls};
-    use alcyon_config::{ServerSsl, SslVerify};
-    use alcyon_sample::{Expr, SampleContext};
+    use super::{strip_port, Configs, ServerTls, Sni, SniReads};
+    use alcyon_config::{Server, ServerSsl, SslVerify};
+    use alcyon_proto::htx::HtxBuffer;
+    use alcyon_sample::{Expr, PhaseCtx, SampleContext};
 
     /// The name `sni <expr>` gives over an empty stream.
     fn sni_of(expr: &str) -> Option<String> {
         let tls = ServerTls {
             configs: Configs::build(&ServerSsl { verify: Some(SslVerify::None), ..ServerSsl::default() }, &[], None, "t", true).expect("configs"),
-            sni: Some(Expr::parse(expr).expect("parse")),
+            sni: Sni::Expr(Expr::parse(expr).expect("parse")),
         };
         tls.with_sni(crate::engine::sample_registry(), &SampleContext::default(), |s| s.map(str::to_string))
     }
@@ -411,6 +456,93 @@ mod tests {
         assert_eq!(sni_of("str(a.example)").as_deref(), Some("a.example"));
         assert_eq!(sni_of("str()"), None);
         assert_eq!(sni_of("req.hdr(host),field(1,:)"), None);
+    }
+
+    /// T708: `Sni::Auto` (`SniReads::ReqHeaders`, evaluated on the minimal `PhaseCtx` with
+    /// only `htx_slice` and `req_headers`) produces the exact same SNI name as evaluating the
+    /// full `req.hdr(host),field(1,:)` expression on a populated context across hostname,
+    /// missing Host, host:port, IPv4, and IPv6 literals — via both `req_headers` and `htx_slice`.
+    #[test]
+    fn auto_sni_matches_full_expr_on_minimal_and_full_contexts() {
+        let srv_auto = Server {
+            ssl: Some(Box::new(ServerSsl { ssl: true, verify: Some(SslVerify::None), ..ServerSsl::default() })),
+            ..Server::default()
+        };
+        let auto_tls = ServerTls::from_server(&srv_auto, true, "t").expect("auto").expect("tls");
+        assert_eq!(auto_tls.sni_reads(), SniReads::ReqHeaders);
+
+        let srv_expr = Server {
+            ssl: Some(Box::new(ServerSsl {
+                ssl: true,
+                verify: Some(SslVerify::None),
+                sni: Some("req.hdr(host),field(1,:)".into()),
+                ..ServerSsl::default()
+            })),
+            ..Server::default()
+        };
+        let expr_tls = ServerTls::from_server(&srv_expr, true, "t").expect("expr").expect("tls");
+        assert_eq!(expr_tls.sni_reads(), SniReads::Stream);
+
+        let srv_none = Server {
+            ssl: Some(Box::new(ServerSsl { ssl: true, verify: Some(SslVerify::None), no_sni_auto: true, ..ServerSsl::default() })),
+            ..Server::default()
+        };
+        let none_tls = ServerTls::from_server(&srv_none, true, "t").expect("none").expect("tls");
+        assert_eq!(none_tls.sni_reads(), SniReads::Nothing);
+
+        let reg = crate::engine::sample_registry();
+        // (Host header value, expected result of `req.hdr(host),field(1,:)`)
+        let cases: &[(Option<&str>, Option<&str>)] = &[
+            (Some("app.example.com"), Some("app.example.com")),
+            (None, None),
+            (Some("app.example.com:8443"), Some("app.example.com")),
+            (Some("127.0.0.1"), Some("127.0.0.1")),
+            (Some("127.0.0.1:8443"), Some("127.0.0.1")),
+            // `field(1,:)` splits on the first `:`, which for `[::1]` leaves `[`.
+            (Some("[::1]"), Some("[")),
+            (Some("[::1]:8443"), Some("[")),
+        ];
+
+        for &(host, expected) in cases {
+            let hdrs: Vec<(String, String)> = match host {
+                Some(h) => vec![("Host".into(), h.into()), ("X-Other".into(), "v".into())],
+                None => vec![("X-Other".into(), "v".into())],
+            };
+            // 1. Via `req_headers` (no HTX):
+            let minimal = PhaseCtx { req_headers: Some(&hdrs), ..Default::default() };
+            let full = PhaseCtx {
+                req_headers: Some(&hdrs),
+                req_method: Some("GET"),
+                req_uri: Some("/path?q=1"),
+                req_version: Some("HTTP/1.1"),
+                ..Default::default()
+            };
+            let got_auto = auto_tls.with_sni(reg, &minimal.as_ctx(), |s| s.map(str::to_string));
+            let got_expr = expr_tls.with_sni(reg, &full.as_ctx(), |s| s.map(str::to_string));
+            assert_eq!(got_auto.as_deref(), expected, "req_headers auto mismatch for host={host:?}");
+            assert_eq!(got_auto, got_expr, "req_headers auto vs full mismatch for host={host:?}");
+
+            // 2. Via `htx_slice` (as on the live HTTP/1.1 & HTTP/2 data path):
+            let mut htx = HtxBuffer::new();
+            if let Some(h) = host {
+                htx.add_header("Host", h).expect("Host header");
+            }
+            htx.add_header("X-Other", "v").expect("X-Other header");
+            let slice = Some(htx.as_slice());
+            let minimal_htx = PhaseCtx { htx_slice: slice, ..Default::default() };
+            let full_htx = PhaseCtx {
+                htx_slice: slice,
+                req_headers: Some(&hdrs),
+                req_method: Some("GET"),
+                req_uri: Some("/path?q=1"),
+                req_version: Some("HTTP/1.1"),
+                ..Default::default()
+            };
+            let got_auto_htx = auto_tls.with_sni(reg, &minimal_htx.as_ctx(), |s| s.map(str::to_string));
+            let got_expr_htx = expr_tls.with_sni(reg, &full_htx.as_ctx(), |s| s.map(str::to_string));
+            assert_eq!(got_auto_htx.as_deref(), expected, "htx_slice auto mismatch for host={host:?}");
+            assert_eq!(got_auto_htx, got_expr_htx, "htx_slice auto vs full mismatch for host={host:?}");
+        }
     }
 
     #[test]
