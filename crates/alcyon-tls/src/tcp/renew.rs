@@ -15,9 +15,11 @@
 
 use super::crtlist::Line;
 use super::{BindTls, CertResolver};
+use crate::config::BindPlan;
 use crate::provider;
 use crate::resolver::Sig;
 use crate::TlsCryptoProvider;
+use alcyon_config::parser::crt_list::CrtListOptions;
 use rustls24::crypto::{Credentials, Identity, SignatureScheme};
 use rustls24::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls24::server::ServerCredentialResolver;
@@ -106,7 +108,8 @@ impl Later {
 /// Held over a provider swap and over a commit: each sees the other's result whole.
 static CHANGE: Mutex<()> = Mutex::new(());
 
-pub(crate) fn change() -> std::sync::MutexGuard<'static, ()> {
+/// Taken by whatever builds a configuration that a swap or a commit must then find.
+pub fn change() -> std::sync::MutexGuard<'static, ()> {
     CHANGE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -188,7 +191,7 @@ impl BindTls {
     }
 
     /// It as it serves on `p`, if it was built for that.
-    fn on(self: &Arc<Self>, p: TlsCryptoProvider) -> Option<Arc<Self>> {
+    pub(super) fn on(self: &Arc<Self>, p: TlsCryptoProvider) -> Option<Arc<Self>> {
         self.later.get(p).or_else(|| (p == self.provider).then(|| Arc::clone(self)))
     }
 
@@ -219,6 +222,28 @@ impl BindTls {
         // Those nothing has the options of any more go.
         let used = |o| b.certs.iter().any(|c| c.line.as_ref().is_some_and(|l| l.options.as_ref() == Some(o)));
         b.variants = self.variants.iter().filter(|(o, _)| used(o)).map(|(o, v)| (Arc::clone(o), Arc::new(v.resolving(&resolver)))).collect();
+        b.make_variants()?;
+        Ok(Arc::new(b))
+    }
+
+    /// This bind of the line `source`, with what its CA and CRL files hold now: where the line's
+    /// own settings or the options of a certificate name `file`, they are built again. A session
+    /// from before does not resume there: the cache and the ticket keys are new, or the ticket
+    /// has what it was verified with.
+    pub(super) fn verifying_anew(&self, source: &alcyon_config::ast::BindConfig, file: &Path) -> Result<Arc<Self>, String> {
+        let mut b = if super::names(source, file).is_some_and(|n| n > 0) {
+            let plan = BindPlan::settings(source, Vec::new(), Vec::new(), self.session_cache_size, self.session_lifetime)?;
+            let v = plan.versions(source)?;
+            super::build(&plan, self.provider, v.tls12, v.tls13)?.resolving(&self.resolver)
+        } else {
+            self.resolving(&self.resolver)
+        };
+        b.store_map = Arc::clone(&self.store_map);
+        b.source.clone_from(&self.source);
+        b.certs.clone_from(&self.certs);
+        b.lists.clone_from(&self.lists);
+        let stays = |o: &CrtListOptions| o.over(source).is_ok_and(|s| super::names(&s, file).is_none());
+        b.variants = self.variants.iter().filter(|(o, _)| stays(o)).cloned().collect();
         b.make_variants()?;
         Ok(Arc::new(b))
     }

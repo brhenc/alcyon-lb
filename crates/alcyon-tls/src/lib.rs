@@ -15,6 +15,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 pub mod blocking;
+pub mod ca_store;
 pub mod capture;
 pub mod cipher_names;
 pub mod client_verify;

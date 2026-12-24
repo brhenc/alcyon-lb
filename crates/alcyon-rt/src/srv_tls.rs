@@ -27,7 +27,9 @@ use rustls24::ClientConfig;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// The two [`ClientConfig`]s of one server line on one provider, which differ only in whether
 /// the DNS name they are opened with goes on the wire.
@@ -41,27 +43,42 @@ struct Built {
     maxrecord: u32,
 }
 
+/// What the configurations of the line `ssl` are built from.
+fn options(ssl: &ServerSsl, alpn: &[String]) -> alcyon_tls::BackendTlsOptions {
+    alcyon_tls::BackendTlsOptions {
+        verify_required: ssl.verify != Some(SslVerify::None),
+        ca_file: ssl.ca_file.as_deref().map(Into::into),
+        crl_file: ssl.crl_file.as_deref().map(Into::into),
+        client_crt: ssl.crt.as_deref().map(Into::into),
+        alpn: alpn.iter().map(|p| p.as_bytes().to_vec()).collect(),
+        min_ver: ssl.min_ver,
+        max_ver: ssl.max_ver,
+        ssl_load_extra_files: ssl.ssl_load_extra_files,
+        ssl_load_extra_del_ext: ssl.ssl_load_extra_del_ext,
+        no_reuse: ssl.no_reuse,
+        maxrecord: ssl.maxrecord,
+        curves: ssl.curves.clone(),
+    }
+}
+
 impl Built {
     fn build(ssl: &ServerSsl, alpn: &[String], who: &str, provider: alcyon_tls::TlsCryptoProvider) -> io::Result<Self> {
-        let opts = alcyon_tls::BackendTlsOptions {
-            verify_required: ssl.verify != Some(SslVerify::None),
-            ca_file: ssl.ca_file.as_deref().map(Into::into),
-            crl_file: ssl.crl_file.as_deref().map(Into::into),
-            client_crt: ssl.crt.as_deref().map(Into::into),
-            alpn: alpn.iter().map(|p| p.as_bytes().to_vec()).collect(),
-            min_ver: ssl.min_ver,
-            max_ver: ssl.max_ver,
-            ssl_load_extra_files: ssl.ssl_load_extra_files,
-            ssl_load_extra_del_ext: ssl.ssl_load_extra_del_ext,
-            no_reuse: ssl.no_reuse,
-            maxrecord: ssl.maxrecord,
-            curves: ssl.curves.clone(),
-        };
+        let opts = options(ssl, alpn);
         let with_sni = alcyon_tls::tcp::build_backend_client_config_with(&opts, provider)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{who} : {}", missing_file(ssl, e))))?;
+        Ok(Self::of(with_sni, provider, opts.maxrecord as u32))
+    }
+
+    fn of(with_sni: Arc<ClientConfig>, provider: alcyon_tls::TlsCryptoProvider, maxrecord: u32) -> Self {
         let mut without = (*with_sni).clone();
         without.enable_sni = false;
-        Ok(Self { with_sni, without_sni: Arc::new(without), provider, maxrecord: opts.maxrecord as u32 })
+        Self { with_sni, without_sni: Arc::new(without), provider, maxrecord }
+    }
+
+    /// This one, verifying with what the CA and CRL files hold now.
+    fn renewed(&self, opts: &alcyon_tls::BackendTlsOptions) -> Result<Self, String> {
+        let with_sni = alcyon_tls::tcp::renew_backend_client_config(&self.with_sni, opts)?;
+        Ok(Self::of(with_sni, self.provider, self.maxrecord))
     }
 }
 
@@ -78,36 +95,76 @@ fn missing_file(ssl: &ServerSsl, e: String) -> String {
     }
 }
 
-/// A server line's configurations: the build of startup, and the build on the other provider
-/// once `set ssl crypto-provider` made one (T460), with what that build is made from.
+/// A server line's configurations: the build of startup; what connections use instead, on each
+/// provider: the build on the other one once `set ssl crypto-provider` made it (T460), and the
+/// one with the content of a CA or CRL file committed since (T655); and what they are made from.
 #[derive(Debug)]
 struct Builds {
-    home: Built,
-    other: std::sync::OnceLock<Built>,
+    home: Arc<Built>,
+    /// Whether `later` has one for the provider of `home`.
+    renewed: AtomicBool,
+    later: RwLock<[Option<Arc<Built>>; 2]>,
     ssl: ServerSsl,
     alpn: Vec<String>,
     who: String,
+    /// Whether it is the server's instance for `HAProxy`, which has one per server: that of the
+    /// checks only when nothing else has TLS.
+    counted: bool,
 }
 
 impl Builds {
-    /// The build a connection opened now uses: one atomic load.
-    fn current(&self) -> &Built {
-        if alcyon_tls::provider::active() == self.home.provider {
-            return &self.home;
+    /// `f` of the build a connection opened now uses: two atomic loads until there is another.
+    fn current<R>(&self, f: impl FnOnce(&Built) -> R) -> R {
+        let active = alcyon_tls::provider::active();
+        if active == self.home.provider && !self.renewed.load(Ordering::Acquire) {
+            return f(&self.home);
         }
-        self.other.get().unwrap_or(&self.home)
+        f(self.on(active).or_else(|| self.on(self.home.provider)).as_deref().unwrap_or(&self.home))
+    }
+
+    fn slot(p: alcyon_tls::TlsCryptoProvider) -> usize {
+        usize::from(p != alcyon_tls::TlsCryptoProvider::ALL[0])
+    }
+
+    /// The build on `p`, if there is one.
+    fn on(&self, p: alcyon_tls::TlsCryptoProvider) -> Option<Arc<Built>> {
+        let later = self.later.read().unwrap_or_else(PoisonError::into_inner)[Self::slot(p)].clone();
+        later.or_else(|| (p == self.home.provider).then(|| Arc::clone(&self.home)))
+    }
+
+    fn put(&self, b: Built) {
+        let (own, slot) = (b.provider == self.home.provider, Self::slot(b.provider));
+        self.later.write().unwrap_or_else(PoisonError::into_inner)[slot] = Some(Arc::new(b));
+        if own {
+            self.renewed.store(true, Ordering::Release);
+        }
     }
 }
 
 impl alcyon_tls::provider::Rebuild for Builds {
     fn prepare(self: Arc<Self>, p: alcyon_tls::TlsCryptoProvider) -> Result<Option<alcyon_tls::provider::Publish>, String> {
-        if p == self.home.provider || self.other.get().is_some() {
+        if self.on(p).is_some() {
             return Ok(None);
         }
         let built = Built::build(&self.ssl, &self.alpn, &self.who, p).map_err(|e| e.to_string())?;
-        Ok(Some(Box::new(move || {
-            let _ = self.other.set(built);
-        })))
+        Ok(Some(Box::new(move || self.put(built))))
+    }
+
+    /// A server without a `crt` too, which `HAProxy` leaves with what it had.
+    fn renew(self: Arc<Self>, file: &Path) -> Result<Option<alcyon_tls::provider::Publish>, String> {
+        if self.uses(file).is_none() || self.ssl.verify == Some(SslVerify::None) {
+            return Ok(None);
+        }
+        let opts = options(&self.ssl, &self.alpn);
+        let on = alcyon_tls::TlsCryptoProvider::ALL.into_iter().filter_map(|p| self.on(p));
+        let built = on.map(|b| b.renewed(&opts).map_err(|e| format!("{} : {e}", self.who))).collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Box::new(move || built.into_iter().for_each(|b| self.put(b)))))
+    }
+
+    /// `HAProxy` has an instance for a server with a `crt`, linked to its files when it verifies.
+    fn uses(&self, file: &Path) -> Option<usize> {
+        let named = [&self.ssl.ca_file, &self.ssl.crl_file].into_iter().flatten().any(|f| Path::new(f) == file);
+        named.then(|| usize::from(self.counted && self.ssl.crt.is_some() && self.ssl.verify != Some(SslVerify::None)))
     }
 }
 
@@ -119,9 +176,11 @@ struct Configs {
 }
 
 impl Configs {
-    fn build(ssl: &ServerSsl, alpn: &[String], who: &str) -> io::Result<Self> {
+    fn build(ssl: &ServerSsl, alpn: &[String], who: &str, counted: bool) -> io::Result<Self> {
+        // A swap or a commit comes before this, or finds it registered.
+        let _change = alcyon_tls::tcp::change();
         let home = Built::build(ssl, alpn, who, alcyon_tls::provider::active())?;
-        let builds = Arc::new(Builds { home, other: std::sync::OnceLock::new(), ssl: ssl.clone(), alpn: alpn.to_vec(), who: who.to_string() });
+        let builds = Arc::new(Builds { home: Arc::new(home), renewed: AtomicBool::new(false), later: RwLock::default(), counted, ssl: ssl.clone(), alpn: alpn.to_vec(), who: who.to_string() });
         alcyon_tls::provider::register(Arc::downgrade(&builds) as std::sync::Weak<dyn alcyon_tls::provider::Rebuild>);
         Ok(Self { builds, verifyhost: ssl.verifyhost.clone() })
     }
@@ -137,30 +196,35 @@ impl Configs {
     }
 
     fn connect_named(&self, fd: &impl AsRawFd, sni: Option<&str>, server_ip: IpAddr) -> ServerXprt {
-        let (b, config, name) = self.named(sni, server_ip);
-        xprt::connect_tls_on(fd, Arc::clone(config), name, b.provider, b.maxrecord)
+        let (config, name, provider, maxrecord) = self.named(sni, server_ip);
+        xprt::connect_tls_on(fd, config, name, provider, maxrecord)
     }
 
-    /// The build a connection uses, the configuration of it and the name to check.
-    fn named(&self, sni: Option<&str>, server_ip: IpAddr) -> (&Built, &Arc<ClientConfig>, ServerName<'static>) {
-        let b = self.builds.current();
+    /// What a connection starts with: the configuration, the name to check, the provider and the
+    /// limit of its records.
+    fn named(&self, sni: Option<&str>, server_ip: IpAddr) -> (Arc<ClientConfig>, ServerName<'static>, alcyon_tls::TlsCryptoProvider, u32) {
+        let (sent, name) = self.name(sni, server_ip);
+        self.builds.current(|b| (Arc::clone(if sent { &b.with_sni } else { &b.without_sni }), name, b.provider, b.maxrecord))
+    }
+
+    /// The name to check, and whether it goes on the wire.
+    fn name(&self, sni: Option<&str>, server_ip: IpAddr) -> (bool, ServerName<'static>) {
         let dns = |name: &str| ServerName::try_from(name.to_string()).ok().filter(|n| matches!(n, ServerName::DnsName(_)));
         if let Some(sni) = sni.filter(|s| !s.is_empty()) {
             if let Some(name) = dns(sni) {
-                return (b, &b.with_sni, name);
+                return (true, name);
             }
             // An SNI that is no DNS name (an address, an underscore, a bracketed address) is
             // still the name the certificate must carry, and takes precedence over
             // `verifyhost` (`ssl_sock_srv_verifycbk`; measured on 3.5-dev8: 503 for
             // `Host: 10.9.9.9` and `Host: a_b`, `verifyhost` or not). rustls cannot be opened
             // with it, so it is a name no certificate carries, and nothing goes on the wire.
-            let unmatchable = ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name");
-            return (b, &b.without_sni, unmatchable);
+            return (false, ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name"));
         }
         if let Some(name) = self.verifyhost.as_deref().and_then(dns) {
-            return (b, &b.without_sni, name);
+            return (false, name);
         }
-        (b, &b.without_sni, ServerName::IpAddress(server_ip.into()))
+        (false, ServerName::IpAddress(server_ip.into()))
     }
 }
 
@@ -182,7 +246,7 @@ impl ServerTls {
         let Some(ssl) = server.ssl.as_deref().filter(|s| s.ssl) else {
             return Ok(None);
         };
-        let configs = Configs::build(ssl, &ssl.alpn, who)?;
+        let configs = Configs::build(ssl, &ssl.alpn, who, true)?;
         let sni = match ssl.sni.as_deref() {
             Some(e) => Some(e),
             None if mode_http && !ssl.no_sni_auto => Some("req.hdr(host),field(1,:)"),
@@ -234,10 +298,10 @@ impl ServerTls {
     pub fn session(&self, name: Option<&str>, server_ip: IpAddr) -> (alcyon_tls::conn::TlsCtx, alcyon_tls::TlsCryptoProvider) {
         self.with_sni(crate::engine::sample_registry(), &SampleContext::default(), |sni| {
             let sni = sni.or(name.filter(|_| self.configs.verifyhost.is_none()));
-            let (b, config, name) = self.configs.named(sni, server_ip);
-            let mut ctx = alcyon_tls::conn::TlsCtx::connect(config, name, None);
-            ctx.set_maxrecord(b.maxrecord);
-            (ctx, b.provider)
+            let (config, name, provider, maxrecord) = self.configs.named(sni, server_ip);
+            let mut ctx = alcyon_tls::conn::TlsCtx::connect(&config, name, None);
+            ctx.set_maxrecord(maxrecord);
+            (ctx, provider)
         })
     }
 }
@@ -265,7 +329,7 @@ impl CheckTls {
         // Without `check-alpn` the check offers the server's `alpn` (`HAProxy`: `alpn h2`
         // and `check` gives an h2 check, A.3 row 23; `check-alpn http/1.1` overrides it, row 25).
         let alpn = if ssl.check_alpn.is_empty() { &ssl.alpn } else { &ssl.check_alpn };
-        let configs = Configs::build(ssl, alpn, who)?;
+        let configs = Configs::build(ssl, alpn, who, !ssl.ssl)?;
         Ok(Some(Self {
             configs,
             sni: ssl.check_sni.clone(),
@@ -300,7 +364,7 @@ mod tests {
     /// The name `sni <expr>` gives over an empty stream.
     fn sni_of(expr: &str) -> Option<String> {
         let tls = ServerTls {
-            configs: Configs::build(&ServerSsl { verify: Some(SslVerify::None), ..ServerSsl::default() }, &[], "t").expect("configs"),
+            configs: Configs::build(&ServerSsl { verify: Some(SslVerify::None), ..ServerSsl::default() }, &[], "t", true).expect("configs"),
             sni: Some(Expr::parse(expr).expect("parse")),
         };
         tls.with_sni(crate::engine::sample_registry(), &SampleContext::default(), |s| s.map(str::to_string))

@@ -119,3 +119,7 @@ rm -f crl-evil-inter.srl
 #    `client_verify::tests` inverted validity fixture: `not_before = date_time_ymd(2025, 1, 2)`,
 #    `not_after = date_time_ymd(2020, 1, 1)`, self-signed EC P-256 `CA:TRUE`).
 ```
+
+## X.509 v1 list (T655 C2)
+
+- `crl-v1.pem`: a v1 CRL, which HAProxy (OpenSSL) takes and `rustls-webpki` does not.
