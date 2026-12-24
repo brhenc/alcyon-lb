@@ -194,7 +194,8 @@ pub struct Known {
 pub struct Target {
     /// It holds a `#`.
     pub fragment: bool,
-    /// It is in origin form (or `*`, or empty): no authority to check.
+    /// It is in origin form (or `*`, or empty), or the authority of an HTTP/2 CONNECT, which was
+    /// checked with the fields and is the `host` (T692): no authority to check.
     pub origin: bool,
 }
 
@@ -242,7 +243,13 @@ pub fn check_and_normalize_with(htx: &mut HtxSlice<'_>, accept_unsafe: bool, acc
     // A `#` anywhere in the target is an invalid request line (`h1_headers_to_hdr_list`,
     // `http_msg_rquri2`); it is checked first so that no form of target escapes it.
     let target = known.target.or_else(|| htx.as_ref().req_line_bytes().map(|r| Target::of(r.uri)));
-    debug_assert!(known.target.is_none() || known.target == htx.as_ref().req_line_bytes().map(|r| Target::of(r.uri)), "the parser's target");
+    debug_assert!(
+        known.target.is_none_or(|k| htx.as_ref().req_line_bytes().is_some_and(|r| {
+            let t = Target::of(r.uri);
+            t == k || (r.method == b"CONNECT" && k == Target { origin: true, ..t })
+        })),
+        "the parser's target"
+    );
     if !(accept_unsafe && acc_vio & crate::vio::VIO_URL_FRAG != 0) && target.is_some_and(|t| t.fragment) {
         return Err(invalid("a fragment in the request target"));
     }

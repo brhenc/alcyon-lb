@@ -1680,6 +1680,9 @@ pub struct HeadFacts {
     /// An extended CONNECT (RFC 8441), written as the `GET` with `upgrade: <protocol>` and
     /// `connection: upgrade` of an HTTP/1.1 upgrade.
     pub ext_connect: bool,
+    /// A CONNECT, plain (RFC 9113 section 8.5: the target is the `:authority`) or extended: no
+    /// body follows the head, and the stream's DATA are a tunnel's.
+    pub tunnel: bool,
     /// The length the `content-length` fields agree on, as the client wrote it.
     pub content_length: Option<usize>,
     /// The method's bytes in the request line block.
@@ -1744,6 +1747,8 @@ struct Scan<'a> {
     made_host: Option<&'a str>,
     length: Option<u64>,
     has_abs: bool,
+    /// A CONNECT without `:protocol`, whose target is `authority`.
+    connect: bool,
 }
 
 /// Checks the fields as `h2_make_htx_request` does and reads what both writers need of them.
@@ -1831,6 +1836,12 @@ fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadE
             return Err(HeadError::Refused("extended CONNECT to h2"));
         }
     }
+    // A plain CONNECT has an `:authority` and neither `:scheme` nor `:path` (RFC 9113 section
+    // 8.5, `h2_prepare_htx_reqline`; measured, T692).
+    let connect = protocol.is_none() && method == "CONNECT";
+    if connect && (scheme.is_some() || path.is_some() || authority.is_none_or(str::is_empty)) {
+        return Err(HeadError::Refused("CONNECT with :scheme or :path, or without :authority"));
+    }
     // `HAProxy`'s start line is `scheme://authority` and the path: the log field is read from
     // the fields, and a scheme that is not text is refused with it.
     let has_abs = match (scheme, authority) {
@@ -1840,7 +1851,7 @@ fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadE
         }
         _ => false,
     };
-    Ok(Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs })
+    Ok(Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect })
 }
 
 /// Writes the request head of the decoded `fields` as the HTX blocks the data path starts a
@@ -1867,7 +1878,7 @@ pub fn write_request_htx(fields: &DecodedFields, out: &mut crate::htx::HtxSlice<
 /// # Errors
 /// As [`write_request_htx`].
 pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxSlice<'_>, relaxed: bool, extra: Option<(&str, &str)>) -> Result<HeadFacts, HeadError> {
-    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs } = scan_request(fields, relaxed)?;
+    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
     let ext_connect = protocol.is_some();
     let method = if ext_connect { "GET" } else { method };
     // The path as text; one that is not UTF-8 is held as `bytetext` stands for its bytes.
@@ -1879,10 +1890,18 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
             Ok(t) => (t.into(), false, p.len()),
             Err(_) => (alcyon_regex::bytetext::bytes_to_text(p).into(), true, p.len()),
         },
-        None => ("/".into(), false, 1),
+        // The target of a plain CONNECT, the only request without a path the scan takes that
+        // has another (its characters are checked with the fields).
+        None => match authority.filter(|_| connect) {
+            Some(a) => (a.into(), false, a.len()),
+            None => ("/".into(), false, 1),
+        },
     };
     let oom = |_| HeadError::NoRoom;
-    crate::h1::check_request_line(method, &uri).map_err(|_| HeadError::Invalid)?;
+    // The HTTP/1 check wants a port in a CONNECT's target, which `HAProxy` does not here.
+    if !connect {
+        crate::h1::check_request_line(method, &uri).map_err(|_| HeadError::Invalid)?;
+    }
     out.push_req_line(method, &uri, "HTTP/1.1").map_err(oom)?;
     let (mut count, mut field_bytes, mut cl_bytes) = (0usize, 0usize, 0usize);
     // The target is origin-form (`/...` or `*`, as `check_request_fields` demands), and holds a
@@ -1946,6 +1965,7 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
         blocks: out.num_blocks(),
         bad_request,
         ext_connect,
+        tunnel: ext_connect || connect,
         content_length: length.and_then(|l| usize::try_from(l).ok()),
         method_len: method.len(),
         uri_len,
@@ -1983,12 +2003,12 @@ pub struct TextHead {
 /// # Errors
 /// [`HeadError::Refused`] as [`write_request_htx`].
 pub fn write_request_text(fields: &DecodedFields, relaxed: bool, key: Option<&str>) -> Result<TextHead, HeadError> {
-    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs } = scan_request(fields, relaxed)?;
+    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
     let method = if protocol.is_some() { "GET" } else { method };
     let uri: &[u8] = match path {
         Some(b"*") if authority.is_some() && method != "OPTIONS" => b"/",
         Some(p) => p,
-        None => b"/",
+        None => authority.filter(|_| connect).map_or(b"/", str::as_bytes),
     };
     let mut wire = Vec::with_capacity(fields.byte_len() + 5 * fields.len() + 64);
     wire.extend_from_slice(method.as_bytes());
@@ -2069,6 +2089,7 @@ pub fn write_request_text(fields: &DecodedFields, relaxed: bool, key: Option<&st
         facts: HeadFacts {
             bad_request,
             ext_connect: protocol.is_some(),
+            tunnel: protocol.is_some() || connect,
             content_length: length.and_then(|l| usize::try_from(l).ok()),
             method_len: method.len(),
             uri_len: uri.len(),

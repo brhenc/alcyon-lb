@@ -335,6 +335,7 @@ mod h2_fe_max_rst_at_once;
 mod h2_tune_36;
 mod fs_bs_aborted;
 mod fs_debug_str;
+mod h2_connect;
 mod h2_extended_connect;
 mod head_size_normalised;
 mod h2_backend_dies_under_streams;

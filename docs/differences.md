@@ -357,6 +357,16 @@ is still keyed by `127.0.0.1` for reuse, as HAProxy keys it (a Host `127.0.0.2` 
 it). Measured on HAProxy 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/it/server_tls.rs`
 (`a_tls_connection_whose_sni_is_an_ip_address_*`).
 
+## CONNECT over HTTP/2 (T692)
+
+A plain CONNECT over HTTP/2 goes to an HTTP/1.1 server as `CONNECT <:authority> HTTP/1.1`, as in
+HAProxy: no body, the client's DATA held until the server answers, a tunnel after a 2xx answer, and
+the data dropped after any other. Measured on 3.6-dev1; what differs:
+
+- a `host` field that is not the `:authority` is refused (`RST_STREAM` PROTOCOL_ERROR), for a CONNECT
+  as for any request; HAProxy sends the server the authority in its place;
+- `%U` does not count tunnel data the client sent to a server that refused; HAProxy counts it.
+
 ## HTTP/2 to servers: one stream per connection (T540)
 
 `server ... proto h2` (h2c, and h2 over `ssl` whatever ALPN selects) and `ssl alpn h2` /

@@ -2450,7 +2450,7 @@ pub struct HttpTxn {
     /// connection is not used again, or the server reads the next request as the rest of the
     /// body (`HAProxy` closes it, T442).
     pub req_len_long: bool,
-    /// An HTTP/1 client's `CONNECT` or upgrade request, as it was sent: what follows it before
+    /// A client's `CONNECT` or upgrade request, as it was sent: what follows it before
     /// the answer is tunnel data ([`Self::refuse_early_data`]).
     pub tunnel_attempt: bool,
     /// The chunked response body is forwarded without its framing, at this point of it: a

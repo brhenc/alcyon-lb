@@ -14707,7 +14707,7 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     if t.req_htx != crate::txn::HTX_NONE {
         t.req_htx += trailers;
     }
-    // The client's END_STREAM on an extended CONNECT's tunnel ends what the server is sent,
+    // The client's END_STREAM on a CONNECT's tunnel ends what the server is sent,
     // once what came before has gone: its FIN, as `HAProxy` sends it, and the stream ends
     // when the server closes (T505).
     if t.req == MsgState::Tunnel && ch.stream.body.done && cs.core.req.is_empty() && matches!(cs.core.srv_state, ScState::Ready | ScState::Established) {
@@ -14895,9 +14895,11 @@ fn h3_bridge_state(o: &mut SessionEntry, c: &mut SessionEntry, failed: bool) -> 
 /// sent after the whole response are counted in `%U`, the line is logged then, and nothing
 /// more is sent on the stream); ended here, the line went out without them, the stream was
 /// reset, and the trailers that came after were a `GOAWAY` for a frame on a closed stream.
-/// So too an extended CONNECT's tunnel the server ended first (T505).
+/// So too a CONNECT's tunnel the server ended first (T505); not a CONNECT the server refused,
+/// whose request ended at its head: the stream ends with the answer, and what the client sent for
+/// the tunnel is dropped (T692).
 fn h2_request_open(child: Option<&crate::proxy::H2Child>, txn: &crate::txn::HttpTxn) -> bool {
-    (txn.req.is_done() || txn.req == MsgState::Tunnel) && !txn.local && child.is_some_and(|c| !c.stream.body.done)
+    ((txn.req.is_done() && !txn.tunnel_attempt) || txn.req == MsgState::Tunnel) && !txn.local && child.is_some_and(|c| !c.stream.body.done)
 }
 
 /// A stream of an HTTP/2 connection whose reply the proxy made itself (`http-request
@@ -16451,6 +16453,11 @@ impl EngineDispatcher<'_> {
     ) -> bool {
         let cli_state = s.core().cli_state;
         let open = s.child().is_some_and(|c| !c.stream.body.done);
+        // A tunnel the client had not ended is cut by its leaving (`CD`, measured on 3.6-dev1);
+        // the caller ends it.
+        if open && cli_state == ScState::ShutR && s.core().strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel) {
+            s.core_mut().strm.log.term.get_or_insert(*b"CD");
+        }
         if cli_state != ScState::ShutR || !crate::h2_bridge::abort_on_client_left(s.core_mut(), open) {
             return false;
         }
@@ -22040,7 +22047,9 @@ impl EngineDispatcher<'_> {
         // `option http-server-close` (frontend or backend): this request has the server
         // connection to itself, and the server is asked to close it. A request that asks
         // for an upgrade keeps its `Connection` header.
-        if (!proxies[proxy_idx].http_req_rules.is_empty() || !proxies[be_idx].http_req_rules.is_empty()) && !reread_request_framing(&mut entry.sess) {
+        // (With rules, or for an HTTP/2 CONNECT's length, which no body follows: T692.)
+        let has_rules = !proxies[proxy_idx].http_req_rules.is_empty() || !proxies[be_idx].http_req_rules.is_empty();
+        if (has_rules || entry.sess.strm.txn.as_ref().is_some_and(|t| t.tunnel_attempt)) && !reread_request_framing(&mut entry.sess) {
             // A length the rules made shorter than the body: `HAProxy`'s mux fails the
             // request (500, `IH`) rather than send the rest as the next request (T442).
             entry.sess.strm.log.term = Some(*b"IH");

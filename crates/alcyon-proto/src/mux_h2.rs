@@ -89,6 +89,9 @@ pub struct H2StreamCtx {
     /// The request is an extended CONNECT (RFC 8441, [`crate::h2::HeadFacts::ext_connect`]): the
     /// server's `101` is a `200` to the client, and what follows a tunnel.
     pub ext_connect: bool,
+    /// The request is a CONNECT, plain or extended ([`crate::h2::HeadFacts::tunnel`]): what
+    /// follows its head is no body.
+    pub tunnel: bool,
     /// CP2: the request head of a stream of a server connection as the HTX blocks
     /// ([`crate::h2::write_request_htx`]) of the memory the stream's buffer adopts, written
     /// once from the decoded fields; `rx_htx` then holds the end of the head and what follows.
@@ -133,6 +136,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
             stream.bad_request = facts.bad_request;
             stream.req_content_length = facts.content_length;
             stream.ext_connect = facts.ext_connect;
+            stream.tunnel = facts.tunnel;
             stream.head_facts = facts;
             stream.abs_len = abs_len;
             stream.rx_head = Some(rx);
@@ -143,6 +147,7 @@ fn request_head(stream: &mut H2StreamCtx, fields: &DecodedFields, head: HeadOut,
             stream.bad_request = t.facts.bad_request;
             stream.req_content_length = t.facts.content_length;
             stream.ext_connect = t.facts.ext_connect;
+            stream.tunnel = t.facts.tunnel;
             stream.text_head = Some(t);
             stream.rx_htx.push(HtxBlock::Eoh);
             Ok(())
@@ -471,6 +476,7 @@ impl H2StreamCtx {
             text_head: None,
             req_content_length: None,
             ext_connect: false,
+            tunnel: false,
             rx_head: None,
             head_facts: crate::h2::HeadFacts::default(),
             abs_len: 0,
@@ -531,6 +537,7 @@ impl H2StreamCtx {
             text_head,
             req_content_length,
             ext_connect,
+            tunnel,
             rx_head,
             head_facts,
             abs_len,
@@ -552,6 +559,7 @@ impl H2StreamCtx {
         *bad_request = false;
         *req_content_length = None;
         *ext_connect = false;
+        *tunnel = false;
         *head_facts = crate::h2::HeadFacts::default();
         *abs_len = 0;
         *no_memory = false;
@@ -1094,6 +1102,9 @@ impl H2MuxContext {
         let at = self.begin_frame(FrameType::Headers, flags, stream_id);
         let mut digits = [0u8; 5];
         self.encoder.encode_field(":status", status_text(status, &mut digits), &mut self.tx_buf);
+        // The answer that opens a CONNECT's tunnel has no length (RFC 9110 9.3.6): a client that
+        // read one would find the tunnel's DATA too long for it (T692).
+        let opens_tunnel = matches!(status, 200..=299) && self.streams.get(&stream_id).is_some_and(|s| s.tunnel);
         let mut lower = std::mem::take(&mut self.lower_name);
         for (name, val) in headers {
             let name = name.as_ref();
@@ -1105,7 +1116,7 @@ impl H2MuxContext {
                 lower.make_ascii_lowercase();
                 lower.as_slice()
             };
-            if matches!(name, b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade") {
+            if matches!(name, b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade") || (opens_tunnel && name == b"content-length") {
                 continue;
             }
             self.encoder.encode_field_bytes(name, val, &mut self.tx_buf);
@@ -3538,7 +3549,7 @@ mod tests {
             format!(
                 "{:?} {:?}",
                 (s.state, s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched, s.rx_buffered, s.rx_fill, s.rx_limit),
-                (s.bad_request, s.text_head.is_none(), s.req_content_length, s.ext_connect, s.request_uri(), &s.head_facts, s.abs_len, s.no_memory, s.rx_htx.blocks())
+                (s.bad_request, s.text_head.is_none(), s.req_content_length, (s.ext_connect, s.tunnel), s.request_uri(), &s.head_facts, s.abs_len, s.no_memory, s.rx_htx.blocks())
             )
         };
         mux.parse(&mut ctx, &[get(1), get(3)].concat()).expect("streams 1 and 3");
@@ -3554,7 +3565,7 @@ mod tests {
             (0..64).for_each(|_| s.rx_htx.push(HtxBlock::Eoh));
             (s.send_window, s.recv_window, s.reset_reason, s.is_shut, s.dispatched) = (1, 2, Some(H2Error::Cancel), true, true);
             (s.rx_buffered, s.rx_fill, s.rx_limit, s.bad_request, s.req_content_length, s.ext_connect) = (3, 4, 5, true, Some(6), true);
-            (s.abs_len, s.no_memory) = (7, true);
+            (s.abs_len, s.no_memory, s.tunnel) = (7, true, true);
             s.rx_htx.capacity()
         };
         ctx.streams.remove(&3);
