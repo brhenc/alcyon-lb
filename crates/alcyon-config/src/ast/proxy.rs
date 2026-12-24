@@ -1412,6 +1412,9 @@ pub struct FrontendSection {
     pub disable_h2_upgrade: bool,
     /// `option h1-case-adjust-bogus-client` ([`H1_ADJ_CLIENT`]).
     pub h1_adjust: u8,
+    /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
+    /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
+    pub abortonclose: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.
     pub nolinger: Option<bool>,
@@ -1531,6 +1534,7 @@ impl Default for FrontendSection {
             http_ignore_probes: false,
             disable_h2_upgrade: false,
             h1_adjust: 0,
+            abortonclose: None,
             nolinger: None,
             idle_close_on_response: None,
             log_opts: 0,
@@ -1596,8 +1600,8 @@ pub struct BackendSection {
     /// `option http-buffer-request`: wait for the request body before the rules run (as
     /// an implicit `http-request wait-for-body` ahead of them).
     pub buffer_request: bool,
-    /// `option abortonclose` (`Some(true)`), `no option abortonclose` (`Some(false)`), or
-    /// neither: then on for an HTTP stream, as `HAProxy` has it (`proxy_abrt_close_def`).
+    /// `option abortonclose` in a backend: accepted, and without effect, as in `HAProxy` 3.6: the
+    /// frontend's decides (T693).
     pub abortonclose: Option<bool>,
     /// `option nolinger` (`Some(true)`), `no option nolinger` (`Some(false)`), or
     /// neither (`None`): off, as `HAProxy` has it.

@@ -245,8 +245,8 @@ fn client_reset_while_waiting_for_the_response_head() {
 }
 
 /// T521: the request whole (`POST` with END_STREAM, no body), the client resets the stream while the
-/// server has not answered: `HAProxy` 3.5-dev8 (and 3.5-dev7 on h2 and h3) logs `400 0 - -
-/// CD--`, not the `CH--` of a request cut short above.
+/// server has not answered: `HAProxy` 3.6-dev1 logs `400 0 - - CH--`, as for a request cut short
+/// above (`CD--` up to 3.5: T693).
 #[test]
 fn client_reset_of_a_whole_request_while_waiting_for_the_response_head() {
     let (_alcyon, fe, rx, log) = start(false);
@@ -259,7 +259,7 @@ fn client_reset_of_a_whole_request_while_waiting_for_the_response_head() {
     assert!(on_stream(&frames, 1).is_empty(), "nothing on the stream the client reset: {frames:?}");
     assert_server_aborted(&rx);
     let line = log_line(&log);
-    assert!(line.contains(" 400 0 - - CD-- "), "{line}");
+    assert!(line.contains(" 400 0 - - CH-- "), "{line}");
     assert_next_stream_served(&mut s, &mut buf);
 }
 

@@ -13,7 +13,7 @@
 //! | before the bad record        | client EOF | log                                  |
 //! |------------------------------|-----------:|--------------------------------------|
 //! | nothing (HTTP/1.1)           | 0.0 s      | `400 ... CR-- ... "<BADREQ>"`        |
-//! | a request, server silent     | 0.0 s      | `b/s ... 400 ... CD-- ... "GET / ..."` |
+//! | a request, server silent     | 0.0 s      | `b/s ... 400 ... CH-- ... "GET / ..."` |
 //! | the HTTP/2 preface, SETTINGS | 0.0 s      | none                                 |
 //!
 //! Alcyon held all three for the 30 s of a timeout (`408 cR--`, `504 sH--`, `408 cR--`). Now
@@ -204,7 +204,7 @@ fn a_bad_record_while_the_server_is_silent_closes_both_connections() {
     let held = server_ended.recv_timeout(PROMPT).expect("the server connection was kept open");
     assert!(held < PROMPT, "server connection held {held:?}");
     let log = log_of(&alcyon, port);
-    assert!(log.contains(" b/s ") && log.contains(" CD-- ") && log.ends_with("\"GET / HTTP/1.1\""), "{log}");
+    assert!(log.contains(" b/s ") && log.contains(" CH-- ") && log.ends_with("\"GET / HTTP/1.1\""), "{log}");
     assert_eq!(scur(&alcyon, "t", "FRONTEND"), "0");
     assert_eq!(scur(&alcyon, "b", "s"), "0");
     assert_eq!(scur(&alcyon, "b", "BACKEND"), "0");

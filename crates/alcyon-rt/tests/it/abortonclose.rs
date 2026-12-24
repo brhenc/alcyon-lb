@@ -2,19 +2,20 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! `option abortonclose`: a client that leaves before its response (T227).
 //!
-//! Measured on `HAProxy 3.5-dev8-885761-29` on 2026-10-05, `mode http`, a request `GET /`
-//! and then the client leaving (the T227 scratch `oracle.py`, `body.py`):
+//! Measured on `HAProxy 3.6-dev1-c28e778eb` on 2026-12-24, `mode http`, a request `GET /` and then
+//! the client leaving (the two numbers: `cli_abrt` of the backend and of the server):
 //!
-//! | request is ...         | client   | abortonclose (the default) | `no option abortonclose` |
-//! |------------------------|----------|----------------------------|--------------------------|
-//! | at the server          | FIN      | server RST at once; `CH` 400; a half-closed client is sent the 400; `cli_abrt` +1 | the server keeps it, nothing logged |
-//! | at the server          | RST      | server RST; `CD` 400; `cli_abrt` +2 | the same            |
-//! | answered in part       | FIN      | server RST, the rest of the body is not sent; `CD` 200 | the rest is sent |
-//! | queued (`maxconn`)     | FIN      | dropped: `CQ` -1           | still queued             |
-//! | connecting             | FIN      | dropped: `CC` -1           | still connecting         |
+//! | request is ...         | client   | abortonclose (the default)            | `no option abortonclose` |
+//! |------------------------|----------|---------------------------------------|--------------------------|
+//! | at the server          | FIN      | server RST at once; `CH` 400, not sent; 1, 1 | the server keeps it, nothing logged |
+//! | answered in part       | FIN      | server RST, the rest is not sent; `CD` 200; 1, 1 | the rest is sent |
+//! | queued (`maxconn`)     | FIN      | dropped: `CQ` -1; 1, 0                | still queued             |
+//! | connecting             | FIN      | dropped: `CC` -1; 0, 0                | still connecting         |
+//! | any of them            | RST      | the same                              | as with the option       |
 //!
-//! `option abortonclose` in the backend overrides `no option abortonclose` in `defaults`,
-//! and `no option abortonclose` in the backend overrides the default.
+//! The frontend's option decides (its own, or the one of its `defaults`); a backend's is accepted
+//! and has no effect, since `HAProxy` 3.6 (T693; up to 3.5-dev8 the backend's decided).
+//! `T693_ORACLE=/path/to/haproxy` runs these tests on it.
 
 use crate::common;
 
@@ -176,9 +177,18 @@ fn leave(mut c: TcpStream, how: Leave) -> Vec<u8> {
     }
 }
 
-/// Alcyon with `defaults_extra` and `backend_extra`, a client that sends `GET /` and leaves
-/// with `how` once the request is at `phase`.
-fn run(defaults_extra: &str, backend_extra: &str, phase: Phase, how: Leave) -> Outcome {
+/// [`run_with`] nothing in the backend.
+fn run(defaults_extra: &str, frontend_extra: &str, phase: Phase, how: Leave) -> Outcome {
+    run_with(defaults_extra, frontend_extra, "", phase, how)
+}
+
+fn binary() -> String {
+    std::env::var("T693_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").into())
+}
+
+/// Alcyon with these lines in its sections, a client that sends `GET /` and leaves with `how`
+/// once the request is at `phase`.
+fn run_with(defaults_extra: &str, frontend_extra: &str, backend_extra: &str, phase: Phase, how: Leave) -> Outcome {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let sock = PathBuf::from(format!("/tmp/alcyon-aoc-{}-{n}.sock", std::process::id()));
@@ -199,14 +209,14 @@ fn run(defaults_extra: &str, backend_extra: &str, phase: Phase, how: Leave) -> O
     let cfg = format!(
         "global\n  stats socket {} level admin\n\
          defaults\n  mode http\n  timeout client 2s\n  timeout connect 2s\n  timeout server 2s\n  timeout queue 2s\n{defaults_extra}\
-         frontend f\n  bind {fe}\n  log {} local0\n  log-format \"%HU ts=%ts ST=%ST\"\n  default_backend b\n\
+         frontend f\n  bind {fe}\n{frontend_extra}  log {} local0\n  log-format \"%HU ts=%ts ST=%ST\"\n  default_backend b\n\
          backend b\n{backend_extra}  server s {srv_addr}{maxconn}\n",
         sock.display(),
         collector.local_addr().unwrap()
     );
     let path = std::env::temp_dir().join(format!("alcyon-aoc-{}-{n}.cfg", std::process::id()));
     std::fs::write(&path, cfg).expect("write cfg");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+    let child = Command::new(binary()).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     let alcyon = Alcyon { child, sock };
     assert!(common::wait_listening(fe), "alcyon never listened");
     let _ = std::fs::remove_file(&path);
@@ -283,10 +293,6 @@ fn run(defaults_extra: &str, backend_extra: &str, phase: Phase, how: Leave) -> O
     Outcome { server, client, log, cli_abrt }
 }
 
-fn status_line(client: &[u8]) -> String {
-    String::from_utf8_lossy(client).lines().next().unwrap_or("").to_string()
-}
-
 #[test]
 fn by_default_a_client_that_closes_resets_the_server_connection() {
     let o = run("", "", Phase::Server, Leave::Close);
@@ -296,15 +302,15 @@ fn by_default_a_client_that_closes_resets_the_server_connection() {
 }
 
 #[test]
-fn a_half_closed_client_is_sent_a_400() {
+fn a_half_closed_client_is_sent_nothing() {
     let o = run("", "", Phase::Server, Leave::HalfClose);
     assert_eq!(o.server, Saw::Reset);
-    assert_eq!(status_line(&o.client), "HTTP/1.1 400 Bad request", "{:?}", String::from_utf8_lossy(&o.client));
+    assert_eq!(o.client, b"");
     assert_eq!(o.log.as_deref(), Some("/ ts=CH ST=400"));
 }
 
 #[test]
-fn option_abortonclose_in_the_backend_overrides_defaults() {
+fn option_abortonclose_in_the_frontend_overrides_defaults() {
     let o = run("  no option abortonclose\n", "  option abortonclose\n", Phase::Server, Leave::Close);
     assert_eq!(o.server, Saw::Reset);
     assert_eq!(o.log.as_deref(), Some("/ ts=CH ST=400"));
@@ -312,10 +318,11 @@ fn option_abortonclose_in_the_backend_overrides_defaults() {
 
 #[test]
 fn without_abortonclose_the_server_keeps_the_request() {
-    for (defaults, backend) in [("  no option abortonclose\n", ""), ("", "  no option abortonclose\n")] {
+    let (yes, no) = ("  option abortonclose\n", "  no option abortonclose\n");
+    for (defaults, frontend, backend) in [(no, "", ""), ("", no, ""), ("", no, yes)] {
         for how in [Leave::Close, Leave::HalfClose] {
-            let o = run(defaults, backend, Phase::Server, how);
-            assert_eq!(o.server, Saw::Nothing, "defaults {defaults:?} backend {backend:?}");
+            let o = run_with(defaults, frontend, backend, Phase::Server, how);
+            assert_eq!(o.server, Saw::Nothing, "defaults {defaults:?} frontend {frontend:?} backend {backend:?}");
             // Still waiting for the server, or, read late enough, ended by `timeout server`.
             assert!(matches!(o.log.as_deref(), None | Some("/ ts=sH ST=504")), "{:?}", o.log);
             assert_eq!(o.client, b"", "nothing is sent to a half-closed client");
@@ -323,13 +330,28 @@ fn without_abortonclose_the_server_keeps_the_request() {
     }
 }
 
+/// Nor does a backend's option do anything: whether the request is at the server, queued or
+/// connecting, or its response on the way.
+#[test]
+fn the_backend_has_no_say() {
+    let no = "  no option abortonclose\n";
+    let o = run_with("", "", no, Phase::Server, Leave::HalfClose);
+    assert_eq!((o.server, o.log.as_deref()), (Saw::Reset, Some("/ ts=CH ST=400")));
+    let o = run_with("", "", no, Phase::Body, Leave::HalfClose);
+    assert_eq!((o.server, o.log.as_deref()), (Saw::Reset, Some("/ ts=CD ST=200")));
+    let o = run_with("", "", no, Phase::Queue, Leave::Close);
+    assert_eq!(o.log.as_deref(), Some("/ ts=CQ ST=-1"));
+    let o = run_with("", "", no, Phase::Connect, Leave::Close);
+    assert_eq!(o.log.as_deref(), Some("/ ts=CC ST=-1"));
+}
+
 #[test]
 fn a_client_reset_aborts_with_or_without_the_option() {
     for defaults in ["", "  no option abortonclose\n"] {
         let o = run(defaults, "", Phase::Server, Leave::Reset);
         assert_eq!(o.server, Saw::Reset, "defaults {defaults:?}");
-        assert_eq!(o.log.as_deref(), Some("/ ts=CD ST=400"), "defaults {defaults:?}");
-        assert_eq!(o.cli_abrt, (2, 2), "HAProxy counts a reset client twice (defaults {defaults:?})");
+        assert_eq!(o.log.as_deref(), Some("/ ts=CH ST=400"), "defaults {defaults:?}");
+        assert_eq!(o.cli_abrt, (1, 1), "defaults {defaults:?}");
     }
 }
 
@@ -349,7 +371,7 @@ fn a_client_that_half_closes_during_the_body_cuts_the_response() {
 fn a_queued_request_is_dropped_only_with_abortonclose() {
     let o = run("", "", Phase::Queue, Leave::Close);
     assert_eq!(o.log.as_deref(), Some("/ ts=CQ ST=-1"));
-    assert_eq!(o.cli_abrt, (0, 0));
+    assert_eq!(o.cli_abrt, (1, 0));
     let o = run("  no option abortonclose\n", "", Phase::Queue, Leave::Close);
     assert_eq!(o.log, None, "still queued");
 }
@@ -378,7 +400,7 @@ fn a_request_after_a_503_on_the_same_connection_is_still_aborted() {
     );
     let path = std::env::temp_dir().join(format!("alcyon-aoc-503-{}.cfg", std::process::id()));
     std::fs::write(&path, cfg).expect("write cfg");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+    let child = Command::new(binary()).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     let _alcyon = Alcyon { child, sock: PathBuf::from("/nonexistent") };
     assert!(common::wait_listening(fe), "alcyon never listened");
     let _ = std::fs::remove_file(&path);

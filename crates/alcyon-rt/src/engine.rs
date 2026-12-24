@@ -2675,8 +2675,8 @@ pub struct Proxy {
     /// load.
     pub rate_limit_sessions: u32,
     /// Whether a client that leaves aborts its request at the server, in the queue or while
-    /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). A
-    /// backend's: the stream's backend decides, as `proxy_abrt_close(s->be)`.
+    /// connecting (`option abortonclose`, on for HTTP unless `no option abortonclose`). The
+    /// frontend's decides, as `h1s_handle_close_on_waiting_resp` has it since 3.6 (T693).
     pub abortonclose: bool,
     /// `option nolinger`: close sockets with `SO_LINGER { l_onoff = 1, l_linger = 0 }` instead
     /// of a FIN, so the kernel sends a TCP RST (`PR_O_TCP_NOLING`). Off unless the section
@@ -5570,7 +5570,6 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     // A request lost on a kept server connection has status 0 in `HAProxy`, which counts
     // no response for it, and no backend request (`stream.c`, at the stream's end).
     let keepalive_lost = s.core().strm.txn.as_ref().is_some_and(|t| t.keepalive_lost);
-    let client_reset = s.core().ending == Some(crate::proxy::Ending::ClientAbort);
     let (bin, bout) = (stream_bytes_in(s.core(), s.facts().mode, bytes_in), stream_bytes_out(s.core()));
     let out = stream_out_diffs(s.core(), bin);
     let (t_queue, t_connect, t_data) = (l.ms(l.queue), l.ms(l.connect), l.ms(l.data));
@@ -5647,9 +5646,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
         // Which side's fault, as `HAProxy`'s termination code counts it (measured on
         // 3.5-dev8-885761-29: `SH` adds two to `eresp`, `sH` one, `SD` one to `eresp` and
         // one to `srv_abrt`, `sD` one to `srv_abrt`, `PH` two to `eresp`). A client that
-        // leaves (T227): `CC` and a closed `CQ` count nothing, a reset `CQ` one; a reset
-        // while the response head was awaited (`CD` 400) counts twice, once by the request
-        // analyser and once by the response's.
+        // leaves counts one, but for `CC` (T227; 3.6-dev1, T693).
         // A request lost on a kept server connection, closed or reset alike: one of each.
         let (abrt_cli, abrt_srv, eresp) = match &term {
             _ if keepalive_lost => (0, 1, 1),
@@ -5658,8 +5655,6 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             b"SD" => (0, 1, 1),
             b"sD" => (0, 1, 0),
             b"CC" => (0, 0, 0),
-            b"CQ" => (u64::from(client_reset), 0, 0),
-            b"CD" | b"CL" if status == 400 => (2, 0, 0),
             [b'C', _] => (1, 0, 0),
             _ => (0, 0, 0),
         };
@@ -7733,7 +7728,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         prefer_last_server: false,
         max_ka_queue: 0,
         rate_limit_sessions: fe.rate_limit_sessions.unwrap_or(0),
-        abortonclose: true,
+        abortonclose: fe.abortonclose.unwrap_or(true),
         nolinger: fe.nolinger.unwrap_or(false),
         idle_close_on_response: fe.idle_close_on_response.unwrap_or(false),
         h1_adjust: fe.h1_adjust,
@@ -7932,7 +7927,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         prefer_last_server: be.prefer_last_server,
         max_ka_queue: be.max_keep_alive_queue.unwrap_or(0),
         rate_limit_sessions: 0,
-        abortonclose: be.abortonclose.unwrap_or(true),
+        abortonclose: true,
         nolinger: be.nolinger.unwrap_or(false),
         idle_close_on_response: false,
         h1_adjust: be.h1_adjust,
@@ -13262,9 +13257,6 @@ fn register_new_session(
         .and_then(|i| engine.listeners.get(i))
         .map_or(crate::http_hardening::NO_PROFILE, |l| l.http_hardening_profile.unwrap_or(crate::http_hardening::AUTO_PROFILE));
     let cli_raw_fd = cli_fd.as_raw_fd();
-    // A client that reset while its connection waited at `maxconn`: `HAProxy` finds the
-    // reset with the request, and the stream's state tells it (`client_left`, T231).
-    let reset_pending = engine.backlog_waits && crate::raw::reset_pending(cli_fd.as_fd());
     // `bind tcp-ss`: the kernel records the SYN of the connection and answers
     // `getsockopt(TCP_SAVED_SYN)` with its bytes only once — the read consumes them — so
     // it is made once here, at accept, and only for a bind that asked for the recording.
@@ -13312,7 +13304,6 @@ fn register_new_session(
         return;
     };
     // Without a listener, the client is an HTTP/3 request stream (`adopt_quic_streams`).
-    sess.flags.set_to(sess_flags::RESET_WITH_REQUEST, reset_pending);
     sess.facts.client_proto = if listener_idx.is_none() {
         ClientProto::H3
     } else if listener_idx.and_then(|i| engine.listeners.get(i)).is_some_and(|l| l.proto_h2) {
@@ -16276,10 +16267,10 @@ impl EngineDispatcher<'_> {
             Self::end_txn(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid);
             return admin;
         }
-        if Self::client_left(entry, proxies, fdtab, poller, idle_pool, step_emit) {
+        if Self::client_left(entry, proxies, fdtab, poller, idle_pool) {
             return admin;
         }
-        let abortonclose = proxies.get(entry.route.backend_idx).is_none_or(|p| p.abortonclose);
+        let abortonclose = proxies.get(entry.route.proxy_idx).is_none_or(|p| p.abortonclose);
         let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
             return admin;
         };
@@ -16322,12 +16313,12 @@ impl EngineDispatcher<'_> {
     /// The client left before its response was complete: what `abortonclose` does with the
     /// request (`proxy_abrt_close`, T227). `true` when the session is closed.
     ///
-    /// Measured on `HAProxy` 3.5-dev8 (`tests/abortonclose.rs`): with the option, on by
-    /// default in HTTP, a client's FIN resets the server connection; waiting for the
-    /// response head, the client is sent a 400 (`CH`); during the body, the response stops
-    /// (`CD`); queued or connecting, the request is dropped (`CQ`, `CC`, status -1). A
-    /// client's reset does all that whatever the option (`CD` 400 waiting for the head).
-    /// Without the option, a FIN changes nothing until the response is complete.
+    /// Measured on `HAProxy` 3.6-dev1 (`tests/it/abortonclose.rs`): with the frontend's option, on
+    /// by default in HTTP, a client's FIN resets the server connection and nothing more is sent
+    /// to the client: `400 ... CH` waiting for the response head, `CD` during the body; queued or
+    /// connecting, the request is dropped (`CQ`, `CC`, status -1). A client's reset does all that
+    /// whatever the option. Without the option, a FIN changes nothing until the response is
+    /// complete.
     ///
     /// The same when the request's body was still coming (`return_cli_abort`): the server
     /// connection is reset, nothing more is sent to the client, and the log keeps the
@@ -16340,7 +16331,6 @@ impl EngineDispatcher<'_> {
         fdtab: &mut FdTab,
         poller: &mut Poller,
         idle_pool: &mut IdlePool,
-        step_emit: Option<&LogEmit<'_>>,
     ) -> bool {
         if s.is_h2() {
             return Self::h2_client_left(s, proxies, fdtab, poller, idle_pool);
@@ -16365,7 +16355,7 @@ impl EngineDispatcher<'_> {
             Some(crate::proxy::Ending::ClientAbort) => true,
             Some(_) => return false,
         };
-        if !reset && !proxies.get(s.route().backend_idx).is_none_or(|p| p.abortonclose) {
+        if !reset && !proxies.get(s.route().proxy_idx).is_none_or(|p| p.abortonclose) {
             return false;
         }
         if !txn.req.is_done() {
@@ -16416,21 +16406,11 @@ impl EngineDispatcher<'_> {
         if let Some(srv) = s.core().srv.as_ref() {
             raw::abort_with_rst(srv.as_fd());
         }
+        // Waiting for the response head, a 400 nobody is sent, closed or reset alike (3.6-dev1).
         if waiting {
-            // A reset that came with the request (the client left while its connection
-            // waited to be accepted, at `maxconn`) is the last phase for `HAProxy`: the 400
-            // it answers is a whole response (`CL`, T231).
-            let phase = if s.core().flags.has(sess_flags::RESET_WITH_REQUEST) { b'L' } else { b'D' };
-            s.core_mut().strm.log.term = Some(if reset { [b'C', phase] } else { *b"CH" });
-            // Nothing more is read from the server, nor sent to it.
-            s.core_mut().srv_state = ScState::Closed;
-            s.core_mut().rep.clear();
-            // `reply_error` writes to the client socket: a concrete path (decision D).
-            reply_error(s.as_session_entry_mut().expect("client_left: concrete reply path"), proxies, 400, step_emit);
-            // A half-closed client is sent it, as a local reply; a reset one is closed below.
-            return false;
+            s.core_mut().strm.log.status = Some(400);
         }
-        s.core_mut().strm.log.term = Some(*b"CD");
+        s.core_mut().strm.log.term = Some(if waiting { *b"CH" } else { *b"CD" });
         close_http_session(s, proxies, fdtab, poller, idle_pool, false);
         true
     }

@@ -30,7 +30,7 @@ fn start(tag: &str, cfg: &str, addrs: &[SocketAddr]) -> (Alcyon, String) {
     let sock = dir.join("cli.sock").display().to_string();
     let path = dir.join("c.cfg");
     std::fs::write(&path, cfg.replace("{sock}", &sock).replace("{dir}", &dir.display().to_string())).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let child = Command::new(std::env::var("T693_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").into())).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let alcyon = Alcyon(child, dir);
     for a in addrs {
         assert!(common::wait_listening(*a), "alcyon did not listen on {a}");
@@ -123,4 +123,33 @@ frontend fe
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// T693: a `Host` with the scheme's default port, or an empty one, loses it when the target has no
+/// port, as when the target has one (`http_scheme_based_normalize`): the rules, and the server,
+/// have one name for one host. `T693_ORACLE=/path/to/haproxy` runs it on `HAProxy`.
+#[test]
+fn a_default_port_in_host_alone_is_removed() {
+    let fe = common::reserve_addr();
+    let cfg = format!(
+        "global\n  stats socket {{sock}} level admin\ndefaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
+         frontend f\n  bind {fe}\n  http-request return status 200 hdr x-got \"%[url] %[req.hdr(host)]\"\n"
+    );
+    let _alcyon = start("dpt", &cfg, &[fe]);
+    for (method, target, host, want) in [
+        ("GET", "http://hostname/a", "hostname:80", "http://hostname/a hostname"),
+        ("GET", "https://hostname/a", "hostname:443", "https://hostname/a hostname"),
+        ("GET", "http://hostname/a", "hostname:", "http://hostname/a hostname"),
+        ("GET", "http://HostName/a", "hostname:80", "http://HostName/a HostName"),
+        ("OPTIONS", "http://hostname", "hostname:80", "http://hostname hostname"),
+        // Nothing to remove.
+        ("GET", "http://hostname/a", "HOSTNAME", "http://hostname/a HOSTNAME"),
+        ("GET", "http://hostname:81/a", "hostname:81", "http://hostname:81/a hostname:81"),
+        ("GET", "/a", "hostname:80", "/a hostname:80"),
+    ] {
+        let answer = get(fe, format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes());
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        let got = answer.lines().find_map(|l| l.strip_prefix("x-got: ")).unwrap_or(&answer);
+        assert_eq!(got, want, "{method} {target} Host: {host}");
+    }
 }

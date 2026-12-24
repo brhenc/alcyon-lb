@@ -335,14 +335,6 @@ pub fn abort_with_rst(fd: BorrowedFd<'_>) {
     let _ = net::sockopt::set_socket_linger(fd, Some(std::time::Duration::ZERO));
 }
 
-/// Whether the connection has been reset by its peer, without consuming the error.
-#[must_use]
-pub fn reset_pending(fd: BorrowedFd<'_>) -> bool {
-    use rustix::event::{poll, PollFd, PollFlags};
-    let mut fds = [PollFd::new(&fd, PollFlags::empty())];
-    matches!(poll(&mut fds, 0), Ok(n) if n > 0) && fds[0].revents().contains(PollFlags::ERR)
-}
-
 /// One value of `getsockopt(fd, IPPROTO_TCP, TCP_INFO)`: what the `fc_*`/`bc_*` fetches
 /// (`smp_fetch_fc_*`/`smp_fetch_bc_*`, `HAProxy`'s `src/tcp_sample.c`) read, only when one
 /// of them is evaluated. `val` is `HAProxy`'s `tcp_get_info` numbering (`src/proto_tcp.c`):
