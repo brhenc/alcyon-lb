@@ -356,20 +356,19 @@ fn p6_the_name_stands_in_for_the_sni() {
 
 /// A server without a port is connected where each request's destination says, and its
 /// connections are pooled by that address (`be_calculate_conn_hash`; the same reg-test).
-#[test]
-fn p7_a_mapped_destination_is_part_of_the_key() {
+fn mapped_destination(ip: &str) -> Vec<String> {
     let (fe, one, two) = (common::reserve_addr(), common::reserve_addr(), common::reserve_addr());
-    let part = |n: u32, a: SocketAddr| format!("listen l{n}\n  bind {a}\n  http-request return status 200 hdr x-got \"{n}/%[http_first_req]\"\n");
+    let part = |n: u32, a: SocketAddr| format!("listen l{n}\n  bind {ip}:{}\n  http-request return status 200 hdr x-got \"{n}/%[http_first_req]\"\n", a.port());
     let cfg = format!(
         "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 5s\n  timeout server 5s\n\
-         listen sender\n  bind {fe}\n  http-request set-dst-port hdr(x-port)\n  server srv 127.0.0.1:0 pool-low-conn 4\n{}{}",
+         listen sender\n  bind {fe}\n  http-request set-dst-port hdr(x-port)\n  server srv {ip}:0 pool-low-conn 4\n{}{}",
         part(1, one),
         part(2, two)
     );
     let p = start(&cfg, fe);
     let mut c = TcpStream::connect(p.fe).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-    let got: Vec<String> = [one, one, two, one, two]
+    [one, one, two, one, two]
         .iter()
         .map(|a| {
             c.write_all(format!("GET / HTTP/1.1\r\nHost: x\r\nx-port: {}\r\n\r\n", a.port()).as_bytes()).expect("send");
@@ -380,6 +379,11 @@ fn p7_a_mapped_destination_is_part_of_the_key() {
             let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
             head.lines().find_map(|l| l.strip_prefix("x-got: ")).unwrap_or("none").to_string()
         })
-        .collect();
-    assert_eq!(got, ["1/1", "1/0", "2/1", "1/0", "2/0"]);
+        .collect()
+}
+
+#[test]
+fn p7_a_mapped_destination_is_part_of_the_key() {
+    assert_eq!(mapped_destination("127.0.0.1"), ["1/1", "1/0", "2/1", "1/0", "2/0"]);
+    assert_eq!(mapped_destination("[::1]"), ["1/1", "1/0", "2/1", "1/0", "2/0"]);
 }
