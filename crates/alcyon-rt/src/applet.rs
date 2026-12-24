@@ -5212,7 +5212,13 @@ impl CliApplet {
         let arg = rest.split_whitespace().next().unwrap_or("");
         if arg.is_empty() {
             let mut out = String::new();
-            for e in registry.iter() {
+            // The implicit profiles no section redefined come first, in their own order,
+            // then the configured ones by name (`cli_io_handler_show_http_hardening`).
+            let is_implicit = |e: &crate::http_hardening::ProfileEntry| e.implicit.load(std::sync::atomic::Ordering::Relaxed);
+            let mut configured: Vec<_> = registry.iter().filter(|e| !is_implicit(e)).collect();
+            configured.sort_by(|a, b| a.name.cmp(&b.name));
+            let by_name = registry.iter().filter(|e| is_implicit(e)).chain(configured);
+            for e in by_name {
                 out.push_str(&e.name);
                 if e.implicit.load(std::sync::atomic::Ordering::Relaxed) {
                     out.push_str(" (implicit)");
