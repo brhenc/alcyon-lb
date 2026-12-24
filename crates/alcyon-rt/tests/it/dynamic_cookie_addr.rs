@@ -125,7 +125,7 @@ impl Drop for Proxy {
 
 fn cfg(backend_body: &str, extra_global: &str) -> String {
     format!(
-        "global\n  thread-groups 1\n{extra_global}  stats socket {{sock}} level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind {{fe}}\n  default_backend b\nbackend b\n  {backend_body}\n"
+        "global\n  thread-groups 1\n{extra_global}  stats socket {{sock}} level admin\ndefaults\n  mode http\n  timeout client 3s\n  timeout server 3s\n  timeout connect 1s\nfrontend f\n  bind {{fe}}\n  default_backend b\nbackend b\n  balance roundrobin\n  {backend_body}\n"
     )
 }
 

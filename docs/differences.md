@@ -1494,16 +1494,22 @@ row: `dreq`, `ereq`, `eresp`, `wretr`, `wredis`, `srv_abrt`, `comp_*`, `conn_tot
 Alcyon preloads `stot`, `bin`, `bout`, `hrsp_*`, `lbtot`, `econ` and `cli_abrt`. The other
 columns are skipped without a warning and start at 0. Case C0197-STATSFILE-COLS wires them.
 
-## `option allbackups` is implemented for `balance roundrobin` only (ALLBKRR)
+## `balance random`: a full server is not drawn (T704)
+
+A backend without a `balance` line draws one server at random by weight, as HAProxy since 3.3;
+`balance random` draws two different ones and takes the less loaded. When the server drawn is at its
+`maxconn`, HAProxy queues the request although another server may be free; Alcyon draws only among
+the servers with a free slot, and queues when there is none.
+
+## `option allbackups` is refused with `balance source` and `balance uri` (ALLBKRR)
 
 With `option allbackups` (in the backend, or inherited from `defaults`), HAProxy balances over
 all usable backups when no active server is usable, using the backend's algorithm and the
-backups' weights. Alcyon does this for `balance roundrobin` (a second weighted round-robin
-state for the backups, and `be_conn_free`, `nbsrv` and the weights counting every usable
-backup). For any other `balance` algorithm the configuration is refused at load with
-"'option allbackups' on proxy '<name>' is only implemented for 'balance roundrobin' in
-Alcyon", because the option would be accepted and traffic would still go to the first backup
-only. Later cases lift the refusal one algorithm at a time.
+backups' weights. Alcyon does this for `roundrobin`, `static-rr`, `leastconn`, `first` and
+`random` (which is also what a backend without a `balance` line uses). With `source` or `uri` the
+configuration is refused at load with "'option allbackups' on proxy '<name>' is only implemented
+for 'balance roundrobin', 'static-rr', 'leastconn', 'first' and 'random' in Alcyon", because the
+option would be accepted and traffic would still go to the first backup only.
 
 ## JWE decryption (`jwt_decrypt_secret`, `jwt_decrypt_jwk`, `jwt_decrypt_cert`): no RSA, no P-521 (C0351-C0353)
 

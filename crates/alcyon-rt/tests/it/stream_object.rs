@@ -169,6 +169,7 @@ fn a_round_robin_pick_syncs_with_the_servers_only_when_one_changed() {
         backends: vec![BackendSection {
             name: "be".into(),
             mode: Mode::Http,
+            balance: alcyon_config::BalanceAlgorithm::RoundRobin,
             servers: vec![Server::new("s1", a), Server::new("s2", b)],
             ..Default::default()
         }],

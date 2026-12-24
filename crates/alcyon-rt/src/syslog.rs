@@ -139,7 +139,7 @@ fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
 fn send_backend(table: &crate::table::Table, slot: usize, sock: Option<&UdpSocket>, rings: &[Option<Arc<Ring>>], line: &[u8]) -> bool {
     let Some(px) = table.get(slot) else { return false };
     let chosen = match px.balance {
-        alcyon_config::BalanceAlgorithm::RoundRobin if px.balance_set => crate::lb::round_robin(px),
+        alcyon_config::BalanceAlgorithm::RoundRobin => crate::lb::round_robin(px),
         _ => crate::lb::random(px, 1),
     };
     let Some(idx) = chosen else { return false };

@@ -943,11 +943,10 @@ fn fill_counters(r: &mut StatRow, n: &crate::statcnt::Snapshot, c: &crate::statc
 }
 
 /// `algo`: the balance algorithm as `HAProxy` names it. `random` and the default
-/// (no `balance` line, own or from `defaults`) print `unknown` on HAProxy, as here.
+/// (no `balance` line, which is `random`) print `unknown` on HAProxy, as here.
 fn balance_name(proxy: &Proxy) -> &'static str {
     use alcyon_config::BalanceAlgorithm as B;
     match proxy.balance {
-        B::RoundRobin if !proxy.balance_set => "unknown",
         B::RoundRobin => "roundrobin",
         B::Source => "source",
         B::Uri => "uri",
@@ -1809,7 +1808,6 @@ mod tests {
             stats_config: alcyon_config::StatsConfig::default(),
             desc: None,
             balance: alcyon_config::BalanceAlgorithm::RoundRobin,
-            balance_set: true,
             allbackups: false,
             default_backend: None,
             use_backends: Vec::new(),

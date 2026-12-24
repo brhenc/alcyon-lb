@@ -468,10 +468,9 @@ pub struct UriHash {
 }
 
 /// Load balancing algorithm.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BalanceAlgorithm {
-    /// Round-robin across active servers (default).
-    #[default]
+    /// Round-robin across active servers.
     RoundRobin,
     /// Source IP hash.
     Source,
@@ -486,6 +485,15 @@ pub enum BalanceAlgorithm {
     /// Random draw over the weighted server set. The value is the number of
     /// draws (`random(N)`; bare `random` is `N == 2`, matching HAProxy).
     Random(u32),
+}
+
+impl Default for BalanceAlgorithm {
+    /// What a section without a `balance` line does, HAProxy's default since 3.3: one random
+    /// draw by weight. `proxy_finalize` chooses `BE_LB_ALGO_RND` without setting a number of draws, so
+    /// `get_server_rnd` never compares two servers as it does for a `balance random` line.
+    fn default() -> Self {
+        Self::Random(1)
+    }
 }
 
 /// Hashing method for hash-based balancing algorithms (`hash-type`), with the hash

@@ -288,6 +288,7 @@ mod counters_per_thread;
 mod curl_parity;
 mod debug_converter;
 mod default_nbthread;
+mod default_balance;
 mod defaults_proxy_kw;
 mod default_resolvers;
 mod defaults_inherit_implicit;

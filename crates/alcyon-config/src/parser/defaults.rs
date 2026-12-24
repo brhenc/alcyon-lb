@@ -88,7 +88,7 @@ pub(crate) fn parse_defaults_directive(
             parse_rate_limit(&mut defaults.rate_limit_sessions, inherited, true, "", tokens, kw)
         }
         "balance" => {
-            let mut b = defaults.balance.unwrap_or(BalanceAlgorithm::RoundRobin);
+            let mut b = defaults.balance.unwrap_or_default();
             parse_balance(&mut b, &mut defaults.balance_uri, tokens, kw)?;
             defaults.balance = Some(b);
             Ok(())

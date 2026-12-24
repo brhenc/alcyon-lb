@@ -3309,7 +3309,6 @@ mod tests {
         assert_eq!(be.mode, Mode::Tcp);
         assert_eq!(be.guid.as_deref(), Some("g_nb"));
         assert_eq!(be.balance, BalanceAlgorithm::Leastconn);
-        assert!(be.balance_set);
         assert_eq!(be.timeouts.connect, Some(Duration::from_secs(2)));
 
         let err_def = parse_str("defaults d\n  guid g1\n").unwrap_err();

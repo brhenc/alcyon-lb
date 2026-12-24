@@ -256,9 +256,8 @@ pub(crate) fn parse_listen_header(
         monitor_fail: Vec::new(),
         monitor_uri: defaults.and_then(|d| d.monitor_uri.clone()),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
-        balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
+        balance: defaults.and_then(|d| d.balance).unwrap_or_default(),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
-        balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         allbackups: defaults.is_some_and(|d| d.allbackups),
         stick_table: None,
         bwlim_filters: Vec::new(),
@@ -511,9 +510,8 @@ fn backend_from_parts(
         id: None,
         guid,
         description: None,
-        balance: defaults.and_then(|d| d.balance).unwrap_or(BalanceAlgorithm::RoundRobin),
+        balance: defaults.and_then(|d| d.balance).unwrap_or_default(),
         balance_uri: defaults.map(|d| d.balance_uri).unwrap_or_default(),
-        balance_set: defaults.is_some_and(|d| d.balance.is_some()),
         allbackups: defaults.is_some_and(|d| d.allbackups),
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
@@ -752,10 +750,7 @@ pub(crate) fn parse_listen_directive(
         "log-steps" => parse_log_steps(&mut proxy.log_steps, tokens, kw),
         "cliexp" => parse_cliexp(kw),
         "srvexp" => parse_srvexp(kw),
-        "balance" => {
-            proxy.balance_set = true;
-            parse_balance(&mut proxy.balance, &mut proxy.balance_uri, tokens, kw)
-        }
+        "balance" => parse_balance(&mut proxy.balance, &mut proxy.balance_uri, tokens, kw),
         "http-reuse" => parse_http_reuse(&mut proxy.http_reuse, tokens, kw),
         "hash-type" => {
             let mut ht = proxy.hash_type.unwrap_or_default();
@@ -1164,10 +1159,7 @@ pub(crate) fn parse_backend_directive(
             Ok(())
         }
         "use-server" => parse_use_server(&mut be.use_servers, tokens, kw),
-        "balance" => {
-            be.balance_set = true;
-            parse_balance(&mut be.balance, &mut be.balance_uri, tokens, kw)
-        }
+        "balance" => parse_balance(&mut be.balance, &mut be.balance_uri, tokens, kw),
         "http-reuse" => parse_http_reuse(&mut be.http_reuse, tokens, kw),
         "hash-type" => {
             let mut ht = be.hash_type.unwrap_or_default();

@@ -2588,8 +2588,6 @@ pub struct Proxy {
     pub addr: SocketAddr,
     pub mode: Mode,
     pub balance: BalanceAlgorithm,
-    /// A `balance` line was given; `show stat`'s `algo` is `unknown` without one.
-    pub balance_set: bool,
     /// `option allbackups`: when every active server is down, balance across all usable
     /// backups instead of the first one. Set at load, read by the pick paths and the
     /// `be_conn_free` fetch.
@@ -7447,7 +7445,6 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         addr: listen.addr,
         mode: listen.mode,
         balance: listen.balance,
-        balance_set: listen.balance_set,
         allbackups: listen.allbackups,
         timeouts,
         retries,
@@ -7696,8 +7693,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
             0,
         )),
         mode: fe.mode,
-        balance: BalanceAlgorithm::RoundRobin,
-        balance_set: false,
+        balance: BalanceAlgorithm::default(),
         allbackups: false,
         timeouts,
         retries: 3,
@@ -7894,7 +7890,6 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         addr: SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         mode: be.mode,
         balance: be.balance,
-        balance_set: be.balance_set,
         allbackups: be.allbackups,
         timeouts,
         retries,
