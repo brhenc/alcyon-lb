@@ -47,6 +47,15 @@ pub enum ResponseHead {
 /// The most fields a [`RspHead`] indexes: a head with more is read the long way.
 pub const RSP_FIELDS: usize = 32;
 
+/// In `acc_vio`: the head is an h2 server's, whose `101` (its 200 to an extended CONNECT) owes
+/// no `sec-websocket-accept` (T548). No violation has this bit ([`crate::vio`]).
+pub const RSP_FROM_H2: u32 = 1 << 31;
+
+/// The violations relaxed for this head.
+fn accepted_of(accept_unsafe: bool, acc_vio: u32) -> u32 {
+    crate::vio::accepted(accept_unsafe, acc_vio) | if acc_vio & RSP_FROM_H2 != 0 { crate::vio::VIO_WEBSOCKET_KEY } else { 0 }
+}
+
 /// One field of a [`RspHead`]: the line `name: value\r\n` at `at..end` of the head, the
 /// colon at `colon`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -702,7 +711,7 @@ pub fn check_response_head_with(
     count_head_scan();
     #[cfg(debug_assertions)]
     PARSES.with(|c| c.set(c.get() + 1));
-    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    let acc = accepted_of(accept_unsafe, acc_vio);
     fast_check(head, acc, hardening, field).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 
@@ -710,7 +719,7 @@ pub fn check_response_head_with(
 /// codec made against, X3b-2).
 #[must_use]
 pub fn check_response_head_uncounted(head: &[u8], accept_unsafe: bool, acc_vio: u32, hardening: u32) -> ResponseHead {
-    let acc = crate::vio::accepted(accept_unsafe, acc_vio);
+    let acc = accepted_of(accept_unsafe, acc_vio);
     fast_check(head, acc, hardening, |_, _, _| {}).unwrap_or_else(|| full_check(head, acc, hardening))
 }
 

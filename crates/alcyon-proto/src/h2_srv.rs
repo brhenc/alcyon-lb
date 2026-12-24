@@ -22,6 +22,9 @@
 //! - the body as DATA under the server's windows, a chunked body de-chunked (the chunks one
 //!   call has in one DATA frame), its end an empty DATA with END_STREAM or the trailers as a
 //!   HEADERS with END_STREAM;
+//! - a CONNECT as `:method` and `:authority` alone, an HTTP/1.1 upgrade as an extended CONNECT
+//!   (RFC 8441) once the server's SETTINGS allow it, and after the answer that opens the tunnel
+//!   the bytes of both sides as DATA, each side ended by its END_STREAM (T548);
 //! - the response as HTTP/1.1 text: `HTTP/1.1 <status> <reason>` (HAProxy's reasons), the
 //!   fields, `content-length` kept, else `transfer-encoding: chunked` (also for a response
 //!   whose HEADERS ends the stream), chunk sizes in uppercase hex, trailers in the last chunk
@@ -49,8 +52,12 @@ alcyon_alloc::declare_pool!(
 /// Why a request or its response cannot go on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SrvH2Error {
-    /// The request cannot be written as h2 (CONNECT, a head that is not HTTP/1.1 text).
+    /// The request cannot be written as h2 (a head that is not HTTP/1.1 text, an upgrade the
+    /// server cannot take as an extended CONNECT). HAProxy: 502, `SH--`, no stream opened.
     Unsupported(&'static str),
+    /// An upgrade waits for the server's SETTINGS, which say whether it takes extended CONNECT
+    /// (RFC 8441): nothing written, to be sent again once they were read.
+    NeedsSettings,
     /// The response is malformed: no or a bad `:status`, a connection-specific field, DATA
     /// before HEADERS, a body longer or shorter than its content-length. The stream was reset
     /// PROTOCOL_ERROR. HAProxy: 502, `PH--`.
@@ -85,6 +92,10 @@ enum ReqBody {
     Done,
     /// The response ended first: the rest of the request is read and dropped.
     Discard,
+    /// A CONNECT, or an upgrade sent as an extended one: no byte goes before the answer.
+    TunnelAsked { extended: bool },
+    /// The tunnel is open: every byte goes as DATA, until [`H2SrvCodec::end_tunnel`].
+    Tunnel,
 }
 
 /// Where the response is.
@@ -97,13 +108,33 @@ enum Rsp {
     Body { chunked: bool, bodyless: bool, left: Option<u64> },
     /// The stream ended (END_STREAM read).
     Done,
+    /// A tunnel: DATA is what the server sends, as it is.
+    Tunnel,
+    /// The server ended its side of a tunnel; ours may go on (`cur` not 0) or be over.
+    TunnelEnded,
 }
+
+/// An upgrade to send as an extended CONNECT: its `:protocol` and `:authority`.
+#[derive(Debug, Clone, Copy)]
+struct Extended<'a> {
+    protocol: &'a [u8],
+    host: &'a [u8],
+}
+
+/// The bytes of `h2s->upgrade_protocol`, less its NUL: a longer `:protocol` is cut.
+const PROTOCOL_MAX: usize = 15;
 
 /// The h2 codec of one connection to a server, one stream at a time.
 #[derive(Debug)]
 pub struct H2SrvCodec {
     /// The `http-hardening` mask of the server's responses, as of the last read (T691).
     pub hardening: u32,
+    /// The next head's `sec-websocket-key` is one the proxy made for an HTTP/2 client, which
+    /// sent none: an extended CONNECT does without (T548).
+    pub made_key: bool,
+    /// The client already sent bytes for the tunnel it asked for: a refusal ends the stream
+    /// with RST_STREAM CANCEL, as `h2s_make_data` does, and not with END_STREAM (T548).
+    pub early_data: bool,
     /// Frames to write, from `out_off`.
     out: Vec<u8>,
     out_off: usize,
@@ -137,6 +168,12 @@ pub struct H2SrvCodec {
     peer_max_frame: usize,
     /// The streams the server allows, up to our own limit ([`OUR_MAX_STREAMS`]).
     streams_limit: u32,
+    /// The server's SETTINGS were read; they had `ENABLE_CONNECT_PROTOCOL 1` (RFC 8441).
+    settings_read: bool,
+    extended_ok: bool,
+    /// The `:protocol` of the extended CONNECT in progress, for the `upgrade` of its 101.
+    protocol: [u8; PROTOCOL_MAX],
+    protocol_len: u8,
     /// DATA bytes read and not yet granted back: on the stream, on the connection.
     rx_strm: u32,
     rx_conn: u32,
@@ -267,6 +304,8 @@ impl H2SrvCodec {
     pub fn new() -> Self {
         let mut c = Self {
             hardening: 0,
+            made_key: false,
+            early_data: false,
             out: Vec::with_capacity(512),
             out_off: 0,
             inb: Vec::new(),
@@ -290,6 +329,10 @@ impl H2SrvCodec {
             peer_init_win: 65_535,
             peer_max_frame: DEFAULT_MAX_FRAME_SIZE as usize,
             streams_limit: OUR_MAX_STREAMS,
+            settings_read: false,
+            extended_ok: false,
+            protocol: [0; PROTOCOL_MAX],
+            protocol_len: 0,
             rx_strm: 0,
             rx_conn: 0,
             conn_window_opened: false,
@@ -316,6 +359,10 @@ impl H2SrvCodec {
     /// Back to a new connection's state, the memory kept.
     fn restart(&mut self) {
         self.hardening = 0;
+        self.made_key = false;
+        self.early_data = false;
+        self.settings_read = false;
+        self.extended_ok = false;
         self.bad_trailers = false;
         self.out.clear();
         self.out_off = 0;
@@ -408,7 +455,7 @@ impl H2SrvCodec {
         if self.conn_error.is_some() {
             return;
         }
-        if self.rx_strm > 0 && self.cur != 0 && !matches!(self.rsp_state, Rsp::Done) {
+        if self.rx_strm > 0 && self.cur != 0 && !matches!(self.rsp_state, Rsp::Done | Rsp::TunnelEnded) {
             push_frame_header(&mut self.out, 4, FrameType::WindowUpdate, 0, self.cur);
             self.out.extend_from_slice(&self.rx_strm.to_be_bytes());
         }
@@ -435,6 +482,32 @@ impl H2SrvCodec {
     #[must_use]
     pub fn response_complete(&self) -> bool {
         self.cur == 0 && self.opened > 0 && !self.failed
+    }
+
+    /// The server ended its side of the tunnel, whether or not ours is over.
+    #[must_use]
+    pub fn tunnel_ended(&self) -> bool {
+        self.rsp_state == Rsp::TunnelEnded
+    }
+
+    /// A tunnel is open and our side of it not ended.
+    #[must_use]
+    pub fn in_tunnel(&self) -> bool {
+        self.req == ReqBody::Tunnel
+    }
+
+    /// Ends our side of the tunnel, all its bytes having been taken: an empty DATA with
+    /// END_STREAM. The server's side goes on until it ends it.
+    pub fn end_tunnel(&mut self) {
+        if !self.in_tunnel() {
+            return;
+        }
+        push_frame_header(&mut self.out, 0, FrameType::Data, frame_flags::END_STREAM, self.cur);
+        self.req = ReqBody::Done;
+        if self.tunnel_ended() {
+            self.req = ReqBody::Idle;
+            self.cur = 0;
+        }
     }
 
     /// A new stream may be opened on this connection.
@@ -511,7 +584,10 @@ impl H2SrvCodec {
                 return Ok(0);
             }
             self.can_open()?;
-            used = self.start_request(src)?;
+            used = match self.start_request(src) {
+                Err(SrvH2Error::NeedsSettings) => 0,
+                r => r?,
+            };
             if used == 0 {
                 return Ok(0);
             }
@@ -547,7 +623,7 @@ impl H2SrvCodec {
         debug_assert!(self.req == ReqBody::Idle, "a head while a request is in progress");
         self.can_open()?;
         let Some(rl) = htx.req_line_bytes() else { return Err(SrvH2Error::Unsupported("request line")) };
-        self.open_stream(rl.method, rl.uri, chunked, htx.header_bytes().map(|(n, v, latin1)| Ok((n, v, latin1))))
+        self.open_stream(rl.method, rl.uri, chunked, htx.header_bytes().map(|(n, v, latin1)| Ok((n, v, latin1))), None)
     }
 
     /// The head: HEADERS (and CONTINUATION). Returns the bytes used, 0 when not whole.
@@ -566,7 +642,7 @@ impl H2SrvCodec {
             return Err(SrvH2Error::Unsupported("request line"));
         }
         let mut rest = &head[rl_end + 2..];
-        let lines = std::iter::from_fn(|| {
+        let lines = std::iter::from_fn(move || {
             let e = crlf_at(rest)?;
             let line = &rest[..e];
             rest = &rest[e + 2..];
@@ -575,35 +651,37 @@ impl H2SrvCodec {
             };
             Some(Ok((trim(&line[..colon]), trim(&line[colon + 1..]), false)))
         });
-        self.open_stream(method, target, false, lines)?;
+        self.open_stream(method, target, false, lines, None)?;
         Ok(end + 4)
     }
 
     /// The stream a request opens, from its method, target and header fields (name, value,
     /// whether the value is held as Latin-1 text, [`alcyon_regex::bytetext`]), as
     /// `h2s_snd_bhdrs` writes it: scheme and authority from an absolute target, userinfo
-    /// dropped, `*` or `/` for an empty path, `/` before one that starts with `?`, CONNECT refused, the connection-specific
-    /// fields dropped. `chunked`: the body is chunked whatever the fields say.
+    /// dropped, `*` or `/` for an empty path, `/` before one that starts with `?`, the connection-specific
+    /// fields dropped. `chunked`: the body is chunked whatever the fields say. A CONNECT is its
+    /// `:method` and `:authority`; an upgrade starts over with `ext`, as an extended CONNECT.
     fn open_stream<'a>(
         &mut self,
         method: &[u8],
         target: &[u8],
         chunked: bool,
-        fields: impl Iterator<Item = Result<(&'a [u8], &'a [u8], bool), SrvH2Error>>,
+        fields: impl Iterator<Item = Result<(&'a [u8], &'a [u8], bool), SrvH2Error>> + Clone,
+        ext: Option<Extended<'a>>,
     ) -> Result<(), SrvH2Error> {
         self.head_ix = None;
         if method.is_empty() || target.is_empty() {
             return Err(SrvH2Error::Unsupported("request line"));
         }
-        if method == b"CONNECT" {
-            return Err(SrvH2Error::Unsupported("CONNECT to an h2 server"));
-        }
+        let connect = method == b"CONNECT";
         // h2s_snd_bhdrs: an absolute target gives the scheme and the authority (less any
         // userinfo); an origin-form one leaves the scheme `https`.
         let mut scheme: &[u8] = b"https";
         let mut auth: &[u8] = b"";
         let mut path = std::borrow::Cow::Borrowed(target);
-        if target[0] != b'/' && target[0] != b'*' {
+        if connect {
+            auth = target;
+        } else if target[0] != b'/' && target[0] != b'*' {
             if let Some(c) = target.iter().position(|&b| b == b':') {
                 if target.len() > c + 2 && &target[c + 1..c + 3] == b"//" {
                     scheme = &target[..c];
@@ -625,15 +703,21 @@ impl H2SrvCodec {
             path = if method == b"OPTIONS" { b"*"[..].into() } else { b"/"[..].into() };
         }
 
+        if let Some(e) = ext.filter(|e| !e.host.is_empty()) {
+            auth = e.host;
+        }
+
         let mut body = if chunked { ReqBody::ChunkSize } else { ReqBody::Done };
         let mut blk = std::mem::take(&mut self.scratch);
         blk.clear();
         match method {
+            _ if ext.is_some() => encode_field_stateless(b":method", b"CONNECT", &mut blk),
             b"GET" => blk.push(0x82),
             b"POST" => blk.push(0x83),
             m => encode_field_stateless(b":method", m, &mut blk),
         }
         match scheme {
+            _ if connect => {}
             b"https" => blk.push(0x87),
             b"http" => blk.push(0x86),
             s => encode_field_stateless(b":scheme", s, &mut blk),
@@ -642,11 +726,15 @@ impl H2SrvCodec {
             encode_field_stateless(b":authority", auth, &mut blk);
         }
         match &*path {
+            _ if connect => {}
             b"/" => blk.push(0x84),
             b"/index.html" => blk.push(0x85),
             p => encode_field_stateless(b":path", p, &mut blk),
         }
-        for field in fields {
+        if let Some(e) = ext {
+            encode_field_stateless(b":protocol", e.protocol, &mut blk);
+        }
+        for field in fields.clone() {
             let (name, value, latin1) = match field {
                 Ok(f) => f,
                 Err(e) => {
@@ -661,6 +749,18 @@ impl H2SrvCodec {
             };
             let value = &*value;
             let is = |n: &[u8]| name.eq_ignore_ascii_case(n);
+            // An upgrade: the pseudo-headers are not those written above, start over. The
+            // tokens are compared as `h2s_snd_bhdrs` does, blanks included: `x, upgrade` is not one.
+            if ext.is_none() && is(b"connection") && value.split(|&b| b == b',').any(|t| t.eq_ignore_ascii_case(b"upgrade")) {
+                if let Some(e) = upgrade_of(fields.clone()) {
+                    self.scratch = blk;
+                    self.may_extend(method, body == ReqBody::ChunkSize || has_body(fields.clone()))?;
+                    return self.open_stream(method, target, chunked, fields, Some(e));
+                }
+            }
+            if ext.is_some() && self.made_key && is(b"sec-websocket-key") {
+                continue;
+            }
             if is(b"connection") || is(b"proxy-connection") || is(b"keep-alive") || is(b"upgrade") {
                 continue;
             }
@@ -702,10 +802,33 @@ impl H2SrvCodec {
         self.held = None;
         self.late.clear();
         self.rsp_state = Rsp::Waiting;
+        self.early_data = false;
+        if connect || ext.is_some() {
+            body = ReqBody::TunnelAsked { extended: ext.is_some() };
+        }
+        if let Some(e) = ext {
+            self.protocol[..e.protocol.len()].copy_from_slice(e.protocol);
+            self.protocol_len = e.protocol.len() as u8;
+        }
         self.req = body;
         let es = if body == ReqBody::Done { frame_flags::END_STREAM } else { 0 };
         self.put_header_block(&blk, es);
         self.scratch = blk;
+        Ok(())
+    }
+
+    /// Whether an upgrade can go as an extended CONNECT (`h2s_snd_bhdrs`): RFC 8441 maps a
+    /// `GET` without a body, to a server whose SETTINGS allow it.
+    fn may_extend(&self, method: &[u8], has_body: bool) -> Result<(), SrvH2Error> {
+        if !self.settings_read {
+            return Err(SrvH2Error::NeedsSettings);
+        }
+        if has_body || method != b"GET" {
+            return Err(SrvH2Error::Unsupported("an upgrade that is not a GET without a body"));
+        }
+        if !self.extended_ok {
+            return Err(SrvH2Error::Unsupported("an upgrade to a server without ENABLE_CONNECT_PROTOCOL"));
+        }
         Ok(())
     }
 
@@ -738,7 +861,18 @@ impl H2SrvCodec {
         let mut open: Option<(usize, usize)> = None;
         loop {
             match self.req {
-                ReqBody::Idle | ReqBody::Done => break,
+                ReqBody::Idle | ReqBody::Done | ReqBody::TunnelAsked { .. } => break,
+                ReqBody::Tunnel => {
+                    let n = self.data_room(open).min(src.len() - used);
+                    if n == 0 {
+                        break;
+                    }
+                    self.put_data(&mut open, &src[used..used + n]);
+                    used += n;
+                    if self.data_room(open) == 0 {
+                        self.close_data(&mut open, false);
+                    }
+                }
                 ReqBody::Discard => {
                     used = src.len();
                     break;
@@ -926,7 +1060,7 @@ impl H2SrvCodec {
                 // The windows announced are not enforced, as `h2c_handle_data` does not (T690):
                 // what is held is bounded by `RSP_ROOM`, past which the socket is not read.
                 self.rx_conn = self.rx_conn.saturating_add(h.length);
-                if h.stream_id != self.cur {
+                if h.stream_id != self.cur || self.tunnel_ended() {
                     return self.closed_stream(h.stream_id);
                 }
                 self.rx_strm = self.rx_strm.saturating_add(h.length);
@@ -1076,10 +1210,12 @@ impl H2SrvCodec {
                     self.peer_max_frame = v as usize;
                 }
                 0x3 => self.streams_limit = v.min(OUR_MAX_STREAMS),
+                0x8 if v == 1 => self.extended_ok = true,
                 0x2 if v > 1 => return Err(self.conn_fail(0x1)),
                 _ => {}
             }
         }
+        self.settings_read = true;
         push_frame_header(&mut self.out, 0, FrameType::Settings, frame_flags::ACK, 0);
         Ok(())
     }
@@ -1091,13 +1227,16 @@ impl H2SrvCodec {
         if r.is_err() {
             return Err(self.conn_fail(0x9));
         }
-        if sid != self.cur || self.cur == 0 {
+        // (Nothing is read past a tunnel's END_STREAM: a frame for it is for a closed stream.)
+        if sid != self.cur || self.cur == 0 || self.tunnel_ended() {
             return self.closed_stream(sid);
         }
         let es = self.hb_flags & frame_flags::END_STREAM != 0;
         match self.rsp_state {
-            // (`Done` has no current stream: not here.)
-            Rsp::Waiting | Rsp::Done => self.on_response_head(es),
+            // Trailers have no meaning in a tunnel: the stream is reset (`h2c_dec_hdrs`).
+            Rsp::Tunnel => Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x1))),
+            // (`Done` and `TunnelEnded` have no stream to read: not here.)
+            Rsp::Waiting | Rsp::Done | Rsp::TunnelEnded => self.on_response_head(es),
             Rsp::Body { chunked, .. } => {
                 // Trailers: END_STREAM, no pseudo-header.
                 if !es
@@ -1155,16 +1294,21 @@ impl H2SrvCodec {
                 }
             }
         }
+        // What a CONNECT asked for: a 200 to an extended one is the 101 of its upgrade
+        // (`h2_prepare_htx_stsline`), any 2xx to a plain one opens its tunnel.
+        let extended = self.req == ReqBody::TunnelAsked { extended: true };
         let status = match status {
-            Some(s) if !bad && s >= 100 && s != 101 => s,
+            Some(200) if !bad && extended => 101,
+            Some(s) if !bad && s >= 100 && (s != 101 || extended) => s,
             _ => return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x1))),
         };
-        let interim = status < 200;
+        let opens = status == 101 || (matches!(status, 200..=299) && self.req == ReqBody::TunnelAsked { extended: false });
+        let interim = status < 200 && !opens;
         if interim && es {
             return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x1)));
         }
         let bodyless = self.head_req || status == 204 || status == 304;
-        let chunked = !interim && !bodyless && cl.is_none();
+        let chunked = !interim && !bodyless && !opens && cl.is_none();
         let r = &mut self.rsp;
         let base = r.len();
         r.extend_from_slice(b"HTTP/1.1 ");
@@ -1177,7 +1321,9 @@ impl H2SrvCodec {
         // a canonical head, so the engine does not parse it. An interim head is not indexed
         // (the engine reads the final one), nor one with a duplicate `content-length` (the
         // check drops it) or a `content-length` on a 204.
-        let mut ix = (!interim && !(cl.is_some() && status == 204))
+        // The head of a tunnel is read as any other.
+        let indexed = !(interim || opens || (cl.is_some() && status == 204));
+        let mut ix = indexed
             .then(|| crate::response_head::RspHead::written(status, 15 + reason.len() as u32));
         // (Every reason phrase is a non-empty ASCII word: the start line is canonical.)
         debug_assert!(15 + reason.len() == r.len() - base && !reason.is_empty() && reason.is_ascii());
@@ -1210,6 +1356,10 @@ impl H2SrvCodec {
                 ix = None;
             }
         }
+        if status == 101 {
+            push_field(r, b"connection", b"upgrade");
+            push_field(r, b"upgrade", &self.protocol[..usize::from(self.protocol_len)]);
+        }
         r.extend_from_slice(b"\r\n");
         self.head_ix = ix.and_then(|mut i| {
             i.len = u32::try_from(r.len() - base).ok()?;
@@ -1217,6 +1367,16 @@ impl H2SrvCodec {
         });
         if interim {
             return Ok(());
+        }
+        if opens {
+            self.req = ReqBody::Tunnel;
+            self.rsp_state = if es { Rsp::TunnelEnded } else { Rsp::Tunnel };
+            return Ok(());
+        }
+        if matches!(self.req, ReqBody::TunnelAsked { .. }) && !self.early_data {
+            // A tunnel refused: the request had no body, its end is said now.
+            push_frame_header(&mut self.out, 0, FrameType::Data, frame_flags::END_STREAM, self.cur);
+            self.req = ReqBody::Done;
         }
         self.rsp_state = Rsp::Body { chunked, bodyless, left: if bodyless { None } else { cl } };
         if es {
@@ -1229,6 +1389,17 @@ impl H2SrvCodec {
     }
 
     fn on_data(&mut self, d: &[u8], es: bool) -> Result<(), SrvH2Error> {
+        if self.rsp_state == Rsp::Tunnel {
+            self.rsp.extend_from_slice(d);
+            if es {
+                self.rsp_state = Rsp::TunnelEnded;
+                if self.req == ReqBody::Done {
+                    self.req = ReqBody::Idle;
+                    self.cur = 0;
+                }
+            }
+            return Ok(());
+        }
         let Rsp::Body { chunked, bodyless, left } = self.rsp_state else {
             return Err(self.stream_fail(SrvH2Error::BadResponse, Some(0x1)));
         };
@@ -1317,6 +1488,30 @@ impl H2SrvCodec {
         self.cur = 0;
         self.rx_strm = 0;
     }
+}
+
+/// The upgrade a request with an `upgrade` token in its `connection` asks for: the first
+/// protocol of its `Upgrade`, `None` without one (HAProxy's parser took it for nothing).
+#[cold]
+fn upgrade_of<'a>(fields: impl Iterator<Item = Result<(&'a [u8], &'a [u8], bool), SrvH2Error>>) -> Option<Extended<'a>> {
+    let mut e = Extended { protocol: b"", host: b"" };
+    for (n, v, _) in fields.flatten() {
+        if n.eq_ignore_ascii_case(b"upgrade") {
+            let p = v.split(|&b| b == b',').next().unwrap_or(v).trim_ascii();
+            e.protocol = &p[..p.len().min(PROTOCOL_MAX)];
+        } else if n.eq_ignore_ascii_case(b"host") {
+            e.host = v;
+        }
+    }
+    (!e.protocol.is_empty()).then_some(e)
+}
+
+/// Whether the fields announce a body.
+#[cold]
+fn has_body<'a>(fields: impl Iterator<Item = Result<(&'a [u8], &'a [u8], bool), SrvH2Error>>) -> bool {
+    fields.flatten().any(|(n, v, _)| {
+        n.eq_ignore_ascii_case(b"transfer-encoding") || (n.eq_ignore_ascii_case(b"content-length") && parse_u64(v) != Some(0))
+    })
 }
 
 /// A field line [`push_field`] writes is one `check_response_head` indexes as it is: a token

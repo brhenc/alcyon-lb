@@ -1163,7 +1163,7 @@ impl<'a> HtxSliceRef<'a> {
     /// The headers as their bytes, none read as UTF-8 (R2): name, value, and whether the
     /// value is held as Latin-1 text ([`HTX_BLK_FL_LATIN1`]), whose bytes are then
     /// `alcyon_regex::bytetext::text_to_bytes` of it.
-    pub fn header_bytes(self) -> impl Iterator<Item = (&'a [u8], &'a [u8], bool)> + 'a {
+    pub fn header_bytes(self) -> impl Iterator<Item = (&'a [u8], &'a [u8], bool)> + Clone + 'a {
         (0..self.num_blocks).filter_map(move |i| {
             let desc = self.read_desc(i);
             (desc.blk_type == HtxBlockType::Header)
