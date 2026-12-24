@@ -8026,6 +8026,11 @@ fn build_check_state(
     };
     check.tls = proxy.srv_set().check_tls_at(server_idx).cloned();
     if !is_dynamic {
+        // Without an `init-state` the counter starts where the parser left it: `rise` under a
+        // `default-server`, else 0 (`server/server_settings`).
+        if check.config.init_state == alcyon_config::InitState::None {
+            check.health = proxy.server_init_health(server_idx);
+        }
         if let Some(r) = proxy.ids.restored(server_idx) {
             let published = proxy.srv_set().status_cell(server_idx).map_or(0, |s| s.load(Ordering::Relaxed));
             check.status = if published == crate::check::DRAIN_DOWN { ServerStatus::Down } else { ServerStatus::from(published) };
@@ -8905,6 +8910,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listener.accept_proxy_v2 = b.accept_proxy_v2;
                     listener.accept_netscaler_cip = b.accept_netscaler_cip;
                     listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                    listener.proto_h1 = b.proto.as_deref() == Some("h1");
                     listener.nice = b.nice;
                     listener.http_hardening_profile = b.http_hardening;
                     listener.tls.clone_from(&tls);
@@ -8963,6 +8969,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listener.accept_proxy_v2 = b.accept_proxy_v2;
                         listener.accept_netscaler_cip = b.accept_netscaler_cip;
                         listener.proto_h2 = b.proto.as_deref() == Some("h2");
+                        listener.proto_h1 = b.proto.as_deref() == Some("h1");
                         listener.nice = b.nice;
                         listener.http_hardening_profile = b.http_hardening;
                         listener.tls.clone_from(&tls);
@@ -13434,6 +13441,10 @@ fn register_new_session(
     } else {
         ClientProto::Auto
     };
+    // `proto h1` names the mux: the h2 preface is not upgraded (`MX_FL_NO_UPG`).
+    if listener_idx.and_then(|i| engine.listeners.get(i)).is_some_and(|l| l.proto_h1) {
+        sess.flags.set(sess_flags::H2_UPGRADE_DISABLED);
+    }
     if let Some(q) = quic_ack {
         sess.h2_role = Some(crate::proxy::relay_role(q));
     }
@@ -18019,6 +18030,11 @@ impl EngineDispatcher<'_> {
                     if !c.sess.rep.is_empty() && h2_bridge_moves(o, c, now) {
                         let pending = o.sess.h2_ctx.as_deref().is_some_and(|h| h.tx_consumed < h.tx_buf.len());
                         if let Some(ch) = c.sess.h2_child_mut() { ch.owner_tx_pending = pending; }
+                        // A `HEAD`'s body is dropped, so nothing the client takes wakes the
+                        // stream to read the rest of it.
+                        if c.sess.strm.txn.as_ref().is_some_and(|t| t.client_head && !t.rsp.is_done()) {
+                            self.wake_now.push(c.task);
+                        }
                     }
                 }
             }

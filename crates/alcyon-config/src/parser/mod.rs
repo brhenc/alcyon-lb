@@ -2958,6 +2958,15 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // The h2 mux carries HTTP only, to servers too (`check_config_validity`).
+    let tcp_servers = listens.iter().filter(|l| l.mode == Mode::Tcp).map(|l| (l.name.as_str(), &l.servers, &l.server_extras));
+    let tcp_servers = tcp_servers.chain(backends.iter().filter(|b| b.mode == Mode::Tcp).map(|b| (b.name.as_str(), &b.servers, &b.server_extras)));
+    for (name, servers, extras) in tcp_servers {
+        for s in servers.iter().filter(|s| s.proto_h2) {
+            let line = extras.name_lines.get(&*s.id).copied().unwrap_or_default();
+            quic_alerts.push((line as usize, format!("proxy '{name}' : MUX protocol 'h2' is not usable for server '{}' at {{at}}.", s.id)));
+        }
+    }
     if !quic_alerts.is_empty() {
         return Err(ConfigError::alerts(quic_alerts));
     }

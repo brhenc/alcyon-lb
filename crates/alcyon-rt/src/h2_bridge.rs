@@ -374,6 +374,7 @@ fn start_txn(core: &mut StreamCore, conn: ConnRef<'_>, h2_child: Option<&mut H2C
     // HEAD is its head alone (HEADERS with END_STREAM). Unset, the body of every local reply
     // went out as DATA after it, which a client takes for a protocol error (T580).
     txn.client_head = core.req_method.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("HEAD"));
+    txn.mux_drains = h2_child.is_some();
     // Framed by the client's length, read again after the rules (T442): one a rule removed
     // goes as `content-length: 0` with no body. A body sent chunked has its
     // `transfer-encoding` on output only, which no rule sees.
@@ -838,6 +839,12 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
             state = MsgState::Done;
         }
     }
+    // A `HEAD` whose server was asked something else: the body is read to its end and
+    // dropped, the client gets none of it.
+    if txn.client_head {
+        out.clear();
+        trailers = &data[..0];
+    }
     let end = state.is_done();
     if txn.rsp_htx != txn::HTX_NONE && !txn.local {
         // The payload, and the chunked body's end (see `htx_head_size`); not a reply
@@ -846,7 +853,7 @@ pub fn forward_response(h2: &mut H2MuxContext, stream_id: u32, txn: &mut HttpTxn
         txn.rsp_htx += add;
     }
     // Trailers an h2 server sent after a content-length body (T559): with the stream's end.
-    let late = if end && trailers.len() <= 2 { late_trailers.take() } else { None };
+    let late = if end && trailers.len() <= 2 && !txn.client_head { late_trailers.take() } else { None };
     let trailers = late.as_deref().filter(|l| l.len() > 2).map_or(trailers, Vec::as_slice);
     if trailers.len() > 2 {
         if !out.is_empty() {

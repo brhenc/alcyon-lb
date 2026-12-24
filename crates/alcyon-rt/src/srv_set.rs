@@ -529,6 +529,9 @@ pub struct ServerIdArrays {
     /// Which servers the configuration disabled (`SRV_ADMF_CMAINT`, 4 in `show servers state`
     /// whatever the CLI does afterwards); empty when none (see [`Proxy::server_cmaint`]).
     server_cmaint: Vec<bool>,
+    /// Which servers were given `no-ssl` (`srv_use_ssl` -1 in `show servers state`); empty
+    /// when none (see [`Proxy::server_no_ssl`]).
+    server_no_ssl: Vec<bool>,
     /// Which servers have no address (`init-addr none` after a name did not resolve, or a
     /// resolver took it: `SRV_ADMF_RMAINT`, 32 in `show servers state`, `MAINT
     /// (resolution)`), and the operator's admin state kept under it (`SRV_ADMF_FMAINT`,
@@ -1008,6 +1011,7 @@ impl ServerIdArrays {
         agent_check: Option<alcyon_config::ast::AgentCheckConfig>,
         init_health: u32,
         cmaint: bool,
+        no_ssl: bool,
         ppv2_tlvs: Option<Arc<SrvPpv2Tlvs>>,
         mode_http: bool,
         port_ofst: i32,
@@ -1042,6 +1046,7 @@ impl ServerIdArrays {
         set_or_push_sparse(&mut self.server_forced_ids, slot, puid.is_some(), false, puid.is_some());
         set_or_push_sparse(&mut self.server_init_health, slot, init_health, 0, init_health != 0);
         set_or_push_sparse(&mut self.server_cmaint, slot, cmaint, false, cmaint);
+        set_or_push_sparse(&mut self.server_no_ssl, slot, no_ssl, false, no_ssl);
         set_or_push_sparse(&mut self.server_fqdns, slot, fqdn.map(Box::from), None, fqdn.is_some());
         set_or_push_sparse(&mut self.server_fqdn_changed, slot, false, false, false);
         set_or_push_sparse(&mut self.server_check_ports, slot, s.check_port.unwrap_or(0), 0, s.check_port.is_some());
@@ -1087,6 +1092,7 @@ impl ServerIdArrays {
             server_forced_ids: server_forced_ids(servers.len(), extras),
             server_init_health: server_init_health(servers.len(), extras),
             server_cmaint: server_cmaint(servers),
+            server_no_ssl: server_no_ssl(servers),
             server_rmaint: server_rmaint(servers, extras),
             server_fqdns: server_fqdns(servers.len(), extras),
             server_fqdn_changed: server_fqdn_changed(servers.len(), extras),
@@ -1262,6 +1268,12 @@ fn server_init_health(count: usize, extras: &alcyon_config::ast::ServerExtras) -
 /// The flags for [`Proxy::server_cmaint`]: empty when no server is `disabled` in the file.
 fn server_cmaint(servers: &[alcyon_config::Server]) -> Vec<bool> {
     if servers.iter().any(|s| s.disabled) { servers.iter().map(|s| s.disabled).collect() } else { Vec::new() }
+}
+
+/// The flags for [`Proxy::server_no_ssl`]: empty when no server says `no-ssl`.
+fn server_no_ssl(servers: &[alcyon_config::Server]) -> Vec<bool> {
+    let no_ssl = |s: &alcyon_config::Server| s.ssl.as_deref().is_some_and(|x| x.no_ssl);
+    if servers.iter().any(no_ssl) { servers.iter().map(no_ssl).collect() } else { Vec::new() }
 }
 
 /// The flags for [`Proxy::server_rmaint`]: one per server when an address was written as a
@@ -1555,6 +1567,12 @@ impl Proxy {
     #[must_use]
     pub fn server_cmaint(&self, idx: usize) -> bool {
         self.ids.srv.server_cmaint.get(idx).copied().unwrap_or(false)
+    }
+
+    /// Whether the server at `idx` was given `no-ssl`.
+    #[must_use]
+    pub fn server_no_ssl(&self, idx: usize) -> bool {
+        self.ids.srv.server_no_ssl.get(idx).copied().unwrap_or(false)
     }
 
     /// Whether the server at `idx` is `non-stick` (`SRV_F_NON_STICK`): a request it serves is
@@ -2945,13 +2963,13 @@ impl ServerSetMut<'_> {
         // A backend with no TLS server anywhere keeps both maps empty; indexing is by
         // `.get(i)`, which reads an empty map as "all plaintext". So 60,000 plaintext
         // servers cost nothing here -- the memory-bound tests stay where they were.
-        if !servers.iter().any(|s| s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port))) {
+        if !servers.iter().any(|s| s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port, s.check_addr()))) {
             return Ok(());
         }
         self.0.srv.server_tls.resize_with(servers.len(), || None);
         self.0.srv.server_check_tls.resize_with(servers.len(), || None);
         for (i, s) in servers.iter().enumerate() {
-            if !s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port)) {
+            if !s.ssl.as_deref().is_some_and(|x| x.ssl || x.check_uses_tls(s.check_port, s.check_addr())) {
                 continue;
             }
             let who = format!("'server {}/{}'", section, s.id);
@@ -3157,6 +3175,7 @@ impl ServerSetMut<'_> {
             agent_check,
             init_health,
             cmaint,
+            s.ssl.as_deref().is_some_and(|x| x.no_ssl),
             ppv2,
             mode_http,
             port_ofst,

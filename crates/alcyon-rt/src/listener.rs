@@ -93,6 +93,8 @@ pub struct Listener {
     pub accept_netscaler_cip: Option<u32>,
     /// `bind ... proto h2`: connections start as HTTP/2 (the preface is expected).
     pub proto_h2: bool,
+    /// `bind ... proto h1`: the h2 preface is not upgraded.
+    pub proto_h1: bool,
     /// `bind ... tcp-ss <0|1|2>`: the `TCP_SAVE_SYN` mode of this socket — the kernel
     /// records the SYN of each accepted connection for the one-time
     /// `getsockopt(TCP_SAVED_SYN)` (`fc_saved_syn`), mode 2 adding its Ethernet header.
@@ -311,6 +313,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
             http_hardening_profile: None,
@@ -391,6 +394,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: tuning.tcp_save_syn,
             luid: 0,
             http_hardening_profile: None,
@@ -434,6 +438,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             http_hardening_profile: None,
@@ -488,6 +493,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog,
@@ -537,6 +543,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog,
@@ -584,6 +591,7 @@ impl Listener {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             http_hardening_profile: None,
@@ -1150,6 +1158,7 @@ mod tests {
             accept_proxy_v2: false,
             accept_netscaler_cip: None,
             proto_h2: false,
+            proto_h1: false,
             tcp_save_syn: 0,
             luid: 0,
             backlog: 16,

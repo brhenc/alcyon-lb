@@ -367,6 +367,8 @@ pub struct ServerSsl {
     pub ssl_load_extra_del_ext: Option<bool>,
     /// `no-ssl-reuse`: no session resumption.
     pub no_reuse: bool,
+    /// `no-ssl` was written and no later `ssl` undid it: `srv_use_ssl` is -1, not 0.
+    pub no_ssl: bool,
     /// `check-ssl` (`Some(true)`), `no-check-ssl` (`Some(false)`); `None` follows `ssl`
     /// unless the check has its own `port`.
     pub check_ssl: Option<bool>,
@@ -382,14 +384,14 @@ pub struct ServerSsl {
 }
 
 impl ServerSsl {
-    /// Whether the health checks of a server with this configuration and `check_port`
-    /// use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the check has a
-    /// port of its own (`init_srv_check`, `src/check.c`).
+    /// Whether the health checks of a server with this configuration, `check_port` and
+    /// `check_addr` use TLS: `check-ssl` says so; otherwise they follow `ssl` unless the
+    /// check has a port or an address of its own (`init_srv_check`, `src/check.c`).
     #[must_use]
-    pub fn check_uses_tls(&self, check_port: Option<u16>) -> bool {
+    pub fn check_uses_tls(&self, check_port: Option<u16>, check_addr: Option<std::net::SocketAddr>) -> bool {
         match self.check_ssl {
             Some(explicit) => explicit,
-            None => self.ssl && check_port.is_none(),
+            None => self.ssl && check_port.is_none() && check_addr.is_none(),
         }
     }
 }

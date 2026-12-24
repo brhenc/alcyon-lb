@@ -235,6 +235,8 @@ struct ParsedLine {
     connect: bool,
     /// `TRACE`: a body is the `trace-with-content` violation.
     trace: bool,
+    /// `PRI`: reserved for the HTTP/2 preface.
+    pri: bool,
 }
 
 /// What the head's framing rules ask of the method, read in one comparison for the usual ones.
@@ -244,6 +246,7 @@ struct MethodFacts {
     payloadless: bool,
     connect: bool,
     trace: bool,
+    pri: bool,
 }
 
 impl MethodFacts {
@@ -257,6 +260,7 @@ impl MethodFacts {
                 payloadless: matches!(method, b"OPTIONS" | b"TRACE"),
                 connect: method.eq_ignore_ascii_case(b"CONNECT"),
                 trace: method.eq_ignore_ascii_case(b"TRACE"),
+                pri: method.eq_ignore_ascii_case(b"PRI"),
             },
         }
     }
@@ -276,6 +280,7 @@ impl ParsedLine {
             payloadless: m.payloadless,
             connect: m.connect,
             trace: m.trace,
+            pri: m.pri,
         }
     }
 
@@ -283,7 +288,7 @@ impl ParsedLine {
     /// writer of the head already read.
     fn of_h11(method: &[u8], target: crate::authority::Target) -> Self {
         let m = MethodFacts::of(method);
-        ParsedLine { target, http11: true, http10: false, bodiless: m.bodiless, payloadless: m.payloadless, connect: m.connect, trace: m.trace }
+        ParsedLine { target, http11: true, http10: false, bodiless: m.bodiless, payloadless: m.payloadless, connect: m.connect, trace: m.trace, pri: m.pri }
     }
 }
 
@@ -1342,62 +1347,33 @@ impl H1Parser {
                 duplicate_cl = true;
             }
             
-            let Ok(h_val) = std::str::from_utf8(&sref.buf()[desc.value_range()]) else { continue };
-            let raw = h_val.trim();
+            let raw = &sref.buf()[desc.value_range()];
 
-            let mut parts = raw.split(',').map(str::trim);
-            let Some(first) = parts.next() else {
-                self.phase = H1Phase::Error;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "empty Content-Length",
-                ));
-            };
-            if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
-                self.phase = H1Phase::Error;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid Content-Length value",
-                ));
-            }
-            // NEW-IN-3.5: `http-hardening` rejects a `Content-Length` with a leading zero.
-            if first.len() > 1 && first.starts_with('0') && self.harden(HTTP_HRD_REJ_CL_LEAD_ZERO) {
-                self.phase = H1Phase::Error;
-                return Err(Refusal::error(400, "Content-Length with a leading zero"));
-            }
-            // NEW-IN-3.5: `reject-duplicate-content-length` refuses any value seen twice,
-            // in a second field or in this field's list, equal or not.
-            if seen_value && self.harden(HTTP_HRD_REJ_CL_DUP) {
-                self.phase = H1Phase::Error;
-                return Err(Refusal::error(400, "duplicate Content-Length"));
-            }
-            seen_value = true;
-            padded_cl |= first.len() > 1 && first.starts_with('0');
-            for p in parts {
-                if p != first {
-                    self.phase = H1Phase::Error;
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "conflicting Content-Length list values",
-                    ));
+            // NEW-IN-3.5: `http-hardening` rejects a `Content-Length` with a leading zero, and
+            // `reject-duplicate-content-length` any value seen twice, in a second field or in
+            // this field's list, equal or not.
+            for item in raw.split(|&c| c == b',').map(<[u8]>::trim_ascii) {
+                if item.len() > 1 && item.starts_with(b"0") {
+                    if self.harden(HTTP_HRD_REJ_CL_LEAD_ZERO) {
+                        self.phase = H1Phase::Error;
+                        return Err(Refusal::error(400, "Content-Length with a leading zero"));
+                    }
+                    padded_cl = true;
                 }
-                if self.harden(HTTP_HRD_REJ_CL_DUP) {
+                if seen_value && self.harden(HTTP_HRD_REJ_CL_DUP) {
                     self.phase = H1Phase::Error;
                     return Err(Refusal::error(400, "duplicate Content-Length"));
                 }
-                comma_cl = true;
+                seen_value = true;
             }
-            let Ok(len) = first.parse::<usize>() else {
+            comma_cl |= raw.contains(&b',');
+            // `http_parse_cont_len_header`: a list of numerically equal values, which also
+            // equal the earlier lines'.
+            let parsed = crate::h1_encode::parse_content_length(raw, seen_cl.map(|n| n as u64));
+            let Some(len) = parsed.and_then(|(_, n)| usize::try_from(n).ok()) else {
                 self.phase = H1Phase::Error;
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Content-Length out of range",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length value"));
             };
-            if seen_cl.is_some_and(|prev| prev != len) {
-                self.phase = H1Phase::Error;
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "conflicting Content-Length values"));
-            }
             seen_cl = Some(len);
         }
         self.content_length = seen_cl;
@@ -1535,6 +1511,11 @@ impl H1Parser {
                 // written from decoded fields keeps the behaviour it had.
                 self.phase = H1Phase::Error;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "TRACE request with a body"));
+            }
+            // `http_wait_for_request`: a `PRI` request that is not the h2 preface.
+            if self.wire && req_line.is_some_and(|l| l.pri) {
+                self.phase = H1Phase::Error;
+                return Err(Refusal::error(400, "PRI is reserved for the HTTP/2 preface"));
             }
             if !self.h1_accept_payload_with_any_method && !is_http11 && body && bodiless_method {
                 self.phase = H1Phase::Error;

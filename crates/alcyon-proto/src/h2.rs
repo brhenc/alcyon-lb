@@ -1599,7 +1599,8 @@ pub fn check_request_fields<'a>(fields: impl IntoIterator<Item = (&'a [u8], &'a 
             return Err(MalformedFields);
         }
         bad_request |= match name {
-            b":method" => value.is_empty() || !value.iter().copied().all(crate::h1::tchar),
+            // `PRI` is the preface's (`http_wait_for_request`).
+            b":method" => value.is_empty() || !value.iter().copied().all(crate::h1::tchar) || value.eq_ignore_ascii_case(b"PRI"),
             b":scheme" => !scheme_ok(value),
             b":path" => lws_or_ctl(value),
             _ => false,
@@ -1741,6 +1742,9 @@ struct Scan<'a> {
     authority: Option<&'a str>,
     protocol: Option<&'a str>,
     made_host: Option<&'a str>,
+    /// The `:authority` without its scheme's default port, when it has one: what every `host`
+    /// of the head then says (`http_scheme_based_normalize`).
+    default_port_host: Option<&'a str>,
     length: Option<u64>,
     has_abs: bool,
     /// A CONNECT without `:protocol`, whose target is `authority`.
@@ -1840,14 +1844,17 @@ fn scan_request(fields: &DecodedFields, relaxed: bool) -> Result<Scan<'_>, HeadE
     }
     // `HAProxy`'s start line is `scheme://authority` and the path: the log field is read from
     // the fields, and a scheme that is not text is refused with it.
+    let mut default_port_host = None;
     let has_abs = match (scheme, authority) {
-        (Some(sc), Some(_)) => {
-            pseudo_text(sc)?;
+        (Some(sc), Some(a)) => {
+            let stripped = crate::authority::strip_default_port(pseudo_text(sc)?, a);
+            default_port_host = (stripped.len() < a.len()).then_some(stripped);
             true
         }
         _ => false,
     };
-    Ok(Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect })
+    let made_host = made_host.map(|h| default_port_host.unwrap_or(h));
+    Ok(Scan { bad_request, method, path, authority, protocol, made_host, default_port_host, length, has_abs, connect })
 }
 
 /// Writes the request head of the decoded `fields` as the HTX blocks the data path starts a
@@ -1874,7 +1881,7 @@ pub fn write_request_htx(fields: &DecodedFields, out: &mut crate::htx::HtxSlice<
 /// # Errors
 /// As [`write_request_htx`].
 pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxSlice<'_>, relaxed: bool, extra: Option<(&str, &str)>) -> Result<HeadFacts, HeadError> {
-    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
+    let Scan { bad_request, method, path, authority, protocol, made_host, default_port_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
     let ext_connect = protocol.is_some();
     let method = if ext_connect { "GET" } else { method };
     // The path as text; one that is not UTF-8 is held as `bytetext` stands for its bytes.
@@ -1922,7 +1929,10 @@ pub fn write_request_htx_with(fields: &DecodedFields, out: &mut crate::htx::HtxS
             continue;
         }
         // A value's leading and trailing blanks go (RFC 9113 section 8.2.1).
-        let v = trim_blanks(v);
+        let mut v = trim_blanks(v);
+        if let Some(h) = default_port_host.filter(|_| n.eq_ignore_ascii_case(b"host")) {
+            v = h.as_bytes();
+        }
         scan.add(out.num_blocks(), n, v);
         out.push_header_bytes(n, v).map_err(oom)?;
         count += 1;
@@ -1999,7 +2009,7 @@ pub struct TextHead {
 /// # Errors
 /// [`HeadError::Refused`] as [`write_request_htx`].
 pub fn write_request_text(fields: &DecodedFields, relaxed: bool, key: Option<&str>) -> Result<TextHead, HeadError> {
-    let Scan { bad_request, method, path, authority, protocol, made_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
+    let Scan { bad_request, method, path, authority, protocol, made_host, default_port_host, length, has_abs, connect } = scan_request(fields, relaxed)?;
     let method = if protocol.is_some() { "GET" } else { method };
     let uri: &[u8] = match path {
         Some(b"*") if authority.is_some() && method != "OPTIONS" => b"/",
@@ -2034,7 +2044,10 @@ pub fn write_request_text(fields: &DecodedFields, relaxed: bool, key: Option<&st
         } else if n == b"cookie" {
             continue;
         }
-        let v = trim_blanks(v);
+        let mut v = trim_blanks(v);
+        if let Some(h) = default_port_host.filter(|_| n.eq_ignore_ascii_case(b"host")) {
+            v = h.as_bytes();
+        }
         put(&mut wire, n, v);
         if n == b"content-length" {
             cl_bytes += n.len() + v.len();
