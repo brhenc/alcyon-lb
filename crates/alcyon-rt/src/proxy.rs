@@ -1163,6 +1163,9 @@ pub mod sess_flags {
     pub const H2_OUT_WAITED: u32 = 1 << 16;
     /// H2 request head was partly received when the timer was last set.
     pub const H2_HEAD_PARTIAL: u32 = 1 << 17;
+    /// In `mode tcp`, at least one client read completed without EOF/reset (`WouldBlock` or
+    /// zero bytes), so a later EOF/reset was not already pending at `accept()` (T716).
+    pub const CLI_READ_SEEN: u32 = 1 << 18;
     /// The `socks4` tunnel's 16-byte request is not yet fully written (`CO_FL_SOCKS4_SEND`).
     pub const SOCKS4_SEND: u32 = 1 << 19;
     /// The `socks4` tunnel's 8-byte reply is not yet read (`CO_FL_SOCKS4_RECV`).
@@ -5297,11 +5300,14 @@ impl TcpSession {
     #[inline(never)]
     fn client_left_connecting(&mut self, reset: bool) {
         let queued = self.core.queue.is_some();
+        let at_accept = !self.flags.has(sess_flags::CLI_READ_SEEN) && self.bytes_in == 0;
         let connecting = queued || self.core.srv_state == ScState::Connecting || self.core.retry_after.is_set();
-        if self.facts.mode == Mode::Http || !connecting || !(self.core.req.is_empty() || queued && reset) {
+        if self.facts.mode == Mode::Http
+            || !(connecting || (reset && at_accept && self.core.srv_state == ScState::Init && !self.cli_tls_handshaking()))
+            || !(self.core.req.is_empty() || queued && reset)
+        {
             return;
         }
-        let at_accept = self.core.strm.log.start == crate::txnlog::loop_now();
         if at_accept && !reset {
             return;
         }
@@ -5745,7 +5751,12 @@ impl TcpSession {
                     }
                     // Nothing came: the buffer taken for the read goes back
                     // (`h1_release_buf`), so a connection that has sent nothing yet holds none.
-                    Io::Done(_) | Io::WouldBlock => self.req.release(),
+                    Io::Done(_) | Io::WouldBlock => {
+                        if self.facts.mode != Mode::Http {
+                            self.flags.set(sess_flags::CLI_READ_SEEN);
+                        }
+                        self.req.release();
+                    }
                 }
             }
 
