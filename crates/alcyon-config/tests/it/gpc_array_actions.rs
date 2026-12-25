@@ -21,17 +21,21 @@ fn bad_array_actions_are_refused_with_haproxy_s_words() {
     let cases: &[(&str, &str)] = &[
         ("sc-inc-gpc", "invalid gpc ID 'sc-inc-gpc'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
         ("sc-inc-gpc2", "invalid gpc ID 'sc-inc-gpc2'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
-        ("sc-inc-gpc(0)", "Missing gpc ID 'sc-inc-gpc(0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
-        ("sc-inc-gpc(x,1)", "Missing gpc ID 'sc-inc-gpc(x,1)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
+        ("sc-inc-gpc(0)", "Missing or invalid gpc ID 'sc-inc-gpc(0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
+        ("sc-inc-gpc(x,1)", "Missing or invalid gpc ID 'sc-inc-gpc(x,1)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
         ("sc-inc-gpc(0,x)", "invalid stick table track ID 'sc-inc-gpc(0,x)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
         ("sc-inc-gpc(0,3)", "invalid stick table track ID 'sc-inc-gpc(0,3)'. The max allowed ID is 2 (tune.stick-counters)"),
         ("sc-add-gpc", "Missing or invalid arguments for 'sc-add-gpc'. Expects sc-add-gpc(<GPC ID>,<Track ID>)"),
-        ("sc-add-gpc(0)", "Missing gpc ID. Expects sc-add-gpc(0)(<GPC ID>,<Track ID>)"),
+        ("sc-add-gpc(0)", "Missing or invalid gpc ID. Expects sc-add-gpc(0)(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
         ("sc-add-gpc(0,3) 1", "invalid stick table track ID 'sc-add-gpc(0,3)'. The max allowed ID is 2 (tune.stick-counters)"),
         ("sc-set-gpt", "invalid gpt ID 'sc-set-gpt'. Expects sc-set-gpt(<GPT ID>,<Track ID>)"),
-        ("sc-set-gpt(0)", "Missing gpt ID 'sc-set-gpt(0)'. Expects sc-set-gpt(<GPT ID>,<Track ID>)"),
+        ("sc-set-gpt(0)", "Missing or invalid gpt ID 'sc-set-gpt(0)'. Expects sc-set-gpt(<GPT ID>,<Track ID>) with <GPT ID> between 0 and 99"),
         ("sc-set-gpt(0,x) 1", "invalid stick table track ID 'sc-set-gpt(0,x)'. Expects sc-set-gpt(<GPT ID>,<Track ID>)"),
         ("sc-set-gpt(0,3) 1", "invalid stick table track ID 'sc-set-gpt(0,3)'. The max allowed ID is 2"),
+        // A comma and an index at or above 100 reach the range check (not the no-comma branch).
+        ("sc-inc-gpc(100,0)", "Missing or invalid gpc ID 'sc-inc-gpc(100,0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
+        ("sc-set-gpt(100,0) 1", "Missing or invalid gpt ID 'sc-set-gpt(100,0)'. Expects sc-set-gpt(<GPT ID>,<Track ID>) with <GPT ID> between 0 and 99"),
+        ("sc-add-gpc(100,0) 1", "Missing or invalid gpc ID. Expects sc-add-gpc(100,0)(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
     ];
     let mut wrong = Vec::new();
     for rs in RULE_SETS {
