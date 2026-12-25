@@ -128,6 +128,7 @@ http-messaging/truncated.vtc
 http-messaging/truncated_response.vtc
 http-messaging/websocket.vtc
 http-rules/acl_cli_spaces.vtc
+http-rules/acl_icase_tree.vtc
 http-rules/acl_map_updates.vtc
 http-rules/acl_str_embedded_nul.vtc
 http-rules/capture_len_listen_as_backend.vtc
