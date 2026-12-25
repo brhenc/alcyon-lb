@@ -442,58 +442,60 @@ fn h2_orphan_close_logs_addr_timings_and_pp2_tlvs() {
 /// `%Th`, `%Ti`, `%U`, and `ts=CH` (`CD` in `HAProxy` 3.5; one rule for every client side in 3.6, T693).
 #[test]
 fn h3_orphan_close_logs_addr_and_timings() {
-    let ok = Command::new("curl")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP3"));
-    assert!(ok, "this test needs a curl with HTTP/3; it fails rather than skips");
+    use crate::quic_0rtt::{request, Client, Profile};
+    let gate = Gate::new();
+    let be = TestBackend::start(Arc::clone(&gate));
+    let syslog = SyslogSink::start();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tcp = common::reserve_addr();
+    let quic = common::reserve_addr();
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let cfg_path = dir.path().join("alcyon.cfg");
+    let cfg = format!(
+        "global\n  nbthread 1\n  log 127.0.0.1:{} local0\n\
+         defaults\n  mode http\n  log global\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
+         frontend fe\n  bind {tcp}\n  bind quic4@{quic} ssl crt {crt} alpn h3\n\
+         \x20 log-format \"path=%HU ci=%ci:%cp fi=%fi Th=%Th Ti=%Ti U=%U st=%ST ts=%ts\"\n\
+         \x20 default_backend be\n\
+         backend be\n  server s1 {}\n",
+        syslog.port, be.addr
+    );
+    std::fs::write(&cfg_path, &cfg).expect("write cfg");
+    let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+        .arg("-f")
+        .arg(&cfg_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    assert!(common::wait_config(&cfg), "alcyon did not listen on {tcp}");
+
+    // Drive a real QUIC/H3 client until `/slow` has reached the backend gate, then close the
+    // QUIC connection deterministically (no fixed `--max-time` race under load).
     {
-        let gate = Gate::new();
-        let be = TestBackend::start(Arc::clone(&gate));
-        let syslog = SyslogSink::start();
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tcp = common::reserve_addr();
-        let quic = common::reserve_addr();
-        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
-        let cfg_path = dir.path().join("alcyon.cfg");
-        let cfg = format!(
-            "global\n  nbthread 1\n  log 127.0.0.1:{} local0\n\
-             defaults\n  mode http\n  log global\n  timeout connect 2s\n  timeout client 5s\n  timeout server 5s\n\
-             frontend fe\n  bind {tcp}\n  bind quic4@{quic} ssl crt {crt} alpn h3\n\
-             \x20 log-format \"path=%HU ci=%ci:%cp fi=%fi Th=%Th Ti=%Ti U=%U st=%ST ts=%ts\"\n\
-             \x20 default_backend be\n\
-             backend be\n  server s1 {}\n",
-            syslog.port, be.addr
-        );
-        std::fs::write(&cfg_path, cfg).expect("write cfg");
-        let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
-            .arg("-f")
-            .arg(&cfg_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn alcyon");
-        assert!(common::wait_listening(tcp), "alcyon did not listen on {tcp}");
-
-        let port = quic.port();
-        let _ = Command::new("curl")
-            .args(["-sS", "--http3-only", "-k", "--max-time", "0.25", "--resolve"])
-            .arg(format!("localhost:{port}:127.0.0.1"))
-            .arg(format!("https://localhost:{port}/slow"))
-            .output();
-
-        let logs = syslog.wait_for_matching(1, Duration::from_secs(3), |l| l.contains("/slow"));
-        gate.open();
-        common::stop(&mut child);
-        assert!(!logs.is_empty(), "expected H3 orphan access log");
-        let line = &logs[0];
-        assert!(line.contains("ci=127.0.0.1:"), "H3 orphan log missing ci: {line}");
-        assert!(line.contains("fi=127.0.0.1"), "H3 orphan log missing fi: {line}");
-        assert!(line.contains("ts=CH"), "H3 orphan log expected ts=CH: {line}");
-        assert!(!line.contains("Th=-1"), "H3 orphan log Th must be >= 0: {line}");
-        assert!(!line.contains("Ti=-1"), "H3 orphan log Ti must be >= 0: {line}");
-        assert!(!line.contains("U=0 "), "H3 orphan log U must be > 0: {line}");
+        let mut c = Client::to(quic, &Profile::new());
+        c.finish();
+        c.control();
+        let _ = c.open(&request("/slow", 0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !gate.reached.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "H3 /slow request never reached backend gate");
+            c.step();
+        }
+        c.close();
     }
+
+    let logs = syslog.wait_for_matching(1, Duration::from_secs(3), |l| l.contains("/slow"));
+    gate.open();
+    common::stop(&mut child);
+    assert!(!logs.is_empty(), "expected H3 orphan access log");
+    let line = &logs[0];
+    assert!(line.contains("ci=127.0.0.1:"), "H3 orphan log missing ci: {line}");
+    assert!(line.contains("fi=127.0.0.1"), "H3 orphan log missing fi: {line}");
+    assert!(line.contains("ts=CH"), "H3 orphan log expected ts=CH: {line}");
+    assert!(!line.contains("Th=-1"), "H3 orphan log Th must be >= 0: {line}");
+    assert!(!line.contains("Ti=-1"), "H3 orphan log Ti must be >= 0: {line}");
+    assert!(!line.contains("U=0 "), "H3 orphan log U must be > 0: {line}");
 }
 
 /// Two sequential requests on one H2 connection exercise `rsp_head` and `StreamLog`

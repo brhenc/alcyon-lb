@@ -636,7 +636,7 @@ fn health_checks_cover_tcp_http_tcp_check_and_redis_via_socks4() {
     let fe = common::reserve_addr();
     let cfg = format!(
         "global\n  log {log_addr} local0\ndefaults\n  mode tcp\n  log global\n  \
-         timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+         timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n  timeout check 2s\n\
          frontend f\n  bind {fe}\n  default_backend b_tcp_ok\n\
          backend b_tcp_ok\n  option log-health-checks\n  server s {be_addr} socks4 {ok_tcp_socks} check-via-socks4 check inter 200ms rise 1 fall 1\n\
          backend b_tcp_fail\n  option log-health-checks\n  server s {be_addr} socks4 {deny_socks} check-via-socks4 check inter 200ms rise 1 fall 1\n\

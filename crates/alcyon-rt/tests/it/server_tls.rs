@@ -655,17 +655,17 @@ fn check_shapes_over_tls() {
     let log = format!("  log 127.0.0.1:{} local0\n  option log-health-checks\n", syslog.local_addr().unwrap().port());
     let chk = "inter 100ms fall 1 rise 1";
     let cfg = config(&[
-        (fronts[0], &format!("{log}  server s {} ssl verify none check {chk}", srv.addr)),
-        (fronts[1], &format!("{log}  option tcp-check\n  tcp-check connect\n  tcp-check send \"GET / HTTP/1.1\\r\\nHost: tc.example\\r\\n\\r\\n\"\n  tcp-check expect string 200\n  server s {} ssl verify none check {chk}", srv2.addr)),
-        (fronts[2], &format!("{log}  option httpchk GET /\n  server s {} ssl verify none check {chk}", plain.addr)),
+        (fronts[0], &format!("{log}  timeout check 2s\n  server s {} ssl verify none check {chk}", srv.addr)),
+        (fronts[1], &format!("{log}  timeout check 2s\n  option tcp-check\n  tcp-check connect\n  tcp-check send \"GET / HTTP/1.1\\r\\nHost: tc.example\\r\\n\\r\\n\"\n  tcp-check expect string 200\n  server s {} ssl verify none check {chk}", srv2.addr)),
+        (fronts[2], &format!("{log}  timeout check 2s\n  option httpchk GET /\n  server s {} ssl verify none check {chk}", plain.addr)),
         (fronts[3], &format!("{log}  timeout check 150ms\n  server s {} ssl verify none check {chk}", silent)),
         // A protocol check over TLS drives the handshake from its own connect state.
-        (fronts[4], &format!("{log}  option redis-check\n  server s {} ssl verify none check {chk}", plain.addr)),
+        (fronts[4], &format!("{log}  timeout check 2s\n  option redis-check\n  server s {} ssl verify none check {chk}", plain.addr)),
         // A bare tcp-check connect is a layer-4 pass.
-        (fronts[6], &format!("{log}  option tcp-check\n  tcp-check connect\n  server s {} check {chk}", plain.addr)),
+        (fronts[6], &format!("{log}  timeout check 2s\n  option tcp-check\n  tcp-check connect\n  server s {} check {chk}", plain.addr)),
         // A certificate the name check refuses is reported apart (HAProxy's
         // `conn_err_code_str`, measured on 3.5-dev8).
-        (fronts[5], &format!("{log}  server s {} ssl verify required ca-file {ca} verifyhost other.example.com no-sni-auto check {chk}", srv.addr)),
+        (fronts[5], &format!("{log}  timeout check 2s\n  server s {} ssl verify required ca-file {ca} verifyhost other.example.com no-sni-auto check {chk}", srv.addr)),
     ]);
     let _alcyon = start(&p.dir, &cfg, &fronts);
 

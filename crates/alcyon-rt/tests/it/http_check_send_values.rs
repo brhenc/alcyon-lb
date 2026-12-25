@@ -90,7 +90,7 @@ fn http_check_send_hdr_writes_aliases_empty_and_absent_samples_as_haproxy_does()
     let fe = common::reserve_addr();
     let ck = "check inter 100 rise 1 fall 1";
     let cfg = format!(
-        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
+        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n  timeout check 2s\n\
          frontend fe\n  bind {fe}\n  default_backend be1\n\
          backend be1\n  option httpchk\n  \
          http-check send meth GET uri / ver HTTP/1.1 hdr x-alias %b/%s hdr x-bin %[bin(61),bytes(1)] \
@@ -101,23 +101,27 @@ fn http_check_send_hdr_writes_aliases_empty_and_absent_samples_as_haproxy_does()
          server z1 {p4} {ck} weight 5\n"
     );
     let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
+    let want1 = "GET / HTTP/1.1\r\nx-alias: be1/s1\r\nx-binq: \"\"\r\nx-noneq: \"\"\r\nx-strq: \"\"\r\nx-lit: lit\r\nconnection: close\r\n\r\n";
+    let (node, a4) = (hostname(), p4.port());
+    let want4 = format!(
+        "GET / HTTP/1.1\r\nx-haproxy-server-state: DOWN; address=127.0.0.1; port={a4}; name=be4/z1; node={node}; \
+         weight=5/0; scur=0/0; qcur=0\r\nconnection: close\r\n\r\n"
+    );
+    let settled = || last_with(&seen1, "x-alias").as_deref() == Some(want1) && last_with(&seen4, "DOWN").as_deref() == Some(want4.as_str());
     let until = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < until {
+    let hard = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until || (!settled() && Instant::now() < hard) {
         let _ = engine.run_once();
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(
         last_with(&seen1, "x-alias").as_deref(),
-        Some("GET / HTTP/1.1\r\nx-alias: be1/s1\r\nx-binq: \"\"\r\nx-noneq: \"\"\r\nx-strq: \"\"\r\nx-lit: lit\r\nconnection: close\r\n\r\n"),
+        Some(want1),
         "an alias, an empty binary sample and an absent sample in `hdr` values, quoted and not"
     );
-    let (node, a4) = (hostname(), p4.port());
     assert_eq!(
         last_with(&seen4, "DOWN").as_deref(),
-        Some(format!(
-            "GET / HTTP/1.1\r\nx-haproxy-server-state: DOWN; address=127.0.0.1; port={a4}; name=be4/z1; node={node}; \
-             weight=5/0; scur=0/0; qcur=0\r\nconnection: close\r\n\r\n"
-        ).as_str()),
+        Some(want4.as_str()),
         "send-state when the backend has no usable server: its total weight is 0"
     );
 }
