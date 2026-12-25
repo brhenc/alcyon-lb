@@ -463,15 +463,15 @@ fn health_checks_follow_ssl_and_check_ssl() {
     let chk = "inter 100ms fall 1 rise 1";
     let cfg = config(&[
         // check-ssl with an http check: the checks run over TLS, with the Host as SNI.
-        (fronts[0], &format!("  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-ssl {chk}", srv.addr)),
+        (fronts[0], &format!("  timeout check 2s\n  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-ssl {chk}", srv.addr)),
         // check-sni wins over the Host header; `ssl` is inherited by the check.
-        (fronts[1], &format!("  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-sni chk.example {chk}", srv2.addr)),
+        (fronts[1], &format!("  timeout check 2s\n  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-sni chk.example {chk}", srv2.addr)),
         // a plaintext check against a TLS server: the server goes DOWN.
-        (fronts[2], &format!("  option httpchk GET /\n  server s {} check {chk}", srv3.addr)),
+        (fronts[2], &format!("  timeout check 200ms\n  option httpchk GET /\n  server s {} check {chk}", srv3.addr)),
         // a TLS check against a plaintext server: DOWN too.
-        (fronts[3], &format!("  server s {} check check-ssl verify none {chk}", plain.addr)),
+        (fronts[3], &format!("  timeout check 200ms\n  server s {} check check-ssl verify none {chk}", plain.addr)),
         // `port`: the check is plaintext on that port while the traffic is TLS.
-        (fronts[4], &format!("  server s {} ssl verify none check port {} {chk}", srv.addr, plain.addr.port())),
+        (fronts[4], &format!("  timeout check 2s\n  server s {} ssl verify none check port {} {chk}", srv.addr, plain.addr.port())),
     ]);
     let _alcyon = start(&p.dir, &cfg, &fronts);
 
