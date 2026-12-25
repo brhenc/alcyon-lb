@@ -27211,14 +27211,20 @@ fn send_redir_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx
     crate::reuse::with_bytes2(|buf| {
         buf.clear();
         buf.extend_from_slice(b"HTTP/1.1 302 Found\r\ncache-control: no-cache\r\ncontent-length: 0\r\nlocation: ");
-        if prefix != "/" {
+        let has_prefix = prefix != "/" && !prefix.is_empty();
+        if has_prefix {
             buf.extend_from_slice(prefix.as_bytes());
         }
         // The path is read from the session now, not passed in: holding it as a borrow while the
         // session is borrowed mutably to write the reply is not expressible.
         // `http_parse_path`: an absolute URI contributes what follows its authority, not the
-        // whole target.
+        // whole target. When no prefix was written (`redir /`), protect a path starting with
+        // `//` or `/\` with `/.` so the browser stays on this host (`http_perform_server_redirect`
+        // + `http_redirect_protect_self_path`, `src/http_ana.c`).
         if let Some(path) = sess.req_uri.as_deref().map(redir_path) {
+            if !has_prefix && matches!(path.as_bytes(), [b'/', b'/' | b'\\', ..]) {
+                buf.extend_from_slice(b"/.");
+            }
             buf.extend_from_slice(path.as_bytes());
         }
         // No `connection: close`: the 302 is a plain keep-alive response (`http_perform_server_redirect`).

@@ -150,6 +150,7 @@ http-rules/map_regm_in_acl.vtc
 http-rules/map_regm_with_backref.vtc
 http-rules/normalize_uri.vtc
 http-rules/path_and_pathq.vtc
+http-rules/redirect-self-path.vtc
 http-rules/replace_backref_injection.vtc
 http-rules/replace_header_host_authority.vtc
 http-rules/replace_header_limits.vtc
