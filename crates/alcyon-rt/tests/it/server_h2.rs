@@ -464,7 +464,7 @@ fn tls_alpn_h2_reaches_an_h2_only_server() {
         let (status, body, head) = get(p.fe, "/index.html");
         assert_eq!(status, 200, "alpn {alpn}: {head}");
         assert_eq!(body, BODY.as_bytes(), "alpn {alpn}");
-        assert!(srv.saw("recv HEADERS frame"), "alpn {alpn}: nghttpd saw no HTTP/2 request");
+        assert!(wait_for(|| srv.saw("recv HEADERS frame")), "alpn {alpn}: nghttpd saw no HTTP/2 request");
     }
 }
 
@@ -816,6 +816,7 @@ fn ten_requests_of_one_client_take_one_tls_h2_connection_under_safe() {
     let srv = nghttpd(true, &[]);
     let p = proxy(&format!("  http-reuse safe\n  server s {} ssl verify none alpn h2", srv.addr));
     assert_eq!(get_keepalive(p.fe, 10), [200; 10]);
+    assert!(wait_for(|| srv.saw("recv HEADERS frame")), "nghttpd logged no HEADERS");
     assert_eq!(srv.connections(), 1, "one server connection, as HAProxy");
 }
 

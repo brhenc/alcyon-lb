@@ -4,19 +4,19 @@
 //! `http-check send`: what a `hdr` value writes for an alias, an empty or absent sample,
 //! quoted and not; and `send-state` for a backend with no usable server.
 //!
-//! In a file of its own: the engine keeps the resolved check configuration in a
-//! process-wide map keyed by proxy and server index (`alcyon_config::ast::checks`), so two
-//! engines with checks in one test binary run each other's checks.
+//! Spawns `alcyon` in a child process: `alcyon_config::ast::checks` keeps resolved check
+//! configurations in a process-wide map (`RESOLVED_CHECKS`) cleared on every `parse_str`, so
+//! in-process engines with checks in the shared `it` binary overwrite each other's checks.
 
 use crate::common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use alcyon_rt::Engine;
+use tempfile::NamedTempFile;
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -90,7 +90,8 @@ fn http_check_send_hdr_writes_aliases_empty_and_absent_samples_as_haproxy_does()
     let fe = common::reserve_addr();
     let ck = "check inter 100 rise 1 fall 1";
     let cfg = format!(
-        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n  timeout check 2s\n\
+        "global\n  nbthread 1\n\
+         defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n  timeout check 2s\n\
          frontend fe\n  bind {fe}\n  default_backend be1\n\
          backend be1\n  option httpchk\n  \
          http-check send meth GET uri / ver HTTP/1.1 hdr x-alias %b/%s hdr x-bin %[bin(61),bytes(1)] \
@@ -100,7 +101,18 @@ fn http_check_send_hdr_writes_aliases_empty_and_absent_samples_as_haproxy_does()
          backend be4\n  option httpchk\n  http-check send-state\n  http-check send meth GET uri / ver HTTP/1.1\n  \
          server z1 {p4} {ck} weight 5\n"
     );
-    let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
+    let mut cfg_file = NamedTempFile::new().expect("tmp");
+    cfg_file.write_all(cfg.as_bytes()).expect("write cfg");
+    let _alcyon = common::Alcyon(
+        Command::new(env!("CARGO_BIN_EXE_alcyon"))
+            .arg("-f")
+            .arg(cfg_file.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn alcyon"),
+    );
+    assert!(common::wait_listening(fe), "alcyon never listened on {fe}");
     let want1 = "GET / HTTP/1.1\r\nx-alias: be1/s1\r\nx-binq: \"\"\r\nx-noneq: \"\"\r\nx-strq: \"\"\r\nx-lit: lit\r\nconnection: close\r\n\r\n";
     let (node, a4) = (hostname(), p4.port());
     let want4 = format!(
@@ -111,8 +123,7 @@ fn http_check_send_hdr_writes_aliases_empty_and_absent_samples_as_haproxy_does()
     let until = Instant::now() + Duration::from_millis(1200);
     let hard = Instant::now() + Duration::from_secs(15);
     while Instant::now() < until || (!settled() && Instant::now() < hard) {
-        let _ = engine.run_once();
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(
         last_with(&seen1, "x-alias").as_deref(),

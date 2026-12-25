@@ -77,7 +77,8 @@ fn start(rules: &str) -> (Alcyon, SocketAddr, Receiver<Vec<u8>>) {
     let fe = common::reserve_addr();
     let (srv, heard) = server();
     let cfg = format!(
-        "defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+        "global\n  nbthread 1\n\
+         defaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
          frontend fe\n  bind {fe} proto h2\n{rules}  default_backend be\nbackend be\n  server s {srv}\n"
     );
     let mut f = NamedTempFile::new().expect("tmp");
@@ -108,7 +109,13 @@ fn upload(fe: SocketAddr, pause_ms: u64, content_length: bool) -> String {
     stdin.write_all(b"abc").expect("abc");
     stdin.flush().ok();
     thread::sleep(Duration::from_millis(pause_ms));
-    stdin.write_all(b"def").expect("def");
+    // `curl` may have already received an early response (e.g. `wait-for-body at-least 3`
+    // answering 200 after `abc`, or a 408 timeout) and exited during `pause_ms`.
+    match stdin.write_all(b"def") {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("def: {e:?}"),
+    }
     drop(stdin);
     let out = curl.wait_with_output().expect("curl output");
     String::from_utf8_lossy(&out.stdout).into_owned()
