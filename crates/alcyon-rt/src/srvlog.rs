@@ -9,7 +9,7 @@
 //! [`note`]; the engine writes what was noted once per scheduler pass ([`drain`]), because the
 //! log targets belong to it and a CLI or stats-page handler cannot reach them.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::check::{ServerCheckState, ServerStatus, DRAIN_DOWN};
 use crate::engine::Proxy;
@@ -66,6 +66,9 @@ pub struct Event {
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Orders the events of different proxies as they were noted.
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Serializes [`drain`] across workers without blocking: a worker that finds it set returns
+/// immediately and leaves the current holder to finish.
+static DRAINING: AtomicBool = AtomicBool::new(false);
 
 /// The events of one proxy that are waiting to be written; the queue is a field of the proxy's
 /// counters, which every worker shares ([`note`] pushes, [`drain`] takes).
@@ -74,9 +77,10 @@ pub struct Queue(std::sync::Mutex<Vec<(u64, Event)>>);
 
 impl Queue {
     fn push(&self, e: Event) {
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((seq, e));
-        PENDING.fetch_add(1, Ordering::Release);
+        let mut q = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        q.push((seq, e));
+        PENDING.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -243,22 +247,78 @@ pub fn line(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usiz
     px.txn_counters().srv_events.push(Event { proxy: p, level, alert: false, stderr: text.clone(), log: format!("{text}.") });
 }
 
+struct DrainGuard;
+
+impl Drop for DrainGuard {
+    fn drop(&mut self) {
+        DRAINING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Writes the lines noted since the last call on `proxies`, in the order they were noted,
 /// through `send` (the log targets of the proxy). Every line goes to stderr too.
+///
+/// Only one worker drains at a time so lines leave in `seq` order on both stderr and every log
+/// target. Contenders do not block: if `DRAINING` is already held, they return immediately.
+///
+/// Why no event can be stranded when pushed just as the holder stops:
+/// - A producer increments `SEQ` and `PENDING` (`SeqCst`) while holding its proxy queue lock,
+///   before any subsequent `drain` call attempts `DRAINING.compare_exchange(false, true, SeqCst)`.
+/// - The holder clears `DRAINING` (`SeqCst`) and then checks `PENDING` (`SeqCst`) and `SEQ`
+///   (`SeqCst`) against the `SEQ` observed before its empty scan.
+/// - In the `SeqCst` total order, either the holder's `DRAINING.store(false)` precedes a
+///   contender's CAS (so the contender acquires `DRAINING` and drains the event), or the
+///   contender's CAS precedes `DRAINING.store(false)` (so the producer's `SEQ`/`PENDING`
+///   increments precede the holder's post-release loads, and the holder loops to re-acquire
+///   `DRAINING`). Comparing `SEQ` against `seq_before_empty` also prevents spinning if another
+///   proxy set in the same process (e.g. parallel unit tests) holds unrelated pending events.
+///
+/// No per-proxy queue lock is held while calling `stderr` or `send`, so if `send` itself queues
+/// an event it will not double-lock, and the outer loop will drain it before returning.
 pub fn drain(proxies: &(impl crate::table::ProxyList + ?Sized), mut send: impl FnMut(usize, LogLevel, &str)) {
-    let mut events = Vec::new();
-    for px in proxies.iter() {
-        let Some(tc) = px.ids.tc.get() else { continue };
-        let mut q = tc.srv_events.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !q.is_empty() {
-            PENDING.fetch_sub(q.len(), Ordering::Release);
-            events.append(&mut q);
+    loop {
+        if DRAINING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
         }
-    }
-    events.sort_by_key(|&(seq, _)| seq);
-    for (_, e) in events {
-        stderr(e.alert, &e.stderr);
-        send(e.proxy, e.level, &e.log);
+        let guard = DrainGuard;
+        let seq_before_empty = loop {
+            let mut events = Vec::new();
+            let mut seq_before_scan;
+            // Repeat the scan until a full pass over `proxies` collects nothing. Because
+            // `SEQ` is assigned while holding the target proxy's queue lock, any event with
+            // `seq < max_collected_seq` on an earlier proxy is guaranteed to be swept into
+            // `events` on the follow-up pass before sorting and emitting.
+            loop {
+                seq_before_scan = SEQ.load(Ordering::SeqCst);
+                let before = events.len();
+                for px in proxies.iter() {
+                    let Some(tc) = px.ids.tc.get() else { continue };
+                    let mut q = tc.srv_events.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !q.is_empty() {
+                        PENDING.fetch_sub(q.len(), Ordering::AcqRel);
+                        events.append(&mut q);
+                    }
+                }
+                if events.len() == before {
+                    break;
+                }
+            }
+            if events.is_empty() {
+                break seq_before_scan;
+            }
+            events.sort_by_key(|&(seq, _)| seq);
+            for (_, e) in events {
+                stderr(e.alert, &e.stderr);
+                send(e.proxy, e.level, &e.log);
+            }
+        };
+        drop(guard);
+        if PENDING.load(Ordering::SeqCst) == 0 || SEQ.load(Ordering::SeqCst) == seq_before_empty {
+            return;
+        }
     }
 }
 
