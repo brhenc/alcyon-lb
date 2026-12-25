@@ -783,3 +783,203 @@ fn the_stream_after_an_idle_gap_is_timed_from_its_own_start() {
         assert!((400..=700).contains(&t["Ti"]) && t["Tt"] >= t["Ti"], "{t:?}");
     });
 }
+
+/// Starts Alcyon with a QUIC frontend returning 200 ok, configurable `nbthread`,
+/// `tune.alcyon.quic-transport`, and `defaults` timeout lines.
+fn start_quic_for_soft_stop(nbthread: usize, transport: &str, timeouts: &str) -> Alcyon {
+    let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+    let quic = common::reserve_addr();
+    let cfg = format!(
+        "global\n  nbthread {nbthread}\n  tune.alcyon.h3-path mux\n  tune.alcyon.quic-transport {transport}\n\
+         defaults\n  mode http\n  timeout connect 5s\n  timeout server 5s\n{timeouts}\
+         frontend fe\n  bind quic4@{quic} ssl crt {crt} alpn h3\n\
+         \x20 http-request return status 200 content-type text/plain string \"ok\"\n"
+    );
+    let mut f = NamedTempFile::new().expect("cfg file");
+    f.write_all(cfg.as_bytes()).expect("write cfg");
+    let child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon"))
+        .arg("-db")
+        .arg("-f")
+        .arg(f.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn alcyon");
+    thread::sleep(Duration::from_millis(250));
+    Alcyon { child, quic, _cfg: f }
+}
+
+/// Sends a QUIC client Initial to `dst` and returns `(endpoint, handle, conn, sock, server_flight)`
+/// without feeding `server_flight` back into `conn` (leaving the server half-open).
+fn start_half_open_quic(dst: SocketAddr) -> (Endpoint, ConnectionHandle, Connection, UdpSocket, Vec<Vec<u8>>) {
+    let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls")
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(Any))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let ccfg = ClientConfig::new(std::sync::Arc::new(QuicClientConfig::try_from(tls).expect("quic tls")));
+    let mut ep = Endpoint::new(std::sync::Arc::new(EndpointConfig::default()), None, false, None);
+    let (h, mut conn) = ep.connect(Instant::now(), ccfg, dst, "localhost").expect("connect");
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("client udp");
+    sock.set_read_timeout(Some(Duration::from_millis(500))).expect("timeout");
+    let mut buf = Vec::with_capacity(1500);
+    while let Some(t) = conn.poll_transmit(Instant::now(), 1, &mut buf) {
+        sock.send_to(&buf[..t.size], dst).expect("send initial");
+        buf.clear();
+    }
+    let mut flight = Vec::new();
+    let mut rx = [0u8; 65535];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut rx) {
+            Ok((n, _)) => {
+                flight.push(rx[..n].to_vec());
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+            }
+            Err(_) if !flight.is_empty() => break,
+            Err(_) => {}
+        }
+    }
+    assert!(!flight.is_empty(), "server never answered Initial");
+    (ep, h, conn, sock, flight)
+}
+
+/// T715: a half-open QUIC connection (Initial received, no further client packet) must not
+/// hold a soft stop (`SIGUSR1`) for quinn/fused's 30 s idle timeout. Measured on HAProxy
+/// 3.5-dev11 (`~/reference/haproxy-quic/haproxy`, `src/quic_conn.c:1887`): the handshake
+/// expires at `timeout client-hs` (defaulting to `timeout client`), silently releasing the
+/// connection so the soft stop exits at ~2.0 s (`timeout client 2s` -> 2.05 s;
+/// `timeout client 10s` + `timeout client-hs 2s` -> 2.03 s).
+#[test]
+fn half_open_quic_soft_stop_follows_handshake_timeout() {
+    for (transport, nbthread, timeouts) in [
+        ("fused", 1, "  timeout client 1500ms\n"),
+        ("fused", 4, "  timeout client 1500ms\n"),
+        ("quinn", 1, "  timeout client 1500ms\n"),
+        ("quinn", 4, "  timeout client 1500ms\n"),
+        ("fused", 1, "  timeout client 10s\n  timeout client-hs 1500ms\n"),
+        ("quinn", 1, "  timeout client 10s\n  timeout client-hs 1500ms\n"),
+    ] {
+        let mut srv = start_quic_for_soft_stop(nbthread, transport, timeouts);
+        let (_ep, _h, _conn, _sock, _flight) = start_half_open_quic(srv.quic);
+        let t0 = Instant::now();
+        srv.usr1();
+        assert!(
+            srv.exited_within(Duration::from_secs(4)),
+            "half-open QUIC held soft stop past 4 s (transport={transport}, nbthread={nbthread}, timeouts={timeouts:?})"
+        );
+        // Must not cut the handshake immediately on SIGUSR1 (HAProxy lets a moving handshake finish).
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1000),
+            "half-open QUIC was cut too early ({:?}) for transport={transport}",
+            t0.elapsed()
+        );
+    }
+}
+
+/// T715: a QUIC handshake that is still moving when `SIGUSR1` arrives must be allowed to
+/// finish (not cut at once on the signal), serve/drain cleanly, and let the process exit.
+#[test]
+fn half_open_quic_handshake_still_moving_finishes_after_soft_stop() {
+    for transport in ["fused", "quinn"] {
+        let mut srv = start_quic_for_soft_stop(1, transport, "  timeout client 5s\n");
+        let (mut ep, h, mut conn, sock, flight) = start_half_open_quic(srv.quic);
+        srv.usr1();
+        thread::sleep(Duration::from_millis(150));
+        let now = Instant::now();
+        for pkt in flight {
+            if let Some(alcyon_quic::quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+                ep.handle(now, srv.quic, None, None, pkt.as_slice().into(), &mut Vec::new())
+            {
+                conn.handle_event(ev);
+            }
+        }
+        let mut handshaken = false;
+        let mut rx = [0u8; 65535];
+        let mut tx = Vec::with_capacity(1500);
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !handshaken {
+            let now = Instant::now();
+            while let Some(t) = conn.poll_transmit(now, 1, &mut tx) {
+                let _ = sock.send_to(&tx[..t.size], srv.quic);
+                tx.clear();
+            }
+            while let Some(ev) = conn.poll() {
+                if matches!(ev, alcyon_quic::quinn_proto::Event::Connected) {
+                    handshaken = true;
+                }
+            }
+            while let Some(ep_ev) = conn.poll_endpoint_events() {
+                if let Some(cev) = ep.handle_event(h, ep_ev) {
+                    conn.handle_event(cev);
+                }
+            }
+            if let Ok((n, _)) = sock.recv_from(&mut rx) {
+                if let Some(alcyon_quic::quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) =
+                    ep.handle(Instant::now(), srv.quic, None, None, rx[..n].into(), &mut Vec::new())
+                {
+                    conn.handle_event(ev);
+                }
+            }
+        }
+        assert!(handshaken, "handshake did not complete after SIGUSR1 (transport={transport})");
+        assert!(
+            srv.exited_within(Duration::from_secs(5)),
+            "server did not exit after moving handshake completed (transport={transport})"
+        );
+    }
+}
+
+/// T715: a connection that completes its handshake stays open past `timeout client-hs` and
+/// continues serving requests until `timeout client`.
+#[test]
+fn completed_quic_connection_stays_open_past_handshake_timeout() {
+    for transport in ["fused", "quinn"] {
+        let srv = start_quic_for_soft_stop(1, transport, "  timeout client 10s\n  timeout client-hs 1s\n");
+        let mut cl = Client::connect(srv.quic);
+        // Drive the client so its Finished + SETTINGS actually reach the server, then wait past
+        // `timeout client-hs` (1 s) while idle.
+        cl.run_until(Duration::from_millis(1500), |_| false);
+        let id = cl.open(&get(b"/after-hs-timeout"), true);
+        let o = cl.outcome(id);
+        assert_eq!((o.status, o.fin), (Some(200), true), "transport={transport}: {o:?}");
+        cl.conn.close(Instant::now(), alcyon_quic::quinn_proto::VarInt::from_u32(0), Default::default());
+        cl.run_until(Duration::from_millis(100), |_| false);
+    }
+}
+
+/// T715: when a completed connection closes and its slot is reused by a half-open connection,
+/// only the second (half-open) connection expires at `timeout client-hs` and the soft stop
+/// exits cleanly.
+#[test]
+fn reused_quic_slot_expires_only_the_second_half_open_connection() {
+    for transport in ["fused", "quinn"] {
+        let mut srv = start_quic_for_soft_stop(1, transport, "  timeout client 10s\n  timeout client-hs 1500ms\n");
+        // Connection 1 completes, serves a request, and closes, freeing slot 0.
+        {
+            let mut cl = Client::connect(srv.quic);
+            let id = cl.open(&get(b"/first"), true);
+            let o = cl.outcome(id);
+            assert_eq!((o.status, o.fin), (Some(200), true), "transport={transport}: {o:?}");
+            cl.conn.close(Instant::now(), alcyon_quic::quinn_proto::VarInt::from_u32(0), Default::default());
+            cl.run_until(Duration::from_millis(150), |_| false);
+        }
+        thread::sleep(Duration::from_millis(200));
+        // Connection 2 reuses the freed slot and stays half-open.
+        let (_ep, _h, _conn, _sock, _flight) = start_half_open_quic(srv.quic);
+        let t0 = Instant::now();
+        srv.usr1();
+        assert!(
+            srv.exited_within(Duration::from_secs(4)),
+            "reused half-open slot held soft stop past 4 s (transport={transport})"
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1000),
+            "reused half-open slot cut too early ({:?}) (transport={transport})",
+            t0.elapsed()
+        );
+    }
+}
