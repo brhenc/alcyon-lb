@@ -1122,36 +1122,16 @@ pub(crate) fn parse_gpc_array_action(
             format!("invalid {} ID '{act_str}'. {expects}", what.to_lowercase())
         }));
     };
-    // `stktable_parse_array_idx`: the digits, which must be followed by the comma, and the
-    // index must be below `STKTABLE_MAX_DT_ARRAY_SIZE` (100).
+    // `stktable_parse_array_idx`: digits only, below `STKTABLE_MAX_DT_ARRAY_SIZE`, then the comma.
     let digits = args.bytes().take_while(u8::is_ascii_digit).count();
-    let Some(after) = args[digits..].strip_prefix(',') else {
+    let idx = args[..digits].parse::<usize>().unwrap_or(usize::MAX);
+    let Some(after) = args[digits..].strip_prefix(',').filter(|_| idx < STKTABLE_MAX_DT_ARRAY_SIZE) else {
         return Err(err(if add {
-            format!(
-                "Missing or invalid gpc ID. Expects {act_str}(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"
-            )
+            format!("Missing or invalid gpc ID. Expects {act_str}(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99")
         } else {
-            format!(
-                "Missing or invalid {} ID '{act_str}'. {expects} with <{} ID> between 0 and 99",
-                what.to_lowercase(),
-                what
-            )
+            format!("Missing or invalid {} ID '{act_str}'. {expects} with <{what} ID> between 0 and 99", what.to_lowercase())
         }));
     };
-    let idx = args[..digits].parse::<usize>().unwrap_or(usize::MAX);
-    if idx >= STKTABLE_MAX_DT_ARRAY_SIZE {
-        return Err(err(if add {
-            format!(
-                "Missing or invalid gpc ID. Expects {act_str}(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"
-            )
-        } else {
-            format!(
-                "Missing or invalid {} ID '{act_str}'. {expects} with <{} ID> between 0 and 99",
-                what.to_lowercase(),
-                what
-            )
-        }));
-    }
     let sc_digits = after.strip_prefix('-').map_or(0, |_| 1) + after.trim_start_matches('-').bytes().take_while(u8::is_ascii_digit).count();
     let Some(tail) = after[sc_digits..].strip_prefix(')').filter(|t| t.is_empty()) else {
         return Err(err(format!(

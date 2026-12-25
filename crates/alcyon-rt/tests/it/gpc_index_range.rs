@@ -60,6 +60,20 @@ const ROWS: &[Row] = &[
         rule: "tcp-request connection sc-inc-gpc(1x,0)",
         expect: Some("Missing or invalid gpc ID 'sc-inc-gpc(1x,0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
     },
+    // no digits, a sign, more than an unsigned long holds; leading zeros are fine
+    Row {
+        rule: "tcp-request connection sc-inc-gpc(,0)",
+        expect: Some("Missing or invalid gpc ID 'sc-inc-gpc(,0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
+    },
+    Row {
+        rule: "tcp-request connection sc-inc-gpc(+1,0)",
+        expect: Some("Missing or invalid gpc ID 'sc-inc-gpc(+1,0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
+    },
+    Row {
+        rule: "tcp-request connection sc-inc-gpc(99999999999999999999999,0)",
+        expect: Some("Missing or invalid gpc ID 'sc-inc-gpc(99999999999999999999999,0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
+    },
+    Row { rule: "tcp-request connection sc-inc-gpc(0099,0)", expect: None },
     // A8: a gpt index of 100 is out of range
     Row {
         rule: "tcp-request connection sc-set-gpt(100,0) 1",

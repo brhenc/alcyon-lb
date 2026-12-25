@@ -12,12 +12,6 @@ use alcyon_sample::argspec::check_typed_expr;
 
 const RANGE_ERR: &str = "invalid array index 100, must be between 0 and 99";
 
-/// One fetch or converter and the first-argument index it should be rejected with.
-struct Row<'a> {
-    /// The expression as it would appear after `set-var(txn.x)` or as a converter.
-    expr: &'a str,
-}
-
 fn reject(expr: &str) -> String {
     check_typed_expr(expr, false)
         .err()
