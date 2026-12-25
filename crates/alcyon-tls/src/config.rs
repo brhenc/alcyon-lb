@@ -785,18 +785,174 @@ pub(crate) fn cert_names(certs: &[CertificateDer<'static>]) -> Vec<String> {
     names
 }
 
-/// Identity of the config a bind would build: its options and the size and mtime of every
-/// file it reads, so a renewed certificate is never served from a stale entry. `None`
-/// when a file cannot be inspected (the build then reports the real error).
-pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
+/// Metadata stamp of a file on disk: `(len, mtime_nanos, ino)`. Including the inode catches
+/// atomic rename replacements even within one coarse filesystem timestamp tick.
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u128, u64)> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    #[cfg(unix)]
+    let ino = m.ino();
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((m.len(), t.as_nanos(), ino))
+}
+
+fn push_file_stamp(k: &mut String, tag: &str, path: &std::path::Path) -> Option<()> {
     use std::fmt::Write as _;
-    let mut k = format!(
-        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+    let (len, nanos, ino) = file_stamp(path)?;
+    let _ = write!(k, "|{tag}:{}:{len}:{nanos}:{ino}", path.display());
+    Some(())
+}
+
+fn push_hex(k: &mut String, bytes: &[u8]) {
+    use std::fmt::Write as _;
+    for b in bytes {
+        let _ = write!(k, "{b:02x}");
+    }
+}
+
+fn push_ca_ref(k: &mut String, tag: &str, path: &str, allow_system_ca: bool) -> Option<()> {
+    use std::fmt::Write as _;
+    if allow_system_ca && path == "@system-ca" {
+        let env_file = std::env::var("SSL_CERT_FILE").ok();
+        let _ = write!(k, "|{tag}:@system-ca:{env_file:?}");
+        if let Some(p) = env_file.as_deref() {
+            if let Some((len, nanos, ino)) = file_stamp(std::path::Path::new(p)) {
+                let _ = write!(k, ":{len}:{nanos}:{ino}");
+            }
+        }
+        return Some(());
+    }
+    push_file_stamp(k, tag, std::path::Path::new(path))
+}
+
+fn push_sidecar_key(
+    k: &mut String,
+    path: &std::path::Path,
+    extra_files: alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) {
+    if !extra_files.key {
+        return;
+    }
+    let base = if del_ext && path.extension().and_then(|e| e.to_str()) == Some("crt") {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    };
+    let key_path = with_key_ext(&base);
+    if let Some((len, nanos, ino)) = file_stamp(&key_path) {
+        use std::fmt::Write as _;
+        let _ = write!(k, "|sidecar-key:{}:{len}:{nanos}:{ino}", key_path.display());
+    }
+}
+
+fn push_crt_ref(
+    k: &mut String,
+    tag: &str,
+    spec: &str,
+    stores: &CrtStoreMap,
+    extra_files: alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Option<()> {
+    use std::fmt::Write as _;
+    if let Some(entry) = stores.get(spec) {
+        let _ = write!(k, "|{tag}:s:{spec}:");
+        push_hex(k, &entry.fingerprint);
+        return Some(());
+    }
+    let path = std::path::Path::new(spec);
+    if std::fs::metadata(path).ok()?.is_dir() {
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(path).ok()? {
+            files.push(e.ok()?.path());
+        }
+        files.sort();
+        let _ = write!(k, "|{tag}:d:{spec}");
+        for f in files {
+            push_file_stamp(k, tag, &f)?;
+        }
+        return Some(());
+    }
+    push_file_stamp(k, tag, path)?;
+    push_sidecar_key(k, path, extra_files, del_ext);
+    Some(())
+}
+
+fn push_crt_lists(
+    k: &mut String,
+    lists: &alcyon_config::ast::CrtLists,
+    stores: &CrtStoreMap,
+    extra_files: alcyon_config::SslExtraFiles,
+    del_ext: bool,
+) -> Option<()> {
+    use std::fmt::Write as _;
+    let mut seen = std::collections::BTreeSet::new();
+    for (pos, file) in &lists.files {
+        // Its name too: `add ssl crt-list` edits one list, not every list that reads the same.
+        let _ = write!(k, "|crt-list {pos}:{file}:");
+        // The text itself: it says what the names and per-line options are.
+        let text = std::fs::read(file).ok()?;
+        k.push_str(&String::from_utf8_lossy(&text));
+        for e in crtlist::read(file, (&lists.base, &lists.ca_base)).ok()?.0 {
+            if seen.insert(Arc::clone(&e.crt)) {
+                push_crt_ref(k, "list-crt", &e.crt, stores, extra_files, del_ext)?;
+            }
+            if let Some(opts) = &e.options {
+                if let Some(p) = opts.ca_file.as_deref() {
+                    push_ca_ref(k, "list-ca", p, true)?;
+                }
+                if let Some(p) = opts.ca_verify_file.as_deref() {
+                    push_ca_ref(k, "list-cav", p, true)?;
+                }
+                if let Some(p) = opts.crl_file.as_deref() {
+                    push_ca_ref(k, "list-crl", p, false)?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Identity of the config a bind would build: its provider, session cache/lifetime, every TLS
+/// option read by [`BindPlan::of`], [`BindPlan::settings`], [`BindPlan::versions`], `build`, and
+/// `make_variants`, the content fingerprint of every `crt-store` entry it references, and the
+/// size/mtime/inode of every file it reads, so a renewed certificate is never served from a stale
+/// entry. Returns `None` when any referenced file or directory cannot be inspected (the caller
+/// must then build the bind without consulting or storing in the shared cache).
+pub(crate) fn shared_key(
+    bind: &BindConfig,
+    kind: crate::TlsCryptoProvider,
+    stores: &CrtStoreMap,
+    session_cache_size: usize,
+    session_lifetime: u32,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let extra_files = bind.ssl_load_extra_files.unwrap_or_default();
+    let del_ext = bind.ssl_load_extra_del_ext.unwrap_or(false);
+    let crt_list_meta = bind
+        .crt_lists
+        .as_deref()
+        .map(|l| (&l.base, &l.ca_base, &l.early_data));
+    let mut k = String::new();
+    let _ = write!(
+        k,
+        "prov={}|cache={session_cache_size}|life={session_lifetime}|crt={:?}|dc={:?}|dc_pos={}|alpn={:?}|no_alpn={}|quic={}|min={:?}|max={:?}",
+        kind.name(),
         bind.crt,
+        bind.default_crt,
+        bind.default_crt_pos,
         bind.alpn,
+        bind.no_alpn,
         bind.quic,
         bind.min_ver,
         bind.max_ver,
+    );
+    let _ = write!(
+        k,
+        "|verify={:?}|ca={:?}|cav={:?}|crl={:?}|crt_ign={:?}|ca_ign={:?}|no_ca={}|tickets={:?}|0rtt={:?}|tk={:?}|strict_sni={:?}",
         bind.verify(),
         bind.ca_file(),
         bind.ca_verify_file(),
@@ -805,61 +961,57 @@ pub(crate) fn shared_key(bind: &BindConfig) -> Option<String> {
         bind.ca_ignore_err(),
         bind.no_ca_names(),
         bind.tls_tickets,
-        bind.no_alpn,
-        bind.strict_sni,
-        bind.default_crt,
+        bind.allow_0rtt,
         bind.tls_ticket_keys,
+        bind.strict_sni,
     );
-    for (tag, opt) in [
-        ("ca", bind.ca_file()),
-        ("cav", bind.ca_verify_file()),
-        ("crl", bind.crl_file()),
-    ] {
-        if let Some(p) = opt.filter(|p| !p.starts_with('@')) {
-            let m = std::fs::metadata(p).ok()?;
-            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            let _ = write!(k, "|{tag}:{p}:{}:{}", m.len(), t.as_nanos());
+    let _ = write!(
+        k,
+        "|ciphers={:?}|csuites={:?}|pref_cli={}|maxrec={}|keylog={}|issuers={:?}|skip_self={}|extra={:?}|del_ext={}|lists={:?}",
+        bind.ciphers,
+        bind.ciphersuites,
+        bind.prefer_client_ciphers,
+        bind.ssl_maxrecord,
+        bind.ssl_keylog,
+        bind.issuers_chain_path,
+        bind.skip_self_issued_ca,
+        extra_files,
+        del_ext,
+        crt_list_meta,
+    );
+    if let Some(p) = bind.ca_file() {
+        push_ca_ref(&mut k, "ca", p, true)?;
+    }
+    if let Some(p) = bind.ca_verify_file() {
+        push_ca_ref(&mut k, "cav", p, true)?;
+    }
+    if let Some(p) = bind.crl_file() {
+        push_ca_ref(&mut k, "crl", p, false)?;
+    }
+    if let Some(p) = bind.tls_ticket_keys.as_deref() {
+        push_file_stamp(&mut k, "ticket-keys", p)?;
+    }
+    if let Some(dir) = bind.issuers_chain_path.as_deref() {
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(dir).ok()? {
+            let p = e.ok()?.path();
+            if p.is_file() {
+                files.push(p);
+            }
+        }
+        files.sort();
+        for f in files {
+            push_file_stamp(&mut k, "issuer", &f)?;
         }
     }
     if let Some(dc) = bind.default_crt.as_deref() {
-        let path = std::path::Path::new(dc);
-        let m = std::fs::metadata(path).ok()?;
-        let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        let _ = write!(k, "|default-crt:{dc}:{}:{}", m.len(), t.as_nanos());
+        push_crt_ref(&mut k, "default-crt", dc, stores, extra_files, del_ext)?;
     }
     if let Some(lists) = bind.crt_lists.as_deref() {
-        let mut seen = std::collections::BTreeSet::new();
-        for (pos, file) in &lists.files {
-            // Its name too: `add ssl crt-list` edits one list, not every list that reads the same.
-            let _ = write!(k, "|crt-list {pos}:{file}:");
-            // The text itself: it says what the names are.
-            let text = std::fs::read(file).ok()?;
-            k.push_str(&String::from_utf8_lossy(&text));
-            for e in crtlist::read(file, (&lists.base, &lists.ca_base)).ok()?.0 {
-                if !e.crt.starts_with('@') && seen.insert(Arc::clone(&e.crt)) {
-                    let m = std::fs::metadata(&*e.crt).ok()?;
-                    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-                    let _ = write!(k, "|{}:{}:{}", e.crt, m.len(), t.as_nanos());
-                }
-            }
-        }
+        push_crt_lists(&mut k, lists, stores, extra_files, del_ext)?;
     }
     for c in &bind.crt {
-        let path = std::path::Path::new(c);
-        let mut files = Vec::new();
-        if std::fs::metadata(path).ok()?.is_dir() {
-            for e in std::fs::read_dir(path).ok()? {
-                files.push(e.ok()?.path());
-            }
-            files.sort();
-        } else {
-            files.push(path.to_path_buf());
-        }
-        for f in files {
-            let m = std::fs::metadata(&f).ok()?;
-            let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            let _ = write!(k, "|{}:{}:{}", f.display(), m.len(), t.as_nanos());
-        }
+        push_crt_ref(&mut k, "crt", c, stores, extra_files, del_ext)?;
     }
     Some(k)
 }
@@ -888,7 +1040,7 @@ impl Loader<'_> {
     /// One certificate: an entry of a `crt-store` by its reference (`@web/e`), else a file.
     fn one(&mut self, path: &str, line: Option<Line>) -> Result<(), String> {
         let (certs, key, path) = if let Some(entry) = self.stores.get(path) {
-            (entry.0.clone(), entry.1.clone_key(), entry.2.clone())
+            (entry.certs.clone(), entry.key.clone_key(), entry.path.clone())
         } else if let Some(p) = self.pairs.iter().find(|p| p.path == std::path::Path::new(path)) {
             // A list may name one on many lines.
             (p.certs.clone(), p.key.clone_key(), p.path.clone())
@@ -1088,6 +1240,33 @@ fn read_pem_items(
     Ok((certs, private_key))
 }
 
+/// Fingerprint of a loaded `crt-store` entry: SHA-256 over its source path(s), certificate chain
+/// DER bytes, and private key DER bytes. Ties any cached bind using `@store/name` to the exact
+/// loaded material so a renewed certificate or a second config in the same process never collides.
+fn store_entry_fingerprint(
+    cert_path: &std::path::Path,
+    key_path: Option<&std::path::Path>,
+    certs: &[CertificateDer<'static>],
+    key: &PrivateKeyDer<'static>,
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let feed = |h: &mut sha2::Sha256, tag: u8, bytes: &[u8]| {
+        h.update([tag]);
+        h.update((bytes.len() as u64).to_be_bytes());
+        h.update(bytes);
+    };
+    feed(&mut h, b'P', cert_path.as_os_str().as_encoded_bytes());
+    if let Some(kp) = key_path {
+        feed(&mut h, b'K', kp.as_os_str().as_encoded_bytes());
+    }
+    for cert in certs {
+        feed(&mut h, b'C', cert.as_ref());
+    }
+    feed(&mut h, b'S', key.secret_der());
+    h.finalize().into()
+}
+
 /// Loads a `crt-store` entry: a certificate file plus, optionally, a separate key file.
 ///
 /// When a separate key file is given, the key is read from it; otherwise the key must be in
@@ -1095,7 +1274,7 @@ fn read_pem_items(
 pub(crate) fn load_store_entry(
     cert_path: &std::path::Path,
     key_path: Option<&std::path::Path>,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), std::path::PathBuf> {
+) -> Result<CrtStoreEntry, std::path::PathBuf> {
     // The error is the file that could not be used, which is what `HAProxy` names.
     let (certs, key_in_cert) = read_pem_items(cert_path).map_err(|_| cert_path.to_path_buf())?;
     if certs.is_empty() {
@@ -1105,15 +1284,22 @@ pub(crate) fn load_store_entry(
         Some(k) => read_pem_items(k).ok().and_then(|(_, key)| key).ok_or_else(|| k.to_path_buf())?,
         None => key_in_cert.ok_or_else(|| cert_path.to_path_buf())?,
     };
-    Ok((certs, key, cert_path.to_path_buf()))
+    let fingerprint = store_entry_fingerprint(cert_path, key_path, &certs, &key);
+    Ok(CrtStoreEntry { certs, key, path: cert_path.to_path_buf(), fingerprint })
 }
 
-/// A loaded `crt-store`: the reference name (e.g. `@web/e`) mapped to its loaded certificate
-/// chain, private key, and the certificate path (for error messages).
-pub type CrtStoreMap = std::collections::HashMap<
-    String,
-    (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf),
->;
+/// One loaded entry of a `crt-store`: its certificate chain, private key, certificate path
+/// (for error messages and `show ssl cert`), and content fingerprint (for bind cache isolation).
+#[derive(Debug)]
+pub struct CrtStoreEntry {
+    pub(crate) certs: Vec<CertificateDer<'static>>,
+    pub(crate) key: PrivateKeyDer<'static>,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) fingerprint: [u8; 32],
+}
+
+/// A loaded `crt-store`: the reference name (e.g. `@web/e`) mapped to its loaded entry.
+pub type CrtStoreMap = std::collections::HashMap<String, CrtStoreEntry>;
 
 /// Joins a base directory with a path, the way `HAProxy`'s `path_base` does: an absolute path
 /// is kept as is, a relative one is prefixed with the base.
@@ -1159,7 +1345,7 @@ fn load_entry(
     entry: &alcyon_config::ast::CrtStoreEntry,
     crt_base: Option<&str>,
     key_base: Option<&str>,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, std::path::PathBuf), String> {
+) -> Result<CrtStoreEntry, String> {
     let crt_path = resolve_path(crt_base, entry.crt.as_str());
     let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
     load_store_entry(&crt_path, key_path.as_deref())
@@ -1183,9 +1369,9 @@ pub fn jwt_certs(
         let crt_base = section.crt_base.as_deref().or(global_base);
         for entry in &section.entries {
             let cert = if entry.jwt {
-                let (_, mut key, _) = load_entry(entry, crt_base, section.key_base.as_deref())?;
-                let cert = JwtCert::from_key(&key);
-                zeroize::Zeroize::zeroize(&mut key);
+                let mut loaded = load_entry(entry, crt_base, section.key_base.as_deref())?;
+                let cert = JwtCert::from_key(&loaded.key);
+                zeroize::Zeroize::zeroize(&mut loaded.key);
                 cert
             } else {
                 JwtCert::Unavailable
