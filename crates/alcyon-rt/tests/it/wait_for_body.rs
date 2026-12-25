@@ -776,10 +776,11 @@ fn a_response_without_a_body_is_not_held() {
     let log = logs.local_addr().expect("addr");
     let srv = scripted(vec![Step::Send(b"HTTP/1.1 204 No Content\r\n\r\n")]);
     let (_i, fe) = start(&res_cfg("http-response wait-for-body time 2s"), srv, Some(log));
-    let (resp, first) = get(fe, Duration::from_millis(1000));
+    let (resp, first) = get(fe, Duration::from_millis(1800));
     assert!(resp.starts_with("HTTP/1.1 204"), "{resp}");
     assert_eq!(res_header(&resp, "x-len").as_deref(), Some("0"), "{resp}");
-    assert!(first.expect("answer") < Duration::from_millis(250));
+    // Well under the 2 s timer, with room for a loaded host (250 ms failed beside a build).
+    assert!(first.expect("answer") < Duration::from_millis(1500));
 }
 
 #[test]

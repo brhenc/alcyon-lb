@@ -16372,8 +16372,10 @@ impl EngineDispatcher<'_> {
             log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
             let sess = &mut entry.sess;
             if let Some(t) = sess.core.strm.txn.as_mut() {
-                if t.body_wait.is_some() {
-                    // Held for the body: the rules go on from the wait when it is here.
+                if t.body_wait.is_some() && !t.local {
+                    // Held for the body: the rules go on from the wait when it is here. Not
+                    // those of a request answered 408 at `timeout client`, whose wait stays
+                    // for the log (T717).
                     t.req_rules_done = false;
                 } else {
                     // The rules have had their way with the head; it is final now.
