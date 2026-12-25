@@ -1294,15 +1294,103 @@ impl Cluster {
         cluster
     }
 
-    /// No node of `up` learns the table any more. A lesson that is on its way holds counts from
-    /// when it was sent, and they replace what the node that asked has counted since.
+    /// No node of `up` learns the table any more, and every pair of running nodes is
+    /// connected with all pushed updates acknowledged. When `restarted` just came back after
+    /// the other nodes ran a round, each other node must also have finished either teaching it
+    /// (at most one teacher) or pushing and getting its backlog acknowledged, so no stale
+    /// backlog can cross a new update in flight (T714).
     fn settled(&self, up: &[usize]) {
-        for &i in up {
-            let finished = |all: &str| {
+        self.settled_after(up, None);
+    }
+
+    fn settled_after(&self, up: &[usize], restarted: Option<usize>) {
+        let names = ["a", "b", "c", "d"];
+        let ready = || {
+            let shows: Vec<(usize, String)> = up.iter().map(|&i| (i, self.nodes[i].cli("show peers"))).collect();
+            let by_idx = |idx: usize| shows.iter().find(|(i, _)| *i == idx).map(|(_, s)| s.as_str()).unwrap();
+            let mut teachers_of_restarted = 0usize;
+            for &(i, ref all) in &shows {
                 let flags = all.split_once(" flags=0x").and_then(|(_, l)| u32::from_str_radix(l.split_whitespace().next()?, 16).ok());
-                all.contains(" resync=FINISHED ") || flags.is_some_and(|f| f & 3 == 3)
-            };
-            assert!(until(|| finished(&self.nodes[i].cli("show peers"))), "node {i} still learns:\n{}", self.nodes[i].cli("show peers"));
+                if !(all.contains(" resync=FINISHED ") || flags.is_some_and(|f| f & 3 == 3)) {
+                    return false;
+                }
+                for &j in up {
+                    if i == j {
+                        continue;
+                    }
+                    let Some(block) = peer_block(all, names[j]) else { return false };
+                    if !block.contains("app_state=RUNNING")
+                        || !block.contains("last_status=ESTA")
+                        || !block.contains("learn_state=NOTASSIGNED")
+                        || block.contains("teach_state=PROCESSING")
+                    {
+                        return false;
+                    }
+                    let tables = peer_tables(block);
+                    if tables.is_empty() {
+                        return false;
+                    }
+                    let mut is_teacher_for_j = false;
+                    for t in &tables {
+                        if let (Some(update), Some(localupdate)) = (t.update, t.localupdate) {
+                            // HAProxy `show peers`: `st->last_pushed` is what HAProxy sent,
+                            // `st->update` is what the peer acked, and `st->last_acked` mirrors
+                            // `st->last_get` (what HAProxy acked back). If an ACK from `j`
+                            // arrived while HAProxy was in `PEER_F_TEACH_PROCESS`, HAProxy
+                            // ignored it and `st->update` stays at `teaching_origin`, while
+                            // `j`'s `last_get` already equals `t.last_pushed`.
+                            let j_got = peer_block(by_idx(j), names[i])
+                                .and_then(|b| peer_tables(b).into_iter().find(|jt| jt.name == t.name))
+                                .map(|jt| jt.last_get);
+                            if t.last_pushed != localupdate || t.last_acked != t.last_get {
+                                return false;
+                            }
+                            if update != localupdate && j_got != Some(t.last_pushed) {
+                                return false;
+                            }
+                            if restarted == Some(j) && t.last_pushed > 0 && j_got == Some(0) {
+                                is_teacher_for_j = true;
+                            }
+                        } else {
+                            // Alcyon `show peers`: normal updates are acked (`last_acked == last_pushed`),
+                            // while a completed lesson leaves `last_acked == 0 && last_pushed > 0`.
+                            if t.last_acked != t.last_pushed {
+                                if t.last_acked == 0 && t.last_pushed > 0 {
+                                    is_teacher_for_j = true;
+                                } else {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if restarted == Some(j) && is_teacher_for_j {
+                        teachers_of_restarted += 1;
+                    }
+                }
+            }
+            restarted.is_none() || teachers_of_restarted <= 1
+        };
+        // After a restart, require two consecutive ready snapshots separated by 50 ms so a
+        // freshly-established session that has not run its first `Link::send` pass yet
+        // (`last_pushed=0`) cannot slip through before pushing its backlog, while a session
+        // whose backlog was already acked on an earlier colliding connection (`last_pushed=0`
+        // permanently) still settles cleanly.
+        let mut confirmed = false;
+        let stable = || {
+            if !ready() {
+                confirmed = false;
+                return false;
+            }
+            if restarted.is_none() || confirmed {
+                return true;
+            }
+            confirmed = true;
+            std::thread::sleep(Duration::from_millis(50));
+            ready()
+        };
+        if !until(stable) {
+            let dump: String = up.iter().map(|&i| format!("-- node {i} --\n{}", self.nodes[i].cli("show peers"))).collect();
+            panic!("cluster {up:?} (restarted={restarted:?}) did not settle:\n{dump}");
         }
     }
 
@@ -1351,11 +1439,79 @@ impl Cluster {
     }
 
     fn all_agree(&self, up: &[usize]) {
-        self.settled(up);
+        self.all_agree_after(up, None);
+    }
+
+    fn all_agree_after(&self, up: &[usize], restarted: Option<usize>) {
+        self.settled_after(up, restarted);
         for key in self.told.keys() {
             self.agree(key, up);
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct PeerTableState {
+    name: String,
+    last_acked: u32,
+    last_pushed: u32,
+    last_get: u32,
+    update: Option<u32>,
+    localupdate: Option<u32>,
+}
+
+/// Extracts the `show peers` section belonging to remote peer `name`.
+fn peer_block<'a>(show: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("id={name}(remote,");
+    let mut start = None;
+    let mut offset = 0usize;
+    for line in show.split_inclusive('\n') {
+        if start.is_none() {
+            if line.contains(&needle) {
+                start = Some(offset);
+            }
+        } else if line.starts_with("  ") && !line.starts_with("   ") {
+            return Some(&show[start.unwrap()..offset]);
+        }
+        offset += line.len();
+    }
+    start.map(|s| &show[s..])
+}
+
+/// Parses the per-table cursor lines inside a `peer_block` for both Alcyon and HAProxy.
+fn peer_tables(block: &str) -> Vec<PeerTableState> {
+    let parse_u32 = |line: &str, key: &str| -> Option<u32> {
+        line.split_whitespace().find_map(|tok| tok.strip_prefix(key)?.parse().ok())
+    };
+    let parse_str = |line: &str, key: &str| -> Option<String> {
+        line.split_whitespace().find_map(|tok| tok.strip_prefix(key).map(str::to_owned))
+    };
+    let mut out = Vec::new();
+    let mut pending_name = String::new();
+    for line in block.lines() {
+        if line.contains("local_id=") && line.contains(" id=") {
+            if let Some(name) = parse_str(line, "id=") {
+                pending_name = name;
+            }
+        } else if line.contains("last_acked=") && line.contains("last_pushed=") && line.contains("last_get=") {
+            out.push(PeerTableState {
+                name: std::mem::take(&mut pending_name),
+                last_acked: parse_u32(line, "last_acked=").unwrap_or(0),
+                last_pushed: parse_u32(line, "last_pushed=").unwrap_or(0),
+                last_get: parse_u32(line, "last_get=").unwrap_or(0),
+                update: parse_u32(line, "update="),
+                localupdate: None,
+            });
+        } else if line.contains("localupdate=") {
+            if let Some(last) = out.last_mut() {
+                if let Some(name) = parse_str(line, "id=") {
+                    last.name = name;
+                }
+                last.localupdate = parse_u32(line, "localupdate=");
+            }
+        }
+    }
+    out
 }
 
 impl Node {
@@ -1413,14 +1569,14 @@ fn three_nodes_agree(third: &Path) {
     assert!(until(|| before.0.try_wait().expect("wait").is_some()), "the process before is still there");
     cluster.round(&[a, b]);
     cluster.nodes[c].start(&[]);
-    cluster.all_agree(&[a, b, c]);
+    cluster.all_agree_after(&[a, b, c], Some(c));
     cluster.round(&[a, b, c]);
 
     // One of the two restarts.
     cluster.stop(b);
     cluster.round(&[a, c]);
     cluster.nodes[b].start(&[]);
-    cluster.all_agree(&[a, b, c]);
+    cluster.all_agree_after(&[a, b, c], Some(b));
     cluster.round(&[a, b, c]);
     cluster.stop(c);
 }
@@ -1434,5 +1590,192 @@ fn three_nodes_agree_over_restarts_and_a_reload() {
 fn two_nodes_and_haproxy_agree_over_restarts_and_a_reload() {
     if let Some(haproxy) = common::reference("haproxy/haproxy") {
         three_nodes_agree(&haproxy);
+    }
+}
+
+/// T714: documents HAProxy 3.6-dev1's (and Alcyon's) current peers behaviour when a restarted
+/// node `b` learns `k0 = 2` from `c`, handles `k0 = 3` locally, and then reconnects to `a`
+/// while `a` still has its stale backlog (`k0 = 2`) from when `b` was down. Because the two
+/// updates cross in flight and the protocol overwrites on arrival without re-pushing remote
+/// updates, `a` and `c` end at 3 while `b` ends at 2. If Alcyon is later changed to avoid
+/// losing the update, this test will flag the divergence from HAProxy.
+fn t714_crossing_backlog(binary: &Path) {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::Arc;
+
+    const OPEN: u8 = 0;
+    const BLOCK: u8 = 1;
+    const CROSS: u8 = 2;
+
+    let a_addr = common::reserve_addr();
+    let b_addr = common::reserve_addr();
+    let c_addr = common::reserve_addr();
+    let dead_addr = common::reserve_addr();
+
+    let relay_listener = TcpListener::bind("127.0.0.1:0").expect("relay bind");
+    let ab_relay = relay_listener.local_addr().expect("relay addr");
+    let mode = Arc::new(AtomicU8::new(OPEN));
+    let done = Arc::new(AtomicBool::new(false));
+    let crossed = Arc::new(AtomicBool::new(false));
+
+    let mode_r = Arc::clone(&mode);
+    let done_r = Arc::clone(&done);
+    let crossed_r = Arc::clone(&crossed);
+    let relay_thread = std::thread::spawn(move || {
+        let _ = relay_listener.set_nonblocking(true);
+        while !done_r.load(Ordering::Relaxed) {
+            let Ok((from_b, _)) = relay_listener.accept() else {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            let m = mode_r.load(Ordering::Acquire);
+            if m == BLOCK {
+                drop(from_b);
+                continue;
+            }
+            let Ok(to_a) = TcpStream::connect(a_addr) else {
+                drop(from_b);
+                continue;
+            };
+            let _ = from_b.set_nodelay(true);
+            let _ = to_a.set_nodelay(true);
+            if m == OPEN {
+                let (mut b_r, mut a_w) = (from_b.try_clone().unwrap(), to_a.try_clone().unwrap());
+                let (mut a_r, mut b_w) = (to_a, from_b);
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut b_r, &mut a_w);
+                    let _ = a_w.shutdown(std::net::Shutdown::Write);
+                });
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut a_r, &mut b_w);
+                    let _ = b_w.shutdown(std::net::Shutdown::Write);
+                });
+                continue;
+            }
+            let b_sent_post_hs = Arc::new(AtomicBool::new(false));
+            let b_sent_w = Arc::clone(&b_sent_post_hs);
+            let done_c = Arc::clone(&done_r);
+            let crossed_c = Arc::clone(&crossed_r);
+            let (mut b_r, mut a_w) = (from_b.try_clone().unwrap(), to_a.try_clone().unwrap());
+            let (mut a_r, mut b_w) = (to_a, from_b);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut lines = 0usize;
+                let mut post = false;
+                while let Ok(n) = b_r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if a_w.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                    if !post {
+                        let mut i = 0;
+                        while i < n && lines < 3 {
+                            if buf[i] == b'\n' {
+                                lines += 1;
+                            }
+                            i += 1;
+                        }
+                        if lines >= 3 && i < n {
+                            post = true;
+                            b_sent_w.store(true, Ordering::Release);
+                        }
+                    } else {
+                        b_sent_w.store(true, Ordering::Release);
+                    }
+                }
+            });
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let mut hs_done = false;
+                let mut held = Vec::new();
+                let _ = a_r.set_read_timeout(Some(Duration::from_millis(50)));
+                while !done_c.load(Ordering::Relaxed) {
+                    match a_r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if !hs_done {
+                                if let Some(nl) = buf[..n].iter().position(|&c| c == b'\n') {
+                                    let _ = b_w.write_all(&buf[..=nl]);
+                                    hs_done = true;
+                                    held.extend_from_slice(&buf[nl + 1..n]);
+                                } else {
+                                    let _ = b_w.write_all(&buf[..n]);
+                                }
+                            } else if !crossed_c.load(Ordering::Acquire) {
+                                held.extend_from_slice(&buf[..n]);
+                            } else if b_w.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                        Err(_) => break,
+                    }
+                    if hs_done && !held.is_empty() && b_sent_post_hs.load(Ordering::Acquire) && !crossed_c.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(150));
+                        let _ = b_w.write_all(&held);
+                        held.clear();
+                        crossed_c.store(true, Ordering::Release);
+                    }
+                }
+            });
+        }
+    });
+
+    let a = Node::started(binary, "a", &[("a", a_addr), ("b", dead_addr), ("c", c_addr)]);
+    let mut b = Node::started(binary, "b", &[("a", ab_relay), ("b", b_addr), ("c", c_addr)]);
+    let c = Node::started(binary, "c", &[("a", a_addr), ("b", b_addr), ("c", c_addr)]);
+
+    let finished = |n: &Node| {
+        let all = n.cli("show peers");
+        let flags = all.split_once(" flags=0x").and_then(|(_, l)| u32::from_str_radix(l.split_whitespace().next()?, 16).ok());
+        all.contains(" resync=FINISHED ") || flags.is_some_and(|f| f & 3 == 3)
+    };
+    assert!(until(|| finished(&a) && finished(&b) && finished(&c)), "initial settle failed");
+
+    a.count("k0");
+    assert!(until(|| a.counted("k0") == Some((1, 1)) && b.counted("k0") == Some((1, 1)) && c.counted("k0") == Some((1, 1))), "k0=1 failed");
+
+    if binary != alcyon() {
+        b.terminate();
+    }
+    b.process = None;
+    a.count("k0");
+    assert!(until(|| a.counted("k0") == Some((2, 2)) && c.counted("k0") == Some((2, 2))), "k0=2 failed");
+
+    mode.store(BLOCK, Ordering::Release);
+    b.start(&[]);
+    assert!(until(|| finished(&b) && b.counted("k0") == Some((2, 2))), "b resync from c failed");
+
+    b.count("k0");
+    assert!(until(|| b.counted("k0") == Some((3, 3)) && c.counted("k0") == Some((3, 3))), "k0=3 on b/c failed");
+
+    mode.store(CROSS, Ordering::Release);
+    assert!(until(|| crossed.load(Ordering::Acquire) && a.counted("k0") == Some((3, 3))), "cross did not complete");
+    assert!(until(|| b.counted("k0") == Some((2, 2))), "b did not receive a's stale backlog");
+
+    let got = (a.counted("k0"), b.counted("k0"), c.counted("k0"));
+    done.store(true, Ordering::Release);
+    if binary != alcyon() {
+        a.terminate();
+        b.terminate();
+        c.terminate();
+    }
+    let _ = relay_thread.join();
+
+    // HAProxy's behaviour: `a` and `c` keep 3 while `b` is overwritten back to 2.
+    assert_eq!(got, (Some((3, 3)), Some((2, 2)), Some((3, 3))), "{}", binary.display());
+}
+
+#[test]
+fn t714_restarted_peer_crossing_backlog_alcyon() {
+    t714_crossing_backlog(&alcyon());
+}
+
+#[test]
+fn t714_restarted_peer_crossing_backlog_haproxy() {
+    if let Some(haproxy) = common::reference("haproxy/haproxy") {
+        t714_crossing_backlog(&haproxy);
     }
 }
