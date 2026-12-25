@@ -561,3 +561,16 @@ How the code came in:
 | 2026-12-25 | Medium | Gemini Neon | `7a01235325` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `96a097f21b` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |
+
+## Squashed in this history
+
+In this repository these merges arrived as one commit each, so the model's commit is not
+separate here and is not listed above. The model's unmodified commit is in the full
+history (the maintainer's repository) under the ID given; the squashed commit also
+contains the review fixes and tests.
+
+| Date | Case | Model | Squashed commit here | Model's commit in the full history |
+|---|---|---|---|---|
+| 2026-11-15 | BALURI | Qwen3.8-Flash-Next | `2b110a360b` | `eda5e450` |
+| 2026-11-15 | DISTCC | Qwen3.8-Flash-Next | `a901c3fbdc` | `9a1c3e22` |
+| 2026-11-14 | TRACKSC | Qwen3.8-Flash-Next | `4ecc49a8df` | `f9de3955` |
