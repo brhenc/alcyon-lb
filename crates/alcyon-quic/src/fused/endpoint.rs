@@ -588,13 +588,26 @@ impl FusedEndpoint {
         }
     }
 
+    /// Acts on the frames of a 0-RTT or 1-RTT packet, and takes its number back from the next ACK
+    /// when one was dropped.
+    fn process_app_packet(&mut self, handle: ConnHandle, pn: u64, payload: &[u8], now: Instant) {
+        if !self.process_frames(handle, 2, payload, now) {
+            if let Some(conn) = self.conn_mut(handle) {
+                conn.app.rx_acks.forget(pn);
+            }
+        }
+    }
+
+    /// Acts on the frames of one packet. `false` when one of them was dropped for lack of room: the
+    /// packet must then not be acknowledged.
     fn process_frames(
         &mut self,
         handle: ConnHandle,
         level: u8,
         payload: &[u8],
         now: Instant,
-    ) {
+    ) -> bool {
+        let mut dropped = false;
         let mut ack_eliciting = false;
         let mut crypto_pushed = false;
         let mut peer_closed: Option<(u64, Vec<u8>)> = None;
@@ -659,6 +672,7 @@ impl FusedEndpoint {
                     if let Some(res) = self.conn_mut(handle).map(|c| c.streams.on_stream(sf)) {
                         match res {
                             Ok(out) => {
+                                dropped |= out.dropped;
                                 if let Some((stream_id, dir)) = out.opened {
                                     self.event_queue.push_back(TransportEvent::StreamOpened {
                                         conn: handle,
@@ -788,7 +802,7 @@ impl FusedEndpoint {
 
         if let Some((code, reason)) = peer_closed {
             self.remove_connection(handle, code, reason);
-            return;
+            return true;
         }
         if let Some((code, reason)) = protocol_err {
             if let Some(conn) = self.conn_mut(handle) {
@@ -798,7 +812,7 @@ impl FusedEndpoint {
                     reason: reason.as_bytes().to_vec(),
                 });
             }
-            return;
+            return true;
         }
 
         if let Some(data) = challenge {
@@ -827,6 +841,7 @@ impl FusedEndpoint {
         if crypto_pushed {
             self.drive_tls(handle, level, now);
         }
+        !dropped
     }
 
     fn apply_ack_frame(
@@ -2140,7 +2155,7 @@ impl QuicTransport for FusedEndpoint {
                                     let from = Elsewhere { remote, local_ip, received: total_dgram_len, cid };
                                     self.on_other_address(handle, from, newest, &rx_buf[p_start..p_end], now);
                                 }
-                                self.process_frames(handle, 2, &rx_buf[p_start..p_end], now);
+                                self.process_app_packet(handle, op.pn, &rx_buf[p_start..p_end], now);
                                 if moved {
                                     self.end_other_address(handle);
                                 }
@@ -2437,6 +2452,72 @@ mod tests {
         assert!(at.range_count() <= 32);
         let mut buf = [0u8; 256];
         assert!(at.encode(now, 3, true, &mut buf).is_some());
+    }
+
+    /// Uploads 150 small packets of which `lost` never arrive, then lets the client recover.
+    /// Returns what the server read.
+    fn upload_with_losses(lost: impl Fn(usize) -> bool) -> (Vec<u8>, Vec<u8>) {
+        let mut now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55555));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let mut h = None;
+        while let Some(ev) = server.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h = Some(conn);
+            }
+        }
+        let h = h.expect("handshake complete");
+
+        let sid = cconn.streams().open(Dir::Bi).expect("open bi");
+        let (mut sent, mut out) = (Vec::new(), Vec::new());
+        for i in 0..150usize {
+            let piece = [u8::try_from(i).expect("small"); 10];
+            assert_eq!(cconn.send_stream(sid).write(&piece).expect("write"), piece.len());
+            sent.extend_from_slice(&piece);
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+                if !lost(i) {
+                    let _ = server.handle_datagram(now, client_addr, Some(server_addr.ip()), &out[..t.size]);
+                }
+                out.clear();
+            }
+        }
+        cconn.send_stream(sid).finish().expect("finish");
+
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            now += Duration::from_millis(50);
+            cconn.handle_timeout(now);
+            server.handle_timeout(now);
+            pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+            assert!(!cconn.is_closed(), "the server closed the connection after {} bytes", got.len());
+            let mut buf = [0u8; 4096];
+            if let Ok(r) = server.read_stream(h, StreamId(sid.into()), &mut buf) {
+                got.extend_from_slice(&buf[..r.bytes_read]);
+                if r.fin {
+                    break;
+                }
+            }
+        }
+        (sent, got)
+    }
+
+    /// One lost packet with many behind it: the data behind it waits, whatever the number of
+    /// packets it came in.
+    #[test]
+    fn an_upload_survives_one_lost_packet_with_many_behind_it() {
+        let (sent, got) = upload_with_losses(|i| i == 0);
+        assert_eq!(got, sent);
+    }
+
+    /// More gaps than a stream keeps track of: the packet beyond is not acknowledged, and the
+    /// client sends its data again (HAProxy: `NCB_RET_GAP_SIZE` in `qcc_recv`).
+    #[test]
+    fn an_upload_survives_every_other_packet_lost() {
+        let (sent, got) = upload_with_losses(|i| i % 2 == 0);
+        assert_eq!(got, sent);
     }
 
     #[test]

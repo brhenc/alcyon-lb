@@ -26,6 +26,8 @@ const CLIENT_BIDI_RING_MASK: usize = CLIENT_BIDI_RING_CAP - 1;
 
 /// Maximum buffered out-of-order segments per stream.
 const MAX_OOO_SEGMENTS: usize = 64;
+/// Largest out-of-order segment that data directly behind it is still appended to.
+const MAX_OOO_SEGMENT_LEN: usize = 64 * 1024;
 
 alcyon_alloc::declare_pool!(
     /// Pool of reusable stream RX/TX/OOO buffers so steady-state HTTP/3 requests
@@ -312,9 +314,6 @@ impl StreamState {
             return Ok((0, false));
         }
         let end = offset.checked_add(data.len() as u64).ok_or(ERR_FINAL_SIZE)?;
-        if end > self.rx_max_data {
-            return Err(ERR_FLOW_CONTROL);
-        }
         if let Some(known_fin) = self.rx_fin_off {
             if (fin && end != known_fin) || end > known_fin {
                 return Err(ERR_FINAL_SIZE);
@@ -356,13 +355,7 @@ impl StreamState {
             }
         } else {
             // Out-of-order segment.
-            if self.rx_ooo.len() >= MAX_OOO_SEGMENTS {
-                return Err(ERR_FLOW_CONTROL);
-            }
-            let pos = self.rx_ooo.partition_point(|(o, _)| *o < offset);
-            let mut seg = take_stream_buf();
-            seg.extend_from_slice(data);
-            self.rx_ooo.insert(pos, (offset, seg));
+            self.push_ooo(offset, data);
         }
 
         let has_ready = !self.rx_pending().is_empty()
@@ -372,6 +365,44 @@ impl StreamState {
             self.rx_notified = true;
         }
         Ok((new_conn_bytes, notify))
+    }
+
+    /// The segment data at `offset` belongs to: the last one that starts at or before it, when it
+    /// reaches `offset` and has room for `len` more bytes.
+    fn ooo_segment_before(&self, offset: u64, len: usize) -> Option<usize> {
+        let i = self.rx_ooo.partition_point(|(o, _)| *o <= offset).checked_sub(1)?;
+        let (o, seg) = &self.rx_ooo[i];
+        (o.saturating_add(seg.len() as u64) >= offset && seg.len() + len <= MAX_OOO_SEGMENT_LEN).then_some(i)
+    }
+
+    /// Whether data at `offset` would be one segment more than a stream keeps. `HAProxy` drops
+    /// such a frame without acknowledging its packet (`NCB_RET_GAP_SIZE` in `qcc_recv`).
+    fn has_no_room_for(&self, offset: u64, len: usize) -> bool {
+        self.rx_ooo.len() >= MAX_OOO_SEGMENTS
+            && self.rx_reset.is_none()
+            && len > 0
+            && offset > self.rx_contig_end
+            && self.ooo_segment_before(offset, len).is_none()
+    }
+
+    /// Keeps data that arrived ahead of a gap. Data right behind a segment extends it, so that one
+    /// lost packet costs one segment, however many packets follow it.
+    fn push_ooo(&mut self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Some(i) = self.ooo_segment_before(offset, data.len()) {
+            let (o, seg) = &mut self.rx_ooo[i];
+            let known = usize::try_from(*o + seg.len() as u64 - offset).unwrap_or(data.len());
+            if let Some(new) = data.get(known..) {
+                seg.extend_from_slice(new);
+            }
+            return;
+        }
+        let pos = self.rx_ooo.partition_point(|(o, _)| *o < offset);
+        let mut seg = take_stream_buf();
+        seg.extend_from_slice(data);
+        self.rx_ooo.insert(pos, (offset, seg));
     }
 
     fn drain_ooo(&mut self) {
@@ -489,6 +520,8 @@ pub struct RxStreamOutcome {
     pub readable: Option<StreamId>,
     pub stopped: Option<(StreamId, u64)>,
     pub writable: Vec<StreamId>,
+    /// The frame was dropped, its packet must not be acknowledged.
+    pub dropped: bool,
 }
 
 /// Per-connection 1-RTT stream table and flow-control coordinator.
@@ -753,8 +786,16 @@ impl StreamTable {
         }
         let is_new = self.ensure_peer_stream(sf.stream_id)?;
         let (mut new_bytes, mut notify) = (0u64, false);
+        let mut dropped = false;
         if let Some(st) = self.get_mut(sf.stream_id) {
-            (new_bytes, notify) = st.on_stream_frame(sf.offset, sf.data, sf.fin)?;
+            // The window goes first: data beyond it is an error, room or not.
+            if st.rx_reset.is_none() && sf.offset.saturating_add(sf.data.len() as u64) > st.rx_max_data {
+                return Err(ERR_FLOW_CONTROL);
+            }
+            dropped = st.has_no_room_for(sf.offset, sf.data.len());
+            if !dropped {
+                (new_bytes, notify) = st.on_stream_frame(sf.offset, sf.data, sf.fin)?;
+            }
         }
         let new_total = self.rx_data_highest.saturating_add(new_bytes);
         if new_total > self.rx_max_data {
@@ -762,7 +803,7 @@ impl StreamTable {
         }
         self.rx_data_highest = new_total;
 
-        let mut out = RxStreamOutcome::default();
+        let mut out = RxStreamOutcome { dropped, ..RxStreamOutcome::default() };
         if is_new {
             let dir = if is_uni(sf.stream_id) {
                 StreamDirection::Unidirectional
@@ -1392,6 +1433,61 @@ mod tests {
         }
     }
 
+    fn piece(offset: u64, data: &[u8]) -> StreamFrame<'_> {
+        StreamFrame { stream_id: 0, offset, fin: false, has_len: true, data }
+    }
+
+    /// The data of a stream comes out right whatever the order, size and overlap of its pieces,
+    /// and a piece that found no room is taken when it is sent again.
+    #[test]
+    fn pieces_in_any_order_make_the_same_stream() {
+        let body: Vec<u8> = (0..3000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let mut dropped = 0;
+        for round in 0..200 {
+            let mut tbl = StreamTable::new(&test_params());
+            let mut todo: Vec<(usize, usize)> = Vec::new();
+            let mut at = 0;
+            while at < body.len() {
+                let len = 1 + next(20);
+                let end = (at + len + next(6)).min(body.len());
+                todo.push((at, end));
+                at += len;
+            }
+            let mut got = Vec::new();
+            while !todo.is_empty() {
+                let i = next(todo.len());
+                let (from, to) = todo[i];
+                let out = tbl.on_stream(piece(from as u64, &body[from..to])).expect("no error");
+                if out.dropped {
+                    dropped += 1;
+                } else {
+                    todo.swap_remove(i);
+                }
+                let _ = tbl.drain_stream_direct(StreamId(0), 4096, |b, _| got.extend_from_slice(b));
+            }
+            assert!(got == body, "round {round}: {} bytes of {}", got.len(), body.len());
+        }
+        assert!(dropped > 0, "no round ran out of room");
+    }
+
+    /// Data beyond the window is an error even when there is no room for it.
+    #[test]
+    fn a_piece_beyond_the_window_is_an_error_without_room_too() {
+        let mut tbl = StreamTable::new(&test_params());
+        for i in 0..MAX_OOO_SEGMENTS as u64 {
+            assert!(!tbl.on_stream(piece(2 + 2 * i, b"x")).expect("kept").dropped);
+        }
+        assert!(tbl.on_stream(piece(1000, b"x")).expect("dropped").dropped);
+        assert_eq!(tbl.on_stream(piece(32768, b"x")).err(), Some(ERR_FLOW_CONTROL));
+    }
+
     #[test]
     fn client_bidi_ring_in_order_and_ooo_reassembly() {
         let tp = test_params();
@@ -1595,14 +1691,12 @@ mod tests {
         // RESET_STREAM with mismatched final_size != known fin -> ERR_FINAL_SIZE
         assert_eq!(tbl.on_reset_stream(0, 9, 6).err(), Some(ERR_FINAL_SIZE));
 
-        // Stream 4: OOO gap stop + >MAX_OOO_SEGMENTS -> ERR_FLOW_CONTROL
+        // Stream 4: OOO gap stop. Pieces that overlap or follow each other are one segment.
         let _ = tbl.on_stream(StreamFrame { stream_id: 4, offset: 10, fin: false, has_len: true, data: b"z" }).expect("ooo");
         let _ = tbl.on_stream(StreamFrame { stream_id: 4, offset: 0, fin: false, has_len: true, data: b"a" }).expect("in-order");
         for i in 0..MAX_OOO_SEGMENTS {
             let res = tbl.on_stream(StreamFrame { stream_id: 4, offset: 2 + (i % 5) as u64, fin: false, has_len: true, data: b"x" });
-            if i == MAX_OOO_SEGMENTS - 1 {
-                assert_eq!(res.err(), Some(ERR_FLOW_CONTROL));
-            }
+            assert!(!res.expect("overlapping pieces are kept").dropped);
         }
         // RESET_STREAM with final_size < highest -> ERR_FINAL_SIZE
         assert_eq!(tbl.on_reset_stream(4, 1, 2).err(), Some(ERR_FINAL_SIZE));
