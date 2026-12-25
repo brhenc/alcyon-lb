@@ -496,3 +496,32 @@ fn e12_default_crt_empty_dir() {
         "E12: expected the default-crt error in stderr, got:\n{stderr}"
     );
 }
+
+/// A `crt` directory with a dead link: refused by the link's name, unless its name is one that
+/// is passed over (T721).
+#[test]
+fn e13_dead_link_in_a_crt_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let crts = dir.path().join("crts");
+    std::fs::create_dir(&crts).expect("mkdir");
+    make_fixtures(dir.path());
+    let pem = ["ecdsa.crt", "ecdsa.key"].map(|f| std::fs::read_to_string(dir.path().join(f)).expect("fixture"));
+    std::fs::write(crts.join("a.pem"), pem.concat()).expect("pem");
+    for name in [".#a.pem", "b.key", "b.issuer", "b.ocsp", "b.sctl"] {
+        std::os::unix::fs::symlink("/nonexistent", crts.join(name)).expect("link");
+    }
+    let port = common::reserve_port();
+    let cfg = config("", &format!("crt {}", crts.display()), port);
+    let (rc, out) = check_config(&cfg);
+    assert_eq!(rc, 0, "{out}");
+
+    let dead = crts.join("z.pem");
+    std::os::unix::fs::symlink("/nonexistent", &dead).expect("link");
+    let (rc, out) = check_config(&cfg);
+    assert_eq!(rc, 1, "{out}");
+    let want = format!(
+        "'bind 127.0.0.1:{port}' in section 'frontend' : unable to stat SSL certificate from file '{}' : No such file or directory.",
+        dead.display()
+    );
+    assert!(out.contains(&want), "{out}");
+}

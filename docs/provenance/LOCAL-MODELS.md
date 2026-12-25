@@ -59,7 +59,7 @@ How the code came in:
 | gemini-4-carbon-medium | 2 |
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Gemini Neon | 13 |
+| Gemini Neon | 17 |
 
 ## Commits
 
@@ -555,11 +555,15 @@ How the code came in:
 | 2026-12-24 | Medium | Gemini Neon | `1393bc7cb2` | not recorded | unmodified model output |
 | 2026-12-24 | Medium | Gemini Neon | `bf96c40c4f` | not recorded | unmodified model output |
 | 2026-12-25 | C0403-GPCIDXRANGE | Ternary-Bonsai-2.5-27B | `cbade0c353` | 1 | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `0551720264` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `86ef026936` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `7d3d015ef9` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `e3d3e4695c` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `3448ba27ea` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `16e15f6db5` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `4cee630965` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `e0cdd3bca6` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `0047390077` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `7a01235325` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `96a097f21b` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |

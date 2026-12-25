@@ -15,7 +15,7 @@ needs `fixed_on`; `fixed` (time) feeds the mean time to fix. Check with
 never an open finding. Then `python3 tools/findings.py --md` and commit the CSVs and this file.
 
 ```
-== (a) open findings: 1 of 99
+== (a) open findings: 1 of 103
 severity      flaky  total
 critical          0      0
 high              0      0
@@ -36,20 +36,20 @@ day               vv-battery           vv-soak          vv-probe           redte
 2026-11-03                 0                 0                 2                 0                 0                 0                 0                 0
 2026-12-23                 0                 0                 2                 0                 0                 1                 0                 0
 2026-12-24                 0                 0                 6                 0                 0                 0                 0                 0
-2026-12-25                 0                 0                 1                 0                 0                 0                 0                 0
+2026-12-25                 0                 0                 2                 0                 0                 0                 2                 1
 
 == (c) clean hours since the method's last new finding (runs on the main lineage)
 method               hours  last finding     runs
 vv-battery             1.4  2026-11-01 02:27 1
 vv-soak                7.9  2026-11-01 00:18 1
-vv-probe               0.0  2026-12-25 11:15 0
+vv-probe               0.0  2026-12-25 12:05 0
 vv-recheck             1.3  never            9
 redteam                5.6  2026-10-12 12:31 37
 fuzz-libfuzzer         3.0  2026-10-10 22:18 4
 fuzz-differential      0.0  2026-12-23 05:02 0
-review                 0.0  2026-10-19 06:17 0
-gate                   0.0  2026-10-11 08:20 0
+review                 0.0  2026-12-25 12:36 0
+gate                   0.0  2026-12-25 12:58 0
 
 == (d) mean time found -> fixed
-92.3 h over 69 findings with both timestamps (96 fixed in all)
+87.3 h over 73 findings with both timestamps (100 fixed in all)
 ```

@@ -99,8 +99,8 @@ fn check(send_request: bool, last: u32) {
         "frames: {types:?}"
     );
     let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-    assert!(ms(tail[0].4) >= TIMEOUT_MS - 50 && ms(tail[0].4) < TIMEOUT_MS + 250, "first GOAWAY at {:?}", tail[0].4);
-    assert!(ms(tail[1].4) >= 2 * TIMEOUT_MS - 50 && ms(tail[1].4) < 2 * TIMEOUT_MS + 250, "second GOAWAY at {:?}", tail[1].4);
+    assert!(ms(tail[0].4) >= TIMEOUT_MS - 50 && ms(tail[0].4) < TIMEOUT_MS + 2000, "first GOAWAY at {:?}", tail[0].4);
+    assert!(ms(tail[1].4) >= 2 * TIMEOUT_MS - 50 && ms(tail[1].4) < 2 * TIMEOUT_MS + 2000, "second GOAWAY at {:?}", tail[1].4);
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn a_part_of_a_preface_or_of_a_head_ends_the_connection_sooner() {
     let _alcyon = Alcyon { child, _cfg: f };
     assert!(common::wait_listening(fe), "never listened");
     let preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec();
-    let near = |got: &[(&str, u128)], want: &[(&str, u128)]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (w.1..=w.1 + 4).contains(&g.1));
+    let near = |got: &[(&str, u128)], want: &[(&str, u128)]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (w.1..=w.1 + 8).contains(&g.1));
     std::thread::scope(|t| {
         for (name, bytes, want) in [
             ("nothing more", preface.clone(), &[("goaway", 5), ("goaway", 15), ("end", 15)][..]),

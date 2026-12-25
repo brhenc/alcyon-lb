@@ -372,7 +372,7 @@ class TestCheckinDriver(DriverCase):
     def test_list_names_the_stages(self):
         ids = self.all_stages()
         for s in ("tripwire", "harness-tests", "findings", "oracles", "suite", "covercheck",
-                  "smoke", "haproxy", "lint", "measure", "surface", "stray"):
+                  "smoke", "regtests", "haproxy", "lint", "measure", "surface", "stray"):
             self.assertIn(s, ids)
 
     def test_rerun_failed_after_a_flake_reruns_only_that_stage(self):
@@ -449,7 +449,7 @@ class TestCarryFromParent(DriverCase):
     """T608: a child whose diff from the parent is only crates/*/tests/** carries the stages
     that read no test file (smoke, diff-fuzz, surface, measure) and passed on the parent."""
 
-    CARRIED = ["smoke", "diff-fuzz", "surface", "measure"]
+    CARRIED = ["smoke", "regtests", "diff-fuzz", "surface", "measure"]
 
     @classmethod
     def setUpClass(cls) -> None:

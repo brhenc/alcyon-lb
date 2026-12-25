@@ -375,8 +375,14 @@ impl BindTls {
         let mut config = (*self.config).clone();
         config.alpn_protocols = alpn.iter().map(|p| p.clone().into()).collect();
         let mut b = Self::from_parts(Arc::new(config), Arc::clone(&self.no_alpn), Arc::clone(&self.resolver), self.provider);
+        b.client_verifier.clone_from(&self.client_verifier);
+        b.maxrecord = self.maxrecord;
+        b.keylog = self.keylog;
+        b.session_cache_size = self.session_cache_size;
+        b.session_lifetime = self.session_lifetime;
         b.certs.clone_from(&self.certs);
         b.lists.clone_from(&self.lists);
+        b.store_map = Arc::clone(&self.store_map);
         let b = Arc::new(b);
         renew::register(&b);
         b
@@ -506,40 +512,32 @@ pub fn from_bind_config_with_stores(
 ) -> Result<Arc<BindTls>, String> {
     type Cache = std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<BindTls>>>;
     static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
-    // Binds alike on two providers are two configurations. A store reference has no file to stat
-    // (so `shared_key` cannot see it), so each `crt` is folded into the key with a marker that
-    // distinguishes a store reference from a file path -- keeping two binds that name different
-    // store entries distinct, and a store reference distinct from a file of the same name.
-    // `allow-0rtt` is in it whether or not `shared_key` gives one: a bind never gets another's.
-    let mut key = format!("{}\0{:?}\0{}", kind.name(), bind.allow_0rtt, shared_key(bind).unwrap_or_default());
-    for crt in &bind.crt {
-        let part = if stores.get(crt).is_some() {
-            format!("s:{crt}")
-        } else {
-            format!("f:{crt}")
-        };
-        key.push_str(&part);
-        key.push('|');
-    }
+    // A lifetime of 0 keeps the default (like `if (global_ssl.life_time)` in HAProxy).
+    let cache_size = session_cache_size.unwrap_or(SESSION_CACHE_SIZE);
+    let lifetime = match session_lifetime {
+        Some(0) | None => SESSION_LIFETIME,
+        Some(l) => l,
+    };
+    let finish = |built: BindTls| -> Arc<BindTls> {
+        built.add_line(bind.line);
+        let built = Arc::new(built);
+        renew::register(&built);
+        provider::register(Arc::downgrade(&built) as std::sync::Weak<dyn provider::Rebuild>);
+        built
+    };
+    // No key, no sharing: if any referenced file or directory cannot be inspected, build without
+    // looking up or storing in CACHE so differing binds can never collide on a degraded key.
+    let Some(key) = shared_key(bind, kind, stores, cache_size, lifetime) else {
+        return Ok(finish(build_bind(bind, kind, stores, cache_size, lifetime)?));
+    };
     let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(live) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
         live.add_line(bind.line);
         return Ok(live);
     }
-    // A lifetime of 0 keeps the default (like `if (global_ssl.life_time)` in HAProxy).
-    let cache_size = session_cache_size.unwrap_or(SESSION_CACHE_SIZE);
-    let lifetime = match session_lifetime {
-        Some(0) => SESSION_LIFETIME,
-        Some(l) => l,
-        None => SESSION_LIFETIME,
-    };
-    let built = build_bind(bind, kind, stores, cache_size, lifetime)?;
-    built.add_line(bind.line);
-    let built = Arc::new(built);
-    renew::register(&built);
+    let built = finish(build_bind(bind, kind, stores, cache_size, lifetime)?);
     cache.retain(|_, w| w.strong_count() > 0);
     cache.insert(key, Arc::downgrade(&built));
-    provider::register(Arc::downgrade(&built) as std::sync::Weak<dyn provider::Rebuild>);
     Ok(built)
 }
 

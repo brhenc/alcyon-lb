@@ -313,8 +313,8 @@ fn t3_no_log_line_is_silent() {
 
 #[test]
 fn t4_udp_syslog_datagram_carries_the_message() {
-    let port = common::reserve_port();
-    let udp = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = udp.local_addr().unwrap().port();
     udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let d = start_with(&format!("log 127.0.0.1:{port} local0 debug"));
     assert_eq!(cli(&d, &d.admin_sock, "expert-mode on; debug dev log hello world"), "\n\n");
