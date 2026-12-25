@@ -95,10 +95,15 @@ impl Drop for Daemon {
 }
 
 fn start_daemon(cfg: &str, ready_addrs: &[SocketAddr]) -> Daemon {
+    start_daemon_env(cfg, ready_addrs, &[])
+}
+
+fn start_daemon_env(cfg: &str, ready_addrs: &[SocketAddr], env: &[(&str, &Path)]) -> Daemon {
     let dir = TempDir::new().expect("tempdir");
     let cfg_path = dir.path().join("alcyon.cfg");
     std::fs::write(&cfg_path, cfg).expect("write cfg");
     let child = Command::new(bin())
+        .envs(env.iter().copied())
         .arg("-f")
         .arg(&cfg_path)
         .stdout(Stdio::null())
@@ -727,4 +732,61 @@ fn quic_bind_isolated_on_crt_store() {
     let r_qstrict_ok = http3_get(quic_strict, "www.test1.com", None)
         .expect("quic_strict must accept matching SNI www.test1.com");
     assert_eq!(r_qstrict_ok, "200");
+}
+
+/// The system's bundle (`SSL_CERT_FILE` for Alcyon, `SSL_CERT_DIR` for `HAProxy`) as `ca-file`
+/// next to an open bind on the same certificate.
+#[test]
+fn system_ca_isolated_on_crt_store() {
+    let d = client_auth_dir();
+    let ca = d.join("crl-root-ca.crt");
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::copy(&ca, dir.path().join("ca.crt")).expect("copy");
+    let [open, closed] = [common::reserve_addr(), common::reserve_addr()];
+    let cfg = format!(
+        "global\n  nbthread 1\n\
+         crt-store m\n  load crt {} alias c1\n\
+         defaults\n  mode http\n  timeout connect 2s\n  timeout client 3s\n  timeout server 3s\n\
+         frontend open\n  bind {open} ssl crt @m/c1 alpn http/1.1\n  http-request return status 200\n\
+         frontend closed\n  bind {closed} ssl crt @m/c1 alpn http/1.1 verify required ca-file @system-ca\n  http-request return status 200\n",
+        d.join("common.pem").display()
+    );
+    let _daemon = start_daemon_env(&cfg, &[open, closed], &[("SSL_CERT_FILE", &ca), ("SSL_CERT_DIR", dir.path())]);
+    let get = |addr, pem: Option<&Path>| https_get(addr, "www.test1.com", pem, &[b"http/1.1"], rustls::ALL_VERSIONS);
+    get(open, None).expect("the open bind serves everyone");
+    get(closed, Some(&d.join("crl-direct-ok.pem"))).expect("a client the system's CA signed");
+    let r = get(closed, None);
+    assert!(r.is_err(), "served without a certificate: {r:?}");
+    let r = get(closed, Some(&d.join("crl-cab-leaf.pem")));
+    assert!(r.is_err(), "served with another CA's certificate: {r:?}");
+}
+
+/// Two lists that differ in the `crl-file` of their line only.
+#[test]
+fn a_crl_file_of_a_crt_list_line_is_isolated() {
+    let d = client_auth_dir();
+    let dir = TempDir::new().expect("tempdir");
+    let list = |name: &str, more: &str| {
+        let path = dir.path().join(name);
+        let (pem, ca) = (d.join("common.pem"), d.join("crl-root-ca.crt"));
+        std::fs::write(&path, format!("{} [verify required ca-file {}{more}]\n", pem.display(), ca.display())).expect("list");
+        path
+    };
+    let plain = list("plain", "");
+    let with_crl = list("crl", &format!(" crl-file {}", d.join("crl-root.pem").display()));
+    let [a, b] = [common::reserve_addr(), common::reserve_addr()];
+    let cfg = format!(
+        "global\n  nbthread 1\n\
+         defaults\n  mode http\n  timeout connect 2s\n  timeout client 3s\n  timeout server 3s\n\
+         frontend plain\n  bind {a} ssl crt-list {}\n  http-request return status 200\n\
+         frontend crl\n  bind {b} ssl crt-list {}\n  http-request return status 200\n",
+        plain.display(),
+        with_crl.display()
+    );
+    let _daemon = start_daemon(&cfg, &[a, b]);
+    let get = |addr, pem: &str| https_get(addr, "www.test1.com", Some(&d.join(pem)), &[b"http/1.1"], rustls::ALL_VERSIONS);
+    get(a, "crl-direct-revoked.pem").expect("no CRL on this list");
+    get(b, "crl-direct-ok.pem").expect("not revoked");
+    let r = get(b, "crl-direct-revoked.pem");
+    assert!(r.is_err(), "served a revoked certificate: {r:?}");
 }
