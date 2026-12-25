@@ -762,6 +762,7 @@ mod tcp_set_nice;
 mod tcp_check_expect_status_code;
 mod expect_no_pattern;
 mod tcp_conn_sc_actions;
+mod gpc_index_range;
 mod tcp_queue;
 mod tcp_reject_log;
 mod tcp_conn_set_var;

@@ -51,7 +51,7 @@ How the code came in:
 | Gemini 4 Neon, xhigh | 6 |
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
-| Ternary-Bonsai-2.5-27B | 94 |
+| Ternary-Bonsai-2.5-27B | 95 |
 | Inkling-2-Mini-Prime v1.1 | 95 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
@@ -554,6 +554,7 @@ How the code came in:
 | 2026-12-24 | High | Gemini Neon | `c3bef38b7a` | not recorded | unmodified model output |
 | 2026-12-24 | Medium | Gemini Neon | `1393bc7cb2` | not recorded | unmodified model output |
 | 2026-12-24 | Medium | Gemini Neon | `bf96c40c4f` | not recorded | unmodified model output |
+| 2026-12-25 | C0403-GPCIDXRANGE | Ternary-Bonsai-2.5-27B | `cbade0c353` | 1 | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `86ef026936` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `7d3d015ef9` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `e3d3e4695c` | not recorded | unmodified model output |

@@ -276,11 +276,12 @@ fn the_actions_run_in_http_mode_streams_too() {
 }
 
 /// At load time, the response side refuses exactly what the request side refuses, with the
-/// same words. The two rows were measured on `HAProxy` 3.5-dev11 `-c`, in a `backend b`.
+/// same words. The two rows were measured on `HAProxy` 3.5-dev12 `-c`, in a `backend b`
+/// (the gpc-ID refusal is reworded in 3.5-dev12).
 const REFUSALS: &[(&str, &str)] = &[
     (
         "tcp-response content sc-inc-gpc(1)",
-        "Missing gpc ID 'sc-inc-gpc(1)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)",
+        "Missing or invalid gpc ID 'sc-inc-gpc(1)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99",
     ),
     (
         "tcp-response content sc-set-gpt(0,0) 1 foo",
