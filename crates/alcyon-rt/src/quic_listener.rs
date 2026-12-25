@@ -225,6 +225,13 @@ impl QuicBackend {
             Self::Fused(e) => e.stop_sending(conn, stream_id, error_code),
         }
     }
+
+    pub fn drop_connection(&mut self, conn: ConnHandle) {
+        match self {
+            Self::Quinn(e) => e.drop_connection(conn),
+            Self::Fused(e) => e.drop_connection(conn),
+        }
+    }
 }
 
 impl QuicTransport for QuicBackend {
@@ -419,6 +426,13 @@ pub struct QuicListener {
     /// `tune.quic.fe.stream.max-total` (T525): the request streams one connection carries
     /// before it is closed; 0 is no limit.
     stream_max_total: u32,
+    /// `timeout client-hs`, falling back to `timeout client` (`quic_conn_init_idle_timer_task`):
+    /// a half-open connection that has not completed its handshake by then is released silently
+    /// (T715). Deadlines are in arrival order (`hs_queue`); `hs_live` counts slots with
+    /// `handshaking == true` so `hs_queue` stays bounded to `max(64, 2 * hs_live)` entries.
+    hs_timeout: Option<Duration>,
+    hs_queue: VecDeque<(Instant, ConnHandle)>,
+    hs_live: usize,
     /// Connections admitted since the engine last took them, each to get its owner.
     new_owned: Vec<ConnHandle>,
     /// Owners with transport news since the engine last woke them.
@@ -444,6 +458,8 @@ struct ConnSlot {
     conn: ConnHandle,
     /// Where its peer is, so a soft stop can pin its datagrams here.
     peer: Option<SocketAddr>,
+    /// True while a handshake deadline is queued in `QuicListener::hs_queue` (T715).
+    handshaking: bool,
     /// The relay path's HTTP/3 state.
     h3: Option<H3State>,
     /// Handshaken or waiting: not served yet.
@@ -463,8 +479,14 @@ struct ConnSlot {
 
 impl ConnSlot {
     const fn new(conn: ConnHandle) -> Self {
-        Self { conn, peer: None, h3: None, pending: false, early: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
+        Self { conn, peer: None, handshaking: false, h3: None, pending: false, early: false, admitted: false, held: Vec::new(), streams_done: 0, owned: None }
     }
+}
+
+/// True if `conn` still occupies its slot (matching generation) and has not completed its handshake.
+#[inline]
+fn is_handshaking(conns: &[Option<ConnSlot>], conn: ConnHandle) -> bool {
+    conns.get(conn.index()).and_then(Option::as_ref).is_some_and(|s| s.conn == conn && s.handshaking)
 }
 
 /// The slot of `conn`, if it is that connection's.
@@ -721,6 +743,9 @@ impl QuicListener {
             closed: Vec::new(),
             mux: false,
             stream_max_total: 0,
+            hs_timeout: None,
+            hs_queue: VecDeque::new(),
+            hs_live: 0,
             new_owned: Vec::new(),
             wake: Vec::new(),
             dirty: false,
@@ -744,6 +769,11 @@ impl QuicListener {
     /// number and ends the connection when they are done). 0 is no limit.
     pub fn set_stream_max_total(&mut self, n: u32) {
         self.stream_max_total = n;
+    }
+
+    /// Sets the handshake timeout (`timeout client-hs`, else `timeout client`, T715).
+    pub fn set_handshake_timeout(&mut self, timeout: Option<Duration>) {
+        self.hs_timeout = timeout;
     }
 
     /// Another worker left datagrams for this one's connections (`Signal::QuicSteered`).
@@ -1509,7 +1539,17 @@ impl QuicListener {
     /// Returns the next earliest timer expiry instant: the connections something reached since
     /// the last call are asked for theirs now, once each (Q1).
     pub fn poll_timeout(&mut self) -> Option<Instant> {
-        let t = self.endpoint.poll_timeout();
+        let mut t = self.endpoint.poll_timeout();
+        // Half-open handshake deadlines in arrival order (`timeout client-hs` / `timeout client`, T715).
+        while let Some(&(_, conn)) = self.hs_queue.front() {
+            if is_handshaking(&self.conns, conn) {
+                break;
+            }
+            self.hs_queue.pop_front();
+        }
+        if let Some(&(hs, _)) = self.hs_queue.front() {
+            t = Some(t.map_or(hs, |a| a.min(hs)));
+        }
         if !self.stopping {
             return t;
         }
@@ -1568,12 +1608,14 @@ impl QuicListener {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "QUIC listener has no frontend"));
         }
         self.again = false;
+        self.expire_handshakes(now);
         self.recv_batch(now)?;
         self.dirty = true;
 
         while let Some(ev) = self.endpoint.poll_event() {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
+                    self.finish_handshake(conn);
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
@@ -1616,6 +1658,7 @@ impl QuicListener {
                     let mut slot = ConnSlot::new(conn);
                     slot.peer = Some(remote);
                     self.conns[i] = Some(slot);
+                    self.track_handshake(conn, now);
                     // One the stop did not know of (none is accepted after it, but an Initial
                     // read before it may surface here): pinned too, or its datagrams may be
                     // hashed to the next process.
@@ -1672,6 +1715,7 @@ impl QuicListener {
                     self.owned_news(conn, None, None);
                 }
                 TransportEvent::ConnectionClosed { conn, .. } => {
+                    self.finish_handshake(conn);
                     let i = conn.index();
                     if let Some(slot) = slot_of(&mut self.conns, conn) {
                         if let Some(oc) = slot.owned.as_mut() {
@@ -1725,6 +1769,48 @@ impl QuicListener {
             self.drain_idle_connections();
         }
         Ok(())
+    }
+
+    /// Arms a half-open connection's handshake deadline in `hs_queue`, compacting completed
+    /// entries so `hs_queue` stays bounded to `max(64, 2 * hs_live)` even behind a slow front.
+    fn track_handshake(&mut self, conn: ConnHandle, now: Instant) {
+        let Some(d) = self.hs_timeout else { return };
+        if let Some(slot) = slot_of(&mut self.conns, conn) {
+            slot.handshaking = true;
+            self.hs_live += 1;
+            self.hs_queue.push_back((now + d, conn));
+            if self.hs_queue.len() > self.hs_live.saturating_mul(2).max(64) {
+                let conns = &self.conns;
+                self.hs_queue.retain(|&(_, c)| is_handshaking(conns, c));
+            }
+        }
+    }
+
+    /// Marks `conn` as no longer handshaking (on `HandshakeComplete` or `ConnectionClosed`).
+    fn finish_handshake(&mut self, conn: ConnHandle) {
+        if slot_of(&mut self.conns, conn).is_some_and(|s| std::mem::take(&mut s.handshaking)) {
+            self.hs_live = self.hs_live.saturating_sub(1);
+            if self.hs_live == 0 {
+                self.hs_queue.clear();
+            }
+        }
+    }
+
+    /// Silently releases any half-open connection whose deadline (`timeout client-hs` /
+    /// `timeout client`) has passed, matching HAProxy's `qc_idle_timer_task` -> `quic_conn_release`
+    /// (T715). Runs before `serve()`'s event loop so its `ConnectionClosed` arm cleans up slots.
+    fn expire_handshakes(&mut self, now: Instant) {
+        while let Some(&(deadline, conn)) = self.hs_queue.front() {
+            if !is_handshaking(&self.conns, conn) {
+                self.hs_queue.pop_front();
+                continue;
+            }
+            if now < deadline {
+                break;
+            }
+            self.hs_queue.pop_front();
+            self.endpoint.drop_connection(conn);
+        }
     }
 
     /// Soft stop, HAProxy's `soft_stop()` for a QUIC listener: refuse new connections, tell
@@ -2336,6 +2422,7 @@ mod fused_backend_tests {
         ql.conns.push(Some(ConnSlot {
             conn: h,
             peer: None,
+            handshaking: false,
             admitted: true,
             pending: false,
             early: false,
@@ -2431,6 +2518,7 @@ mod fused_backend_tests {
         ql2.conns[h2.index()] = Some(ConnSlot {
             conn: h2,
             peer: Some(peer),
+            handshaking: false,
             admitted: true,
             pending: false,
             early: false,
@@ -2452,5 +2540,54 @@ mod fused_backend_tests {
         use alcyon_proto::htx_mux::HtxMux as _;
         assert!(mux2.send_head(0, b"HTTP/1.1 200 OK\r\n\r\n", true));
         ql2.owner_send(h2, &mut mux2, |_| true);
+    }
+
+    /// T715: `hs_queue` stays bounded to `max(64, 2 * hs_live)` behind a slow front, pops stale
+    /// completed fronts in `poll_timeout()` and `expire_handshakes()`, checks handle generation on
+    /// slot reuse, and `drop_connection` is a no-op on an already-gone handle.
+    #[test]
+    fn hs_queue_bounds_memory_and_checks_generation() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:4433 ssl crt {crt} alpn h3\n")).expect("cfg");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("tls");
+        let mut ql = QuicListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), &bind, None).expect("bind");
+        let t0 = Instant::now();
+        ql.set_handshake_timeout(Some(Duration::from_secs(2)));
+
+        // Slow front in slot 0 (gen 1).
+        let slow = ConnHandle::new(0, 1);
+        ql.conns.resize_with(70, || None);
+        ql.conns[0] = Some(ConnSlot::new(slow));
+        ql.track_handshake(slow, t0);
+        assert_eq!((ql.hs_live, ql.hs_queue.len()), (1, 1));
+
+        // 65 fast connections complete behind `slow`: triggers compaction (`retain`) back to 1.
+        for i in 1u32..=65 {
+            let h = ConnHandle::new(i, 1);
+            ql.conns[i as usize] = Some(ConnSlot::new(h));
+            ql.track_handshake(h, t0 + Duration::from_millis(i as u64));
+            ql.finish_handshake(h);
+        }
+        assert_eq!(ql.hs_live, 1);
+        assert!(ql.hs_queue.len() <= 4, "hs_queue not compacted: {}", ql.hs_queue.len());
+
+        // Stale front entry in `poll_timeout`: finish `slow` while another half-open sits behind it.
+        let second = ConnHandle::new(2, 2);
+        ql.conns[2] = Some(ConnSlot::new(second));
+        ql.track_handshake(second, t0 + Duration::from_secs(1));
+        ql.finish_handshake(slow);
+        // Reuse slot 0 with a newer generation (gen 2) that is NOT handshaking: old gen 1 entry
+        // must be popped as stale without expiring gen 2.
+        ql.conns[0] = Some(ConnSlot::new(ConnHandle::new(0, 2)));
+        let next = ql.poll_timeout().expect("second deadline");
+        assert_eq!(next, t0 + Duration::from_secs(3));
+        assert_eq!(ql.hs_queue.len(), 1);
+
+        // Stale front entry in `expire_handshakes` + `drop_connection` on a non-existent handle.
+        ql.hs_queue.push_front((t0, slow));
+        ql.expire_handshakes(t0 + Duration::from_secs(4));
+        assert!(ql.hs_queue.is_empty());
+        assert!(ql.conns[0].as_ref().is_some_and(|s| s.conn == ConnHandle::new(0, 2)));
+        ql.endpoint.drop_connection(slow);
     }
 }

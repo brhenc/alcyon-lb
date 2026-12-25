@@ -7014,6 +7014,7 @@ fn open_quic_bind(
     config: &Config,
     worker_id: usize,
     bufsize: usize,
+    hs_timeout: Option<Duration>,
     b: &alcyon_config::ast::BindConfig,
     tls: &Arc<alcyon_tls::tcp::BindTls>,
     proxy_idx: usize,
@@ -7109,6 +7110,7 @@ fn open_quic_bind(
     ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
     ql.gate_connections();
     ql.set_stream_max_total(total);
+    ql.set_handshake_timeout(hs_timeout);
     if use_mux {
         ql.serve_by_mux();
     }
@@ -8918,7 +8920,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
                     let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
-                    open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
+                    let hs_timeout = listen.timeouts.client_hs.or(listen.timeouts.client);
+                    open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
                 }
                 let tls = bind_tls_for(&listen.name, b, &stores, config)?;
@@ -8978,7 +8981,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         continue;
                     }
                     let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
-                    open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
+                    let hs_timeout = frontend.timeouts.client_hs.or(frontend.timeouts.client);
+                    open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
                     let tls = bind_tls_for(&frontend.name, b, &stores, config)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);

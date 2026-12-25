@@ -510,6 +510,12 @@ impl FusedEndpoint {
         handle
     }
 
+    /// Silently releases a connection without sending `CONNECTION_CLOSE` (matching HAProxy's
+    /// `quic_conn_release` on handshake timeout).
+    pub fn drop_connection(&mut self, handle: ConnHandle) {
+        self.remove_connection(handle, 0, b"handshake timeout".to_vec());
+    }
+
     fn remove_connection(&mut self, handle: ConnHandle, error_code: u64, reason: Vec<u8>) {
         let Some(slot) = self.slots.get_mut(handle.index()) else {
             return;
