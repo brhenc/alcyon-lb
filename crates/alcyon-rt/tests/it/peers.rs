@@ -115,6 +115,17 @@ impl Node {
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
+    pub(super) fn try_cli(&self, command: &str) -> Option<String> {
+        // Any level may see the peers, not the entries of a table.
+        let socket = if command.starts_with("show peers") { "user" } else { "cli" };
+        let mut s = UnixStream::connect(self.dir.path().join(socket)).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        writeln!(s, "{command}").ok()?;
+        let mut answer = String::new();
+        s.read_to_string(&mut answer).ok()?;
+        Some(answer)
+    }
+
     pub(super) fn cli(&self, command: &str) -> String {
         // Any level may see the peers, not the entries of a table.
         let socket = if command.starts_with("show peers") { "user" } else { "cli" };
@@ -874,6 +885,10 @@ impl Node {
         let old = self.process.take().expect("started");
         self.binary = binary.to_owned();
         self.start(&["-sf", &old.0.id().to_string()]);
+        // `wait_listening` and `UnixStream::connect` inside `start` can succeed against `old`
+        // before the new process binds its sockets; wait until the CLI answers from the new PID.
+        let pid = format!("Pid: {}\n", self.process.as_ref().expect("started").0.id());
+        assert!(until(|| self.try_cli("show info").is_some_and(|s| s.contains(&pid))), "cli still owned by old process");
         old
     }
 
@@ -1393,11 +1408,13 @@ fn three_nodes_agree(third: &Path) {
     cluster.round(&[a, b]);
     let mut before = cluster.nodes[a].reload(&alcyon());
     cluster.all_agree(&[a, b]);
+    // Wait for `before` to exit after handing over before sending live traffic, so `b` cannot
+    // push an update to the departing process or receive stale state from it.
+    assert!(until(|| before.0.try_wait().expect("wait").is_some()), "the process before is still there");
     cluster.round(&[a, b]);
     cluster.nodes[c].start(&[]);
     cluster.all_agree(&[a, b, c]);
     cluster.round(&[a, b, c]);
-    assert!(until(|| before.0.try_wait().expect("wait").is_some()), "the process before is still there");
 
     // One of the two restarts.
     cluster.stop(b);
