@@ -6981,7 +6981,7 @@ pub(crate) fn bind_tls_for(
     if !bind.ssl {
         return Ok(None);
     }
-    if bind.crt.is_empty() && bind.crt_lists.is_none() {
+    if bind.crt.is_empty() && bind.crt_lists.is_none() && bind.default_crt.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

@@ -20,6 +20,7 @@ mod common;
 mod blocking;
 mod cert_validation;
 mod config;
+mod crt_store_shared_key;
 mod crypto_provider;
 mod dependency_graph;
 mod enckey;

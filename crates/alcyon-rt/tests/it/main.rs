@@ -153,6 +153,7 @@ mod curve2name;
 mod check_condition;
 mod check_malformed_replies;
 mod crt_store;
+mod crt_store_bind_isolation;
 mod server_check_addr;
 mod server_from;
 mod server_non_stick;
