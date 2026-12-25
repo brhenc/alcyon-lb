@@ -94,7 +94,9 @@ fn lock_ports(ports: &[u16]) -> Option<Vec<File>> {
 }
 
 /// B such that B, B+1, B+l and B+1+l (mod 65536) are all in-range, bindable and locked.
-/// B stays below 37232 so row 4's B+4464 never wraps.
+/// Scans `11000..15500` first (disjoint from `common::reserve_addr`'s `20000..32768` pool, which
+/// fills up late in a full `it` run; `b - 1000 >= 10000` and `b + 4465 <= 19965`), then falls
+/// back to `20000..32700`.
 fn pick_base(row: &Row) -> (u16, [u16; 4], Vec<File>) {
     let mut state = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (std::time::SystemTime::now()
@@ -102,59 +104,40 @@ fn pick_base(row: &Row) -> (u16, [u16; 4], Vec<File>) {
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(1))
         ^ row.l.unsigned_abs() as u64;
-    // Four ports free at once: with the whole suite running, 128 tries were not always enough.
-    for _ in 0..4096 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let b = 20000u16 + (state % 12700) as u16;
-        let ports = [
-            b,
-            b.wrapping_add(1),
-            (b as i32 + row.l).rem_euclid(65536) as u16,
-            (b as i32 + 1 + row.l).rem_euclid(65536) as u16,
-        ];
-        if ports.iter().any(|&p| p < 1024) {
-            continue;
+    for &(lo, span) in &[(11000u16, 4500u16), (20000u16, 12700u16)] {
+        let start = (state % u64::from(span)) as u16;
+        for step in 0..span {
+            let b = lo + (start + step) % span;
+            let ports = [
+                b,
+                b.wrapping_add(1),
+                (b as i32 + row.l).rem_euclid(65536) as u16,
+                (b as i32 + 1 + row.l).rem_euclid(65536) as u16,
+            ];
+            if ports.iter().any(|&p| p < 1024) {
+                continue;
+            }
+            let ok = if row.v6 {
+                ports.iter().all(|&p| bindable6(p))
+            } else {
+                ports.iter().all(|&p| common::bindable(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)))
+            };
+            if !ok {
+                continue;
+            }
+            if let Some(locks) = lock_ports(&ports) {
+                return (b, ports, locks);
+            }
         }
-        let ok = if row.v6 {
-            ports.iter().all(|&p| bindable6(p))
-        } else {
-            ports.iter().all(|&p| common::bindable(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p)))
-        };
-        if !ok {
-            continue;
-        }
-        if let Some(locks) = lock_ports(&ports) {
-            return (b, ports, locks);
-        }
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     }
     panic!("no free base port for server address {0}", row.addr)
 }
 
-/// A UDP socket on a port that is locked AND actually bound as UDP: the syslog target
-/// must be bindable as UDP, and `common::reserve_port` only checks TCP bindability
-/// (a SO_REUSEADDR TCP socket on the same port makes the UDP bind fail).
-fn reserve_udp() -> (UdpSocket, File) {
-    let mut state = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as u64)
-            .unwrap_or(7);
-    for _ in 0..256 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let p = 20000u16 + (state % 12700) as u16;
-        let mut locks = match lock_ports(std::slice::from_ref(&p)) {
-            Some(l) => l,
-            None => continue,
-        };
-        if let Ok(s) = UdpSocket::bind(("127.0.0.1", p)) {
-            return (s, locks.pop().expect("one lock"));
-        }
-    }
-    panic!("no free UDP port for syslog")
+/// A UDP socket on a kernel-assigned free ephemeral port for the syslog collector.
+fn reserve_udp() -> (UdpSocket, Option<File>) {
+    let s = UdpSocket::bind("127.0.0.1:0").expect("bind UDP syslog collector");
+    (s, None)
 }
 
 /// A listener that answers `hi\n` and closes; counts the accepted connections.
@@ -208,6 +191,8 @@ fn listening(addr: SocketAddr) -> bool {
 
 fn cli(sock: &Path, cmd: &str) -> String {
     let mut s = UnixStream::connect(sock).unwrap_or_else(|e| panic!("connect stats socket: {e}"));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
     s.write_all(cmd.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
     let mut out = String::new();
@@ -259,6 +244,7 @@ fn run_row(row: &Row, idx: usize) {
     };
     let cfg = format!(
         "global\n\
+         \x20 nbthread 1\n\
          \x20 stats socket {s} mode 600 level admin\n\
          defaults\n\
          \x20 mode tcp\n\
@@ -290,14 +276,14 @@ fn run_row(row: &Row, idx: usize) {
 
     let a0 = SocketAddr::new(ip, p_b);
     let a1 = SocketAddr::new(ip, p_b1);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !listening(a0) || !listening(a1) {
         if Instant::now() > deadline {
+            let _ = common::stop(&mut child);
             let mut err = String::new();
             if let Some(mut e) = child.stderr.take() {
                 let _ = e.read_to_string(&mut err);
             }
-            let _ = common::stop(&mut child);
             panic!("row {idx} ({}): never listened on {} / {}:\n{}", row.addr, a0, a1, err);
         }
         thread::sleep(Duration::from_millis(25));
@@ -656,7 +642,8 @@ fn a_connect_that_fails_at_once_logs_the_offset_port() {
     std::fs::create_dir_all(&dir).unwrap();
     let cfg_path = dir.join("cfg");
     let cfg = format!(
-        "defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n  retries 0\n\
+        "global\n  nbthread 1\n\
+         defaults\n  mode tcp\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n  retries 0\n\
          frontend f\n  bind 127.0.0.1:{port}\n  log 127.0.0.1:{udp} local0 debug\n  \
          log-format \"%si:%sp %bi %s %ts\"\n  default_backend be\n\
          backend be\n  server s1 255.255.255.255:+1\n",

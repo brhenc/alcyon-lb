@@ -98,7 +98,7 @@ fn http_check_send_renders_its_formats_and_reports_the_real_server_state() {
     let fe = common::reserve_addr();
     let ck = "check inter 100 rise 1 fall 1";
     let cfg = format!(
-        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
+        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n  timeout check 2s\n\
          frontend fe\n  bind {fe}\n  default_backend be1\n\
          backend be1\n  option httpchk\n  http-check send-state\n  \
          unique-id-format U-%[be_name]-%[srv_is_up(s2),iif(up,down)]-%[nbsrv]\n  \

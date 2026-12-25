@@ -313,7 +313,7 @@ impl Client {
         }
     }
 
-    fn step(&mut self) {
+    pub fn step(&mut self) {
         let now = Instant::now();
         if self.conn.poll_timeout().is_some_and(|t| t <= now) {
             self.conn.handle_timeout(now);
@@ -354,6 +354,12 @@ impl Client {
             }
             let _ = ch.finalize();
         }
+    }
+
+    /// Sends a QUIC `CONNECTION_CLOSE` immediately and transmits the closing packet.
+    pub fn close(&mut self) {
+        self.conn.close(Instant::now(), 0u32.into(), b"".as_slice().into());
+        self.step();
     }
 
     /// Completes the handshake: whether the server took the early data.
