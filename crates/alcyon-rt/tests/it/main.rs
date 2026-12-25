@@ -105,6 +105,7 @@ mod bind_default_crt;
 mod ocsp_action;
 mod cli_dataplane_reads;
 mod default_bind_options;
+mod defaults_rules_avail;
 mod strict_sni;
 mod bind_client_auth;
 mod bind_crl;

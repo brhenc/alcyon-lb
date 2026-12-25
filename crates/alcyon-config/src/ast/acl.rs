@@ -55,11 +55,12 @@ pub enum SectionKind {
 }
 
 impl SectionKind {
-    /// A section whose rules can read backend data (`SMP_USE_BKEND`): a backend and a listen
-    /// are backends; a frontend and the defaults section are not (their request rules have no
-    /// single backend to read, and so `HAProxy` refuses a backend fetch there).
+    /// A section whose rules can read backend data (`SMP_USE_BKEND`): a backend, a listen,
+    /// and a defaults section (in `HAProxy`, `defaults` has `PR_CAP_DEF | PR_CAP_LISTEN`,
+    /// so backend fetches such as `be_name` are accepted in `defaults` rules). A frontend
+    /// has no backend capability and refuses them.
     pub const fn has_backend(self) -> bool {
-        matches!(self, Self::Backend | Self::Listen)
+        matches!(self, Self::Backend | Self::Listen | Self::Defaults)
     }
 }
 
