@@ -134,6 +134,7 @@ http-rules/capture_len_listen_as_backend.vtc
 http-rules/cli_acl_map.vtc
 http-rules/converters_ipmask_concat_strcmp_field_word.vtc
 http-rules/declare_capture.vtc
+http-rules/default_rules.vtc
 http-rules/del_header.vtc
 http-rules/except-forwardfor-originalto.vtc
 http-rules/forwarded-header-7239.vtc
