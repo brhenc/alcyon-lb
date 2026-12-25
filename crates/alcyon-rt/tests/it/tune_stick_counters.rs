@@ -355,11 +355,15 @@ fn overflow_slot_reject_path_runs_in_process() {
     );
     let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
     let mut client = TcpStream::connect(fe).expect("connect");
+    client.set_nonblocking(true).expect("nb");
     let mut buf = [0u8; 128];
     for _ in 0..200 {
         let _ = engine.run_once();
-        if let Ok(n) = client.read(&mut buf) {
-            if n > 0 { break; }
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
         }
         thread::sleep(Duration::from_millis(2));
     }

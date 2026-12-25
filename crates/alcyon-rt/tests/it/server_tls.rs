@@ -295,6 +295,13 @@ fn get_keepalive(front: SocketAddr, hosts: &[&str]) -> Vec<u16> {
         statuses.push(text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0));
         let mut body = [0u8; 2];
         let _ = s.read_exact(&mut body);
+        if i + 1 == hosts.len() {
+            // Wait for the proxy's `Connection: close` FIN so `close_http_session` has
+            // already released the TLS server connection into the idle pool before the
+            // caller opens a fresh client connection.
+            let mut eof = [0u8; 1];
+            let _ = s.read(&mut eof);
+        }
     }
     statuses
 }
