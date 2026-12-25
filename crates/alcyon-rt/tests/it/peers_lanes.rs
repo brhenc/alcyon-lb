@@ -34,7 +34,7 @@ fn pair(a: (&std::path::Path, &dyn Fn(&Node)), b: (&std::path::Path, &dyn Fn(&No
     let peers = [("a", addrs[0]), ("b", addrs[1])];
     let [a, b] = [(a, "a"), (b, "b")].map(|((binary, prepare), me)| {
         let mut n = Node::new(binary, me, &peers);
-        n.edit(&[("global\n", "global\n  nbthread 1\n")]);
+        n.edit(&[("global\n", "global\n  nbthread 4\n")]);
         prepare(&n);
         n.start(&[]);
         (0..40).for_each(|i| n.count(&format!("{me}{i}")));
@@ -99,7 +99,7 @@ fn two_lanes_against_the_test() -> (Node, SocketAddr, TcpListener) {
     let (at, b) = (common::reserve_addr(), common::reserve_addr());
     let listener = TcpListener::bind(b).expect("bind");
     let mut a = Node::new(&alcyon(), "a", &[("a", at), ("b", b)]);
-    a.edit(&[("global\n", "global\n  nbthread 1\n")]);
+    a.edit(&[("global\n", "global\n  nbthread 4\n")]);
     lanes(2)(&a);
     a.start(&[]);
     (a, at, listener)
@@ -246,7 +246,7 @@ fn nothing_is_lost_when_a_lane_breaks() {
     let mut b = Node::new(&alcyon(), "b", &[("a", gone), ("b", b_at)]);
     let mut a = Node::new(&alcyon(), "a", &[("a", common::reserve_addr()), ("b", between)]);
     for n in [&mut b, &mut a] {
-        n.edit(&[("global\n", "global\n  nbthread 1\n")]);
+        n.edit(&[("global\n", "global\n  nbthread 4\n")]);
         lanes(4)(n);
         n.start(&[]);
     }
