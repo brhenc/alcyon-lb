@@ -875,6 +875,7 @@ mod stats_http_bytes;
 mod stats_intercepted;
 mod return_errorfile_status;
 mod server_redir;
+mod server_redir_self_path;
 mod server_port_offset;
 mod server_template_from;
 mod tos_mark_actions;
