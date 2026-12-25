@@ -118,6 +118,32 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
         let pid = rustix::process::Pid::from_child(&child);
         if matches!(leave, Leave::Early) {
             rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+            // Wait until every thread of the proxy (the worker calling accept() included)
+            // has actually entered stopped state `T`, or connect() can race ahead of SIGSTOP.
+            let task_dir = format!("/proc/{}/task", child.id());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let all_stopped = std::fs::read_dir(&task_dir)
+                    .ok()
+                    .map(|entries| {
+                        let mut any = false;
+                        for entry in entries.flatten() {
+                            let st = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+                            if !st.is_empty() {
+                                any = true;
+                                if !st.lines().any(|l| l.starts_with("State:\tT")) {
+                                    return false;
+                                }
+                            }
+                        }
+                        any
+                    })
+                    .unwrap_or(false);
+                if all_stopped || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         let mut s = TcpStream::connect(fe).expect("connect");
         s.write_all(sent).expect("send");
