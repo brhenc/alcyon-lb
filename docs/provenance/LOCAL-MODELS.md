@@ -59,7 +59,7 @@ How the code came in:
 | gemini-4-carbon-medium | 2 |
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Gemini Neon | 13 |
+| Gemini Neon | 14 |
 
 ## Commits
 
@@ -560,6 +560,7 @@ How the code came in:
 | 2026-12-25 | High | Gemini Neon | `e3d3e4695c` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `3448ba27ea` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `16e15f6db5` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `0047390077` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `7a01235325` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `96a097f21b` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |

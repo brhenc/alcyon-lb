@@ -62,7 +62,7 @@ DEPS = {"covercheck": "suite"}
 # stages did: the result does not depend on them, and the common case is a gate that failed
 # on covercheck alone, fixed by a test-only commit. A skip is not carried (a measure skipped
 # by a non-exclusive gate is no measurement).
-CARRY = ["smoke", "diff-fuzz", "surface", "measure"]
+CARRY = ["smoke", "regtests", "diff-fuzz", "surface", "measure"]
 TESTS_ONLY = re.compile(r"^crates/[^/]+/tests/.+")
 PROFILES_MARK = "gate-tree.json"
 SUITE_RUN = "suite-run.json"
