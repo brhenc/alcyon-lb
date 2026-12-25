@@ -1332,21 +1332,24 @@ impl Cluster {
                     }
                     let mut is_teacher_for_j = false;
                     for t in &tables {
-                        if restarted == Some(j) && t.last_pushed == 0 {
-                            return false;
-                        }
                         if let (Some(update), Some(localupdate)) = (t.update, t.localupdate) {
-                            // HAProxy `show peers`: `last_pushed == update == localupdate` and
-                            // `last_acked == last_get`.
-                            if t.last_pushed != localupdate || update != localupdate || t.last_acked != t.last_get {
+                            // HAProxy `show peers`: `st->last_pushed` is what HAProxy sent,
+                            // `st->update` is what the peer acked, and `st->last_acked` mirrors
+                            // `st->last_get` (what HAProxy acked back). If an ACK from `j`
+                            // arrived while HAProxy was in `PEER_F_TEACH_PROCESS`, HAProxy
+                            // ignored it and `st->update` stays at `teaching_origin`, while
+                            // `j`'s `last_get` already equals `t.last_pushed`.
+                            let j_got = peer_block(by_idx(j), names[i])
+                                .and_then(|b| peer_tables(b).into_iter().find(|jt| jt.name == t.name))
+                                .map(|jt| jt.last_get);
+                            if t.last_pushed != localupdate || t.last_acked != t.last_get {
                                 return false;
                             }
-                            if restarted == Some(j) && t.last_pushed > 0 {
-                                let j_gets_zero = peer_block(by_idx(j), names[i])
-                                    .is_some_and(|b| peer_tables(b).iter().any(|jt| jt.last_get == 0));
-                                if j_gets_zero {
-                                    is_teacher_for_j = true;
-                                }
+                            if update != localupdate && j_got != Some(t.last_pushed) {
+                                return false;
+                            }
+                            if restarted == Some(j) && t.last_pushed > 0 && j_got == Some(0) {
+                                is_teacher_for_j = true;
                             }
                         } else {
                             // Alcyon `show peers`: normal updates are acked (`last_acked == last_pushed`),
@@ -1367,7 +1370,25 @@ impl Cluster {
             }
             restarted.is_none() || teachers_of_restarted <= 1
         };
-        if !until(ready) {
+        // After a restart, require two consecutive ready snapshots separated by 50 ms so a
+        // freshly-established session that has not run its first `Link::send` pass yet
+        // (`last_pushed=0`) cannot slip through before pushing its backlog, while a session
+        // whose backlog was already acked on an earlier colliding connection (`last_pushed=0`
+        // permanently) still settles cleanly.
+        let mut confirmed = false;
+        let stable = || {
+            if !ready() {
+                confirmed = false;
+                return false;
+            }
+            if restarted.is_none() || confirmed {
+                return true;
+            }
+            confirmed = true;
+            std::thread::sleep(Duration::from_millis(50));
+            ready()
+        };
+        if !until(stable) {
             let dump: String = up.iter().map(|&i| format!("-- node {i} --\n{}", self.nodes[i].cli("show peers"))).collect();
             panic!("cluster {up:?} (restarted={restarted:?}) did not settle:\n{dump}");
         }
@@ -1431,6 +1452,7 @@ impl Cluster {
 
 #[derive(Debug, Default)]
 struct PeerTableState {
+    name: String,
     last_acked: u32,
     last_pushed: u32,
     last_get: u32,
@@ -1461,10 +1483,19 @@ fn peer_tables(block: &str) -> Vec<PeerTableState> {
     let parse_u32 = |line: &str, key: &str| -> Option<u32> {
         line.split_whitespace().find_map(|tok| tok.strip_prefix(key)?.parse().ok())
     };
+    let parse_str = |line: &str, key: &str| -> Option<String> {
+        line.split_whitespace().find_map(|tok| tok.strip_prefix(key).map(str::to_owned))
+    };
     let mut out = Vec::new();
+    let mut pending_name = String::new();
     for line in block.lines() {
-        if line.contains("last_acked=") && line.contains("last_pushed=") && line.contains("last_get=") {
+        if line.contains("local_id=") && line.contains(" id=") {
+            if let Some(name) = parse_str(line, "id=") {
+                pending_name = name;
+            }
+        } else if line.contains("last_acked=") && line.contains("last_pushed=") && line.contains("last_get=") {
             out.push(PeerTableState {
+                name: std::mem::take(&mut pending_name),
                 last_acked: parse_u32(line, "last_acked=").unwrap_or(0),
                 last_pushed: parse_u32(line, "last_pushed=").unwrap_or(0),
                 last_get: parse_u32(line, "last_get=").unwrap_or(0),
@@ -1473,6 +1504,9 @@ fn peer_tables(block: &str) -> Vec<PeerTableState> {
             });
         } else if line.contains("localupdate=") {
             if let Some(last) = out.last_mut() {
+                if let Some(name) = parse_str(line, "id=") {
+                    last.name = name;
+                }
                 last.localupdate = parse_u32(line, "localupdate=");
             }
         }
