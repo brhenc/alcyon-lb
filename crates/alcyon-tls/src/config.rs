@@ -872,7 +872,11 @@ fn push_crt_ref(
         files.sort();
         let _ = write!(k, "|{tag}:d:{spec}");
         for f in files {
-            push_file_stamp(k, tag, &f)?;
+            // A dead link the loader passes over holds nothing to compare but its name.
+            if push_file_stamp(k, tag, &f).is_none() {
+                f.file_name().filter(|n| beside_a_certificate(n))?;
+                let _ = write!(k, "|{tag}:{}:none", f.display());
+            }
         }
         return Some(());
     }
@@ -1072,7 +1076,10 @@ impl Loader<'_> {
         let mut found = Vec::new();
         for file in files {
             let file_path = format!("{name}/{}", file.to_string_lossy());
-            if !beside_a_certificate(&file) && std::path::Path::new(&file_path).is_file() {
+            if beside_a_certificate(&file) {
+                continue;
+            }
+            if std::fs::metadata(&file_path).map_err(|e| no_certificate(&file_path, &e))?.is_file() {
                 self.one(&file_path, Some(Line { list: Arc::clone(&name), num: 0, filters: Arc::new([]), options: None }))?;
                 found.push(crtlist::Entry { crt: file_path.into(), num: 0, filters: Arc::new([]), options: None });
             }

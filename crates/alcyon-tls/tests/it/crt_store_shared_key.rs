@@ -347,3 +347,39 @@ fn crt_list_with_store_entry_shares_and_invalidates() {
     assert!(handshake_trusting(Arc::clone(&t3), &pem2, "list2.test"));
     assert!(!handshake_trusting(Arc::clone(&t3), &pem1, "list1.test"));
 }
+
+/// `crtlist_load_cert_dir`: a dead link of a `crt` directory is refused by its name, unless the
+/// file would be passed over anyway (hidden, or `.key`, `.issuer`, `.ocsp`, `.sctl`).
+#[test]
+fn a_dead_link_in_a_crt_directory_is_refused() {
+    let dir = TempDir::new().expect("tempdir");
+    write_cert(&dir, "a.pem", "dir.test");
+    let dead = dir.path().join("z.pem");
+    std::os::unix::fs::symlink("/nonexistent", &dead).expect("link");
+    let empty = Arc::new(alcyon_tls::config::CrtStoreMap::new());
+    let mut b = base_bind();
+    b.crt = vec![dir.path().to_string_lossy().to_string()];
+
+    let got = from_bind_config_with_stores(&b, TlsCryptoProvider::Ring, &empty, None, None);
+    let why = got.err().expect("a dead link must be refused").to_string();
+    let want = format!("unable to stat SSL certificate from file '{}' : No such file or directory.", dead.display());
+    assert!(why.contains(&want), "{why}");
+}
+
+/// Every worker builds the setup of its binds and must get the same one: with one each, a TLS
+/// session is resumed only when the client meets the same worker again.
+#[test]
+fn a_dead_link_that_is_passed_over_does_not_prevent_sharing() {
+    let dir = TempDir::new().expect("tempdir");
+    write_cert(&dir, "a.pem", "dir.test");
+    for name in [".#a.pem", "a.pem.key", "b.issuer", "b.ocsp", "b.sctl"] {
+        std::os::unix::fs::symlink("/nonexistent", dir.path().join(name)).expect("link");
+    }
+    let empty = Arc::new(alcyon_tls::config::CrtStoreMap::new());
+    let mut b = base_bind();
+    b.crt = vec![dir.path().to_string_lossy().to_string()];
+
+    let t1 = from_bind_config_with_stores(&b, TlsCryptoProvider::Ring, &empty, None, None).expect("first");
+    let t2 = from_bind_config_with_stores(&b, TlsCryptoProvider::Ring, &empty, None, None).expect("second");
+    assert!(Arc::ptr_eq(&t1, &t2), "the same bind got two setups");
+}
