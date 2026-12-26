@@ -140,6 +140,8 @@ mod stats_page_headers;
 mod stats_page_streaming;
 mod cold_start_timers;
 mod body_after_head_rewrite;
+#[cfg(not(target_os = "linux"))]
+mod bsd;
 mod buffer_wait;
 mod builtin_error_wire;
 mod tls_tx_idle;

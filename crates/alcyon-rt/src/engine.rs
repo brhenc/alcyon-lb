@@ -2553,6 +2553,10 @@ impl Clone for SharedFlag {
 #[derive(Debug, Default)]
 pub struct FrontendState {
     state: std::sync::atomic::AtomicU8,
+    /// It has a TCP listener, which only Linux can take out of the listening state: the
+    /// frontend cannot be paused.
+    #[cfg(not(target_os = "linux"))]
+    unpausable: std::sync::atomic::AtomicBool,
 }
 
 impl FrontendState {
@@ -2572,6 +2576,20 @@ impl FrontendState {
         let _ = self.state.compare_exchange(Self::PAUSED, Self::OPEN, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// The frontend has a TCP listener.
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_tcp_listener(&self) {
+        self.unpausable.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `disable frontend` fails: `HAProxy`'s `tcp_suspend_receiver` disconnects a
+    /// listening socket, which works on Linux only (one handed over is only not polled).
+    #[cfg(not(target_os = "linux"))]
+    #[must_use]
+    pub fn cannot_pause(&self) -> bool {
+        self.unpausable.load(Ordering::Relaxed) && !crate::handover::handed_over()
+    }
+
     /// Set the state directly (the CLI has already checked the transition).
     pub fn set(&self, v: u8) {
         self.state.store(v, Ordering::Release);
@@ -2580,7 +2598,11 @@ impl FrontendState {
 
 impl Clone for FrontendState {
     fn clone(&self) -> Self {
-        Self { state: std::sync::atomic::AtomicU8::new(self.state.load(Ordering::Relaxed)) }
+        Self {
+            state: std::sync::atomic::AtomicU8::new(self.state.load(Ordering::Relaxed)),
+            #[cfg(not(target_os = "linux"))]
+            unpausable: std::sync::atomic::AtomicBool::new(self.unpausable.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -3850,6 +3872,15 @@ impl Engine {
     /// of their own); `docs/differences.md`.
     fn pause_on_signal(&mut self) {
         let shared = crate::handover::handed_over();
+        // Only Linux disconnects a listening TCP socket. Elsewhere `HAProxy` fails to pause it
+        // and goes on serving (measured on FreeBSD and OpenBSD): so does this, for the whole
+        // process as soon as it has one, but for the line about the stats sockets.
+        #[cfg(not(target_os = "linux"))]
+        if !shared && self.listeners.iter().any(|l| !l.is_unix() && !l.stopped) {
+            self.sig_paused = true;
+            self.log_global("Paused");
+            return;
+        }
         for l in &self.listeners {
             // A stopped frontend's listener is gone already: nothing to pause.
             if l.stopped {
@@ -3876,6 +3907,12 @@ impl Engine {
         let shared = crate::handover::handed_over();
         let mut has_unix = false;
         self.sig_paused = false;
+        // See `pause_on_signal`: nothing was paused.
+        #[cfg(not(target_os = "linux"))]
+        if !shared && self.listeners.iter().any(|l| !l.is_unix() && !l.stopped) {
+            self.log_global("Resumed");
+            return;
+        }
         let full = self.global_paused || self.accept_limited.is_some();
         for l in &self.listeners {
             // A stopped frontend's listener is gone already: never re-arm it.
@@ -3966,11 +4003,17 @@ impl Engine {
                 continue;
             }
             l.stopped = true;
+            #[cfg(target_os = "linux")]
             if !l.is_unix() {
                 let _ = l.pause();
             }
             let lfd = l.raw_fd();
             let _ = self.poller.delete(l.borrowed_fd());
+            #[cfg(not(target_os = "linux"))]
+            if !l.is_unix() {
+                crate::handover::withdraw(l.addr());
+                let _ = l.close_socket();
+            }
             self.fdtab.remove(lfd);
         }
     }
@@ -4036,7 +4079,7 @@ impl Engine {
         let first = std::iter::once((None, &mut self.cli_listener));
         let extra = self.extra_cli.iter_mut().enumerate().map(|(i, x)| (Some(i), &mut x.listener));
         for (which, slot) in first.chain(extra) {
-            let Some(l) = slot.take_if(|l| abstract_name(l).is_some() || (l.is_tcp() && !shared)) else {
+            let Some(l) = slot.take_if(|l| abstract_name(l).is_some() || (cfg!(target_os = "linux") && l.is_tcp() && !shared)) else {
                 continue;
             };
             self.fdtab.remove(l.as_raw_fd());
@@ -4167,8 +4210,34 @@ fn listeners_for(
     tuning: &alcyon_config::ast::SocketTuning,
     backlog: i32,
 ) -> io::Result<Vec<Listener>> {
+    #[cfg(target_os = "openbsd")]
+    if let Some(shared) = SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        if !shared.contains_key(&(addr, proxy)) {
+            let inherited = crate::handover::take_inherited_all(crate::handover::Kind::Tcp, addr);
+            shared.insert((addr, proxy), open_listeners(inherited, addr, proxy, tuning, backlog)?);
+        }
+        return shared[&(addr, proxy)].iter().map(|l| l.share(tuning)).collect();
+    }
+    open_listeners(crate::handover::take_inherited(worker_id, addr), addr, proxy, tuning, backlog)
+}
+
+/// The TCP listeners the workers share while they start, by address and proxy: `OpenBSD`'s
+/// `SO_REUSEPORT` gives every connection to one socket, so there each worker polls a duplicate
+/// of the same one, as `HAProxy`'s threads do (one shard). `None` when no process is starting:
+/// an engine alone binds for itself.
+#[cfg(target_os = "openbsd")]
+static SHARED_TCP: std::sync::Mutex<Option<std::collections::BTreeMap<(SocketAddr, u32), Vec<Listener>>>> = std::sync::Mutex::new(None);
+
+/// Takes over the `inherited` sockets of `addr`, or binds one.
+fn open_listeners(
+    inherited: Vec<OwnedFd>,
+    addr: SocketAddr,
+    proxy: u32,
+    tuning: &alcyon_config::ast::SocketTuning,
+    backlog: i32,
+) -> io::Result<Vec<Listener>> {
     let mut out = Vec::new();
-    for fd in crate::handover::take_inherited(worker_id, addr) {
+    for fd in inherited {
         match Listener::adopt(fd, addr, proxy, tuning) {
             Ok(mut l) => {
                 l.backlog = backlog;
@@ -4254,6 +4323,10 @@ fn proxy_binds<'a>(config: &'a Config) -> Vec<(&'static str, &'a str, u32, u32, 
 /// # Errors
 /// Returns the failures; does not fail.
 pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
+    #[cfg(target_os = "openbsd")]
+    {
+        *SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::collections::BTreeMap::new());
+    }
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
         for b in binds {
@@ -4360,6 +4433,10 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
 /// Drops the main thread's hold on prebound UNIX listeners once every worker has adopted
 /// its duplicate (or when startup aborts), so soft stop can close the listening socket.
 pub fn finish_prebind_unix() {
+    #[cfg(target_os = "openbsd")]
+    {
+        *SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
     if let Ok(mut map) = PREBOUND_UNIX.lock() {
         map.clear();
     }
@@ -8764,6 +8841,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         WORKER_ID.with(|id| id.set(worker_id));
         alcyon_sample::THREAD_ID.with(|t| t.set(worker_id));
         let _ = alcyon_sample::CPU_USAGE_SOURCE.set(crate::cpu::get_usage_pct);
+        #[cfg(not(target_os = "linux"))]
+        alcyon_sample::registry::set_hostname(rustix::system::uname().nodename().to_string_lossy().into_owned());
         let poller = Poller::new(capacity)?;
         let mut scheduler = Scheduler::with_capacity(capacity);
         let mut fdtab = FdTab::with_capacity(capacity * 2);
@@ -8940,6 +9019,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                 };
                 for mut listener in bound {
+                    #[cfg(not(target_os = "linux"))]
+                    if !listener.is_unix() {
+                        proxies[proxy_idx].frontend_state.has_tcp_listener();
+                    }
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
                     listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
@@ -9000,6 +9083,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                     };
                     for mut listener in bound {
+                        #[cfg(not(target_os = "linux"))]
+                        if !listener.is_unix() {
+                            proxies[proxy_idx].frontend_state.has_tcp_listener();
+                        }
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
                         listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
@@ -11263,7 +11350,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// ([`Self::resume_listeners_after_frontend_limit`]). Called on every pass of `step`.
     fn resume_paused_listeners(&mut self) {
         // Paused by SIGTTOU: SIGTTIN re-arms them ([`Self::resume_on_signal`]).
-        if self.sig_paused {
+        // Elsewhere a TCP listener is not paused, and a limit re-arms it as ever.
+        if self.sig_paused && (cfg!(target_os = "linux") || crate::handover::handed_over() || self.listeners.iter().all(|l| l.is_unix() || l.stopped)) {
             return;
         }
         if self.global_paused && self.accept_limited.is_none() && !crate::globalconn::full() {

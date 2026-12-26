@@ -78,6 +78,11 @@ pub fn prebind(addr: SocketAddr, workers: usize) -> io::Result<()> {
         crate::handover::expose_kind(crate::handover::Kind::Quic, addr, sock.borrowed_fd())?;
         socks.push((addr, worker, sock));
     }
+    // The lanes of all workers, before the first datagram is hashed over them.
+    #[cfg(target_os = "openbsd")]
+    if let Some(last) = workers.min(alcyon_quic::fused::path::CidKey::MAX_WORKERS).checked_sub(1) {
+        crate::quic_steer::Steering::join(addr, last, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
+    }
     PREBOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(socks);
     Ok(())
 }
@@ -697,6 +702,9 @@ impl QuicListener {
         };
         let mut ql = Self::from_socket(addr, socket, endpoint);
         ql.steering = steering;
+        // The first clients may have been left here before this worker was up.
+        #[cfg(target_os = "openbsd")]
+        ql.mark_steered();
         Ok(ql)
     }
 
@@ -1396,6 +1404,16 @@ impl QuicListener {
                 self.rx_len -= 1;
                 n += 1;
                 let Some(src) = meta.src.filter(|_| !meta.truncated) else { continue };
+                #[cfg(target_os = "openbsd")]
+                if let Some((s, me)) = &self.steering {
+                    let data = &self.recv_raw_bufs[i][..meta.len];
+                    if let Some(w) = s.first_worker(src, data).filter(|w| usize::from(*w) != *me) {
+                        if s.send(usize::from(w), src, meta.dst, data) {
+                            self.steered_to.push(w);
+                        }
+                        continue;
+                    }
+                }
                 if let Ok(alcyon_quic::DatagramOutcome::Elsewhere(w)) = self.endpoint.handle_datagram(now, src, meta.dst, &self.recv_raw_bufs[i][..meta.len]) {
                     if self.steering.as_ref().is_some_and(|(s, _)| s.send(usize::from(w), src, meta.dst, &self.recv_raw_bufs[i][..meta.len])) {
                         self.steered_to.push(w);

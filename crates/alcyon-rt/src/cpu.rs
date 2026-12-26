@@ -3,8 +3,8 @@
 
 //! Process-level CPU measurement.
 
-use std::fs::File;
-use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::{fs::File, io::Read};
 use std::time::{Duration, Instant};
 
 /// Monitors process-level CPU utilization.
@@ -14,6 +14,7 @@ pub struct CpuMonitor {
     last_system_ticks: u64,
     cpu_usage_pct: u8,
     sample_window: Duration,
+    #[cfg(target_os = "linux")]
     buf: [u8; 1024],
 }
 
@@ -27,6 +28,7 @@ impl CpuMonitor {
             last_system_ticks: 0,
             cpu_usage_pct: 0,
             sample_window,
+            #[cfg(target_os = "linux")]
             buf: [0; 1024],
         };
         monitor.sample();
@@ -50,6 +52,7 @@ impl CpuMonitor {
         100u8.saturating_sub(self.usage_pct())
     }
 
+    #[cfg(target_os = "linux")]
     fn sample(&mut self) {
         let mut file = match File::open("/proc/self/stat") {
             Ok(f) => f,
@@ -85,6 +88,19 @@ impl CpuMonitor {
             None => return,
         };
         
+        self.account(utime, stime);
+    }
+
+    /// The process's CPU clock in place of `/proc`, in the same 10 ms ticks.
+    #[cfg(not(target_os = "linux"))]
+    fn sample(&mut self) {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        let ticks = t.tv_sec * 100 + t.tv_nsec / 10_000_000;
+        self.account(u64::try_from(ticks).unwrap_or(0), 0);
+    }
+
+    /// The usage since the last sample, from the ticks of CPU used so far.
+    fn account(&mut self, utime: u64, stime: u64) {
         let now = Instant::now();
         if let Some(last_time) = self.last_sample_time {
             let elapsed = now.duration_since(last_time);

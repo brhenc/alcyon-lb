@@ -7734,6 +7734,11 @@ mod tests {
             for s in [&cli, &srv, &client] {
                 s.set_nonblocking(true).expect("nonblocking");
             }
+            // A UNIX socket's default buffer holds less than the response on a BSD.
+            for s in [&cli, &client, &srv, &server] {
+                rustix::net::sockopt::set_socket_send_buffer_size(s, 200_000).expect("SO_SNDBUF");
+                rustix::net::sockopt::set_socket_recv_buffer_size(s, 200_000).expect("SO_RCVBUF");
+            }
             let mut s = super::TcpSession::new_with_mode(super::ClientSide::Fd(cli.into()), super::Mode::Tcp, Vec::new(), Vec::new(), super::Timeouts::default(), 0, now);
             s.attach_server(srv.into(), now);
             s.server_connected(now);

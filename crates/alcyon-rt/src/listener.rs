@@ -117,6 +117,9 @@ pub struct Listener {
     /// `bind ... transparent`: the socket takes connections to addresses it is not bound to
     /// (TPROXY), so theirs are read from the accepted sockets ([`Listener::dst_of`]).
     transparent: bool,
+    /// `defer-accept`: `FreeBSD`'s accept filter goes on a socket that listens.
+    #[cfg(target_os = "freebsd")]
+    defer_accept: bool,
     /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
     /// listens on every listener once all workers have bound (T281), so the first bind
     /// accepts only after every bind accepts. False for an adopted socket, which is
@@ -183,6 +186,9 @@ fn apply_bind_options(fd: &OwnedFd, family: AddressFamily, tuning: &alcyon_confi
 /// The `defer-accept` and `tfo` options of a `bind` line, set before the `listen()` (as
 /// `HAProxy` does in `tcp_bind_listener`).
 fn apply_listen_options(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning, backlog: i32) {
+    // `FreeBSD`'s accept filter waits for the `listen()` ([`Listener::listen`]); the parser
+    // refuses the keyword on `OpenBSD`.
+    #[cfg(target_os = "linux")]
     if tuning.defer_accept {
         warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(fd.as_fd(), 1));
     }
@@ -296,9 +302,14 @@ impl Listener {
             bind_md5sig(&fd, bound_addr, key)?;
         }
 
-        Ok(Listener {
+        Ok(Self::inet(fd, bound_addr, backlog, proxy, tuning, true))
+    }
+
+    /// A TCP listener around `fd`; the engine fills in what the `bind` line says.
+    fn inet(fd: OwnedFd, addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning, fresh: bool) -> Self {
+        Listener {
             fd,
-            addr: bound_addr,
+            addr,
             unix_path: None,
             abstract_name: None,
             proxy,
@@ -319,8 +330,20 @@ impl Listener {
             stopped: false,
             nice: 0,
             transparent: tuning.transparent,
-            fresh: true,
-        })
+            #[cfg(target_os = "freebsd")]
+            defer_accept: tuning.defer_accept,
+            fresh,
+        }
+    }
+
+    /// Another listener on the same socket, for the next worker: `OpenBSD` gives every
+    /// connection of a port to one of its `SO_REUSEPORT` sockets, so its workers share one.
+    ///
+    /// # Errors
+    /// Propagates a failure to duplicate the descriptor.
+    #[cfg(target_os = "openbsd")]
+    pub fn share(&self, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        Ok(Self::inet(self.fd.try_clone()?, self.addr, self.backlog, self.proxy, tuning, self.fresh))
     }
 
     /// `listen()`s a freshly bound socket. A no-op on an adopted one (already listening).
@@ -332,6 +355,10 @@ impl Listener {
             return Ok(());
         }
         net::listen(&self.fd, self.backlog)?;
+        #[cfg(target_os = "freebsd")]
+        if self.defer_accept {
+            warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(self.fd.as_fd(), 1));
+        }
         self.fresh = false;
         Ok(())
     }
@@ -370,31 +397,7 @@ impl Listener {
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
         apply_tuning(&fd, tuning);
-        Ok(Listener {
-            fd,
-            addr,
-            unix_path: None,
-            abstract_name: None,
-            proxy,
-            maxconn: crate::srv_rt::ConnLimit::default(),
-            bind_maxconn: crate::srv_rt::ConnLimit::default(),
-            tls: None,
-            name: None,
-            accept_proxy: false,
-            accept_proxy_v2: false,
-            accept_netscaler_cip: None,
-            proto_h2: false,
-            proto_h1: false,
-            tcp_save_syn: tuning.tcp_save_syn,
-            luid: 0,
-            http_hardening_profile: None,
-            backlog: 1024,
-            rate_paused: false,
-            stopped: false,
-            nice: 0,
-            transparent: tuning.transparent,
-            fresh: false,
-        })
+        Ok(Self::inet(fd, addr, 1024, proxy, tuning, false))
     }
 
     /// Binds a UNIX domain stream listening socket at `path` for a proxy, through
@@ -437,6 +440,8 @@ impl Listener {
             stopped: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
         })
     }
@@ -490,6 +495,8 @@ impl Listener {
             stopped: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
         })
     }
 
@@ -540,6 +547,8 @@ impl Listener {
             stopped: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
         })
     }
 
@@ -589,6 +598,8 @@ impl Listener {
             stopped: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
         })
     }
@@ -603,6 +614,19 @@ impl Listener {
     /// What `connect` reports.
     pub fn pause(&self) -> io::Result<()> {
         net::connect_unspec(&self.fd).map_err(Into::into)
+    }
+
+    /// `shutdown frontend` where nothing takes a socket out of the listening state
+    /// ([`Self::pause`] is Linux's): the socket is closed, and its descriptor number kept on
+    /// `/dev/null`, so that nothing else gets the number while this listener has it.
+    ///
+    /// # Errors
+    /// What opening `/dev/null` or `dup2` reports; the socket then still listens.
+    #[cfg(not(target_os = "linux"))]
+    pub fn close_socket(&mut self) -> io::Result<()> {
+        let null = std::fs::File::open("/dev/null")?;
+        rustix::io::dup2(&null, &mut self.fd)?;
+        rustix::io::fcntl_setfd(&self.fd, rustix::io::FdFlags::CLOEXEC).map_err(Into::into)
     }
 
     /// `SIGTTIN`: listens again, with the bind's backlog (`tcp_resume_receiver`).
@@ -1160,6 +1184,8 @@ mod tests {
             stopped: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
             http_hardening_profile: None,
         };
