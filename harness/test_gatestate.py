@@ -336,8 +336,6 @@ class DriverCase(unittest.TestCase):
                         ALCYON_COVERCHECK_BASE="HEAD", PYTHONDONTWRITEBYTECODE="1")
         self.env.pop("ALCYON_GATE_SKIP_MEASURE", None)
         self.env.pop("COVERCHECK", None)
-        self.env["ALCYON_VIA_GATE"] = "1"
-        self.env.pop("ALCYON_CHECKIN_UNGATED", None)
 
     def tearDown(self) -> None:
         self.r.close()
@@ -473,8 +471,6 @@ class TestCarryFromParent(DriverCase):
                    ALCYON_COVERCHECK_BASE=cls._tpl_base, PYTHONDONTWRITEBYTECODE="1")
         env.pop("ALCYON_GATE_SKIP_MEASURE", None)
         env.pop("COVERCHECK", None)
-        env["ALCYON_VIA_GATE"] = "1"
-        env.pop("ALCYON_CHECKIN_UNGATED", None)
         p = subprocess.run(["bash", "tools/checkin.sh"], cwd=cls._tpl_r.path, env=env,
                            capture_output=True, text=True, timeout=60)
         assert p.returncode == 0, p.stdout + p.stderr
@@ -504,8 +500,6 @@ class TestCarryFromParent(DriverCase):
                         ALCYON_COVERCHECK_BASE=self._tpl_base, PYTHONDONTWRITEBYTECODE="1")
         self.env.pop("ALCYON_GATE_SKIP_MEASURE", None)
         self.env.pop("COVERCHECK", None)
-        self.env["ALCYON_VIA_GATE"] = "1"
-        self.env.pop("ALCYON_CHECKIN_UNGATED", None)
 
     def tearDown(self) -> None:
         self.aux.cleanup()

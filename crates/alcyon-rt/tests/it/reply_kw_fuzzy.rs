@@ -184,3 +184,31 @@ fn unknown_word_before_deny_status_is_first() {
     accepted("http-request tarpit deny_status 403");
     accepted("http-response deny deny_status 403");
 }
+
+/// The words are read from left to right, each with its values, and the first wrong one is
+/// reported with the rule's name, whatever a later one is.
+#[test]
+fn reply_words_are_read_left_to_right_with_their_values() {
+    for (list, act) in [("http-request", "deny"), ("http-response", "deny"), ("http-request", "tarpit")] {
+        for (args, want) in [
+            ("5 deny_status 403", format!("unknown keyword '5' in '{act}'.")),
+            ("bogus status 99", format!("unknown keyword 'bogus' in '{act}'.")),
+            ("status bogus", "Unexpected status code '0'.".to_string()),
+            ("deny_status 99", "Unexpected status code '99'.".to_string()),
+            ("deny_status", "'status' expects <status_code> as argument.".to_string()),
+            ("hdr a", "'hdr' expects <name> and <value> as arguments.".to_string()),
+            ("hdr deny_status", "'hdr' expects <name> and <value> as arguments.".to_string()),
+            ("string x string y deny_status 403", "unexpected 'string' argument, 'string' already defined.".to_string()),
+        ] {
+            let rule = format!("{list} {act} {args}");
+            refused_plain(&rule, &format!("error detected in frontend 'f' while parsing '{list} {act}' rule : {want}\n"));
+        }
+        // Values that are keywords elsewhere.
+        accepted(&format!("{list} {act} hdr a deny_status status 200"));
+        accepted(&format!("{list} {act} content-type status string x"));
+    }
+    refused_plain(
+        "http-request return status 99",
+        "error detected in frontend 'f' while parsing 'http-request return' rule : Unexpected status code '99'.\n",
+    );
+}
