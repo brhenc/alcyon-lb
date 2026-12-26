@@ -25,6 +25,7 @@ mod chunked_body_abort;
 mod common_helpers;
 mod fake_dns;
 mod abortonclose;
+mod h1_clen_short_payload;
 mod h1_glitches;
 mod h1_glitches_be;
 mod http_violations_36;
