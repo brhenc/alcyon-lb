@@ -140,8 +140,8 @@ pub struct DefaultsSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
-    /// `persist rdp-cookie`: the cookie name this section persists (`msts` when the statement
-    /// names none). Carried for the warning and the runtime; the frontend ignores it.
+    /// `persist rdp-cookie`: the name of the RDP cookie that names the server (`msts` when the
+    /// statement gives none).
     pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
@@ -919,7 +919,7 @@ pub struct ListenSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
-    /// `persist rdp-cookie`: the cookie name this section persists (`msts` when the statement names none).
+    /// `persist rdp-cookie`: see [`BackendSection::rdp_cookie_name`].
     pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
@@ -1405,9 +1405,6 @@ pub struct FrontendSection {
     /// `option http-restrict-req-hdr-names`: what to do with a request header whose name has a
     /// character other than a letter, a digit or `-`.
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
-    /// `persist rdp-cookie`: the cookie name this section persists (`msts` when the
-    /// statement names none). Carried for the warning; a frontend ignores it.
-    pub rdp_cookie_name: Option<String>,
     /// `option dontlognull`: no log line for a connection that carried nothing.
     pub dontlognull: bool,
     /// `option socket-stats`: the listeners of the section that sets it count for themselves
@@ -1537,7 +1534,6 @@ impl Default for FrontendSection {
             http_mode: HttpMode::KeepAlive,
             http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
-            rdp_cookie_name: None,
             dontlognull: false,
             socket_stats: false,
             http_ignore_probes: false,
@@ -1627,7 +1623,8 @@ pub struct BackendSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
-    /// `persist rdp-cookie`: the cookie name this section persists (`msts` when the statement does not name one).
+    /// `persist rdp-cookie`: in `mode tcp`, the server whose address this RDP cookie carries is
+    /// used (`msts` when the statement gives no name).
     pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,

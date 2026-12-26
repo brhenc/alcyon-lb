@@ -676,7 +676,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                let Some(name) = tokens.get(1) else {
                     return Err(ConfigError::new(kw.line, kw.col, "'userlist' expects <name> as arguments."));
                 };
                 cur_section = Some(CurrentSection::Userlist(Userlist { name: name.text.clone(), ..Userlist::default() }));
@@ -2645,68 +2645,26 @@ pub(crate) fn parse_force_be_switch(
     Ok(())
 }
 
-pub(crate) fn parse_persist_rdp_cookie(
-    name: &mut Option<String>,
-    tokens: &[Token],
-    kw: &Token,
-) -> Result<(), ConfigError> {
-    // `persist` with no method: `missing persist method.`
+/// `persist rdp-cookie[(<name>)]` (`proxy_parse_persist`): the name of the cookie, `msts` when the
+/// statement gives none. What follows the closing parenthesis is ignored, as `HAProxy` does.
+pub(crate) fn parse_persist_rdp_cookie(tokens: &[Token], kw: &Token) -> Result<String, ConfigError> {
+    let err = |msg: String| Err(ConfigError::new(kw.line, kw.col, msg));
+    if let Some(extra) = tokens.get(2) {
+        return err(format!("'persist' cannot handle unexpected argument '{}'.", extra.text));
+    }
     let Some(method) = tokens.get(1) else {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "missing persist method.",
-        ));
+        return err("missing persist method.".to_owned());
     };
-    // `persist foo`: `unknown persist method.`
-    if !method.text.starts_with("rdp-cookie") {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "unknown persist method.",
-        ));
-    }
-    // `persist rdp-cookie extra`: `'persist' cannot handle unexpected argument 'extra'.`
-    if tokens.len() > 2 {
-        let extra = tokens[2].text.as_str();
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            format!("'persist' cannot handle unexpected argument '{extra}'."),
-        ));
-    }
-    let rest = &method.text[10..];
+    let Some(rest) = method.text.strip_prefix("rdp-cookie") else {
+        return err("unknown persist method.".to_owned());
+    };
     if rest.is_empty() {
-        // `persist rdp-cookie`: default cookie name 'msts'
-        *name = Some("msts".to_owned());
-        Ok(())
-    } else if rest.starts_with('(') {
-        // `persist rdp-cookie(foo)`
-        let inner = &rest[1..];
-        let Some(end) = inner.find(')') else {
-            return Err(ConfigError::new(
-                kw.line,
-                kw.col,
-                "persist rdp-cookie(name)' requires an rdp cookie name.",
-            ));
-        };
-        let inner = &inner[..end];
-        if inner.is_empty() {
-            return Err(ConfigError::new(
-                kw.line,
-                kw.col,
-                "persist rdp-cookie(name)' requires an rdp cookie name.",
-            ));
-        }
-        *name = Some(inner.to_owned());
-        Ok(())
-    } else {
-        // `persist rdp-cookiex`: the unbalanced/unknown suffix
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "persist rdp-cookie(name)' requires an rdp cookie name.",
-        ));
+        return Ok("msts".to_owned());
+    }
+    match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((name, _)) if !name.is_empty() => Ok(name.to_owned()),
+        // The lone quote is `HAProxy`'s.
+        _ => err("persist rdp-cookie(name)' requires an rdp cookie name.".to_owned()),
     }
 }
 
@@ -2877,26 +2835,24 @@ pub(crate) fn validate_config(
             ));
         }
     }
-    // RDP cookie persistence warning (L13): a backend with `persist rdp-cookie`
-    // and a server without an explicit port (no port, or a port offset) cannot
-    // persist via the cookie.
-    for b in backends {
-        if b.rdp_cookie_name.is_some() {
-            for (i, s) in b.servers.iter().enumerate() {
-                let has_explicit_port = s.addr.port() != 0
-                    && !b.server_extras.port_ofst.iter().any(|(idx, _)| *idx == i as u32);
-                if !has_explicit_port {
-                    warn::push(
-                        0,
-                        crate::ast::global::WarnStyle::Bare,
-                        &format!("backend '{}' : RDP cookie persistence will not work for server '{}' because it lacks an explicit port number.", b.name, s.id),
-                    );
-                }
+    // `persist rdp-cookie` finds a server by its address and port (`proxy_finalize`).
+    let rdp = backends.iter().filter(|b| b.rdp_cookie_name.is_some()).map(|b| ("backend", &b.name, &b.servers, &b.server_extras));
+    let rdp = rdp.chain(listens.iter().filter(|l| l.rdp_cookie_name.is_some()).map(|l| ("proxy", &l.name, &l.servers, &l.server_extras)));
+    for (kind, name, servers, extras) in rdp {
+        for (i, s) in servers.iter().enumerate() {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            // `SRV_F_MAPPORTS`: no port, a port offset, or a UNIX socket.
+            if s.addr.port() == 0 || extras.port_ofst.iter().any(|(j, _)| *j == i) || extras.unix.iter().any(|(j, _)| *j == i) {
+                warn::push(
+                    0,
+                    crate::ast::global::WarnStyle::Bare,
+                    &format!("{kind} '{name}' : RDP cookie persistence will not work for server '{}' because it lacks an explicit port number.", s.id),
+                );
             }
         }
     }
 
-    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode `,spop`
+    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode spop`
     // backend (`flt_spoe.c`, after the SPOE file is parsed).
     for f in frontends {
         for filter in &f.spoe_filters {

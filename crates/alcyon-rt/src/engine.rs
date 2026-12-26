@@ -2380,6 +2380,8 @@ pub struct ProxyIdInfo {
     pub http_pretend_keepalive: bool,
     /// `option persist`: a server named by a cookie or a stick table is used when it is down.
     pub persist: bool,
+    /// `persist rdp-cookie`: the name of the RDP cookie that names the server (`mode tcp`).
+    pub rdp_cookie: Option<Box<str>>,
     /// `option checkcache`: a cacheable response that sets a cookie is answered 502
     /// (`http_process_res_common`).
     pub checkcache: bool,
@@ -7454,6 +7456,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             http_mode: listen.http_mode,
             http_pretend_keepalive: listen.http_pretend_keepalive.unwrap_or(false),
             persist: listen.persist,
+            rdp_cookie: listen.rdp_cookie_name.as_deref().map(Into::into),
             checkcache: listen.checkcache,
             retry_on: listen.retry_on,
             first_unix_bind: listen.binds.iter().find_map(|b| b.unix_path().map(|p| p.display().to_string()).or_else(|| b.abstract_bind.as_deref().map(|a| format!("abns@{}", a.name())))).map(|s| s.into_boxed_str()),
@@ -7902,6 +7905,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
             http_mode: be.http_mode,
             http_pretend_keepalive: be.http_pretend_keepalive.unwrap_or(false),
             persist: be.persist,
+            rdp_cookie: be.rdp_cookie_name.as_deref().map(Into::into),
             checkcache: be.checkcache,
             retry_on: be.retry_on,
             check_timeout_ms: be.timeouts.check.map_or(0, millis_to_u32),
@@ -14118,7 +14122,8 @@ fn init_client_session(
             && p.tcp_req_inspect_delay.is_none()
             && p.tcp_req_content_rules.is_empty()
             && p.use_backends.is_empty()
-            && p.default_backend.is_none();
+            && p.default_backend.is_none()
+            && p.ids.rdp_cookie.is_none();
         direct.then(|| EngineDispatcher::sticking_rules(&mut sess, proxy_idx, proxies, false, force)).flatten()
     });
     let proxy = &proxies[proxy_idx];
@@ -14152,6 +14157,9 @@ fn init_client_session(
         // is resolved (`connect_tcp_backend`): its own server list is not the one to use.
         && proxy.use_backends.is_empty()
         && proxy.default_backend.is_none()
+        // `persist rdp-cookie` looks at what the client has sent by the first pass
+        // (`connect_tcp_backend`).
+        && proxy.ids.rdp_cookie.is_none()
         // A TLS frontend waits for the client's handshake to complete before it reaches
         // for a server (`HAProxy` holds the connection until then, measured on the oracle
         // 2026-11-23): the connect is then made by the step's deferred pass (step 3.6),
@@ -14236,6 +14244,54 @@ fn init_client_session(
     }
     // In Mode::Http (or Mode::Tcp when accept_proxy is true or has_inspect is true), target connect is deferred
     Some((sess, target_addr, srv_raw_fd))
+}
+
+/// `tcp_persist_rdp_cookie` (`src/backend.c`): the server `persist rdp-cookie` names, from what the
+/// client has sent so far. The cookie is `<address>.<port>.<anything>`, both numbers as the server's
+/// network-order bytes read on a little-endian machine. A server that is down or in maintenance is
+/// passed over unless `option persist` is set; `force-persist` does not count here.
+fn rdp_cookie_server(sess: &TcpSession, be: &Proxy) -> Option<usize> {
+    let name = be.ids.rdp_cookie.as_deref()?;
+    let alcyon_sample::rawpayload::Raw::Found(cookie) = alcyon_sample::rawpayload::rdp_cookie(sess.req.readable(), Some(name)) else {
+        return None;
+    };
+    let (addr, rest) = strtoul(&cookie);
+    let (port, rest) = strtoul(rest.strip_prefix(b".")?);
+    if rest.first() != Some(&b'.') {
+        return None;
+    }
+    // The casts of the C code: only the low 32 and 16 bits count.
+    let [a0, a1, a2, a3, ..] = addr.to_le_bytes();
+    let [p0, p1, ..] = port.to_le_bytes();
+    let wanted = SocketAddr::from(([a0, a1, a2, a3], u16::from_be_bytes([p0, p1])));
+    let set = be.srv_set();
+    set.live()
+        .find(|s| {
+            s.addr() == Some(wanted)
+                && set.unix_path_at(s.index()).is_none()
+                && s.raw_status().is_some_and(|st| {
+                    st != crate::check::RETIRING && (be.ids.persist || !matches!(ServerStatus::from(st), ServerStatus::Down | ServerStatus::Maint))
+                })
+        })
+        .map(|s| s.index())
+}
+
+/// C's `strtoul(s, &end, 10)` on 64 bits: the number and what follows it. Leading blanks and a sign
+/// are read, a negative number wraps, one too large is the largest; without a digit it is 0 and
+/// nothing is read.
+fn strtoul(s: &[u8]) -> (u64, &[u8]) {
+    let blanks = s.iter().take_while(|c| matches!(c, b' ' | b'\t'..=b'\r')).count();
+    let (neg, digits) = match &s[blanks..] {
+        [b'-', d @ ..] => (true, d),
+        [b'+', d @ ..] => (false, d),
+        d => (false, d),
+    };
+    let n = digits.iter().take_while(|c| c.is_ascii_digit()).count();
+    if n == 0 {
+        return (0, s);
+    }
+    let v = digits[..n].iter().try_fold(0u64, |v, c| v.checked_mul(10)?.checked_add(u64::from(c - b'0')));
+    (v.map_or(u64::MAX, |v| if neg { v.wrapping_neg() } else { v }), &digits[n..])
 }
 
 /// Gracefully shuts down a session entry, closing its sockets, reclaiming active connection counters,
@@ -23117,7 +23173,7 @@ impl EngineDispatcher<'_> {
         let direct = if queued {
             entry.sess.queue.server()
         } else {
-            let chosen = Self::use_server(&entry.sess, be_idx, proxies, force);
+            let chosen = Self::use_server(&entry.sess, be_idx, proxies, force).or_else(|| rdp_cookie_server(&entry.sess, &proxies[be_idx]));
             let assigned = chosen.is_some();
             chosen.or(Self::sticking_rules(&mut entry.sess, be_idx, proxies, assigned, force))
         };

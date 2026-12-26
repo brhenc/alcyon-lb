@@ -272,7 +272,10 @@ pub(crate) fn parse_defaults_directive(
             defaults.send_name_header = Some(super::proxy::parse_send_name_header(tokens, kw)?);
             Ok(())
         }
-        "persist" => parse_persist_rdp_cookie(&mut defaults.rdp_cookie_name, tokens, kw),
+        "persist" => {
+            defaults.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
         // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the
@@ -337,7 +340,7 @@ pub(crate) fn parse_option_defaults(
         "http-pretend-keepalive" => defaults.http_pretend_keepalive = Some(true),
         "http-server-close" => defaults.http_mode = HttpMode::ServerClose,
         "httpclose" => defaults.http_mode = HttpMode::Close,
-        "persist" => parse_persist_rdp_cookie(&mut defaults.rdp_cookie_name, tokens, kw)?,
+        "persist" => defaults.persist = true,
         "checkcache" => defaults.checkcache = true,
         "allbackups" => defaults.allbackups = true,
         "prefer-last-server" => defaults.prefer_last_server = true,
