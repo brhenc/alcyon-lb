@@ -5947,8 +5947,7 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, res_version, bs_id, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, h1.as_ref()) }, live: None };
     let (line, sd) = match fmt {
         _ if fe.any_log_profile => (profiled_line(fe, fmt, origin, &data, &ctx), 0),
-        Some(fmt) => with_sd(fe.log_format_sd(), fmt, &data, &ctx),
-        None => return None,
+        _ => with_sd(fe.log_format_sd(), fmt?, &data, &ctx),
     };
     fe.log_count.fetch_add(1, Ordering::Relaxed);
     Some((line, sd, level))
