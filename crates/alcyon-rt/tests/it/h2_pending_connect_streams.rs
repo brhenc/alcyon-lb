@@ -289,10 +289,6 @@ impl Client {
     }
 }
 
-fn fds(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
-}
-
 /// A new HTTP/1.1 client: the status line it is answered with within 20 s (a loaded host
 /// takes seconds to serve a client while 100 streams per connection are held), or what happened.
 fn new_client(port: u16) -> String {
@@ -359,7 +355,7 @@ fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
     let (hung, hung_addr, filler) = full_listener();
     let (proxy, pid, h2, h1) = start(hung_addr, "timeout connect 30s", RELEASE_MAXCONN);
     let _proxy = proxy;
-    let idle = fds(pid);
+    let idle = common::open_fds(pid);
 
     // Build: the clients send all they can for four seconds while every connect hangs.
     let mut clients: Vec<Client> = (0..CONNS).map(|_| Client::new(h2)).collect();
@@ -372,7 +368,7 @@ fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
         }
         thread::sleep(Duration::from_millis(2));
     }
-    let held = fds(pid).saturating_sub(idle);
+    let held = common::open_fds(pid).saturating_sub(idle);
     let reset: usize = clients.iter().map(|c| c.reset.len()).sum();
     let closed = clients.iter().filter(|c| c.closed).count();
     let fresh = new_client(h1);
@@ -453,7 +449,7 @@ fn hold(extra: &str, secs: u64) -> (usize, usize, usize) {
     let (_hung, hung_addr, _filler) = full_listener();
     let (proxy, pid, h2, _) = start(hung_addr, extra, 60);
     let _proxy = proxy;
-    let idle = fds(pid);
+    let idle = common::open_fds(pid);
     let mut clients: Vec<Client> = (0..CONNS).map(|_| Client::new(h2)).collect();
     let end = Instant::now() + Duration::from_secs(secs);
     let mut peak = 0;
@@ -463,7 +459,7 @@ fn hold(extra: &str, secs: u64) -> (usize, usize, usize) {
             c.send_some(Duration::from_millis(500));
             c.io();
         }
-        peak = peak.max(fds(pid).saturating_sub(idle));
+        peak = peak.max(common::open_fds(pid).saturating_sub(idle));
         thread::sleep(Duration::from_millis(2));
     }
     let reset: usize = clients.iter().map(|c| c.reset.len()).sum();

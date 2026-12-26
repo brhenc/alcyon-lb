@@ -76,8 +76,8 @@ impl Drop for Lab {
         for f in ["pid", "other"] {
             let Some(pid) = self.pid(f) else { continue };
             // Only a process started on this directory's configuration.
-            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            if String::from_utf8_lossy(&args).contains(&mine) {
+            let args = common::args_of(u32::try_from(pid).unwrap());
+            if args.iter().any(|a| a.contains(&mine)) {
                 let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::Term);
             }
         }
@@ -89,6 +89,14 @@ fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// `getsid` of a process of another session is refused on OpenBSD: `ps` says who leads one.
+#[cfg(not(target_os = "linux"))]
+fn is_background(pid: i32) {
+    let state = Command::new("ps").args(["-o", "state=", "-p", &pid.to_string()]).output().unwrap().stdout;
+    assert!(state.contains(&b's'), "not in a session of its own: {state:?}");
+}
+
+#[cfg(target_os = "linux")]
 fn is_background(pid: i32) {
     let p = rustix::process::Pid::from_raw(pid);
     assert_eq!(rustix::process::getsid(p).ok(), p, "not in a session of its own");

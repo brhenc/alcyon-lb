@@ -185,17 +185,13 @@ fn answers_until(s: &mut TcpStream, wait: Duration, enough: usize) -> (usize, bo
     count_frames(&got)
 }
 
-fn open_fds(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).expect("fd dir").count()
-}
-
 /// Waits until `pid` holds as many descriptors as 50 ms before (at most 2 s).
 fn settle_fds(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut last = open_fds(pid);
+    let mut last = common::open_fds(pid);
     while Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
-        let now = open_fds(pid);
+        let now = common::open_fds(pid);
         if now == last {
             return;
         }
@@ -229,7 +225,7 @@ fn held_h2_streams_stop_at_maxsock_and_the_rest_get_a_503() {
 
     let mut s = hold_streams(h2);
     let (headers, saw_503) = answers_until(&mut s, Duration::from_secs(30), 50);
-    let fds = open_fds(alcyon.child.id());
+    let fds = common::open_fds(alcyon.child.id());
     let servers = accepted.load(Ordering::SeqCst);
     // HAProxy: 46 fds, 36 server connections, 64 streams answered 503.
     assert!(fds <= MAXSOCK, "{fds} descriptors open with maxsock {MAXSOCK} ({servers} server connections)");

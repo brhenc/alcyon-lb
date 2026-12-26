@@ -219,6 +219,7 @@ pub fn wait_taken(client: &std::net::TcpStream) -> bool {
 /// The state, the count of bytes not read yet and the inode of the socket at the other end of
 /// `client`, asked of the kernel for that one socket (`sock_diag(7)`). `/proc/net/tcp` has them
 /// too, but took 230 ms to read with 80,000 connections in TIME_WAIT on the host.
+#[cfg(target_os = "linux")]
 fn other_end(client: &std::net::TcpStream) -> Option<(u8, u32, u32)> {
     use rustix::net::{netlink, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
     let (Ok(SocketAddr::V4(me)), Ok(SocketAddr::V4(proxy))) = (client.local_addr(), client.peer_addr()) else {
@@ -274,10 +275,146 @@ pub fn tcp_listens(addr: SocketAddr) -> bool {
     })
 }
 
+/// As on Linux, except that `netstat` does not tell a connection in the backlog from an accepted
+/// one: a client that has sent nothing is only known to be connected.
+#[cfg(not(target_os = "linux"))]
+fn other_end(client: &std::net::TcpStream) -> Option<(u8, u32, u32)> {
+    let name = |a: std::io::Result<SocketAddr>| a.map(|a| format!("{}.{}", a.ip(), a.port())).expect("address");
+    let (me, proxy) = (name(client.local_addr()), name(client.peer_addr()));
+    let out = std::process::Command::new("netstat").args(["-an", "-p", "tcp"]).output().expect("netstat");
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        let state = match *f.get(5).filter(|_| f[3] == proxy && f[4] == me)? {
+            "ESTABLISHED" => 1,
+            "SYN_RCVD" => 3,
+            _ => 8,
+        };
+        Some((state, f[1].parse().ok()?, 1))
+    })
+}
+
 /// Whether the socket file `path` is there: the BSDs' `netstat` does not say who listens.
 #[cfg(not(target_os = "linux"))]
 pub fn unix_listens(path: &std::path::Path) -> bool {
     path.exists()
+}
+
+/// How many IPv4 connections made to one of `addrs` are established, counted at that end.
+#[cfg(target_os = "linux")]
+pub fn established_to(addrs: &[SocketAddr]) -> usize {
+    let ports: Vec<String> = addrs.iter().map(|a| format!(":{:04X}", a.port())).collect();
+    let table = std::fs::read_to_string("/proc/net/tcp").expect("tcp");
+    let open = |l: &&str| {
+        let mut words = l.split_whitespace().skip(1);
+        let (local, state) = (words.next().unwrap_or(""), words.nth(1));
+        state == Some("01") && ports.iter().any(|p| local.ends_with(p))
+    };
+    table.lines().filter(open).count()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn established_to(addrs: &[SocketAddr]) -> usize {
+    let ports: Vec<String> = addrs.iter().map(|a| format!(".{}", a.port())).collect();
+    let out = std::process::Command::new("netstat").args(["-an", "-p", "tcp"]).output().expect("netstat");
+    let open = |l: &&str| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        f.get(5) == Some(&"ESTABLISHED") && ports.iter().any(|p| f[3].ends_with(p.as_str()))
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter(open).count()
+}
+
+/// CPU time (user and system) `pid` has used, in hundredths of a second.
+#[cfg(target_os = "linux")]
+pub fn cpu_ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("/proc/<pid>/stat");
+    // The fields after the command name, which is in parentheses and may hold spaces: utime and
+    // stime are the 14th and 15th of the line.
+    let f: Vec<&str> = stat.rsplit_once(')').expect("comm").1.split_whitespace().collect();
+    f[11].parse::<u64>().expect("utime") + f[12].parse::<u64>().expect("stime")
+}
+
+/// A line of `/proc/<pid>/status` in kB: `VmRSS`, or the peak of it, `VmHWM`.
+#[cfg(target_os = "linux")]
+fn status_kb(pid: u32, key: &str) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("/proc/<pid>/status");
+    let line = s.lines().find(|l| l.starts_with(key)).expect(key);
+    line.split_whitespace().nth(1).expect("value").parse().expect("number")
+}
+
+/// Resident memory of `pid` in kB.
+#[cfg(target_os = "linux")]
+pub fn rss_kb(pid: u32) -> u64 {
+    status_kb(pid, "VmRSS:")
+}
+
+/// The most `pid` ever had resident, in kB.
+#[cfg(target_os = "linux")]
+pub fn peak_rss_kb(pid: u32) -> u64 {
+    status_kb(pid, "VmHWM:")
+}
+
+/// How many descriptors `pid` has open; 0 once it is gone.
+#[cfg(target_os = "linux")]
+pub fn open_fds(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
+}
+
+/// Whether `pid` runs: neither gone nor waiting for its parent to ask how it ended.
+#[cfg(target_os = "linux")]
+pub fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| s.rsplit_once(')').is_some_and(|(_, r)| !r.trim_start().starts_with('Z')))
+}
+
+/// One column of the BSDs' `ps` for `pid`; empty once it is gone.
+#[cfg(not(target_os = "linux"))]
+fn ps(pid: u32, column: &str) -> String {
+    let out = std::process::Command::new("ps").args(["-ww", "-o", &format!("{column}="), "-p", &pid.to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn cpu_ticks(pid: u32) -> u64 {
+    // [hours:]minutes:seconds.hundredths
+    let t = ps(pid, "time");
+    let (whole, hundredths) = t.rsplit_once('.').expect("ps time");
+    whole.split(':').fold(0, |n, f| n * 60 + f.parse::<u64>().expect("ps time")) * 100 + hundredths.parse::<u64>().expect("ps time")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn rss_kb(pid: u32) -> u64 {
+    ps(pid, "rss").parse().expect("ps rss")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_fds(pid: u32) -> usize {
+    let out = std::process::Command::new("fstat").args(["-p", &pid.to_string()]).output().expect("fstat");
+    // The fourth column is a number, with a star where it is no file; `text`, `wd` and `root` are not open.
+    let is_fd = |l: &&str| l.split_whitespace().nth(3).is_some_and(|f| f.trim_end_matches('*').parse::<u32>().is_ok());
+    String::from_utf8_lossy(&out.stdout).lines().filter(is_fd).count()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn alive(pid: u32) -> bool {
+    let state = ps(pid, "state");
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// The command line of `pid`; empty once it is gone.
+#[cfg(target_os = "linux")]
+pub fn args_of(pid: u32) -> Vec<String> {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    line.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()
+}
+
+/// As on Linux, for arguments without spaces.
+#[cfg(not(target_os = "linux"))]
+pub fn args_of(pid: u32) -> Vec<String> {
+    ps(pid, "args").split_whitespace().map(str::to_string).collect()
+}
+
+/// The host's name, as `%[hostname]` gives it.
+pub fn hostname() -> String {
+    rustix::system::uname().nodename().to_string_lossy().into_owned()
 }
 
 /// Stops a spawned `alcyon` the way it exits cleanly -- `SIGUSR1`, the soft stop -- and waits

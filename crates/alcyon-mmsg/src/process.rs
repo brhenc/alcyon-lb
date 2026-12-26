@@ -3,7 +3,7 @@
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! What Linux reads from `/proc`, on the BSDs: a thread's CPU clock, read from any thread, and
-//! the open descriptors.
+//! the open descriptors, the host's name.
 
 /// The CPU time one thread of this process has used. Reading it once the thread is gone fails
 /// or reads another thread's clock; it is never unsound.
@@ -40,6 +40,19 @@ impl ThreadClock {
     }
 }
 
+/// The host's name; `None` if it is not text.
+#[must_use]
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is live and writable for the length given; the last byte is kept for the NUL
+    // a cut name may lack.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return None;
+    }
+    let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
+    name.to_str().ok().map(str::to_string)
+}
+
 /// Closed descriptors in a row after which [`open_fds`] stops.
 const GAP: i32 = 1024;
 
@@ -64,6 +77,12 @@ pub fn open_fds() -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
+
+    #[test]
+    fn the_host_has_a_name() {
+        let out = std::process::Command::new("hostname").output().unwrap();
+        assert_eq!(super::hostname().unwrap(), String::from_utf8(out.stdout).unwrap().trim());
+    }
 
     #[test]
     fn open_descriptors_are_listed_past_a_hole() {

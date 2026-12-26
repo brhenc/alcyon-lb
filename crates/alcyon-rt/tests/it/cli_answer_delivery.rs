@@ -123,10 +123,6 @@ fn a_stats_timeout_that_is_not_a_positive_delay_is_refused() {
     }
 }
 
-fn open_fds(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).map(Iterator::count).unwrap_or(0)
-}
-
 /// A client that asks for a long answer and leaves without reading it: the write fails, and
 /// the connection is freed then, not at `stats timeout` (10 s by default).
 #[test]
@@ -140,7 +136,7 @@ fn a_client_that_leaves_during_a_long_answer_is_freed_at_once() {
     read_all(&mut c);
     drop(c);
     std::thread::sleep(Duration::from_millis(200));
-    let before = open_fds(pid);
+    let before = common::open_fds(pid);
     for _ in 0..5 {
         let mut c = UnixStream::connect(&alcyon.sock).expect("connect cli");
         c.write_all(b"show stat\n").expect("send");
@@ -149,9 +145,9 @@ fn a_client_that_leaves_during_a_long_answer_is_freed_at_once() {
         drop(c);
     }
     let t0 = Instant::now();
-    while open_fds(pid) > before && t0.elapsed() < Duration::from_secs(3) {
+    while common::open_fds(pid) > before && t0.elapsed() < Duration::from_secs(3) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let left = open_fds(pid);
+    let left = common::open_fds(pid);
     assert!(left <= before, "{} CLI connections still open {:?} after their clients left", left - before, t0.elapsed());
 }

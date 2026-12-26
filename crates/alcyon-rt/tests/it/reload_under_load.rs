@@ -283,13 +283,6 @@ fn fds(pid: u32) -> usize {
     })
 }
 
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.rsplit_once(')').map(|(_, r)| !r.trim_start().starts_with('Z')))
-        .unwrap_or(false)
-}
-
 fn read_pid(p: &Path) -> Option<u32> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
@@ -366,11 +359,11 @@ fn reload_under_load(reloads: u32) {
         // One second between reloads; longer while no new process has taken over yet (a
         // loaded host starts one late).
         while Instant::now() < t0 + Duration::from_secs(1) || (serving == old && Instant::now() < t0 + Duration::from_secs(20)) {
-            if let Some(p) = read_pid(&pidfile).filter(|&p| p != old && alive(p)) {
+            if let Some(p) = read_pid(&pidfile).filter(|&p| p != old && common::alive(p)) {
                 serving = p;
             }
             retired.retain(|&(p, at)| {
-                if alive(p) {
+                if common::alive(p) {
                     return true;
                 }
                 gone.push((p, at.elapsed()));
@@ -389,7 +382,7 @@ fn reload_under_load(reloads: u32) {
     let deadline = Instant::now() + HARD_STOP_AFTER + Duration::from_secs(2);
     while !retired.is_empty() && Instant::now() < deadline {
         retired.retain(|&(p, at)| {
-            if alive(p) {
+            if common::alive(p) {
                 return true;
             }
             gone.push((p, at.elapsed()));
@@ -415,10 +408,10 @@ fn reload_under_load(reloads: u32) {
     inflight.join().expect("download thread");
     let usr1_dl = c.dl_ok.load(Ordering::Relaxed) - dl_before;
     let t = Instant::now();
-    while alive(serving) && t.elapsed() < Duration::from_secs(5) {
+    while common::alive(serving) && t.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(10));
     }
-    let serving_left = !alive(serving);
+    let serving_left = !common::alive(serving);
     common::stop(&mut first);
 
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);

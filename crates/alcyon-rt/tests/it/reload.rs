@@ -223,6 +223,8 @@ fn read_all(s: &mut TcpStream, within: Duration) -> String {
 ///
 /// The scenario is made deterministic with `maxconn 1`: one held request fills the old
 /// process, so it stops accepting, and the next connections are left queued on its socket.
+/// (`backlog`: without it the queue is one long, `maxconn`; Linux takes a few more, FreeBSD
+/// resets them.)
 #[test]
 fn a_reload_with_x_keeps_the_connections_queued_on_the_old_socket() {
     const QUEUED: usize = 5;
@@ -232,7 +234,7 @@ fn a_reload_with_x_keeps_the_connections_queued_on_the_old_socket() {
     let text = format!(
         "global\n  stats socket {} mode 600 level admin expose-fd listeners\n\
          defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\
-         frontend fe\n  bind {fe}\n  maxconn 1\n  default_backend be\n\
+         frontend fe\n  bind {fe}\n  maxconn 1\n  backlog 64\n  default_backend be\n\
          backend be\n  server s1 {be}\n",
         sock.display()
     );
@@ -518,9 +520,7 @@ fn sigusr2_reloads_and_hands_the_main_pid_to_the_new_process() {
     // The arguments a reload passes on must describe *this* reload only. Inheriting the
     // previous `-sf` still works -- the option parser accumulates `-sf` -- but it signals
     // the previous PID again, which by now may belong to an unrelated process.
-    let argv = std::fs::read(format!("/proc/{third}/cmdline")).unwrap_or_default();
-    let argv: Vec<String> =
-        argv.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let argv = common::args_of(third);
     assert_eq!(argv.iter().filter(|a| *a == "-x").count(), 1, "one -x: {argv:?}");
     assert_eq!(argv.iter().filter(|a| *a == "-sf").count(), 1, "one -sf: {argv:?}");
     let sf = argv.iter().position(|a| a == "-sf").map(|i| argv[i + 1].clone());

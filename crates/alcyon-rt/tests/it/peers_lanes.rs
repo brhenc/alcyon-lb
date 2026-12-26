@@ -17,14 +17,7 @@ fn lanes(n: usize) -> impl Fn(&Node) {
 
 /// The connections made to one of `addrs`.
 fn connections(addrs: &[SocketAddr]) -> usize {
-    let ports: Vec<String> = addrs.iter().map(|a| format!(":{:04X}", a.port())).collect();
-    let table = std::fs::read_to_string("/proc/net/tcp").expect("tcp");
-    let open = |l: &&str| {
-        let mut words = l.split_whitespace().skip(1);
-        let (local, state) = (words.next().unwrap_or(""), words.nth(1));
-        state == Some("01") && ports.iter().any(|p| local.ends_with(p))
-    };
-    table.lines().filter(open).count()
+    common::established_to(addrs)
 }
 
 /// Two nodes prepared each their way, and how many connections they keep; the tables of both

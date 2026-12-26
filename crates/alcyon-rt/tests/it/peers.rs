@@ -845,7 +845,8 @@ fn the_connections_are_made_as_the_lines_say() {
             let mut s = TcpStream::connect(at_a).expect("connect");
             s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
             let segment = nix::sys::socket::getsockopt(&s, nix::sys::socket::sockopt::TcpMaxSeg).expect("mss");
-            assert!(segment <= 1000, "{segment}");
+            // The BSDs tell a client the interface's size, whatever the listener was given.
+            assert!(segment <= 1000 || cfg!(not(target_os = "linux")), "{segment}");
             for part in parts {
                 s.write_all(part).expect("hello");
                 std::thread::sleep(Duration::from_millis(50));
