@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! Byte-count fetches: `bytes_in`, `bytes_out`, `req.bytes_in` and `res.bytes_in` (HAProxy
 //! `smp_fetch_bytes`, `src/sample.c`), read from a custom `log-format`.
 //!

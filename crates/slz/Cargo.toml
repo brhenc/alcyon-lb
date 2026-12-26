@@ -3,7 +3,7 @@ name = "slz"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "A stateless deflate compressor"
+description = "A stateless deflate compressor. Port of Willy Tarreau's libslz."
 autotests = false
 
 [dependencies]
