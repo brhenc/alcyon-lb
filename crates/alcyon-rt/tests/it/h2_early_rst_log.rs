@@ -104,6 +104,8 @@ fn collect_udp(udp: &UdpSocket, want: usize, quiet_ms: u64) -> Vec<String> {
         };
         udp.set_read_timeout(Some(timeout)).ok();
         match udp.recv(&mut buf) {
+            // (Not a log line: a datagram for whoever had this port before.)
+            Ok(n) if !buf[..n].starts_with(b"<") => {}
             Ok(n) => out.push(String::from_utf8_lossy(&buf[..n]).trim().to_string()),
             Err(_) if out.len() >= want => break,
             Err(_) => {}

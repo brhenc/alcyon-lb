@@ -12502,7 +12502,7 @@ fn eval_tcp_req_content(
     let client_closed = sess.cli_state == ScState::ShutR || sess.cli_state == ScState::Closed;
     // `tcp_inspect_request`: a full buffer has no room for the data a rule would wait for.
     // (An HTTP client that left is the caller's matter: it needs to know that a rule waited.)
-    let can_wait = sess.local.inspect_exp.is_set() && !expired && !(client_closed && sess.facts.mode != Mode::Http) && !sess.core.req.is_full();
+    let can_wait = sess.local.inspect_exp.is_set() && !expired && (!client_closed || sess.facts.mode == Mode::Http) && !sess.core.req.is_full();
 
     // In HTTP mode `HAProxy` creates the stream, and so runs these rules, once the mux has a
     // whole, valid head (`h1_process_demux`): a connection closed, timed out or refused (400)
@@ -16679,7 +16679,7 @@ impl EngineDispatcher<'_> {
             return None;
         }
         let late = entry.sess.strm.log.term == Some(*b"cR");
-        let Some(t) = entry.sess.strm.txn.as_mut().filter(|t| !t.local && !t.aborted && (late || !t.wait_client_gone)) else { return None };
+        let t = entry.sess.strm.txn.as_mut().filter(|t| !t.local && !t.aborted && (late || !t.wait_client_gone))?;
         t.wait_client_gone = true;
         if let Some(w) = t.body_wait.as_mut() {
             w.deadline = now;

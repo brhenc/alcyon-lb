@@ -82,7 +82,7 @@ impl IdCheck {
     /// `the id is already used`.
     pub fn read(&mut self, input: &str) -> Result<(), String> {
         let (_, flags) = split_expr_and_matcher(input.trim());
-        let words = flags.map(tokenize_matcher_part).unwrap_or_default();
+        let words = flags.map_or_else(Vec::new, tokenize_matcher_part);
         let mut words = words.iter().map(String::as_str);
         let mut own = -1;
         while let Some(flag) = words.next().filter(|w| w.starts_with('-') && *w != "--") {
