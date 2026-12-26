@@ -29,6 +29,11 @@ const T: u128 = 1000;
 /// A frontend `f` with `rules`, its address and the socket its log lines come to:
 /// `<backend>/<server> <Tt> <status> <termination state> <Tq>`.
 fn start(rules: &str) -> (Proc, SocketAddr, UdpSocket) {
+    start_with(rules, "127.0.0.1:1")
+}
+
+/// The same, with the address of the backend's server.
+fn start_with(rules: &str, server: &str) -> (Proc, SocketAddr, UdpSocket) {
     let fe = common::reserve_addr();
     let log = UdpSocket::bind("127.0.0.1:0").expect("log");
     log.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
@@ -36,7 +41,7 @@ fn start(rules: &str) -> (Proc, SocketAddr, UdpSocket) {
     let text = format!(
         "global\n  log {} local0\ndefaults\n  mode http\n  log global\n  log-format \"%b/%s %Tt %ST %ts %Tq\"\n\
          \x20 timeout connect 1s\n  timeout client {T}ms\n  timeout server 5s\n\
-         frontend f\n  bind {fe}\n{rules}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
+         frontend f\n  bind {fe}\n{rules}\n  default_backend b\nbackend b\n  server s {server}\n",
         log.local_addr().expect("addr")
     );
     std::fs::write(cfg.path(), text).expect("write");
@@ -155,6 +160,40 @@ fn the_client_timeout_ends_a_wait_for_the_body() {
         assert!(got.starts_with(&format!("HTTP/1.1 {status}")) && got.contains("x-after: 1\r\n"), "{rules}: {got:?}");
         let ms = t.elapsed().as_millis();
         assert!((2 * T - 200..3 * T).contains(&ms), "{rules}: closed after {ms} ms");
+    }
+}
+
+/// The request that was answered 408 is over: what its client does next (it leaves, ends its
+/// side, or sends the missing bytes and another request) does not take it to a server (T717,
+/// found by HAProxy's `http-messaging/http_request_buffer.vtc`).
+#[test]
+fn a_request_refused_at_the_client_timeout_never_reaches_a_server() {
+    for rule in ["  option http-buffer-request", "  http-request wait-for-body time 5s"] {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("server");
+        server.set_nonblocking(true).expect("nonblocking");
+        let (_p, fe, log) = start_with(rule, &server.local_addr().expect("addr").to_string());
+        for what in ["leaves", "ends its side", "sends the rest", "sends the rest and more"] {
+            let mut s = upload(fe, "/", "");
+            let mut b = [0u8; 1024];
+            let n = s.read(&mut b).expect("the 408");
+            assert!(b[..n].starts_with(b"HTTP/1.1 408"), "{rule}, {what}: {}", String::from_utf8_lossy(&b[..n]));
+            assert_eq!(line(&log).2, "408 cR", "{rule}, {what}");
+            let mut more = vec![b'x'; 97];
+            // (HAProxy may have closed already: a failed write is fine.)
+            match what {
+                "leaves" => drop(s),
+                "ends its side" => drop(s.shutdown(Shutdown::Write).map(|()| rest(&mut s))),
+                _ => {
+                    if what.ends_with("more") {
+                        more.extend_from_slice(b"GET /2 HTTP/1.1\r\nhost: a\r\n\r\n");
+                    }
+                    let _ = s.write_all(&more);
+                    let _ = s.read(&mut b);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(server.accept().is_err(), "{rule}: the client {what}, and a server is connected to");
+        }
     }
 }
 

@@ -1242,6 +1242,17 @@ impl QuicTransport for QuicEndpoint {
 }
 
 impl QuicEndpoint {
+    /// Silently releases a connection without sending `CONNECTION_CLOSE` (e.g. a half-open
+    /// handshake that reached `timeout client-hs` / `timeout client`, matching HAProxy's
+    /// `quic_conn_release`).
+    pub fn drop_connection(&mut self, conn: ConnHandle) {
+        if self.live(conn).is_some() {
+            let idx = conn.index();
+            let _ = self.endpoint.handle_event(ConnectionHandle(idx), quinn_proto::EndpointEvent::drained());
+            self.remove_slot(idx);
+        }
+    }
+
     /// Whether a soft stop has something to wait for: a connection still open, or its last
     /// datagrams. One that is closed (RFC 9000 10.2) stays three probe timeouts more, only to
     /// answer late packets.

@@ -104,7 +104,17 @@ impl Proxy {
     /// The gauges of `be`/s in `show stat`, after checking that `show servers conn` prints
     /// the same (both read in one command line, so nothing moves in between but by chance).
     fn row(&self, be: &str) -> Row {
-        let out = self.cli(&format!("show stat {be} 4 -1; show servers conn {be}"));
+        let read = || self.cli(&format!("show stat {be} 4 -1; show servers conn {be}"));
+        let mut out = read();
+        // The threads move their own counters while the line is printed: a sum taken in the
+        // middle of a purge is read again, one that stays wrong is a failure.
+        for _ in 0..20 {
+            if per_thread_adds_up(&out, be) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            out = read();
+        }
         let (stat, conn) = (stat_row(&out, be), conn_row(&out, be));
         let again = self.cli(&format!("show stat {be} 4 -1"));
         if stat == stat_row(&again, be) {
@@ -142,11 +152,22 @@ fn stat_row(out: &str, be: &str) -> Row {
     COLS.map(|c| f[head.iter().position(|h| *h == c).unwrap() - 1].parse().unwrap_or(-1))
 }
 
-/// `show servers conn` lines of `out`: the same gauges, once `idle_per_thr` is checked.
-fn conn_row(out: &str, be: &str) -> Row {
+/// The numbers of the `show servers conn` line of `be`/s, from `served` on, and the line.
+fn conn_fields<'a>(out: &'a str, be: &str) -> (Vec<i64>, &'a str) {
     let line = out.lines().find(|l| l.starts_with(&format!("{be}/s "))).unwrap_or_else(|| panic!("no {be}/s in {out}"));
     // name id addr port - purge served used used_max need sess unsafe safe lim idle thr...
-    let f: Vec<i64> = line.split_whitespace().skip(6).map(|v| v.parse().unwrap()).collect();
+    (line.split_whitespace().skip(6).map(|v| v.parse().unwrap()).collect(), line)
+}
+
+/// Whether `idle_per_thr` adds up to `idle_cur` in `out`.
+fn per_thread_adds_up(out: &str, be: &str) -> bool {
+    let (f, _) = conn_fields(out, be);
+    f[9..].iter().sum::<i64>() == f[8]
+}
+
+/// `show servers conn` lines of `out`: the same gauges, once `idle_per_thr` is checked.
+fn conn_row(out: &str, be: &str) -> Row {
+    let (f, line) = conn_fields(out, be);
     let [_served, used, _used_max, need, own, idle, safe, _lim, icur] = f[..9].try_into().unwrap();
     assert_eq!(f[9..].iter().sum::<i64>(), icur, "idle_per_thr adds up to idle_cur: {line}");
     [icur, idle, safe, used, need, own]

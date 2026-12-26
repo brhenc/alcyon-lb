@@ -119,5 +119,34 @@ class TestLeanLedger(unittest.TestCase):
             self.assertEqual([c["case"] for c in found], ["C0001-X"])
 
 
+class TestSquashedSection(unittest.TestCase):
+    def test_a_model_commit_present_but_outside_the_history_is_still_squashed(self) -> None:
+        # The clone the public history is built in also holds the full history's objects. The
+        # section was left out there, and `--check` then failed in a fresh clone (12-25).
+        import subprocess, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            def g(*a):
+                return subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            g("init", "-q", "-b", "full")
+            g("commit", "-q", "--allow-empty", "-m", "the model's commit")
+            orig = g("rev-parse", "HEAD")
+            g("checkout", "-q", "--orphan", "public")
+            g("commit", "-q", "--allow-empty", "-m", "Merge qwen/x: squashed")
+            squashed = g("rev-parse", "HEAD")
+            table, cwd = model_provenance.SQUASHED, os.getcwd()
+            model_provenance.SQUASHED = {"Merge qwen/x:": (MODEL, "X", orig)}
+            os.chdir(d)
+            try:
+                public = model_provenance.squashed_commits()
+                g("merge", "-q", "--allow-unrelated-histories", "--no-ff", "-m", "joined", "full")
+                joined = model_provenance.squashed_commits()
+            finally:
+                os.chdir(cwd)
+                model_provenance.SQUASHED = table
+            self.assertEqual([(c[1], c[3]) for c in public], [("X", squashed)])
+            self.assertEqual(joined, [])
+
+
 if __name__ == "__main__":
     unittest.main()

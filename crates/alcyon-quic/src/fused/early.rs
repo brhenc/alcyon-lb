@@ -253,7 +253,7 @@ impl FusedEndpoint {
         }
         let payload = &pkt[op.header_len..op.header_len + op.payload_len];
         if frames_allowed(payload) {
-            self.process_frames(handle, 2, payload, now);
+            self.process_app_packet(handle, op.pn, payload, now);
         } else {
             conn.closing = Some(PendingClose {
                 error_code: ERR_PROTOCOL_VIOLATION,

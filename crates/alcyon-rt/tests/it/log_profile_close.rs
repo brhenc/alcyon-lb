@@ -19,6 +19,7 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -49,15 +50,13 @@ fn responder() -> SocketAddr {
     addr
 }
 
-/// A thread draining one collector until `stop`.
-fn drain(sock: UdpSocket, stop: Instant, lines: Arc<Mutex<Vec<String>>>) {
+/// A thread draining one collector until `stop` is signalled.
+fn drain(sock: UdpSocket, stop: Arc<AtomicBool>, lines: Arc<Mutex<Vec<String>>>) {
     sock.set_read_timeout(Some(Duration::from_millis(50))).expect("timeout");
     let mut buf = [0u8; 8192];
-    loop {
-        match sock.recv_from(&mut buf) {
-            Ok((n, _)) => lines.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned()),
-            Err(_) if Instant::now() < stop => {}
-            Err(_) => break,
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            lines.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).into_owned());
         }
     }
 }
@@ -103,11 +102,13 @@ fn run_one(cfg: &str, addr: SocketAddr, collector: UdpSocket, want_lines: usize)
         .spawn()
         .expect("spawn");
 
-    let stop = Instant::now() + Duration::from_secs(5);
+    let stop = Arc::new(AtomicBool::new(false));
     let lines = Arc::new(Mutex::new(Vec::new()));
     let holder = lines.clone();
-    thread::spawn(move || drain(collector, stop, holder));
+    let stop_bg = Arc::clone(&stop);
+    let drain_handle = thread::spawn(move || drain(collector, stop_bg, holder));
 
+    assert!(common::wait_config(cfg), "proxy never listened on {addr}");
     get_wait(addr);
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -118,6 +119,8 @@ fn run_one(cfg: &str, addr: SocketAddr, collector: UdpSocket, want_lines: usize)
         thread::sleep(Duration::from_millis(50));
     }
     thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let _ = drain_handle.join();
 
     let got: Vec<String> = lines
         .lock()

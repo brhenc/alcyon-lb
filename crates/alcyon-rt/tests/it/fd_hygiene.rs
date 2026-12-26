@@ -18,8 +18,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
-/// A backend that answers one request per connection and closes the connection 200 ms later:
-/// with a FIN, or with an RST (`SO_LINGER` 0). The counter says how many connections it has closed.
+/// A backend that answers HTTP/1.1 requests on a connection and closes the connection after
+/// 200 ms of idleness: with a FIN, or with an RST (`SO_LINGER` 0). Serving a follow-up request
+/// that arrives within the 200 ms idle window matches a real HTTP/1.1 keep-alive server (so a
+/// proxy that reuses an idle connection during round 2 is not dropped mid-request). The counter
+/// says how many connections it has closed.
 fn closing_backend(rst: bool) -> (SocketAddr, Arc<AtomicUsize>) {
     let closed = Arc::new(AtomicUsize::new(0));
     let done = Arc::clone(&closed);
@@ -30,17 +33,36 @@ fn closing_backend(rst: bool) -> (SocketAddr, Arc<AtomicUsize>) {
             let Ok(mut s) = stream else { continue };
             let done = Arc::clone(&done);
             thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                if s.read(&mut buf).unwrap_or(0) == 0 {
-                    return;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut served = false;
+                loop {
+                    let n = match s.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        buf.drain(..end + 4);
+                        if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").is_err() {
+                            drop(s);
+                            if served {
+                                done.fetch_add(1, Ordering::SeqCst);
+                            }
+                            return;
+                        }
+                        served = true;
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    }
                 }
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
-                thread::sleep(Duration::from_millis(200));
-                if rst {
-                    let _ = rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO));
+                if served {
+                    if rst {
+                        let _ = rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO));
+                    }
+                    drop(s);
+                    done.fetch_add(1, Ordering::SeqCst);
                 }
-                drop(s);
-                done.fetch_add(1, Ordering::SeqCst);
             });
         }
     });

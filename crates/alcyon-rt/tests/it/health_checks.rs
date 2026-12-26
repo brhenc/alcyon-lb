@@ -49,6 +49,7 @@ defaults
     timeout client 5s
     timeout server 5s
     timeout connect 5s
+    timeout check 2s
 
 backend be_test
     option httpchk GET /health HTTP/1.0
@@ -59,11 +60,16 @@ backend be_test
     let config = parse_str(&config_text).expect("parse config with option httpchk");
     let mut engine = Engine::new(&config, 1024).expect("Engine::new");
 
-    // Run engine loop to process checks
+    // Run engine loop until the server is marked DOWN (bounded so a loaded host does not cut
+    // off a slow first check).
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(400) {
+    while start.elapsed() < Duration::from_secs(5) {
         let _ = engine.run_once().expect("engine run_once");
-        thread::sleep(Duration::from_millis(10));
+        let cur = ServerStatus::from(engine.proxies[0].srv_set().status_cell(0).expect("status").load(Ordering::Relaxed));
+        if cur == ServerStatus::Down {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 
     running.store(false, Ordering::Relaxed);

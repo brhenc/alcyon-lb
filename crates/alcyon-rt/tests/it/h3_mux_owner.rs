@@ -36,6 +36,10 @@ fn backend_answering(response: &'static [u8]) -> std::net::SocketAddr {
                         Ok(n) => got.extend_from_slice(&buf[..n]),
                     }
                 }
+                // Cork so the response bytes and the FIN from `drop(s)` leave in one segment,
+                // preventing preemption between `write_all` and `close` from turning a close
+                // right after the response into a delayed close after the next request starts.
+                let _ = rustix::net::sockopt::set_tcp_cork(&s, true);
                 let _ = s.write_all(response);
             });
         }

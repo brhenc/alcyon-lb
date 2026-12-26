@@ -226,6 +226,11 @@ impl FusedConn {
     }
 }
 
+/// The most Initial packets a connection waiting for [`FusedEndpoint::accept_deferred`] keeps
+/// after its first: a `ClientHello` with post-quantum key shares takes two datagrams. One past
+/// it counts as lost, and the client sends it again.
+const MAX_DEFERRED_MORE: usize = 7;
+
 /// Queued client Initial packet waiting for `FusedEndpoint::accept_deferred` (Q-5).
 struct DeferredInitial {
     remote: SocketAddr,
@@ -238,6 +243,8 @@ struct DeferredInitial {
     counted_half_open: bool,
     pn_offset: usize,
     packet: Vec<u8>,
+    /// The Initial packets that came after `packet`, as (`pn_offset`, packet) (T710).
+    more: Vec<(usize, Vec<u8>)>,
 }
 
 /// One slot in the direct CID slab.
@@ -503,6 +510,12 @@ impl FusedEndpoint {
         handle
     }
 
+    /// Silently releases a connection without sending `CONNECTION_CLOSE` (matching HAProxy's
+    /// `quic_conn_release` on handshake timeout).
+    pub fn drop_connection(&mut self, handle: ConnHandle) {
+        self.remove_connection(handle, 0, b"handshake timeout".to_vec());
+    }
+
     fn remove_connection(&mut self, handle: ConnHandle, error_code: u64, reason: Vec<u8>) {
         let Some(slot) = self.slots.get_mut(handle.index()) else {
             return;
@@ -575,13 +588,26 @@ impl FusedEndpoint {
         }
     }
 
+    /// Acts on the frames of a 0-RTT or 1-RTT packet, and takes its number back from the next ACK
+    /// when one was dropped.
+    fn process_app_packet(&mut self, handle: ConnHandle, pn: u64, payload: &[u8], now: Instant) {
+        if !self.process_frames(handle, 2, payload, now) {
+            if let Some(conn) = self.conn_mut(handle) {
+                conn.app.rx_acks.forget(pn);
+            }
+        }
+    }
+
+    /// Acts on the frames of one packet. `false` when one of them was dropped for lack of room: the
+    /// packet must then not be acknowledged.
     fn process_frames(
         &mut self,
         handle: ConnHandle,
         level: u8,
         payload: &[u8],
         now: Instant,
-    ) {
+    ) -> bool {
+        let mut dropped = false;
         let mut ack_eliciting = false;
         let mut crypto_pushed = false;
         let mut peer_closed: Option<(u64, Vec<u8>)> = None;
@@ -646,6 +672,7 @@ impl FusedEndpoint {
                     if let Some(res) = self.conn_mut(handle).map(|c| c.streams.on_stream(sf)) {
                         match res {
                             Ok(out) => {
+                                dropped |= out.dropped;
                                 if let Some((stream_id, dir)) = out.opened {
                                     self.event_queue.push_back(TransportEvent::StreamOpened {
                                         conn: handle,
@@ -775,7 +802,7 @@ impl FusedEndpoint {
 
         if let Some((code, reason)) = peer_closed {
             self.remove_connection(handle, code, reason);
-            return;
+            return true;
         }
         if let Some((code, reason)) = protocol_err {
             if let Some(conn) = self.conn_mut(handle) {
@@ -785,7 +812,7 @@ impl FusedEndpoint {
                     reason: reason.as_bytes().to_vec(),
                 });
             }
-            return;
+            return true;
         }
 
         if let Some(data) = challenge {
@@ -814,6 +841,7 @@ impl FusedEndpoint {
         if crypto_pushed {
             self.drive_tls(handle, level, now);
         }
+        !dropped
     }
 
     fn apply_ack_frame(
@@ -1304,6 +1332,9 @@ impl FusedEndpoint {
             d.counted_half_open,
         );
         let _ = self.process_initial_packet(handle, now, d.pn_offset, &mut d.packet);
+        for (pn_offset, mut packet) in d.more {
+            let _ = self.process_initial_packet(handle, now, pn_offset, &mut packet);
+        }
         true
     }
 
@@ -1858,7 +1889,10 @@ impl QuicTransport for FusedEndpoint {
                                     );
                                     return Ok(DatagramOutcome::Accepted);
                                 }
-                                if self.deferred.iter().any(|d| d.pkt_dcid == dcid) {
+                                if let Some(d) = self.deferred.iter_mut().find(|d| d.pkt_dcid == dcid) {
+                                    if d.more.len() < MAX_DEFERRED_MORE {
+                                        d.more.push((pn_offset, self.rx_scratch[offset..pkt_end].to_vec()));
+                                    }
                                     any_accepted = true;
                                     offset = pkt_end;
                                     continue;
@@ -1907,6 +1941,7 @@ impl QuicTransport for FusedEndpoint {
                                         counted_half_open,
                                         pn_offset,
                                         packet: self.rx_scratch[offset..pkt_end].to_vec(),
+                                        more: Vec::new(),
                                     });
                                     any_accepted = true;
                                     offset = pkt_end;
@@ -2120,7 +2155,7 @@ impl QuicTransport for FusedEndpoint {
                                     let from = Elsewhere { remote, local_ip, received: total_dgram_len, cid };
                                     self.on_other_address(handle, from, newest, &rx_buf[p_start..p_end], now);
                                 }
-                                self.process_frames(handle, 2, &rx_buf[p_start..p_end], now);
+                                self.process_app_packet(handle, op.pn, &rx_buf[p_start..p_end], now);
                                 if moved {
                                     self.end_other_address(handle);
                                 }
@@ -2417,6 +2452,72 @@ mod tests {
         assert!(at.range_count() <= 32);
         let mut buf = [0u8; 256];
         assert!(at.encode(now, 3, true, &mut buf).is_some());
+    }
+
+    /// Uploads 150 small packets of which `lost` never arrive, then lets the client recover.
+    /// Returns what the server read.
+    fn upload_with_losses(lost: impl Fn(usize) -> bool) -> (Vec<u8>, Vec<u8>) {
+        let mut now = Instant::now();
+        let server_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4433));
+        let client_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 55555));
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+        pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+        let mut h = None;
+        while let Some(ev) = server.poll_event() {
+            if let TransportEvent::HandshakeComplete { conn, .. } = ev {
+                h = Some(conn);
+            }
+        }
+        let h = h.expect("handshake complete");
+
+        let sid = cconn.streams().open(Dir::Bi).expect("open bi");
+        let (mut sent, mut out) = (Vec::new(), Vec::new());
+        for i in 0..150usize {
+            let piece = [u8::try_from(i).expect("small"); 10];
+            assert_eq!(cconn.send_stream(sid).write(&piece).expect("write"), piece.len());
+            sent.extend_from_slice(&piece);
+            while let Some(t) = cconn.poll_transmit(now, 1, &mut out) {
+                if !lost(i) {
+                    let _ = server.handle_datagram(now, client_addr, Some(server_addr.ip()), &out[..t.size]);
+                }
+                out.clear();
+            }
+        }
+        cconn.send_stream(sid).finish().expect("finish");
+
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            now += Duration::from_millis(50);
+            cconn.handle_timeout(now);
+            server.handle_timeout(now);
+            pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+            assert!(!cconn.is_closed(), "the server closed the connection after {} bytes", got.len());
+            let mut buf = [0u8; 4096];
+            if let Ok(r) = server.read_stream(h, StreamId(sid.into()), &mut buf) {
+                got.extend_from_slice(&buf[..r.bytes_read]);
+                if r.fin {
+                    break;
+                }
+            }
+        }
+        (sent, got)
+    }
+
+    /// One lost packet with many behind it: the data behind it waits, whatever the number of
+    /// packets it came in.
+    #[test]
+    fn an_upload_survives_one_lost_packet_with_many_behind_it() {
+        let (sent, got) = upload_with_losses(|i| i == 0);
+        assert_eq!(got, sent);
+    }
+
+    /// More gaps than a stream keeps track of: the packet beyond is not acknowledged, and the
+    /// client sends its data again (HAProxy: `NCB_RET_GAP_SIZE` in `qcc_recv`).
+    #[test]
+    fn an_upload_survives_every_other_packet_lost() {
+        let (sent, got) = upload_with_losses(|i| i % 2 == 0);
+        assert_eq!(got, sent);
     }
 
     #[test]
@@ -3337,6 +3438,29 @@ mod tests {
         assert!(server2.has_deferred(), "pinned peer Initial must be accepted during soft stop");
         assert!(server2.accept_deferred(now));
         assert_eq!(server2.active_handles.len(), 1);
+    }
+
+    /// Later Initial packets of a connection that waits to be accepted wait with it, up to
+    /// [`MAX_DEFERRED_MORE`] (T710).
+    #[test]
+    fn t710_initials_of_a_deferred_connection_are_kept() {
+        let mut server = FusedEndpoint::new(QuicConfig::default(), test_bind(), None).expect("server");
+        server.defer_accepts();
+        let now = Instant::now();
+        let client: SocketAddr = "127.0.0.1:56011".parse().unwrap();
+        let (_ep, _h, mut conn) = make_client("127.0.0.1:4433".parse().unwrap(), now);
+        let mut buf = Vec::new();
+        let t = conn.poll_transmit(now, 1, &mut buf).expect("initial");
+        for _ in 0..MAX_DEFERRED_MORE + 3 {
+            let _ = server.handle_datagram(now, client, None, &buf[..t.size]);
+        }
+        assert_eq!(server.deferred.len(), 1);
+        assert_eq!(server.deferred[0].more.len(), MAX_DEFERRED_MORE);
+        assert!(server.accept_deferred(now));
+        assert!(!server.has_deferred());
+        // Each packet kept was read: its bytes count towards what may be sent back.
+        let received = server.slots.iter().find_map(|s| s.live.as_ref()).expect("connection").bytes_received;
+        assert_eq!(received, ((MAX_DEFERRED_MORE + 1) * t.size) as u64);
     }
 
     #[test]

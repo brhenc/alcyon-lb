@@ -614,6 +614,23 @@ impl TlsConn {
         }
     }
 
+    /// For a server connection: whether the read that came back short (`plain`) left nothing
+    /// to read until the poller reports the socket again. The socket was emptied by a read of
+    /// this call (the caller cleared `sock_drained` before it), and nothing is held back for
+    /// the next: no plaintext, no early data, no `close_notify` or record error that
+    /// `read_records` keeps behind the bytes it handed over, no end of the socket.
+    fn srv_drained(&self, plain: bool) -> bool {
+        plain
+            && self.ctx.handshake_done
+            && self.sock_drained
+            && self.rx_err.is_none()
+            && !self.rx.eof
+            && !self.rx.closed
+            && !self.ctx.peer_closed
+            && !self.ctx.has_plain()
+            && !self.ctx.has_early()
+    }
+
     /// Copies the plaintext of as many complete records as `dst` takes. A short count means
     /// the input holds no other complete record (as a short read of a socket means it is
     /// empty: [`ClientXprt::drained`]). The first `n` bytes are there already. An error after some data is reported by the next call.
@@ -1031,7 +1048,11 @@ impl ServerXprt {
     /// `alpn h2` put the layer on at the connect).
     pub(crate) fn recv_under_h2(&mut self, fd: BorrowedFd<'_>, dst: &mut [u8]) -> io::Result<Io> {
         match self {
-            ServerXprt::Tls(t) => t.recv(fd, dst),
+            ServerXprt::Tls(t) => {
+                // Only a read of this call tells the socket is empty ([`Self::drained`]).
+                t.sock_drained = false;
+                t.recv(fd, dst)
+            }
             x => x.recv(fd, dst),
         }
     }
@@ -1284,9 +1305,33 @@ impl ServerXprt {
                     }
                 }
                 let ServerXprt::Tls(t) = self else { unreachable!() };
+                // Only a read of this call tells the socket is empty ([`Self::drained`]): one
+                // that handed over plaintext held from before reads no socket, which may have
+                // had bytes since, their readiness event spent already.
+                t.sock_drained = false;
                 t.recv(fd, dst)
             }
             ServerXprt::H2(h) => h.recv(fd, dst),
+        }
+    }
+
+    /// Whether the [`Self::recv`] that returned `r` for `asked` bytes left nothing to read
+    /// until the poller reports the socket again (`fd_cant_recv`), as
+    /// [`ClientXprt::drained`]: a short read or `EAGAIN` of the socket; for TLS, the socket
+    /// emptied by that read and nothing held in the TLS layer; for h2, that of the transport
+    /// under it and no response text, frame, error or end held in the h2 layer (T708: before,
+    /// TLS and h2 servers were read until `EAGAIN` on every pass, 7 reads a request).
+    #[must_use]
+    pub fn drained(&self, r: Io, asked: usize) -> bool {
+        let plain = match r {
+            Io::WouldBlock => true,
+            Io::Done(n) => n < asked,
+            Io::Eof | Io::Closed => false,
+        };
+        match self {
+            ServerXprt::Plain => plain,
+            ServerXprt::Tls(t) => t.srv_drained(plain),
+            ServerXprt::H2(h) => h.drained(plain),
         }
     }
 

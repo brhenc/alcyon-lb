@@ -120,14 +120,21 @@ fn the_after_response_rules_of_a_made_reply_read_the_stream() {
     .expect("write");
     let mut child = binary().args(["-db", "-f"]).arg(cfg.path()).spawn().expect("spawn");
     common::wait_listening(addr);
-    let mut c = std::net::TcpStream::connect(addr).expect("connect");
-    let mut seen = Vec::new();
-    for end in ["keep-alive", "close"] {
-        write!(c, "GET / HTTP/1.1\r\nHost: a\r\nConnection: {end}\r\n\r\n").expect("send");
+    let (mut seen, mut out) = (Vec::new(), String::new());
+    // The connection of `wait_listening` may still be counted by `dst_conn` at first.
+    for _ in 0..50 {
+        let mut c = std::net::TcpStream::connect(addr).expect("connect");
+        for end in ["keep-alive", "close"] {
+            write!(c, "GET / HTTP/1.1\r\nHost: a\r\nConnection: {end}\r\n\r\n").expect("send");
+        }
+        out.clear();
+        std::io::Read::read_to_string(&mut c, &mut out).expect("read");
+        seen = out.lines().filter_map(|l| l.strip_prefix("x-s: ")).map(str::to_string).collect();
+        if seen.iter().all(|s| s.ends_with("/1")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let mut out = String::new();
-    std::io::Read::read_to_string(&mut c, &mut out).expect("read");
-    seen.extend(out.lines().filter_map(|l| l.strip_prefix("x-s: ")).map(str::to_string));
     common::stop(&mut child);
     assert_eq!(seen, ["0/1/1", "1/1/1"], "{out}");
 }

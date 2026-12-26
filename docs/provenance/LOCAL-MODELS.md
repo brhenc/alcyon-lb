@@ -51,7 +51,7 @@ How the code came in:
 | Gemini 4 Neon, xhigh | 6 |
 | Qwen3.8-27B NariQ 3.0bpw | 7 |
 | Gemini 4 Neon, high | 1 |
-| Ternary-Bonsai-2.5-27B | 94 |
+| Ternary-Bonsai-2.5-27B | 95 |
 | Inkling-2-Mini-Prime v1.1 | 95 |
 | Qwen4-35B-A3B UD-IQ4_XS | 1 |
 | Inkling-2-Mini-Prime v1.1 IQ3_M | 12 |
@@ -59,6 +59,8 @@ How the code came in:
 | gemini-4-carbon-medium | 2 |
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
+| Gemini Neon | 19 |
+| Neutrino-2 | 2 |
 
 ## Commits
 
@@ -548,3 +550,38 @@ How the code came in:
 | 2026-12-23 | C0416-BINDPORTZERO | Ternary-Bonsai-2.5-27B | `57830a962b` | not recorded | unmodified model output |
 | 2026-12-23 | C0417-SPOPDEFAULTBE | Ternary-Bonsai-2.5-27B | `8a3048b7ff` | not recorded | unmodified model output |
 | 2026-12-23 | C0418-TCPNOSRVTW | Ternary-Bonsai-2.5-27B | `cadf749c4d` | not recorded | unmodified model output |
+| 2026-12-24 | High | Gemini Neon | `e681f73190` | not recorded | unmodified model output |
+| 2026-12-24 | High | Gemini Neon | `4737a9a7a0` | not recorded | unmodified model output |
+| 2026-12-24 | High | Gemini Neon | `c3bef38b7a` | not recorded | unmodified model output |
+| 2026-12-24 | Medium | Gemini Neon | `1393bc7cb2` | not recorded | unmodified model output |
+| 2026-12-24 | Medium | Gemini Neon | `bf96c40c4f` | not recorded | unmodified model output |
+| 2026-12-25 | C0403-GPCIDXRANGE | Ternary-Bonsai-2.5-27B | `cbade0c353` | 1 | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `0551720264` | not recorded | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `86ef026936` | not recorded | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `7d3d015ef9` | not recorded | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `e3d3e4695c` | not recorded | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `3448ba27ea` | not recorded | unmodified model output |
+| 2026-12-25 | High | Gemini Neon | `16e15f6db5` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `0404607da3` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `fbbad70b3b` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `4cee630965` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `e0cdd3bca6` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `0047390077` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `7a01235325` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `96a097f21b` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `5fcce12b04` | 3 | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `49a7cd2541` | 0 | unmodified model output |
+
+## Squashed in this history
+
+In this repository these merges arrived as one commit each, so the model's commit is not
+separate here and is not listed above. The model's unmodified commit is in the full
+history (the maintainer's repository) under the ID given; the squashed commit also
+contains the review fixes and tests.
+
+| Date | Case | Model | Squashed commit here | Model's commit in the full history |
+|---|---|---|---|---|
+| 2026-11-15 | BALURI | Qwen3.8-Flash-Next | `2b110a360b` | `eda5e450` |
+| 2026-11-15 | DISTCC | Qwen3.8-Flash-Next | `a901c3fbdc` | `9a1c3e22` |
+| 2026-11-14 | TRACKSC | Qwen3.8-Flash-Next | `4ecc49a8df` | `f9de3955` |

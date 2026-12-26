@@ -138,6 +138,47 @@ fn under_fail_alloc_only_the_failed_streams_fail() {
     }
 }
 
+/// An HTTP/2 connection whose read buffer is refused reads into a small one instead (T708):
+/// its `PING`s are answered with their own bytes, or the connection ends; the process lives.
+#[test]
+fn under_fail_alloc_an_h2_connection_is_still_read() {
+    let mut p = start("\ttune.fail-alloc 10\n", &["-dMfail"]);
+    let mut whole = 0;
+    for conn in 0..60u8 {
+        let Ok(mut c) = TcpStream::connect(("127.0.0.1", p.port)) else { continue };
+        c.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        c.set_nodelay(true).ok();
+        if c.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0").is_err() {
+            continue;
+        }
+        let answered = (0..20u8).take_while(|&i| ping(&mut c, [conn, i, 1, 2, 3, 4, 5, 6])).count();
+        whole += usize::from(answered == 20);
+    }
+    assert!(p.child.try_wait().expect("try_wait").is_none(), "the process died: {}", p.log());
+    assert!(whole > 0, "no connection had its 20 PINGs answered: {}", p.log());
+}
+
+/// Sends a `PING` and reads frames until its acknowledgement; false when the connection ended.
+fn ping(c: &mut TcpStream, data: [u8; 8]) -> bool {
+    if c.write_all(&[&b"\0\0\x08\x06\0\0\0\0\0"[..], &data].concat()).is_err() {
+        return false;
+    }
+    loop {
+        let mut h = [0u8; 9];
+        if c.read_exact(&mut h).is_err() {
+            return false;
+        }
+        let mut body = vec![0u8; usize::from(h[1]) * 256 + usize::from(h[2])];
+        if c.read_exact(&mut body).is_err() || h[3] == 7 {
+            return false;
+        }
+        if h[3] == 6 && h[4] & 1 == 1 {
+            assert_eq!(body, data, "a PING answered with other bytes");
+            return true;
+        }
+    }
+}
+
 /// `tune.fail-alloc` without `-dMfail` refuses nothing, as on `HAProxy`.
 #[test]
 fn fail_alloc_without_dmfail_refuses_nothing() {

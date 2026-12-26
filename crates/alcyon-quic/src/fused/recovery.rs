@@ -215,6 +215,30 @@ impl AckTracker {
         }
     }
 
+    /// Takes back `pn`: its data was dropped, so the peer must send it again.
+    pub fn forget(&mut self, pn: u64) {
+        let Some(i) = self.ranges[..self.len].iter().position(|&(s, e)| s <= pn && pn <= e) else {
+            return;
+        };
+        let (s, e) = self.ranges[i];
+        if s == e {
+            self.ranges.copy_within(i + 1..self.len, i);
+            self.len -= 1;
+        } else if pn == s {
+            self.ranges[i].0 = pn + 1;
+        } else if pn == e {
+            self.ranges[i].1 = pn - 1;
+        } else if self.len < MAX_ACK_RANGES {
+            self.ranges.copy_within(i + 1..self.len, i + 2);
+            self.ranges[i] = (s, pn - 1);
+            self.ranges[i + 1] = (pn + 1, e);
+            self.len += 1;
+        } else {
+            // No range to spare: the packets below are sent again too.
+            self.ranges[i].0 = pn + 1;
+        }
+    }
+
     /// Marks an ack-eliciting packet received and updates `ack_needed` / `ack_deadline`.
     pub fn on_ack_eliciting(
         &mut self,
@@ -973,6 +997,37 @@ impl RecoveryState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A forgotten packet number is new again, and the numbers next to it stay acknowledged.
+    #[test]
+    fn ack_tracker_forgets_a_packet() {
+        let now = Instant::now();
+        let mut at = AckTracker::default();
+        for pn in 0..10 {
+            assert!(at.record(pn, now));
+        }
+        for (pn, ranges) in [(0, 1), (9, 1), (5, 2), (5, 2), (77, 2)] {
+            at.forget(pn);
+            assert_eq!(at.range_count(), ranges, "after {pn}");
+        }
+        assert_eq!(at.ranges[..2], [(1, 4), (6, 8)]);
+        assert!(at.record(5, now), "5 is new again");
+        assert_eq!(at.ranges[..1], [(1, 8)]);
+        assert!(at.record(20, now));
+        at.forget(20);
+        assert_eq!(at.ranges[..at.len], [(1, 8)]);
+
+        // No range to spare for a split: what is below is sent again as well.
+        let mut full = AckTracker::default();
+        for i in 0..MAX_ACK_RANGES as u64 {
+            for pn in 0..3 {
+                assert!(full.record(i * 10 + pn, now));
+            }
+        }
+        full.forget(11);
+        assert_eq!(full.range_count(), MAX_ACK_RANGES);
+        assert_eq!(full.ranges[1], (12, 12));
+    }
 
     #[test]
     fn ack_tracker_in_order_ooo_dedup_and_encode() {

@@ -38,7 +38,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-STAGES=(tripwire harness-tests findings oracles suite covercheck smoke diff-fuzz haproxy lint insreq-quick measure surface stray)
+STAGES=(tripwire harness-tests findings oracles suite covercheck smoke regtests diff-fuzz haproxy lint insreq-quick measure surface stray)
 declare -A TITLE=(
   [tripwire]="tripwire: the spec tests must not change"
   [harness-tests]="the harness's own tests"
@@ -47,6 +47,7 @@ declare -A TITLE=(
   [suite]="every test in the workspace, against a declared baseline"
   [covercheck]="did a test execute what changed"
   [smoke]="the regressions no unit test can see"
+  [regtests]="HAProxy reg-tests against the committed passing list"
   [diff-fuzz]="differential fuzz against HAProxy, end to end, vs the known-differences baseline"
   [haproxy]="does HAProxy still behave as the tests record"
   [lint]="does the rest still build and lint (clippy, and the libFuzzer targets compile: T279)"
@@ -303,6 +304,7 @@ stage_harness-tests() {
         tools/model_provenance.py
         data/findings.csv
         data/verification_runs.csv
+        data/regtests_passing.txt
       )
       if git diff --quiet "$hbase" -- "${hpaths[@]}" && \
          [ -z "$(git ls-files --others --exclude-standard -- "${hpaths[@]}")" ]; then
@@ -392,6 +394,24 @@ stage_smoke() {
   LLVM_PROFILE_FILE="$SMOKE_PROFILES/smoke-%4m.profraw" python3 harness/smoke.py 2>&1 | grep -vE "^$"
   check "${PIPESTATUS[0]}" "smoke"
   rm -rf "$SMOKE_PROFILES"
+}
+
+stage_regtests() {
+  # T718: run HAProxy's reg-tests against the tree's alcyon binary and fail when any test
+  # in data/regtests_passing.txt stops passing (after 2 solo retries). Skips cleanly when
+  # $ALCYON_REFERENCE/haproxy/reg-tests is absent. Profiles go to a temp dir, removed after.
+  local ref_dir="${ALCYON_REFERENCE:-}/haproxy/reg-tests"
+  if [ -z "${ALCYON_REFERENCE:-}" ] || [ ! -d "$ref_dir" ]; then
+    python3 harness/regtests.py --skip-file "$RUN_DIR/skipped" 2>&1 | grep -vE "^$"
+    check "${PIPESTATUS[0]}" "regtests"
+    return
+  fi
+  cargo build -q --bin alcyon 2>/dev/null
+  local PROF
+  PROF=$(mktemp -d /tmp/alcyon-regtests-profiles.XXXXXX)
+  LLVM_PROFILE_FILE="$PROF/regtests-%4m.profraw" python3 harness/regtests.py --skip-file "$RUN_DIR/skipped" 2>&1 | grep -vE "^$"
+  check "${PIPESTATUS[0]}" "regtests"
+  rm -rf "$PROF"
 }
 
 stage_diff-fuzz() {

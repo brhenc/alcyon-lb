@@ -85,10 +85,16 @@ def squashed_commits():
     for line in git("log", "--no-merges", "--format=%H%x1f%ad%x1f%s", "--date=short", *revs()).splitlines():
         h, date, subj = line.split("\x1f")
         for prefix, (model, case, orig) in SQUASHED.items():
-            if subj.startswith(prefix) and subprocess.run(
-                    ["git", "cat-file", "-e", f"{orig}^{{commit}}"], capture_output=True).returncode != 0:
+            if subj.startswith(prefix) and not in_history(orig):
                 found.append((date, case, model, h, orig))
     return found
+
+
+def in_history(commit):
+    """Whether this history contains the commit. That its object exists says nothing: the clone the
+    public history is built in holds the full history's objects too."""
+    return any(subprocess.run(["git", "merge-base", "--is-ancestor", commit, r],
+                              capture_output=True).returncode == 0 for r in revs())
 
 
 def revs():

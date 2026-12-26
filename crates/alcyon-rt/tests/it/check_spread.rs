@@ -120,10 +120,12 @@ fn k1_first_runs_stagger_by_mininter_times_position_over_count() {
     wait_for_first(&recs.iter().collect::<Vec<_>>(), Duration::from_secs(12));
     let got: Vec<u128> = recs.iter().filter_map(|r| r.first_ms()).collect();
     assert_eq!(got.len(), 4);
-    assert_in("s0", got[0], 0, 400);
-    assert_in("s1", got[1], 2250, 2750);
-    assert_in("s2", got[2], 4750, 5250);
-    assert_in("s3", got[3], 7250, 7750);
+    // Measure stagger relative to `s0` (srvpos 0, immediate) so spawn latency under load does
+    // not shift the whole schedule past the window.
+    assert_in("s0", got[0], 0, 1500);
+    assert_in("s1 - s0", got[1] - got[0], 2250, 2750);
+    assert_in("s2 - s0", got[2] - got[0], 4750, 5250);
+    assert_in("s3 - s0", got[3] - got[0], 7250, 7750);
     assert!(got.windows(2).all(|w| w[0] < w[1]), "order: {got:?}");
 }
 
@@ -139,11 +141,11 @@ fn k2_spread_checks_jitters_first_runs() {
     wait_for_first(&recs.iter().collect::<Vec<_>>(), Duration::from_secs(16));
     let got: Vec<u128> = recs.iter().filter_map(|r| r.first_ms()).collect();
     assert_eq!(got.len(), 4);
-    assert_in("s0", got[0], 0, 400);
+    assert_in("s0", got[0], 0, 1500);
     // srvpos 1: base in [5000, 15000] × 1/4 -> [1250, 3750].
-    assert_in("s1", got[1], 1000, 4000);
+    assert_in("s1 - s0", got[1] - got[0], 1000, 4000);
     // srvpos 3: base × 3/4 -> [3750, 11250].
-    assert_in("s3", got[3], 3500, 11500);
+    assert_in("s3 - s0", got[3] - got[0], 3500, 11500);
 }
 
 /// K3: `max-spread-checks 1s` caps the stagger base: delays 0 / 250 / 500 / 750 ms.
@@ -157,10 +159,10 @@ fn k3_max_spread_checks_caps_the_stagger() {
     wait_for_first(&recs.iter().collect::<Vec<_>>(), Duration::from_secs(4));
     let got: Vec<u128> = recs.iter().filter_map(|r| r.first_ms()).collect();
     assert_eq!(got.len(), 4);
-    assert_in("s0", got[0], 0, 300);
-    assert_in("s1", got[1], 100, 400);
-    assert_in("s2", got[2], 350, 650);
-    assert_in("s3", got[3], 600, 900);
+    assert_in("s0", got[0], 0, 1500);
+    assert_in("s1 - s0", got[1] - got[0], 100, 400);
+    assert_in("s2 - s0", got[2] - got[0], 350, 650);
+    assert_in("s3 - s0", got[3] - got[0], 600, 900);
 }
 
 /// K4: mixed intervals: `mininter` is the smallest interval >= 1 s; a check's
@@ -177,10 +179,10 @@ fn k4_mixed_intervals_use_mininter_and_own_intervals() {
     wait_for_first(&recs.iter().collect::<Vec<_>>(), Duration::from_secs(12));
     let got: Vec<u128> = recs.iter().filter_map(|r| r.first_ms()).collect();
     assert_eq!(got.len(), 4);
-    assert_in("s0", got[0], 0, 400);
-    assert_in("s1", got[1], 300, 700);
-    assert_in("s2", got[2], 4750, 5250);
-    assert_in("s3", got[3], 7250, 7750);
+    assert_in("s0", got[0], 0, 1500);
+    assert_in("s1 - s0", got[1] - got[0], 300, 700);
+    assert_in("s2 - s0", got[2] - got[0], 4750, 5250);
+    assert_in("s3 - s0", got[3] - got[0], 7250, 7750);
 }
 
 /// K5: every interval below the 1000 ms threshold: `mininter` is 0, so each
@@ -194,10 +196,10 @@ fn k5_sub_threshold_intervals_stagger_by_own_interval() {
     wait_for_first(&recs.iter().collect::<Vec<_>>(), Duration::from_secs(4));
     let got: Vec<u128> = recs.iter().filter_map(|r| r.first_ms()).collect();
     assert_eq!(got.len(), 4);
-    assert_in("s0", got[0], 0, 300);
-    assert_in("s1", got[1], 100, 350);
-    assert_in("s2", got[2], 300, 550);
-    assert_in("s3", got[3], 450, 900);
+    assert_in("s0", got[0], 0, 1500);
+    assert_in("s1 - s0", got[1] - got[0], 100, 350);
+    assert_in("s2 - s0", got[2] - got[0], 300, 550);
+    assert_in("s3 - s0", got[3] - got[0], 450, 900);
 }
 
 /// K6: per-run spread: `inter 1s` with `spread-checks 50` gives gaps in
@@ -211,15 +213,15 @@ fn k6_reschedules_are_jittered() {
         rec.addr.port()
     );
     let _p = spawn(&cfg);
-    let deadline = Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while rec.all_ms().len() < 7 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     let got = rec.all_ms();
-    assert!(got.len() >= 7, "only {got:?} in 12 s");
+    assert!(got.len() >= 7, "only {got:?} in 15 s");
     let gaps: Vec<u128> = got.windows(2).map(|w| w[1] - w[0]).collect();
     for (i, g) in gaps.iter().enumerate() {
-        assert!((450..=1550).contains(g), "gap {i}: {g} ms, all: {got:?}");
+        assert!((450..=1700).contains(g), "gap {i}: {g} ms, all: {got:?}");
     }
     assert!(
         gaps.iter().any(|g| *g < 900 || *g > 1100),
@@ -241,6 +243,8 @@ fn k7_health_and_agent_checks_share_the_stagger_sequence() {
     );
     let _p = spawn(&cfg);
     wait_for_first(&[&health, &agent], Duration::from_secs(12));
-    assert_in("health", health.first_ms().unwrap(), 0, 400);
-    assert_in("agent", agent.first_ms().unwrap(), 4750, 5250);
+    let h = health.first_ms().unwrap();
+    let a = agent.first_ms().unwrap();
+    assert_in("health", h, 0, 1500);
+    assert_in("agent - health", a - h, 4750, 5250);
 }

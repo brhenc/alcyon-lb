@@ -36,11 +36,11 @@ use crate::common;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use alcyon_rt::Engine;
+use tempfile::NamedTempFile;
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -98,7 +98,8 @@ fn http_check_send_renders_its_formats_and_reports_the_real_server_state() {
     let fe = common::reserve_addr();
     let ck = "check inter 100 rise 1 fall 1";
     let cfg = format!(
-        "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
+        "global\n  nbthread 1\n\
+         defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n  timeout check 2s\n\
          frontend fe\n  bind {fe}\n  default_backend be1\n\
          backend be1\n  option httpchk\n  http-check send-state\n  \
          unique-id-format U-%[be_name]-%[srv_is_up(s2),iif(up,down)]-%[nbsrv]\n  \
@@ -111,7 +112,18 @@ fn http_check_send_renders_its_formats_and_reports_the_real_server_state() {
          backend be3\n  option httpchk\n  http-check send-state\n  http-check send meth GET uri / ver HTTP/1.1\n  \
          server d1 {p3} {ck}\n  server d2 {p1} {ck} backup weight 7\n"
     );
-    let mut engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");
+    let mut cfg_file = NamedTempFile::new().expect("tmp");
+    cfg_file.write_all(cfg.as_bytes()).expect("write cfg");
+    let _alcyon = common::Alcyon(
+        Command::new(env!("CARGO_BIN_EXE_alcyon"))
+            .arg("-f")
+            .arg(cfg_file.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn alcyon"),
+    );
+    assert!(common::wait_listening(fe), "alcyon never listened on {fe}");
     let node = hostname();
     let (a1, a3) = (p1.port(), p3.port());
     let want1 = format!(
@@ -139,8 +151,7 @@ fn http_check_send_renders_its_formats_and_reports_the_real_server_state() {
     let until = Instant::now() + Duration::from_millis(1200);
     let hard = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until || (!settled() && Instant::now() < hard) {
-        let _ = engine.run_once();
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(20));
     }
 
     assert_eq!(

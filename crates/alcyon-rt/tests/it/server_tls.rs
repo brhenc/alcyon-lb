@@ -295,6 +295,13 @@ fn get_keepalive(front: SocketAddr, hosts: &[&str]) -> Vec<u16> {
         statuses.push(text.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0));
         let mut body = [0u8; 2];
         let _ = s.read_exact(&mut body);
+        if i + 1 == hosts.len() {
+            // Wait for the proxy's `Connection: close` FIN so `close_http_session` has
+            // already released the TLS server connection into the idle pool before the
+            // caller opens a fresh client connection.
+            let mut eof = [0u8; 1];
+            let _ = s.read(&mut eof);
+        }
     }
     statuses
 }
@@ -456,15 +463,15 @@ fn health_checks_follow_ssl_and_check_ssl() {
     let chk = "inter 100ms fall 1 rise 1";
     let cfg = config(&[
         // check-ssl with an http check: the checks run over TLS, with the Host as SNI.
-        (fronts[0], &format!("  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-ssl {chk}", srv.addr)),
+        (fronts[0], &format!("  timeout check 2s\n  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-ssl {chk}", srv.addr)),
         // check-sni wins over the Host header; `ssl` is inherited by the check.
-        (fronts[1], &format!("  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-sni chk.example {chk}", srv2.addr)),
+        (fronts[1], &format!("  timeout check 2s\n  option httpchk GET /\n  http-check send hdr Host hc.example\n  server s {} ssl verify none check check-sni chk.example {chk}", srv2.addr)),
         // a plaintext check against a TLS server: the server goes DOWN.
-        (fronts[2], &format!("  option httpchk GET /\n  server s {} check {chk}", srv3.addr)),
+        (fronts[2], &format!("  timeout check 200ms\n  option httpchk GET /\n  server s {} check {chk}", srv3.addr)),
         // a TLS check against a plaintext server: DOWN too.
-        (fronts[3], &format!("  server s {} check check-ssl verify none {chk}", plain.addr)),
+        (fronts[3], &format!("  timeout check 200ms\n  server s {} check check-ssl verify none {chk}", plain.addr)),
         // `port`: the check is plaintext on that port while the traffic is TLS.
-        (fronts[4], &format!("  server s {} ssl verify none check port {} {chk}", srv.addr, plain.addr.port())),
+        (fronts[4], &format!("  timeout check 2s\n  server s {} ssl verify none check port {} {chk}", srv.addr, plain.addr.port())),
     ]);
     let _alcyon = start(&p.dir, &cfg, &fronts);
 
@@ -655,17 +662,17 @@ fn check_shapes_over_tls() {
     let log = format!("  log 127.0.0.1:{} local0\n  option log-health-checks\n", syslog.local_addr().unwrap().port());
     let chk = "inter 100ms fall 1 rise 1";
     let cfg = config(&[
-        (fronts[0], &format!("{log}  server s {} ssl verify none check {chk}", srv.addr)),
-        (fronts[1], &format!("{log}  option tcp-check\n  tcp-check connect\n  tcp-check send \"GET / HTTP/1.1\\r\\nHost: tc.example\\r\\n\\r\\n\"\n  tcp-check expect string 200\n  server s {} ssl verify none check {chk}", srv2.addr)),
-        (fronts[2], &format!("{log}  option httpchk GET /\n  server s {} ssl verify none check {chk}", plain.addr)),
+        (fronts[0], &format!("{log}  timeout check 2s\n  server s {} ssl verify none check {chk}", srv.addr)),
+        (fronts[1], &format!("{log}  timeout check 2s\n  option tcp-check\n  tcp-check connect\n  tcp-check send \"GET / HTTP/1.1\\r\\nHost: tc.example\\r\\n\\r\\n\"\n  tcp-check expect string 200\n  server s {} ssl verify none check {chk}", srv2.addr)),
+        (fronts[2], &format!("{log}  timeout check 2s\n  option httpchk GET /\n  server s {} ssl verify none check {chk}", plain.addr)),
         (fronts[3], &format!("{log}  timeout check 150ms\n  server s {} ssl verify none check {chk}", silent)),
         // A protocol check over TLS drives the handshake from its own connect state.
-        (fronts[4], &format!("{log}  option redis-check\n  server s {} ssl verify none check {chk}", plain.addr)),
+        (fronts[4], &format!("{log}  timeout check 2s\n  option redis-check\n  server s {} ssl verify none check {chk}", plain.addr)),
         // A bare tcp-check connect is a layer-4 pass.
-        (fronts[6], &format!("{log}  option tcp-check\n  tcp-check connect\n  server s {} check {chk}", plain.addr)),
+        (fronts[6], &format!("{log}  timeout check 2s\n  option tcp-check\n  tcp-check connect\n  server s {} check {chk}", plain.addr)),
         // A certificate the name check refuses is reported apart (HAProxy's
         // `conn_err_code_str`, measured on 3.5-dev8).
-        (fronts[5], &format!("{log}  server s {} ssl verify required ca-file {ca} verifyhost other.example.com no-sni-auto check {chk}", srv.addr)),
+        (fronts[5], &format!("{log}  timeout check 2s\n  server s {} ssl verify required ca-file {ca} verifyhost other.example.com no-sni-auto check {chk}", srv.addr)),
     ]);
     let _alcyon = start(&p.dir, &cfg, &fronts);
 

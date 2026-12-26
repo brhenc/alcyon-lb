@@ -159,8 +159,15 @@ fn fill_units(d: &mut Dump, ctx: &Ctx<'_>, unit: &mut String, room: &mut [u8]) -
 /// the unit again from the cursor it started at and sends the rest. Only the fixed parts of
 /// the page (the style sheet, the script, ~8 kB) come near a default buffer.
 pub fn fill(d: &mut Dump, ctx: &Ctx<'_>, dst: &mut [u8]) -> usize {
+    fill_counted(d, ctx, dst).0
+}
+
+/// Like [`fill`], returning `(wire_bytes, unchunked_body_bytes)` so the stream log counts the
+/// exact HTX body bytes produced by the applet (without HTTP/1.1 chunk framing, matching
+/// `HAProxy`'s `%B`).
+pub fn fill_counted(d: &mut Dump, ctx: &Ctx<'_>, dst: &mut [u8]) -> (usize, usize) {
     if d.finished || dst.len() < MIN_ROOM {
-        return 0;
+        return (0, 0);
     }
     let (pre, post) = if d.chunked { (CHUNK_PRE, CHUNK_POST) } else { (0, 0) };
     let room = dst.len() - pre - post;
@@ -190,7 +197,7 @@ pub fn fill(d: &mut Dump, ctx: &Ctx<'_>, dst: &mut [u8]) -> usize {
             d.finished = true;
         }
     }
-    n
+    (n, w)
 }
 
 /// The whole of a dump at once, as [`fill`] would send it into buffers of `size` bytes, the

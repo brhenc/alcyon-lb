@@ -481,6 +481,22 @@ const TLV_NAMES: &[&str] = &[
 /// `when_cond_kw[]`, in `HAProxy`'s order.
 const WHEN_KEYWORDS: &[&str] = &["stopping", "normal", "error", "forwarded", "toapplet", "processed", "acl"];
 
+/// The gpc/gpt data-table array size (`STKTABLE_MAX_DT_ARRAY_SIZE` in `HAProxy`): the array
+/// index for a gpc/gpt fetch, converter or action must be within 0..99.
+const GPC_GPT_MAX_IDX: i64 = 100;
+
+/// `HAProxy`'s `smp_check_gpc_gpt_idx` / `sample_conv_check_gpt_idx`: the first argument of a
+/// gpc/gpt fetch or converter is the array index, which must be within 0..99. The message has no
+/// trailing period -- the caller adds one to every message.
+fn check_gpc_gpt_idx(args: &[Arg]) -> Result<(), String> {
+    match args.first() {
+        Some(Arg::Sint(n)) if *n < 0 || *n >= GPC_GPT_MAX_IDX => {
+            Err(format!("invalid array index {n}, must be between 0 and 99"))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A fetch's `val_args`, by `HAProxy`'s function name. Functions not listed here
 /// accept, and so do those of fetches Alcyon does not register, whose names are
 /// refused first (`val_blk_arg`).
@@ -586,6 +602,7 @@ fn val_fetch(val: &str, args: &mut [Arg]) -> Result<(), String> {
             Some(Arg::Str(s)) if !s.is_empty() && s != "with_qm" => Err("supported options are: 'with_qm'".to_string()),
             _ => Ok(()),
         },
+        "smp_check_gpc_gpt_idx" => check_gpc_gpt_idx(args),
         _ => Ok(()),
     }
 }
@@ -605,6 +622,7 @@ fn val_conv(name: &str, val: &str, args: &mut [Arg]) -> Result<(), ValErr> {
     let inner = |m: String| Err(ValErr::Inner(m));
     match val {
         "check_operator" => args.first_mut().map_or(Ok(()), check_operator).map_err(ValErr::Inner),
+        "sample_conv_check_gpc_gpt_idx" => check_gpc_gpt_idx(args).map_err(ValErr::Inner),
         "sample_conv_bytes_check" => {
             // The offset (mandatory) must be >= 0, the length (optional) > 0, unless a variable.
             for (i, a) in args.iter_mut().enumerate() {

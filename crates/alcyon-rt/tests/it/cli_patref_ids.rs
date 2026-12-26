@@ -149,7 +149,7 @@ impl Proxy {
 
     fn run(&self, cmd: &str) -> String {
         let mut s = UnixStream::connect(&self.sock).expect("connect stats socket");
-        s.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok();
         s.write_all(cmd.as_bytes()).expect("write command");
         s.write_all(b"\n").expect("write newline");
         let mut buf = Vec::new();
@@ -158,6 +158,7 @@ impl Proxy {
             match s.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }

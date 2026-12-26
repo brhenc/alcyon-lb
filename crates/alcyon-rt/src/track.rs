@@ -771,6 +771,10 @@ mod tests {
     }
 
     fn lines(proxies: &(impl crate::table::ProxyList + ?Sized)) -> Vec<String> {
+        // A process has one set of proxies and `drain` lets one caller in at a time: these tests,
+        // each with proxies of its own, take turns.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         crate::srvlog::drain(proxies, |_, _, l| out.push(l.to_owned()));
         out

@@ -467,6 +467,13 @@ impl H2SrvCodec {
         }
     }
 
+    /// An error is held for the next [`Self::receive`]: the connection's, or a stream's that
+    /// frames held for room met in [`Self::advance_response`].
+    #[must_use]
+    pub fn has_held_error(&self) -> bool {
+        self.conn_error.is_some() || self.stream_error.is_some()
+    }
+
     /// No stream in progress: a request may start.
     #[must_use]
     pub fn is_idle(&self) -> bool {

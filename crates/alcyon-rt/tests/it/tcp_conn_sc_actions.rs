@@ -61,10 +61,10 @@ const ROWS: &[Row] = &[
         rule: "tcp-request connection sc-inc-gpc0(5)",
         expect: Some("invalid stick table track ID. The max allowed ID is 2 (tune.stick-counters)"),
     },
-    // row 7: `sc-inc-gpc(0)` -> missing gpc ID
+    // row 7: `sc-inc-gpc(0)` -> missing gpc ID (worded as in 3.5-dev12)
     Row {
         rule: "tcp-request connection sc-inc-gpc(0)",
-        expect: Some("Missing gpc ID 'sc-inc-gpc(0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>)"),
+        expect: Some("Missing or invalid gpc ID 'sc-inc-gpc(0)'. Expects sc-inc-gpc(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99"),
     },
     // row 8: `sc-set-gpt0(0) abc` -> unknown fetch method
     Row {

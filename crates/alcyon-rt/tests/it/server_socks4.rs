@@ -636,7 +636,7 @@ fn health_checks_cover_tcp_http_tcp_check_and_redis_via_socks4() {
     let fe = common::reserve_addr();
     let cfg = format!(
         "global\n  log {log_addr} local0\ndefaults\n  mode tcp\n  log global\n  \
-         timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+         timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n  timeout check 2s\n\
          frontend f\n  bind {fe}\n  default_backend b_tcp_ok\n\
          backend b_tcp_ok\n  option log-health-checks\n  server s {be_addr} socks4 {ok_tcp_socks} check-via-socks4 check inter 200ms rise 1 fall 1\n\
          backend b_tcp_fail\n  option log-health-checks\n  server s {be_addr} socks4 {deny_socks} check-via-socks4 check inter 200ms rise 1 fall 1\n\
@@ -655,14 +655,26 @@ fn health_checks_cover_tcp_http_tcp_check_and_redis_via_socks4() {
         let l = wait_log(&logs, &format!("{be_name} failed"));
         assert!(l.contains("Socket error") && l.contains("SOCKS4 Proxy deny the request"), "{be_name}: {l:?}");
     }
-    assert!(!ok_tcp_events.lock().unwrap().is_empty(), "TCP connect check went via socks4");
-    assert!(
-        ok_tchk_events.lock().unwrap().iter().any(|e| e.to_target.windows(5).any(|w| w == b"CHECK")),
-        "tcp-check went via socks4"
+    let wait_event = |events: &Arc<Mutex<Vec<ProxyEvent>>>, pred: &dyn Fn(&ProxyEvent) -> bool, msg: &str| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if events.lock().unwrap().iter().any(pred) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{msg}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_event(&ok_tcp_events, &|_| true, "TCP connect check went via socks4");
+    wait_event(
+        &ok_tchk_events,
+        &|e| e.to_target.windows(5).any(|w| w == b"CHECK"),
+        "tcp-check went via socks4",
     );
-    assert!(
-        ok_redis_events.lock().unwrap().iter().any(|e| e.to_target.windows(4).any(|w| w == b"PING")),
-        "redis-check went via socks4"
+    wait_event(
+        &ok_redis_events,
+        &|e| e.to_target.windows(4).any(|w| w == b"PING"),
+        "redis-check went via socks4",
     );
     assert!(deny_attempts.load(Ordering::Relaxed) >= 4);
 }

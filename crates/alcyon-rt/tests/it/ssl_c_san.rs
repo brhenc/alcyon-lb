@@ -98,13 +98,12 @@ fn fixtures(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 
 struct Daemon {
     child: std::process::Child,
-    dir: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
         common::stop(&mut self.child);
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -117,10 +116,9 @@ fn start(addr: SocketAddr, srv: &Path, ca: &Path) -> Daemon {
         srv = srv.display(),
         ca = ca.display(),
     );
-    let dir = std::env::temp_dir().join(format!("alcyon-ssl-c-san-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let cfg_path = dir.join("cfg");
+    // Unique tempdir per invocation so concurrent tests in the `it` binary never share a path.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("cfg");
     std::fs::write(&cfg_path, &cfg).expect("write cfg");
 
     let child = Command::new(proxy_bin())
@@ -130,8 +128,8 @@ fn start(addr: SocketAddr, srv: &Path, ca: &Path) -> Daemon {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn proxy");
-    let daemon = Daemon { child, dir };
-    assert!(common::wait_listening(addr), "proxy never listened on {addr}");
+    let daemon = Daemon { child, _dir: dir };
+    assert!(common::wait_config(&cfg), "proxy never listened on {addr}");
     daemon
 }
 
@@ -164,45 +162,35 @@ fn s_client_body(addr: SocketAddr, cert: Option<&Path>) -> String {
 
 #[test]
 fn ssl_c_san_formats_the_client_certificate_san() {
-    let dir = std::env::temp_dir().join(format!("alcyon-ssl-c-san-fx-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let (srv, cli, ca) = fixtures(&dir);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (srv, cli, ca) = fixtures(dir.path());
 
     let addr = common::reserve_addr();
     let _daemon = start(addr, &srv, &ca);
 
     let body = s_client_body(addr, Some(&cli));
     assert_eq!(body, "san=DNS:cli.example, DNS:alt.example, IP Address:127.0.0.1", "V1");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ssl_c_san_is_empty_without_a_client_certificate() {
-    let dir = std::env::temp_dir().join(format!("alcyon-ssl-c-san-fx2-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let (srv, _cli, ca) = fixtures(&dir);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (srv, _cli, ca) = fixtures(dir.path());
 
     let addr = common::reserve_addr();
     let _daemon = start(addr, &srv, &ca);
 
     let body = s_client_body(addr, None);
     assert_eq!(body, "san=", "V2");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn ssl_c_san_load_checks_match_oracle() {
-    let dir = std::env::temp_dir().join(format!("alcyon-ssl-c-san-cfg-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let (srv, _cli, ca) = fixtures(&dir);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (srv, _cli, ca) = fixtures(dir.path());
 
     let check = |name: &str, rule: &str| -> (i32, String) {
-        let path = dir.join(format!("{name}.cfg"));
+        let path = dir.path().join(format!("{name}.cfg"));
         let cfg = format!(
             "defaults\n  mode http\n  timeout connect 1s\n  timeout client 2s\n  timeout server 2s\n\
              frontend f\n  bind 127.0.0.1:19443 ssl crt {srv} ca-file {ca} verify optional\n\
@@ -227,6 +215,4 @@ fn ssl_c_san_load_checks_match_oracle() {
 
     let (code, text) = check("l2", "http-request return status 200 content-type text/plain lf-string \"san=%[ssl_c_san(dns)]\"");
     assert_eq!(code, 1, "L2 must be refused (ssl_c_san takes 0 arguments):\n{text}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

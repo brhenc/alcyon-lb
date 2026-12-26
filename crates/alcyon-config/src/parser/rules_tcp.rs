@@ -3,6 +3,10 @@
 
 use super::*;
 
+// HAProxy's `STKTABLE_MAX_DT_ARRAY_SIZE`: the number of gpc/gpt array entries a stick-table
+// exposes; a gpc/gpt index outside 0..99 is refused at load time.
+const STKTABLE_MAX_DT_ARRAY_SIZE: usize = 100;
+
 pub(crate) fn parse_tcp_req_connection(
     rules: &mut Vec<Located<TcpReqConnRule>>,
     tokens: &[Token],
@@ -1118,16 +1122,16 @@ pub(crate) fn parse_gpc_array_action(
             format!("invalid {} ID '{act_str}'. {expects}", what.to_lowercase())
         }));
     };
-    // `strtoul`: the digits, which must be followed by the comma.
+    // `stktable_parse_array_idx`: digits only, below `STKTABLE_MAX_DT_ARRAY_SIZE`, then the comma.
     let digits = args.bytes().take_while(u8::is_ascii_digit).count();
-    let Some(after) = args[digits..].strip_prefix(',') else {
+    let idx = args[..digits].parse::<usize>().unwrap_or(usize::MAX);
+    let Some(after) = args[digits..].strip_prefix(',').filter(|_| idx < STKTABLE_MAX_DT_ARRAY_SIZE) else {
         return Err(err(if add {
-            format!("Missing gpc ID. Expects {act_str}(<GPC ID>,<Track ID>)")
+            format!("Missing or invalid gpc ID. Expects {act_str}(<GPC ID>,<Track ID>) with <GPC ID> between 0 and 99")
         } else {
-            format!("Missing {} ID '{act_str}'. {expects}", what.to_lowercase())
+            format!("Missing or invalid {} ID '{act_str}'. {expects} with <{what} ID> between 0 and 99", what.to_lowercase())
         }));
     };
-    let idx = args[..digits].parse::<usize>().unwrap_or(usize::MAX);
     let sc_digits = after.strip_prefix('-').map_or(0, |_| 1) + after.trim_start_matches('-').bytes().take_while(u8::is_ascii_digit).count();
     let Some(tail) = after[sc_digits..].strip_prefix(')').filter(|t| t.is_empty()) else {
         return Err(err(format!(
@@ -1140,7 +1144,7 @@ pub(crate) fn parse_gpc_array_action(
         // `sc < 0 || sc >= nb`: the ceiling is `tune.stick-counters` (3 by default).
         Ok(sc) if (0..stk as i64).contains(&sc) => Ok(Some((idx, sc as u8))),
         _ => Err(err(format!(
-            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}.",
+            "invalid stick table track ID '{act_str}'. The max allowed ID is {}{}",
             stk as i64 - 1,
             if prefix == "sc-set-gpt" { "" } else { " (tune.stick-counters)" }
         ))),

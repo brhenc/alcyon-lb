@@ -51,3 +51,48 @@ fn stats_refresh_sends_the_refresh_header_in_seconds() {
         assert_eq!(refresh_of(&norefresh), None, "refresh {arg} with ;norefresh");
     }
 }
+
+/// Starts a page on `uri` with `refresh` as its `stats refresh` line, and returns the answers to
+/// `gets`.
+fn pages(uri: &str, refresh: &str, gets: &[&str]) -> Vec<String> {
+    let addr = common::reserve_addr();
+    let cfg = tempfile::NamedTempFile::new().expect("cfg");
+    let text = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
+         listen s\n  bind {addr}\n  stats enable\n  stats uri {uri}\n  {refresh}\n"
+    );
+    std::fs::write(cfg.path(), text).expect("write");
+    let mut child = common::Alcyon(Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn"));
+    assert!(common::wait_listening(addr));
+    let out = gets.iter().map(|g| get(addr, g)).collect();
+    common::stop(&mut child);
+    out
+}
+
+/// The dashboard starts with the interval of `stats refresh`, not always with 2 s, and its
+/// script knows it (T711). Without the line it keeps its own 2 s; `stats refresh 0` is off.
+#[test]
+fn the_dashboard_starts_with_the_configured_interval() {
+    for (line, seconds, label) in [
+        ("stats refresh 5s", "5", "5s"),
+        ("stats refresh 1500ms", "2", "2s"),
+        ("stats refresh 7s", "7", "7s"),
+        ("stats refresh 0", "0", "Off"),
+        ("", "", "2s"),
+    ] {
+        let page = pages("/st", line, &["/st"]).remove(0);
+        assert!(page.contains(&format!("<span id=\"refresh-status\">Auto-refresh: {label}</span>")), "{line:?}: label");
+        assert!(page.contains(&format!("data-refresh=\"{seconds}\"")), "{line:?}: what the script reads");
+    }
+}
+
+/// The script updates the page from `<stats uri>/api/data`, with the query of a URI that has
+/// one: the default is `/haproxy?stats` (T711).
+#[test]
+fn the_dashboard_data_is_under_a_uri_with_a_query() {
+    let got = pages("/haproxy?stats", "", &["/haproxy?stats", "/haproxy?stats/api/data", "/haproxy?stats;norefresh/api/data"]);
+    assert!(got[0].contains("return getBaseUrl().replace(/\\/$/, '') + '/api/data';"), "the script keeps the query");
+    for data in &got[1..] {
+        assert!(data.contains("content-type: application/json") && data.contains("\"totals\""), "{data}");
+    }
+}

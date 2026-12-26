@@ -1906,6 +1906,17 @@ fn with_server_sni<R>(
     let Some(tls) = s_idx.and_then(|i| proxies.get(be_idx).and_then(|p| p.srv_set().tls_at(i))) else {
         return f(None);
     };
+    match tls.sni_reads() {
+        crate::srv_tls::SniReads::Nothing => return f(None),
+        // The automatic SNI reads the request's headers only (`req.hdr`: the HTX, else the
+        // parsed list), which is all this context has: the same sample, without a stream
+        // context built for every request (T708).
+        crate::srv_tls::SniReads::ReqHeaders => {
+            let ctx = alcyon_sample::PhaseCtx { htx_slice: sess.core.htx_slice(), req_headers: sess.core.req_headers.as_deref(), ..Default::default() };
+            return tls.with_sni(sample_registry(), &ctx.as_ctx(), f);
+        }
+        crate::srv_tls::SniReads::Stream => {}
+    }
     let stick = StickView::new(proxies, &sess.tracked_sc);
     let fc = crate::proxy::ConnView::from_conn(sess);
     tls.with_sni(sample_registry(), &stream_sample_ctx(sess, &proxies[fe_idx], &proxies[be_idx], &ProxiesView(proxies), &stick, fc.as_ref()).as_ctx(), f)
@@ -4778,7 +4789,9 @@ fn stream_facts<const AT_LOG: bool>(sess: &TcpSession, status: Option<u16>, time
 fn stream_facts_of<const AT_LOG: bool>(sess: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<'_>, status: Option<u16>, timers: bool) -> alcyon_sample::StreamFacts {
     let log = &sess.strm.log;
     let used = sess.max_retries.saturating_sub(sess.conn_retries);
-    let forwarded = log.queue.is_some() || log.connect.is_some();
+    // Applets stamp `queue`/`connect`/`data` (matching HAProxy's `0/0/0` timers),
+    // but `when(forwarded)` is only for real server connections (`!toapplet`).
+    let forwarded = !log.applet.is_some() && (log.queue.is_some() || log.connect.is_some());
     let req_in = stream_bytes_in(sess, conn.mode, conn.bytes_in);
     let res_in = stream_bytes_out(sess);
     // `req.bytes_out`/`res.bytes_out` (`logs`, stream.c) read what went out on each side: the
@@ -4805,7 +4818,7 @@ fn stream_facts_of<const AT_LOG: bool>(sess: &crate::proxy::StreamCore, conn: cr
     alcyon_sample::StreamFacts {
         error: used > 0 || status.is_some_and(|s| s >= 500),
         forwarded,
-        toapplet: log.applet,
+        toapplet: log.applet.is_some(),
         retries: u32::from(used),
         redispatched: sess.flags.has(sess_flags::REDISPATCHED),
         // Only for a rule whose format prints them: five clock reads are not free (T455).
@@ -5256,7 +5269,8 @@ fn stream_log_data_of<'a, S: StreamSlot>(entry: &'a S, cc: &crate::proxy::ColdCo
         backend_addr: core.bc_src_active(),
         server: route.target_server_idx
             .or_else(|| core.strm.log.server.map(|i| i.get() as usize - 1))
-            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().name_at(i)),
+            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().name_at(i))
+            .or_else(|| core.strm.log.applet.log_name()),
         term_state: term_state(entry),
         // The stream has let go of its backend when the line is made: only the others count.
         beconn: {
@@ -5504,6 +5518,7 @@ fn session_log_data_of<'a>(
         ssl_cipher: cc.ssl_fc().cipher,
         ssl_version: cc.ssl_fc().protocol,
         backend: &be.name,
+        server: l.applet.log_name(),
         backend_http: be.mode == Mode::Http,
         accept_date: l.date(),
         // `logs->t_handshake`, stamped by `handshake_done`; -1 while the connection's last
@@ -5893,7 +5908,7 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     // and so does the stream's place on the server connection.
     let log = &entry.core().strm.log;
     let res_version = txn_status.map(|_| if log.srv_http10 { "HTTP/1.0" } else { "HTTP/1.1" });
-    let bs_id = log.connect.map(|_| entry.core().srv_xprt.h2().map_or(i64::from(entry.route().bs_id), |h| i64::from(h.stream_id())));
+    let bs_id = (!log.applet.is_some()).then_some(()).and(log.connect).map(|_| entry.core().srv_xprt.h2().map_or(i64::from(entry.route().bs_id), |h| i64::from(h.stream_id())));
     // The one stream of an HTTP/1 connection; the others' count is their connection's.
     let h1 = (entry.child().is_none() && entry.facts().mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
     let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, res_version, bs_id, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, h1.as_ref()) }, live: None };
@@ -6966,7 +6981,7 @@ pub(crate) fn bind_tls_for(
     if !bind.ssl {
         return Ok(None);
     }
-    if bind.crt.is_empty() && bind.crt_lists.is_none() {
+    if bind.crt.is_empty() && bind.crt_lists.is_none() && bind.default_crt.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -6999,6 +7014,7 @@ fn open_quic_bind(
     config: &Config,
     worker_id: usize,
     bufsize: usize,
+    hs_timeout: Option<Duration>,
     b: &alcyon_config::ast::BindConfig,
     tls: &Arc<alcyon_tls::tcp::BindTls>,
     proxy_idx: usize,
@@ -7094,6 +7110,7 @@ fn open_quic_bind(
     ql.set_ack_fetches(config_mentions(config, "alcyon_fc_quic_ack_"));
     ql.gate_connections();
     ql.set_stream_max_total(total);
+    ql.set_handshake_timeout(hs_timeout);
     if use_mux {
         ql.serve_by_mux();
     }
@@ -8903,7 +8920,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
                     let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
-                    open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
+                    let hs_timeout = listen.timeouts.client_hs.or(listen.timeouts.client);
+                    open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
                 }
                 let tls = bind_tls_for(&listen.name, b, &stores, config)?;
@@ -8963,7 +8981,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         continue;
                     }
                     let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
-                    open_quic_bind(config, worker_id, bufsize, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
+                    let hs_timeout = frontend.timeouts.client_hs.or(frontend.timeouts.client);
+                    open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
                     let tls = bind_tls_for(&frontend.name, b, &stores, config)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
@@ -12462,6 +12481,10 @@ fn eval_tcp_req_content_rules(
         proxies: Some(&ProxiesView(proxies)),
         fe_name: Some(&fe.name),
         fe_id: Some(fe.ids.iid),
+        be_name: Some(&proxy.name),
+        be_id: Some(proxy.ids.iid),
+        be_max_retries: Some(proxy.retries),
+        cur_max_retries: Some(sess.core.max_retries),
         fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
         sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
         is_first_req: sess.local.is_first_req,
@@ -13225,8 +13248,11 @@ fn timeouts_ms(t: &alcyon_config::TimeoutConfig, backend: bool) -> [u32; 6] {
     #[cfg(debug_assertions)]
     alcyon_sample::work::note(alcyon_sample::work::Op::RunSetup, 1);
     // Without their own, the queue's and the tarpit's are `timeout connect`
-    // (`proxy_finalize`); a frontend has no `timeout connect`.
-    let connect = t.connect.filter(|_| backend);
+    // (`proxy_finalize`); a frontend has no `timeout connect`, `server`, `queue` or `tunnel`.
+    if !backend {
+        return [t.client, None, None, None, None, t.tarpit].map(|v| v.map_or(0, millis_to_u32));
+    }
+    let connect = t.connect;
     [t.client, t.server, t.connect, t.queue.or(connect), t.tunnel, t.tarpit.or(connect)].map(|v| v.map_or(0, millis_to_u32))
 }
 
@@ -13276,6 +13302,13 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         // then the response is forwarded.
         ContentEvalResult::Done => {
             stick_store_response_tcp(entry, proxies);
+            // Stored now, as `process_store_rules` does before the response goes on: the
+            // stream may end in this very pass, when the server closed with its answer, and
+            // the client's next connection must find the key.
+            if !entry.sess.strm.stick_stores.is_empty() {
+                let stores = std::mem::take(&mut entry.sess.strm.stick_stores);
+                commit_stick_stores(stores.into_iter(), proxies, entry.route.srv_backend_idx, entry.route.target_server_idx);
+            }
             advance_entry(entry, proxies, now);
             if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
                 apply_fin_timeouts(entry, proxies, now);
@@ -13951,7 +13984,8 @@ fn init_client_session(
 ) -> Option<(TcpSession, Option<SocketAddr>, Option<RawFd>)> {
     let mode = proxies[proxy_idx].mode;
     let timeouts = proxies[proxy_idx].timeouts;
-    let retries = proxies[proxy_idx].retries;
+    // A frontend has no backend yet (`s->si[1].conn_retries = 0` until a backend is assigned).
+    let retries = if proxies[proxy_idx].has_backend { proxies[proxy_idx].retries } else { 0 };
     let cliexp = proxies[proxy_idx].cliexp.clone();
     let srvexp = proxies[proxy_idx].srvexp.clone();
     // The TLS transport is built on the accepted socket before the session owns it, so
@@ -16346,8 +16380,10 @@ impl EngineDispatcher<'_> {
             log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
             let sess = &mut entry.sess;
             if let Some(t) = sess.core.strm.txn.as_mut() {
-                if t.body_wait.is_some() {
-                    // Held for the body: the rules go on from the wait when it is here.
+                if t.body_wait.is_some() && !t.local {
+                    // Held for the body: the rules go on from the wait when it is here. Not
+                    // those of a request answered 408 at `timeout client`, whose wait stays
+                    // for the log (T717).
                     t.req_rules_done = false;
                 } else {
                     // The rules have had their way with the head; it is final now.
@@ -20204,6 +20240,12 @@ impl EngineDispatcher<'_> {
                 resp = with_header_at_end_of_head(&resp, &format!("{header}: Basic realm=\"{realm}\""));
             }
             send_proxy_reply(sess, &*proxies, fe_idx, serving, &resp, step_emit);
+            // `http_action_auth` sets `SF_ERR_LOCAL | SF_FINST_R` (`LR`) after
+            // `http_forward_proxy_resp`, so `http-after-response do-log` sees `ts=--`
+            // while the closing transaction log sees `ts=LR`.
+            if realm.is_some() && sess.strm.log.term.is_none() {
+                sess.strm.log.term = Some(*b"LR");
+            }
             return true;
         }
         false
@@ -20290,7 +20332,7 @@ impl EngineDispatcher<'_> {
         let resp = format!(
             "HTTP/1.1 303 See Other\r\ncache-control: no-cache\r\ncontent-type: text/plain\r\ncontent-length: 0\r\nlocation: {loc}\r\n\r\n"
         );
-        stats_write_reply(entry, proxies, resp.as_bytes(), step_emit);
+        stats_write_reply(entry, proxies, resp.as_bytes(), false, None, step_emit);
     }
 
     /// The banner a `;st=<CODE>` in the URI asks the HTML page for.
@@ -20387,7 +20429,7 @@ impl EngineDispatcher<'_> {
         serving: usize,
         step_emit: Option<&LogEmit<'_>>,
     ) -> Option<crate::stats_html::AdminAction> {
-        entry.sess.strm.log.applet = true;
+        entry.sess.strm.log.applet = crate::txnlog::AppletTarget::Stats;
         // The applet reads the request's body behind its head in the buffer (X4).
         if entry.sess.req_head_pending {
             let (core, _, h2_child) = entry.sess.split_core_conn_h2();
@@ -20841,7 +20883,7 @@ impl EngineDispatcher<'_> {
             entry.route.backend_idx = proxy_idx;
             // Each request is a new stream in HAProxy, with the retry budget of its proxy
             // (`stream_new`); what the last request spent or `set-retries` does not carry over.
-            entry.sess.set_retries(proxies[proxy_idx].retries);
+            entry.sess.set_retries(if proxies[proxy_idx].has_backend { proxies[proxy_idx].retries } else { 0 });
         }
         // `proxy_inc_fe_req_ctr`: the request counts for the frontend before any rule sees it.
         if resume.is_none() {
@@ -20965,7 +21007,7 @@ impl EngineDispatcher<'_> {
                 fe_name,
                 be_name,
                 fe_id: fe_name.and_then(|n| proxies.iter().find(|p| p.has_frontend && p.name == n)).map(|p| p.ids.iid),
-                be_id: be_name.and_then(|n| proxies.iter().find(|p| p.has_backend && p.name == n)).map(|p| p.ids.iid),
+                be_id: Some(proxies[pages_idx].ids.iid),
                 accept_date: Some(entry.sess.strm.log.date()),
                 request_date: Some(request_date(&entry.sess.strm.log)),
                 // The request's time to its first byte after the connection's handshakes
@@ -21084,13 +21126,42 @@ impl EngineDispatcher<'_> {
                     // no later rule runs (`ACT_RET_STOP`). This is where the configuration
                     // keyword reaches `promex::scrape_reply`.
                     alcyon_config::HttpReqAction::UseServicePrometheus => {
-                        entry.sess.strm.log.applet = true;
+                        entry.sess.strm.log.applet = crate::txnlog::AppletTarget::Promex;
+                        // HAProxy's promex applet establishes an `appctx` stream connector
+                        // (`t_queue`, `t_connect`, `t_data` stamped at the same instant, so
+                        // `Tw/Tc/Tr` log `0/0/0`) for both 200 scrapes and 400 bad-query replies.
+                        let now = crate::txnlog::loop_now();
+                        entry.sess.strm.log.queue.get_or_insert(now);
+                        entry.sess.strm.log.connect.get_or_insert(now);
+                        entry.sess.strm.log.data.get_or_insert(now);
                         if entry.sess.req_uri.as_deref().is_some_and(|u| !crate::promex::query_ok(u)) {
                             send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, crate::promex::BAD_QUERY, step_emit);
+                            let strm = &mut entry.sess.core.strm;
+                            if let Some(t) = strm.txn.as_mut() {
+                                if t.rsp_htx != crate::txn::HTX_NONE {
+                                    // HAProxy's `promex_parse_uri` copies the pre-built HTX
+                                    // `http_err_chunks[HTTP_ERR_400]` into the applet outbuf,
+                                    // which keeps `connection: close` (10 + 5 bytes) that
+                                    // `HeadFacts::scan` omits for wire-parsed heads.
+                                    t.rsp_htx += 15;
+                                    t.res_adj = 0;
+                                    strm.log.bytes_from_server = t.rsp_htx;
+                                }
+                            }
                         } else {
                             // The body is produced into the response buffer by
                             // `promex::pump` on every pass over the session.
+                            // Unlike the stats applet, HAProxy's `promex_send_headers` adds
+                            // `Transfer-Encoding: chunked` to HTX itself, so `rsp_htx` from
+                            // `REPLY_HEAD` already matches HAProxy's 116-byte HTX head.
                             entry.sess.start_scrape();
+                            let strm = &mut entry.sess.core.strm;
+                            if let Some(t) = strm.txn.as_mut() {
+                                if t.rsp_htx != crate::txn::HTX_NONE {
+                                    t.res_adj = 0;
+                                    strm.log.bytes_from_server = t.rsp_htx;
+                                }
+                            }
                             crate::promex::pump(&mut entry.sess, &*proxies, &*checks, pid);
                         }
                         return Ok(RuleFlow::Replied);
@@ -21937,7 +22008,7 @@ impl EngineDispatcher<'_> {
             let fe_rules = &proxies[proxy_idx].http_req_rules[..proxies[proxy_idx].rules.redirects_at];
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
-            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
+            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[proxy_idx].name), proxy_idx, false, start);
             match flow {
                 Ok(RuleFlow::Replied) => {
                     entry.sess.core.strm.log.term.get_or_insert(*b"LR");
@@ -21993,6 +22064,9 @@ impl EngineDispatcher<'_> {
             let req_uri = entry.sess.req_uri.as_deref().unwrap_or("/");
             let configured_uri = proxies[proxy_idx].stats_config.uri.as_deref();
             if Self::stats_method_ok(&entry.sess) && Self::is_stats_request(req_uri, configured_uri) {
+                // Mark the stats applet target before POST body wait so a 408/400 during
+                // `wait_for_request_body` logs `<STATS>` as HAProxy does.
+                entry.sess.strm.log.applet = crate::txnlog::AppletTarget::Stats;
                 // An admin POST is read whole before it acts (`AN_REQ_HTTP_BODY`): held here
                 // until its body is, then back past the rules that already ran.
                 if Self::client_method(&entry.sess) == ClientMethod::Post && Self::stats_admin_allowed(&entry.sess, proxies, proxy_idx) {
@@ -22035,7 +22109,7 @@ impl EngineDispatcher<'_> {
         let redirects_at = proxies[proxy_idx].rules.redirects_at;
         if !resume_be && redirects_at < proxies[proxy_idx].http_req_rules.len() {
             let fe = &proxies[proxy_idx];
-            if let Ok(RuleFlow::Replied) = eval_http_rules(&fe.http_req_rules, &fe.rules.http_req, &fe.acls, entry, fe.retries, Some(&fe.name), None, proxy_idx, false, redirects_at) {
+            if let Ok(RuleFlow::Replied) = eval_http_rules(&fe.http_req_rules, &fe.rules.http_req, &fe.acls, entry, fe.retries, Some(&fe.name), Some(&fe.name), proxy_idx, false, redirects_at) {
                 entry.sess.core.strm.log.term.get_or_insert(*b"LR");
                 return None;
             }
@@ -24154,7 +24228,7 @@ fn apply_normalize_uri(
 /// server that answered. Only the first rule per table is applied; a rule whose table is
 /// already stored in this phase is skipped, and the request phase's stores are not
 /// consulted (they coexist, `process_store_rules`, src/stream.c). The keys are queued in
-/// `sess.strm.stick_stores` and committed by the caller once the stream is logged.
+/// `sess.strm.stick_stores`, and the caller commits them before the response is forwarded.
 fn stick_store_response_tcp(entry: &mut SessionEntry, proxies: &crate::table::Table) {
     let be_idx = entry.route.srv_backend_idx;
     let be = &proxies[be_idx];
@@ -26864,9 +26938,11 @@ fn stick_bytes_due(core: &crate::proxy::StreamCore, conn: crate::proxy::ConnRef<
 /// asked for it); to an HTTP/1.0 client it has no length, says `connection: close` and the
 /// connection is closed after the body.
 fn stats_write_page(entry: &mut SessionEntry, proxies: &crate::table::Table, content_type: &str, refresh: &str, body: &[u8], step_emit: Option<&LogEmit<'_>>) {
+    let h2 = entry.sess.is_h2();
     let http11 = entry.sess.strm.txn.as_ref().is_none_or(|t| t.req_http11);
     let mut out = format!("HTTP/1.1 200 OK\r\ncache-control: no-cache\r\ncontent-type: {content_type}\r\n{refresh}").into_bytes();
-    if entry.sess.is_h2() {
+    let chunked_h1 = !h2 && http11;
+    if h2 {
         // HTTP/2 frames the body itself (DATA, then END_STREAM): no chunks, no `connection`.
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(body);
@@ -26882,7 +26958,7 @@ fn stats_write_page(entry: &mut SessionEntry, proxies: &crate::table::Table, con
         out.extend_from_slice(b"connection: close\r\n\r\n");
         out.extend_from_slice(body);
     }
-    stats_write_reply(entry, proxies, &out, step_emit);
+    stats_write_reply(entry, proxies, &out, chunked_h1, Some(body.len() as u64), step_emit);
 }
 
 /// Sends a stats page (HTML, CSV, JSON) as HAProxy's stats applet does (T572): the head
@@ -26917,7 +26993,7 @@ fn stats_stream_page(
     let http11 = h2 || entry.sess.strm.txn.as_ref().is_none_or(|t| t.req_http11);
     let framing = if h2 { "" } else if http11 { "transfer-encoding: chunked\r\n" } else { "connection: close\r\n" };
     let head = format!("HTTP/1.1 200 OK\r\ncache-control: no-cache\r\ncontent-type: {content_type}\r\n{refresh}{framing}\r\n");
-    if !stats_write_reply(entry, proxies, head.as_bytes(), step_emit) {
+    if !stats_write_reply(entry, proxies, head.as_bytes(), !h2 && http11, None, step_emit) {
         return;
     }
     let sess = &mut entry.sess;
@@ -26926,11 +27002,21 @@ fn stats_stream_page(
         // The head is waiting for a buffer (`tune.buffers.limit`): the body joins it, built
         // whole, as any other reply waits.
         let mut buf = vec![0u8; 1 << 16];
+        let mut body_bytes = 0u64;
         while !d.finished {
-            let n = crate::stats_stream::fill(&mut d, &ctx, &mut buf);
+            let (n, w) = crate::stats_stream::fill_counted(&mut d, &ctx, &mut buf);
             v.extend_from_slice(&buf[..n]);
+            body_bytes += w as u64;
         }
         let left = (v.len() - *off + sess.rep.readable().len()) as u64;
+        if body_bytes > 0 {
+            sess.strm.log.bytes_from_server += body_bytes;
+            if let Some(t) = sess.strm.txn.as_mut() {
+                if t.rsp_htx != crate::txn::HTX_NONE {
+                    t.rsp_htx += body_bytes;
+                }
+            }
+        }
         let rsp = if http11 { crate::txn::MsgState::head(crate::txn::Framing::Chunked) } else { crate::txn::MsgState::Body(crate::txn::Body::Length(left)) };
         if let Some(t) = sess.strm.txn.as_mut() { t.rsp = rsp; }
         return;
@@ -26950,8 +27036,17 @@ fn stats_pump(sess: &mut crate::proxy::TcpSession, mut d: crate::stats_stream::D
     let banner = |c: crate::stats_post::StCode| EngineDispatcher::stats_banner(proxies, serving, uri, c);
     let ctx = crate::stats_stream::Ctx { proxies, checks, pid, cfg: &proxies[serving].stats_config, serving: serving as u32, banner: &banner };
     // `writable` compacts a buffer whose consumed head leaves the tail exhausted.
-    let n = crate::stats_stream::fill(&mut d, &ctx, sess.core.rep.writable());
+    let (n, w) = crate::stats_stream::fill_counted(&mut d, &ctx, sess.core.rep.writable());
     sess.rep.commit(n);
+    if w > 0 {
+        let w = w as u64;
+        sess.strm.log.bytes_from_server += w;
+        if let Some(t) = sess.strm.txn.as_mut() {
+            if t.rsp_htx != crate::txn::HTX_NONE {
+                t.rsp_htx += w;
+            }
+        }
+    }
     if !d.finished {
         sess.set_stats_dump(d);
         return;
@@ -26967,16 +27062,43 @@ fn stats_pump(sess: &mut crate::proxy::TcpSession, mut d: crate::stats_stream::D
 /// A stats page answer, with the `http-after-response` rules of its frontend and backend
 /// applied as they are to any other response. `false` when a rule failed and the 500 page
 /// went instead.
-fn stats_write_reply(entry: &mut SessionEntry, proxies: &crate::table::Table, raw: &[u8], step_emit: Option<&LogEmit<'_>>) -> bool {
+fn stats_write_reply(
+    entry: &mut SessionEntry,
+    proxies: &crate::table::Table,
+    raw: &[u8],
+    strip_te: bool,
+    body_len: Option<u64>,
+    step_emit: Option<&LogEmit<'_>>,
+) -> bool {
     let (fe, be) = (entry.route.proxy_idx, entry.route.backend_idx);
     // The page is streamed by the applet, not held in the HTX message the rules edit: they
     // see the head alone.
     let head_len = crate::proxy::find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
     match after_res_on_reply(&mut entry.sess, proxies, fe, be, &raw[..head_len], step_emit) {
         Ok(head) => {
+            let head_after_len = head.len();
             let mut out = head.into_owned();
             out.extend_from_slice(&raw[head_len..]);
             entry.sess.write_reply(&out);
+            // HAProxy's stats applet establishes an `appctx` stream connector (`t_queue`,
+            // `t_connect`, `t_data` stamped at the same instant, so `Tw/Tc/Tr` log `0/0/0`)
+            // and feeds HTX blocks into the response channel (`%B` = HTX head + body bytes).
+            let now = crate::txnlog::loop_now();
+            let strm = &mut entry.sess.core.strm;
+            strm.log.queue.get_or_insert(now);
+            strm.log.connect.get_or_insert(now);
+            strm.log.data.get_or_insert(now);
+            if let Some(t) = strm.txn.as_mut() {
+                if t.rsp_htx != crate::txn::HTX_NONE {
+                    let wire_body = if t.client_head { 0 } else { (out.len() - head_after_len) as u64 };
+                    let body = if t.client_head { 0 } else { body_len.unwrap_or(wire_body) };
+                    // `transfer-encoding: chunked` (17 + 7) is H1 mux framing, not in HAProxy's HTX.
+                    let te = if strip_te { 24 } else { 0 };
+                    t.rsp_htx = t.rsp_htx.saturating_sub(wire_body + te) + body;
+                    t.res_adj = 0;
+                    strm.log.bytes_from_server = t.rsp_htx;
+                }
+            }
             true
         }
         // A rule that fails (strict mode, a rewrite that does not fit) makes the reply the 500
@@ -27097,14 +27219,20 @@ fn send_redir_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx
     crate::reuse::with_bytes2(|buf| {
         buf.clear();
         buf.extend_from_slice(b"HTTP/1.1 302 Found\r\ncache-control: no-cache\r\ncontent-length: 0\r\nlocation: ");
-        if prefix != "/" {
+        let has_prefix = prefix != "/" && !prefix.is_empty();
+        if has_prefix {
             buf.extend_from_slice(prefix.as_bytes());
         }
         // The path is read from the session now, not passed in: holding it as a borrow while the
         // session is borrowed mutably to write the reply is not expressible.
         // `http_parse_path`: an absolute URI contributes what follows its authority, not the
-        // whole target.
+        // whole target. When no prefix was written (`redir /`), protect a path starting with
+        // `//` or `/\` with `/.` so the browser stays on this host (`http_perform_server_redirect`
+        // + `http_redirect_protect_self_path`, `src/http_ana.c`).
         if let Some(path) = sess.req_uri.as_deref().map(redir_path) {
+            if !has_prefix && matches!(path.as_bytes(), [b'/', b'/' | b'\\', ..]) {
+                buf.extend_from_slice(b"/.");
+            }
             buf.extend_from_slice(path.as_bytes());
         }
         // No `connection: close`: the 302 is a plain keep-alive response (`http_perform_server_redirect`).

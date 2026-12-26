@@ -5,13 +5,13 @@
 // derived from it.
 
 //! The `http-hardening` profile masks (NEW-IN-3.5, rows 14-19 and the `basic-web`
-//! profile added in 3.6).
+//! profile added in 3.5.0).
 //!
 //! The checks a profile can turn on, matching `HAProxy`'s `HTTP_HRD_*` bit values
 //! (`include/haproxy/http-t.h`). The request-side checks the H1 parser applies are:
 //! `REJ_DUP_HOST_HDR`, `REJ_LCASE_METHOD`, `REJ_USCORE_HDR_NAM`, `REJ_HDR_FOLD`,
 //! `REJ_CTL_IN_HDR`, `DEL_USCORE_HDR_NAM`, `DEL_UNREG_HDR`, `REJ_CL_TE` and
-//! `REJ_CL_LEAD_ZERO`. The trailer checks (marked with `TLR`) and the 3.6 rows
+//! `REJ_CL_LEAD_ZERO`. The trailer checks (marked with `TLR`) and the later 3.5.0 rows
 //! (`REJ_CL_DUP`, `REJ_FORB_PAYLOAD`, `REJ_OOR_STATUS`, `REJ_ADV_METH`,
 //! `REJ_UNEXP_REQ_PLD`, `REJ_UNEXP_REQ_UPG`) are parsed and reported by the CLI
 //! but not yet enforced.
@@ -59,19 +59,19 @@ pub const HTTP_HRD_REJ_CL_LEAD_ZERO: u32 = 0x0000_1000;
 /// Reject a duplicate `Content-Length` header.
 pub const HTTP_HRD_REJ_CL_DUP: u32 = 0x0000_2000;
 
-/// Reject a response carrying a body a status code forbids (NEW-IN-3.6).
+/// Reject a response carrying a body a status code forbids (new in 3.5.0).
 pub const HTTP_HRD_REJ_FORB_PAYLOAD: u32 = 0x0000_4000;
 
-/// Reject a response status outside the valid range (NEW-IN-3.6).
+/// Reject a response status outside the valid range (new in 3.5.0).
 pub const HTTP_HRD_REJ_OOR_STATUS: u32 = 0x0000_8000;
 
-/// Reject a method outside the registered set (NEW-IN-3.6).
+/// Reject a method outside the registered set (new in 3.5.0).
 pub const HTTP_HRD_REJ_ADV_METH: u32 = 0x0001_0000;
 
-/// Reject a request payload where none is expected (NEW-IN-3.6).
+/// Reject a request payload where none is expected (new in 3.5.0).
 pub const HTTP_HRD_REJ_UNEXP_REQ_PLD: u32 = 0x0002_0000;
 
-/// Reject a request `Upgrade` header the proxy cannot honour (NEW-IN-3.6).
+/// Reject a request `Upgrade` header the proxy cannot honour (new in 3.5.0).
 pub const HTTP_HRD_REJ_UNEXP_REQ_UPG: u32 = 0x0004_0000;
 
 /// The reject checks (`all-reject`), per `HAProxy`'s `HTTP_HRD_ALL_REJECT`.
@@ -103,7 +103,7 @@ pub const HTTP_HRD_ALL: u32 = 0xFFFF_FFFF;
 /// The default policy for a newly declared profile: permissive (nothing on).
 pub const HTTP_HRD_DEFAULT: u32 = 0;
 
-/// The default contents of the implicit `basic-web` profile (NEW-IN-3.6), per
+/// The default contents of the implicit `basic-web` profile (new in 3.5.0), per
 /// `HAProxy`'s `HTTP_HRD_BASIC_WEB_DEFAULT`: every check except the three
 /// duplicate/underscore rejects (rows 1, 3, 4).
 pub const HTTP_HRD_BASIC_WEB_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
@@ -125,7 +125,7 @@ pub const HTTP_HRD_BASIC_WEB_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
 
 /// The default contents of the implicit `untrusted` profile, per `HAProxy`'s
 /// `HTTP_HRD_UNTRUSTED_DEFAULT`: ten checks, rows 5, 6, 14, 15 and 16 added in
-/// 3.6 (five before).
+/// 3.5.0 (five before).
 pub const HTTP_HRD_UNTRUSTED_DEFAULT: u32 = HTTP_HRD_REJ_LCASE_METHOD
     | HTTP_HRD_REJ_HDR_FOLD
     | HTTP_HRD_REJ_CTL_IN_HDR

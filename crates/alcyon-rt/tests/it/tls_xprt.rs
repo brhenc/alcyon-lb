@@ -13,8 +13,16 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Waits briefly for `fd` to become readable so a non-blocking loopback socket does not spin
+/// past an in-flight FIN or TLS record on a loaded host.
+fn wait_readable(fd: BorrowedFd<'_>, timeout_ms: i32) {
+    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    let _ = rustix::event::poll(&mut fds, timeout_ms);
+}
 
 fn test_certs() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -158,11 +166,15 @@ fn an_eof_without_close_notify_is_reported_as_truncation() {
 
     let fd = srv_sock.as_fd();
     let mut buf = [0u8; 256];
-    for _ in 0..40 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
         pump_client(&mut client, &mut cli_sock);
-        let _ = xprt.recv(fd, &mut buf).expect("recv");
+        let r = xprt.recv(fd, &mut buf).expect("recv");
         if xprt.is_ready() && !client.is_handshaking() {
             break;
+        }
+        if matches!(r, Io::WouldBlock) {
+            wait_readable(fd, 10);
         }
     }
     assert!(xprt.is_ready(), "handshake did not complete");
@@ -171,7 +183,8 @@ fn an_eof_without_close_notify_is_reported_as_truncation() {
     drop(cli_sock);
 
     let mut verdict = None;
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
         match xprt.recv(fd, &mut buf) {
             Ok(Io::Closed) => {
                 verdict = Some("closed");
@@ -181,6 +194,7 @@ fn an_eof_without_close_notify_is_reported_as_truncation() {
                 verdict = Some("eof");
                 break;
             }
+            Ok(Io::WouldBlock) => wait_readable(fd, 50),
             Ok(_) => {}
             Err(_) => {
                 verdict = Some("error");
@@ -484,7 +498,8 @@ fn a_peer_that_leaves_mid_hello_is_an_unexpected_eof() {
     let fd = srv_sock.as_fd();
     let mut buf = [0u8; 64];
     let mut verdict = None;
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
         match xprt.recv(fd, &mut buf) {
             Err(e) => {
                 verdict = Some(e.kind());
@@ -494,6 +509,7 @@ fn a_peer_that_leaves_mid_hello_is_an_unexpected_eof() {
                 verdict = Some(std::io::ErrorKind::UnexpectedEof);
                 break;
             }
+            Ok(Io::WouldBlock) => wait_readable(fd, 50),
             Ok(_) => {}
         }
     }

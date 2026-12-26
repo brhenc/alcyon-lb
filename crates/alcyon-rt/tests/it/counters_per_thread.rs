@@ -244,7 +244,9 @@ fn stat(d: &Daemon) -> BTreeMap<(String, String, String), String> {
     for l in lines.filter(|l| !l.is_empty()) {
         let f: Vec<&str> = l.split(',').collect();
         for (i, h) in header.iter().enumerate() {
-            if !h.is_empty() && !VOLATILE.contains(&h.as_str()) {
+            // `p` answers the scrapes, whose left-out metrics differ in length.
+            let scraped = f[0] == "p" && matches!(h.as_str(), "bout" | "resbin" | "resbout");
+            if !h.is_empty() && !VOLATILE.contains(&h.as_str()) && !scraped {
                 m.insert((f[0].to_string(), f[1].to_string(), h.clone()), f.get(i).copied().unwrap_or("").to_string());
             }
         }
@@ -280,6 +282,8 @@ fn metrics(d: &Daemon) -> BTreeMap<String, String> {
         .filter(|l| l.starts_with("haproxy_"))
         .filter_map(|l| l.rsplit_once(' '))
         .filter(|(k, _)| !VOLATILE.iter().any(|v| k.split('{').next().unwrap_or("").contains(v)))
+        // As in `stat`: `p` answers the scrapes themselves.
+        .filter(|(k, _)| !(k.contains("_bytes_out_total{") && k.contains("proxy=\"p\"")))
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
 }

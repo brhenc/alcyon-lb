@@ -62,14 +62,8 @@ fn get(port: u16, path: &str) -> String {
 }
 
 fn wait_ready(port: u16, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("{what} not listening on {port}");
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(common::wait_listening(addr), "{what} not listening on {port}");
 }
 
 const SPOA_PY: &str = r#"
@@ -326,7 +320,7 @@ fn start_with(name: &str, with_filter: bool, args: &str, cond: &str) -> Fixture 
         String::new()
     };
     let cfg = format!(
-        "global\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 2s\n  timeout server 2s\n\
+        "global\n  nbthread 1\n  thread-groups 1\ndefaults\n  mode http\n  timeout connect 2s\n  timeout client 2s\n  timeout server 2s\n\
          frontend fe\n  bind 127.0.0.1:{fe_port}\n{filter_line}  use_backend be_spoe if {{ {cond} }}\n  default_backend be_default\n\
          backend be_default\n  server s1 127.0.0.1:{def_port}\n\
          backend be_spoe\n  server s1 127.0.0.1:{spoe_port}\n\
@@ -342,6 +336,9 @@ fn start_with(name: &str, with_filter: bool, args: &str, cond: &str) -> Fixture 
         .spawn()
         .expect("spawn proxy");
     procs.push(child);
+    wait_ready(def_port, "default backend");
+    wait_ready(spoe_port, "spoe backend");
+    wait_ready(agent_port, "spoe agent");
     wait_ready(fe_port, "frontend");
     Fixture {
         dir,

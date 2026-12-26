@@ -629,13 +629,19 @@ pub const MIN_ROOM: usize = 1024;
 /// that does not fit waits for the next call. The closing `0` chunk is written once everything
 /// else has been, and sets `cur.finished`. Allocates nothing once [`prewarm`] has run.
 pub fn scrape_chunk(cur: &mut Cursor, proxies: &crate::table::Table, checks: &[ServerCheckState], pid: u32, uri: &str, dst: &mut [u8]) -> usize {
+    scrape_chunk_counted(cur, proxies, checks, pid, uri, dst).0
+}
+
+/// Like [`scrape_chunk`], returning `(wire_bytes, body_bytes)` where `body_bytes` excludes
+/// HTTP/1.1 chunked framing (for `%B` / `res.bytes_out`, matching HAProxy's HTX byte counter).
+pub fn scrape_chunk_counted(cur: &mut Cursor, proxies: &crate::table::Table, checks: &[ServerCheckState], pid: u32, uri: &str, dst: &mut [u8]) -> (usize, usize) {
     use std::io::Write as _;
     if cur.finished || dst.len() < MIN_ROOM {
-        return 0;
+        return (0, 0);
     }
     let Some(q) = parse_query(uri) else {
         cur.finished = true;
-        return 0;
+        return (0, 0);
     };
     let sorted = proxies.iter().zip(proxies.iter().skip(1)).all(|(a, b)| a.ids.decl < b.ids.decl);
     let c = Ctx { proxies, checks, pid, sorted };
@@ -676,12 +682,12 @@ pub fn scrape_chunk(cur: &mut Cursor, proxies: &crate::table::Table, checks: &[S
         dst.copy_within(CHUNK_PRE..CHUNK_PRE + w, plen);
         dst[..plen].copy_from_slice(&pre[..plen]);
         dst[plen + w..plen + w + 2].copy_from_slice(b"\r\n");
-        return plen + w + 2;
+        return (plen + w + 2, w);
     }
     // The loop above ends at `PH_DONE` or with `w > 0` (or was not entered: already done).
     dst[..5].copy_from_slice(b"0\r\n\r\n");
     cur.finished = true;
-    5
+    (5, 0)
 }
 
 /// Fills the session's response buffer with the next chunk of its scrape, if the buffer has
@@ -690,8 +696,17 @@ pub fn pump(sess: &mut crate::proxy::TcpSession, proxies: &crate::table::Table, 
     let Some(mut cur) = sess.scrape() else { return };
     // `writable` compacts a buffer whose consumed head leaves the tail exhausted.
     let uri = sess.core.req_uri.as_deref().unwrap_or("");
-    let n = scrape_chunk(&mut cur, proxies, checks, pid, uri, sess.core.rep.writable());
+    let (n, w) = scrape_chunk_counted(&mut cur, proxies, checks, pid, uri, sess.core.rep.writable());
     sess.rep.commit(n);
+    if w > 0 {
+        let w = w as u64;
+        sess.strm.log.bytes_from_server += w;
+        if let Some(t) = sess.strm.txn.as_mut() {
+            if t.rsp_htx != crate::txn::HTX_NONE {
+                t.rsp_htx += w;
+            }
+        }
+    }
     sess.set_scrape(if cur.finished { None } else { Some(cur) });
 }
 

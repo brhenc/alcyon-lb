@@ -102,6 +102,9 @@ fn backend_server() -> (SocketAddr, mpsc::Receiver<(String, Instant)>) {
                     }
                 }
             }
+        } else {
+            // The unconditional rule needs no data: its reset may come before this write.
+            how = "reset".to_string();
         }
         let _ = tx.send((how, Instant::now()));
     });

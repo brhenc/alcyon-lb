@@ -66,6 +66,53 @@ enum Hold {
     Server,
 }
 
+/// Waits until every thread of `child` has entered stopped state `T` after `SIGSTOP`,
+/// or `connect()` can race ahead of `SIGSTOP`.
+fn stop_and_wait(child: &std::process::Child) -> rustix::process::Pid {
+    let pid = rustix::process::Pid::from_child(child);
+    rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+    let task_dir = format!("/proc/{}/task", child.id());
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let all_stopped = std::fs::read_dir(&task_dir).is_ok_and(|entries| {
+            let mut any = false;
+            for entry in entries.flatten() {
+                let st = std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+                if !st.is_empty() {
+                    any = true;
+                    if !st.lines().any(|l| l.starts_with("State:\tT")) {
+                        return false;
+                    }
+                }
+            }
+            any
+        });
+        if all_stopped || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pid
+}
+
+/// Waits until the kernel has handled the reset the client `me` sent to `fe`: on a busy machine
+/// it may still be on its way when `close()` returns, and the proxy would find a live client.
+fn wait_reset(fe: SocketAddr, me: &str) {
+    let me: SocketAddr = me.parse().expect("addr");
+    let ends = [fe, me].map(|a| format!(":{:04X}", a.port()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let there = || {
+        std::fs::read_to_string("/proc/net/tcp").expect("/proc/net/tcp").lines().any(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            ends.iter().all(|e| f.next().is_some_and(|a| a.ends_with(e.as_str())))
+        })
+    };
+    while there() {
+        assert!(std::time::Instant::now() < deadline, "the reset of {me} never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Runs one stream; returns its log line, `<status> <termination state> <retries>`.
 fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> String {
     let server = TcpListener::bind("127.0.0.1:0").expect("server");
@@ -115,10 +162,11 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
             kept.push(c);
             std::thread::sleep(Duration::from_millis(100));
         }
-        let pid = rustix::process::Pid::from_child(&child);
-        if matches!(leave, Leave::Early) {
-            rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
-        }
+        let pid = if matches!(leave, Leave::Early) {
+            Some(stop_and_wait(&child))
+        } else {
+            None
+        };
         let mut s = TcpStream::connect(fe).expect("connect");
         s.write_all(sent).expect("send");
         let me = s.local_addr().expect("addr").to_string();
@@ -133,7 +181,8 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
         if matches!(leave, Leave::Close | Leave::Rst | Leave::Early) {
             s = None;
         }
-        if matches!(leave, Leave::Early) {
+        if let Some(pid) = pid {
+            wait_reset(fe, &me);
             rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
         }
         let mut b = [0u8; 1024];
@@ -238,4 +287,112 @@ fn a_tcp_client_is_dropped_only_if_it_sent_nothing() {
         ("tcp", "", Queue, b"abc".to_vec(), &[Rst], "0 CD 0"),
         ("tcp", "", Queue, b"abc".to_vec(), &[Not], "0 cQ 0"),
     ]);
+}
+
+fn connect_and_reset(addr: SocketAddr) -> String {
+    let c = TcpStream::connect(addr).expect("connect");
+    let peer = c.local_addr().expect("addr").to_string();
+    rustix::net::sockopt::set_socket_linger(&c, Some(Duration::ZERO)).expect("linger");
+    drop(c);
+    peer
+}
+
+/// A `mode tcp` client that had already reset before `accept()` must still be logged `CR`
+/// when its first read runs in a later event-loop pass (T716): `tune.maxaccept 400` lets one
+/// pass accept 320 early-reset connections, exceeding `RUNQUEUE_DEPTH` (280) so the remaining
+/// 40 run their first `recv()` in the next pass with a newer loop timestamp. Also checks a
+/// routed `frontend` + `default_backend` early reset (`srv_state == Init` on the first read),
+/// and a control client that stays open across its first read and resets afterward (`CD`).
+#[test]
+fn an_early_reset_whose_first_read_runs_in_a_later_pass_is_still_cr() {
+    const BURST: usize = 320;
+    let server = TcpListener::bind("127.0.0.1:0").expect("server");
+    rustix::net::listen(&server, 0).expect("listen");
+    let addr = server.local_addr().expect("addr");
+    let kept: Vec<_> = (0..4).filter_map(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(50)).ok()).collect();
+    let (fe, routed_fe) = (common::reserve_addr(), common::reserve_addr());
+    let log = UdpSocket::bind("127.0.0.1:0").expect("log");
+    log.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    let mut cfg = tempfile::NamedTempFile::new().expect("cfg");
+    write!(
+        cfg,
+        "global\n  nbthread 1\n  tune.maxaccept 400\n  log {} local0\n\
+         defaults\n  mode tcp\n  log global\n  log-format \"%ST %ts %rc %ci:%cp\"\n\
+         \x20 timeout connect 1s\n  timeout client 9s\n  timeout server 9s\n  retries 2\n\
+         listen l\n  bind {fe} backlog 512\n  server s {addr}\n\
+         frontend f\n  bind {routed_fe}\n  default_backend b\n\
+         backend b\n  server s {addr}\n",
+        log.local_addr().expect("addr")
+    )
+    .expect("write");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let mut child = Command::new(bin).arg("-db").arg("-f").arg(cfg.path()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
+    assert!(common::wait_listening(fe), "listen listener never listened");
+    assert!(common::wait_listening(routed_fe), "frontend listener never listened");
+    std::thread::sleep(Duration::from_millis(100));
+
+    let pid = stop_and_wait(&child);
+    let mut burst_addrs: std::collections::HashSet<String> = (0..BURST).map(|_| connect_and_reset(fe)).collect();
+    let routed_peer = connect_and_reset(routed_fe);
+
+    let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+    let (log_reader, log_addr) = (log.try_clone().expect("clone log"), log.local_addr().expect("log addr"));
+    let (early_wrong, early_seen, routed_got, later_got) = std::thread::scope(|sc| {
+        sc.spawn(move || {
+            let mut b = [0u8; 1024];
+            while let Ok(n) = log_reader.recv(&mut b) {
+                let s = String::from_utf8_lossy(&b[..n]);
+                let pair = s
+                    .trim_end()
+                    .split("]: ")
+                    .nth(1)
+                    .and_then(|msg| msg.rsplit_once(' '))
+                    .map_or_else(Default::default, |(st, peer)| (peer.to_string(), st.to_string()));
+                if tx.send(pair).is_err() {
+                    break;
+                }
+            }
+        });
+
+        rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
+
+        let (mut early_wrong, mut early_seen, mut routed_got) = (Vec::new(), 0usize, None);
+        while early_seen < BURST || routed_got.is_none() {
+            let Ok((peer, line)) = rx.recv_timeout(Duration::from_secs(10)) else { break };
+            if burst_addrs.remove(&peer) {
+                early_seen += 1;
+                if line != "0 CR 0" {
+                    early_wrong.push(line);
+                }
+            } else if peer == routed_peer {
+                routed_got = Some(line);
+            }
+        }
+
+        // Control: a client still open during its first read that resets afterward is still `CD`.
+        let later = TcpStream::connect(fe).expect("later connect");
+        let later_peer = later.local_addr().expect("later addr").to_string();
+        std::thread::sleep(Duration::from_millis(200));
+        rustix::net::sockopt::set_socket_linger(&later, Some(Duration::ZERO)).expect("linger");
+        drop(later);
+
+        let mut later_got = None;
+        while later_got.is_none() {
+            let Ok((peer, line)) = rx.recv_timeout(Duration::from_secs(10)) else { break };
+            if peer == later_peer {
+                later_got = Some(line);
+            }
+        }
+        drop(rx);
+        let _ = log.send_to(b"", log_addr);
+        (early_wrong, early_seen, routed_got, later_got)
+    });
+
+    drop((kept, server));
+    common::stop(&mut child);
+
+    assert_eq!(early_seen, BURST, "expected {BURST} burst log lines, saw {early_seen}");
+    assert!(early_wrong.is_empty(), "early resets in a later pass not all \"0 CR 0\": {} of {BURST} wrong (first: {:?})", early_wrong.len(), early_wrong.first());
+    assert_eq!(routed_got.as_deref(), Some("0 CR 0"), "routed frontend+default_backend early reset logged {routed_got:?}");
+    assert_eq!(later_got.as_deref(), Some("0 CD 0"), "control post-first-read reset logged {later_got:?}");
 }
