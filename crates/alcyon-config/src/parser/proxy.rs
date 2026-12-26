@@ -199,6 +199,7 @@ pub(crate) fn parse_listen_header(
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: None,
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -379,6 +380,7 @@ pub(crate) fn parse_frontend_header(
         restrict_req_hdr_names: defaults.map_or(HttpRestrictReqHdrNames::Preserve, |d| d.restrict_req_hdr_names),
         idle_close_on_response: defaults.and_then(|d| d.idle_close_on_response),
         dontlognull: defaults.is_some_and(|d| d.dontlognull),
+        rdp_cookie_name: None,
         socket_stats: defaults.is_some_and(|d| d.socket_stats),
         http_ignore_probes: defaults.is_some_and(|d| d.http_ignore_probes),
         disable_h2_upgrade: defaults.is_some_and(|d| d.disable_h2_upgrade),
@@ -521,6 +523,7 @@ fn backend_from_parts(
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: None,
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -663,6 +666,7 @@ pub(crate) fn parse_listen_directive(
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
+        "persist" => parse_persist_rdp_cookie(&mut proxy.rdp_cookie_name, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -1069,6 +1073,7 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        "persist" => parse_persist_rdp_cookie(&mut fe.rdp_cookie_name, tokens, kw),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut fe.stick_rules, tokens, kw)
         }
@@ -1197,6 +1202,7 @@ pub(crate) fn parse_backend_directive(
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
+        "persist" => parse_persist_rdp_cookie(&mut be.rdp_cookie_name, tokens, kw),
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),

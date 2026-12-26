@@ -154,6 +154,7 @@ mod check_malformed_replies;
 mod crt_store;
 mod server_check_addr;
 mod server_from;
+mod persist_rdp_cookie;
 mod server_non_stick;
 mod server_name_from_errors;
 mod server_socks4;

@@ -2645,6 +2645,71 @@ pub(crate) fn parse_force_be_switch(
     Ok(())
 }
 
+pub(crate) fn parse_persist_rdp_cookie(
+    name: &mut Option<String>,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
+    // `persist` with no method: `missing persist method.`
+    let Some(method) = tokens.get(1) else {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "missing persist method.",
+        ));
+    };
+    // `persist foo`: `unknown persist method.`
+    if !method.text.starts_with("rdp-cookie") {
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "unknown persist method.",
+        ));
+    }
+    // `persist rdp-cookie extra`: `'persist' cannot handle unexpected argument 'extra'.`
+    if tokens.len() > 2 {
+        let extra = tokens[2].text.as_str();
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            format!("'persist' cannot handle unexpected argument '{extra}'."),
+        ));
+    }
+    let rest = &method.text[10..];
+    if rest.is_empty() {
+        // `persist rdp-cookie`: default cookie name 'msts'
+        *name = Some("msts".to_owned());
+        Ok(())
+    } else if rest.starts_with('(') {
+        // `persist rdp-cookie(foo)`
+        let inner = &rest[1..];
+        let Some(end) = inner.find(')') else {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                "persist rdp-cookie(name)' requires an rdp cookie name.",
+            ));
+        };
+        let inner = &inner[..end];
+        if inner.is_empty() {
+            return Err(ConfigError::new(
+                kw.line,
+                kw.col,
+                "persist rdp-cookie(name)' requires an rdp cookie name.",
+            ));
+        }
+        *name = Some(inner.to_owned());
+        Ok(())
+    } else {
+        // `persist rdp-cookiex`: the unbalanced/unknown suffix
+        return Err(ConfigError::new(
+            kw.line,
+            kw.col,
+            "persist rdp-cookie(name)' requires an rdp cookie name.",
+        ));
+    }
+}
+
 pub(crate) fn parse_persist_rule(
     rules: &mut Vec<PersistRule>,
     is_force: bool,
@@ -2812,7 +2877,26 @@ pub(crate) fn validate_config(
             ));
         }
     }
-    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode spop`
+    // RDP cookie persistence warning (L13): a backend with `persist rdp-cookie`
+    // and a server without an explicit port (no port, or a port offset) cannot
+    // persist via the cookie.
+    for b in backends {
+        if b.rdp_cookie_name.is_some() {
+            for (i, s) in b.servers.iter().enumerate() {
+                let has_explicit_port = s.addr.port() != 0
+                    && !b.server_extras.port_ofst.iter().any(|(idx, _)| *idx == i as u32);
+                if !has_explicit_port {
+                    warn::push(
+                        0,
+                        crate::ast::global::WarnStyle::Bare,
+                        &format!("backend '{}' : RDP cookie persistence will not work for server '{}' because it lacks an explicit port number.", b.name, s.id),
+                    );
+                }
+            }
+        }
+    }
+
+    // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode `,spop`
     // backend (`flt_spoe.c`, after the SPOE file is parsed).
     for f in frontends {
         for filter in &f.spoe_filters {
