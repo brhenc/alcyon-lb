@@ -199,6 +199,8 @@ quic/ssl_frontend_samples.vtc
 quic/ssl_server_samples.vtc
 quic/ssl_simple_crt-list.vtc
 quic/stream_max_total.vtc
+quic/tls13_resume_stateful.vtc
+quic/tls13_resume_stateless.vtc
 quic/tls13_ssl_crt-list_filters.vtc
 resolvers/response_flag.vtc
 sample_fetches/acl.vtc
@@ -245,6 +247,10 @@ ssl/set_ssl_bug_2265.vtc
 ssl/ssl_frontend_samples.vtc
 ssl/ssl_server_samples.vtc
 ssl/ssl_simple_crt-list.vtc
+ssl/tls12_resume_stateful.vtc
+ssl/tls12_resume_stateless.vtc
+ssl/tls13_resume_stateful.vtc
+ssl/tls13_resume_stateless.vtc
 ssl/verifyhost_san.vtc
 startup/check_condition.vtc
 startup/default_rules.vtc

@@ -1222,6 +1222,13 @@ impl QuicListener {
         }
     }
 
+    fn session_resumed(&mut self, conn: ConnHandle) -> bool {
+        match &mut self.endpoint {
+            QuicBackend::Fused(e) => e.session_resumed(conn),
+            QuicBackend::Quinn(e) => e.tls_facts(conn).is_some_and(|i| i.session_resumed),
+        }
+    }
+
     /// Whether a connection waits for admission.
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -1616,6 +1623,9 @@ impl QuicListener {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
                     self.finish_handshake(conn);
+                    if !self.session_resumed(conn) {
+                        crate::engine::count_ssl_key(false);
+                    }
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
@@ -1627,6 +1637,7 @@ impl QuicListener {
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         if self.gated {
                             self.handshaken.push(conn);
                             if let Some(slot) = slot_of(&mut self.conns, conn) {
@@ -1646,6 +1657,7 @@ impl QuicListener {
                     if serve && self.gated && alpn.as_deref() == Some(b"h3".as_slice()) {
                         slot.early = true;
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         self.handshaken.push(conn);
                     }
                 }

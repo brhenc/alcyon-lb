@@ -542,6 +542,9 @@ impl TlsConn {
         if self.ctx.handshake_done {
             // Once: `handshake` returns before this step from now on.
             alcyon_tls::provider::count_handshake(self.provider);
+            if !self.ctx.tls_info.session_resumed {
+                crate::engine::count_ssl_key(!self.ctx.is_server);
+            }
             return Ok(true);
         }
         if !open {
