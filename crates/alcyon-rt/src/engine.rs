@@ -6901,7 +6901,8 @@ fn resolve_log_targets(
 ///
 /// The first bind whose certificates cannot be loaded, with the frontend and address
 /// named.
-pub fn validate_tls(config: &Config, config_starts: &[(u32, String)]) -> io::Result<()> {
+pub fn validate_tls(config: &Config) -> io::Result<()> {
+    let mut bare = Vec::new();
     crate::logfwd::check_debug_sinks(config)?;
     crate::crypto_provider::apply(config)?;
     // Load the `crt-store` entries once, shared by every bind that references them.
@@ -6914,14 +6915,17 @@ pub fn validate_tls(config: &Config, config_starts: &[(u32, String)]) -> io::Res
             continue;
         }
         for bind in fe.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&fe.name, bind, &stores, config, config_starts)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&fe.name, bind, &stores, config))?;
         }
     }
     // A `disabled` listen is checked too: `HAProxy` loads its certificates at parse time.
     for l in &config.listens {
         for bind in l.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&l.name, bind, &stores, config, config_starts)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&l.name, bind, &stores, config))?;
         }
+    }
+    if !bare.is_empty() {
+        return Err(NoCertificate(bare.join("\n")).into());
     }
     // Servers: `ca-file`, `crl-file` and `crt` are opened, and the `sni` expression
     // parsed, as `ssl_sock_prepare_srv_ctx` does at load.
@@ -6959,14 +6963,45 @@ fn bind_section(config: &Config, name: &str) -> &'static str {
     }
 }
 
-/// The file a line of the merged configuration text is in, and its line there.
-fn locate(starts: &[(u32, String)], line: usize) -> (String, usize) {
-    let line = u32::try_from(line).unwrap_or(u32::MAX);
-    starts
-        .iter()
-        .rev()
-        .find(|(first, _)| *first <= line)
-        .map_or((String::new(), line as usize), |(first, path)| (path.clone(), (line - first + 1) as usize))
+/// `ssl` binds with no certificate at all, one alert a line, with `{at:<line>}` for the place.
+/// `HAProxy` finds these once the configuration is parsed, reports every one of them, and prints
+/// neither `config :` before them nor `Fatal errors found in configuration.` after.
+#[derive(Debug)]
+pub struct NoCertificate(String);
+
+impl std::fmt::Display for NoCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoCertificate {}
+
+impl NoCertificate {
+    fn new(section: &str, bind: &alcyon_config::ast::BindConfig) -> Self {
+        Self(format!("Proxy '{section}': no SSL certificate specified for bind '{}' at [{{at:{}}}] (use 'crt').", bind.display_addr(), bind.line))
+    }
+
+    /// Whether `e` is one of these.
+    #[must_use]
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    /// Keeps the alert of a bind without a certificate; any other error is returned.
+    fn gather<T>(bare: &mut Vec<String>, built: io::Result<T>) -> io::Result<()> {
+        match built {
+            Err(e) if Self::is(&e) => bare.push(e.to_string()),
+            other => drop(other?),
+        }
+        Ok(())
+    }
+}
+
+impl From<NoCertificate> for io::Error {
+    fn from(e: NoCertificate) -> Self {
+        io::Error::new(io::ErrorKind::InvalidInput, e)
+    }
 }
 
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
@@ -6987,21 +7022,12 @@ pub(crate) fn bind_tls_for(
     bind: &alcyon_config::ast::BindConfig,
     stores: &std::sync::Arc<alcyon_tls::config::CrtStoreMap>,
     config: &Config,
-    config_starts: &[(u32, String)],
 ) -> io::Result<Option<Arc<alcyon_tls::tcp::BindTls>>> {
     if !bind.ssl {
         return Ok(None);
     }
     if bind.crt.is_empty() && bind.crt_lists.is_none() && bind.default_crt.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Proxy '{section}': no SSL certificate specified for bind '{display}' at [{file_path}:{line_num}] (use 'crt').",
-                display = bind.display_addr(),
-                file_path = locate(config_starts, bind.line).0,
-                line_num = locate(config_starts, bind.line).1,
-            ),
-        ));
+        return Err(NoCertificate::new(section, bind).into());
     }
     // The global `tune.ssl.cachesize` and `tune.ssl.lifetime` shape every bind's session-ID
     // cache and session/ticket lifetime (HAProxy's `global_ssl`).
@@ -7009,18 +7035,8 @@ pub(crate) fn bind_tls_for(
     let cache_size = global.and_then(|g| g.tune_ssl_cachesize);
     let lifetime = global.and_then(|g| g.tune_ssl_lifetime);
     let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
-        if e.to_string() == "No certificates loaded for bind" {
-            let (file_path, line_num) = locate(config_starts, bind.line);
-            return io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Proxy '{section}': no SSL certificate specified for bind '{bind}' at [{file_path}:{line_num}] (use 'crt').",
-                    section = section,
-                    bind = bind.display_addr(),
-                    file_path = file_path,
-                    line_num = line_num,
-                ),
-            );
+        if e == alcyon_tls::config::NO_CERTIFICATE {
+            return NoCertificate::new(section, bind).into();
         }
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -8941,13 +8957,13 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 listen.binds.clone()
             };
             for (bind_idx, b) in binds.iter().enumerate() {
-            if b.quic {
-                let tls = bind_tls_for(&listen.name, b, &stores, config, &[])?.expect("QUIC requires TLS");
+                if b.quic {
+                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
                     let hs_timeout = listen.timeouts.client_hs.or(listen.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
                 }
-                let tls = bind_tls_for(&listen.name, b, &stores, config, &[])?;
+                let tls = bind_tls_for(&listen.name, b, &stores, config)?;
                 let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), listen.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), listen.maxconn);
                 // The bind's own `mode`/`uid`/`gid` override the global `unix-bind` settings.
                 let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());
@@ -9003,11 +9019,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if config.global.as_ref().and_then(|g| g.quic_listen) == Some(false) {
                         continue;
                     }
-                    let tls = bind_tls_for(&frontend.name, b, &stores, config, &[])?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
                     let hs_timeout = frontend.timeouts.client_hs.or(frontend.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
-                    let tls = bind_tls_for(&frontend.name, b, &stores, config, &[])?;
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?;
                     let backlog = crate::listener::listener_backlog(b.sock.as_deref().and_then(|s| s.backlog), frontend.backlog, b.sock.as_deref().and_then(|s| s.maxconn).unwrap_or(0), frontend.maxconn);
                     // The bind's own `mode`/`uid`/`gid` override the global `unix-bind` settings.
                     let (mode, uid, gid) = b.effective_unix_opts(config.global.as_ref());

@@ -14,7 +14,6 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const HEAD: &str = "";
 const DEFAULTS: &str = "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\n";
 
 /// The binary under test: `T281_ORACLE` (the reference) or the built `alcyon`.
@@ -24,8 +23,13 @@ fn binary() -> String {
 
 /// Run the binary on `cfg`; return its exit code and every stderr line.
 fn run_on(cfg: &Path) -> (i32, Vec<String>) {
+    run_with("-c", cfg)
+}
+
+/// The same with `mode` in place of `-c`.
+fn run_with(mode: &str, cfg: &Path) -> (i32, Vec<String>) {
     let mut child = Command::new(binary())
-        .arg("-c")
+        .arg(mode)
         .arg("-f")
         .arg(cfg)
         .stdout(Stdio::null())
@@ -99,7 +103,7 @@ fn c1_frontend_empty_crt_list_refused() {
     fs::write(&list, "").unwrap();
     let cfg = dir.join("c.cfg");
     let body = format!(
-        "{HEAD}{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
+        "{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
         list = list.display().to_string()
     );
     fs::write(&cfg, &body).unwrap();
@@ -118,7 +122,7 @@ fn c2_frontend_comments_only_crt_list_refused() {
     fs::write(&list, "# comment\n\n# another\n").unwrap();
     let cfg = dir.join("c.cfg");
     let body = format!(
-        "{HEAD}{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
+        "{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
         list = list.display().to_string()
     );
     fs::write(&cfg, &body).unwrap();
@@ -137,7 +141,7 @@ fn c3a_listen_empty_crt_list_refused() {
     fs::write(&list, "").unwrap();
     let cfg = dir.join("c.cfg");
     let body = format!(
-        "{HEAD}{DEFAULTS}listen l\n  bind 127.0.0.1:10001 ssl crt-list {list}\n",
+        "{DEFAULTS}listen l\n  bind 127.0.0.1:10001 ssl crt-list {list}\n",
         list = list.display().to_string()
     );
     fs::write(&cfg, &body).unwrap();
@@ -154,7 +158,7 @@ fn c3b_frontend_no_crt_refused() {
     let dir = make_dir();
     let cfg = dir.join("c.cfg");
     let body = format!(
-        "{HEAD}{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n"
+        "{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n"
     );
     fs::write(&cfg, &body).unwrap();
     let (code, lines) = run_on(&cfg);
@@ -174,11 +178,29 @@ fn c4_valid_crt_list_accepted() {
     fs::write(&list, format!("{cert}\n", cert = cert.display().to_string())).unwrap();
     let cfg = dir.join("c.cfg");
     let body = format!(
-        "{HEAD}{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
+        "{DEFAULTS}frontend f\n  bind 127.0.0.1:10001 ssl crt-list {list}\n  default_backend b\nbackend b\n  server s 127.0.0.1:1\n",
         list = list.display().to_string()
     );
     fs::write(&cfg, &body).unwrap();
     let (code, lines) = run_on(&cfg);
     assert!(code == 0, "exit {code}\n{}", lines.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every such bind is reported, whatever makes it one, by `-c` and by a start alike.
+#[test]
+fn c5_every_bind_without_a_certificate_is_reported() {
+    let dir = make_dir();
+    let list = dir.join("empty.list");
+    fs::write(&list, "").unwrap();
+    let cfg = dir.join("c5.cfg");
+    let (a, b, c) = (common::reserve_addr(), common::reserve_addr(), common::reserve_addr());
+    let list = list.display();
+    fs::write(&cfg, format!("{DEFAULTS}frontend f\n  bind {a} ssl crt-list {list}\n  bind {b} ssl\nfrontend g\n  bind {c} ssl crt-list {list}\n")).unwrap();
+    let want = [want_alert("f", &a.to_string(), 7, &cfg), want_alert("f", &b.to_string(), 8, &cfg), want_alert("g", &c.to_string(), 10, &cfg)];
+    for mode in ["-c", "-db"] {
+        let (code, lines) = run_with(mode, &cfg);
+        assert_eq!((code, alerts(&lines)), (1, want.to_vec()), "{mode}:\n{}", lines.join("\n"));
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
