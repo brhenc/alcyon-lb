@@ -99,6 +99,10 @@ sed '/^ *\(user\|group\|chroot\) /d' packaging/rpm/alcyon.cfg > check.cfg
 
 %postun
 %systemd_postun_with_reload alcyon.service
+# The stopped service leaves its PID file and sockets.
+if [ $1 -eq 0 ]; then
+    rm -f /run/alcyon.pid /run/alcyon.sock /run/alcyon-master.sock
+fi
 
 %pre selinux
 %selinux_relabel_pre -s %{selinuxtype}
