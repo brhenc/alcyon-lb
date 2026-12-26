@@ -138,8 +138,14 @@ impl SyncState {
         Self { values, shards: (0..SHARDS).map(|_| shard()).collect(), wake: OnceLock::new() }
     }
 
+    /// Whether a panic unwound through a change of a log: a change may be missing from it.
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.shards.iter().any(|s| s.log.is_poisoned())
+    }
+
     fn log(&self, shard: usize) -> MutexGuard<'_, Log> {
-        // A log is whole between two statements: a panic elsewhere under its lock leaves it usable.
+        // After a panic under the lock the process aborts ([`Self::is_poisoned`]); until it
+        // does, others may still read the log.
         self.shards[shard].log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
