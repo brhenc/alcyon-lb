@@ -174,37 +174,59 @@ fn row(what: &str, th: i64, ti: i64, tr: i64, hf: i64, th_lo: i64, th_hi: i64, t
     assert!(th.abs_diff(hf) <= 1, "{what}: fc.timer.handshake is {hf}, %Th is {th}");
 }
 
+/// The client's idle time before a request, in ms: at the moment it sent the request, and when it
+/// had the answer. A proxy that reads the request late counts the delay in `%Ti`, so `%Ti` is
+/// between the two, however busy the host is.
+#[derive(Clone, Copy)]
+struct Idle {
+    sent: i64,
+    answered: i64,
+}
+
+fn ms(since: Instant) -> i64 {
+    since.elapsed().as_millis() as i64
+}
+
+/// Waits for the proxy to have accepted `c` and read what was sent: its timers start there, and
+/// under load that was over 100 ms after the connect.
+fn taken(c: &TcpStream) {
+    assert!(common::wait_taken(c), "the proxy never took the connection");
+}
+
 /// Connects, waits the two delays (there is no handshake), then requests and
-/// reads the response until the close. Returns the actual idle sleep in ms.
-fn plain_row(fe: SocketAddr, path: &str) -> i64 {
+/// reads the response until the close. Returns the actual idle time.
+fn plain_row(fe: SocketAddr, path: &str) -> Idle {
     let mut c = TcpStream::connect(fe).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    taken(&c);
     let t_idle = Instant::now();
     thread::sleep(HANDSHAKE_DELAY);
     thread::sleep(REQUEST_DELAY);
-    let idle_ms = t_idle.elapsed().as_millis() as i64;
+    let sent = ms(t_idle);
     c.write_all(format!("GET {path} HTTP/1.1\r\nhost: {NAME}\r\nConnection: close\r\n\r\n").as_bytes()).expect("write");
     let mut r = [0u8; 65536];
     while c.read(&mut r).map_or(false, |n| n > 0) {}
-    idle_ms
+    Idle { sent, answered: ms(t_idle) }
 }
 
 /// Connects, waits, sends the PROXY line (the handshake), waits, then
-/// requests and reads the response until the close. Returns `(hs_ms, idle_ms)`.
-fn proxy_row(fe: SocketAddr, path: &str) -> (i64, i64) {
+/// requests and reads the response until the close. Returns `(hs_ms, idle)`.
+fn proxy_row(fe: SocketAddr, path: &str) -> (i64, Idle) {
     let mut c = TcpStream::connect(fe).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    taken(&c);
     let t_hs = Instant::now();
     thread::sleep(HANDSHAKE_DELAY);
-    let hs_ms = t_hs.elapsed().as_millis() as i64;
     c.write_all(b"PROXY TCP4 10.1.1.1 10.2.2.2 1234 5678\r\n").expect("proxy line");
+    taken(&c);
+    let hs_ms = ms(t_hs);
     let t_idle = Instant::now();
     thread::sleep(REQUEST_DELAY);
-    let idle_ms = t_idle.elapsed().as_millis() as i64;
+    let sent = ms(t_idle);
     c.write_all(format!("GET {path} HTTP/1.1\r\nhost: {NAME}\r\nConnection: close\r\n\r\n").as_bytes()).expect("write");
     let mut r = [0u8; 65536];
     while c.read(&mut r).map_or(false, |n| n > 0) {}
-    (hs_ms, idle_ms)
+    (hs_ms, Idle { sent, answered: ms(t_idle) })
 }
 
 /// The test certificate as a root store.
@@ -226,9 +248,9 @@ fn roots() -> RootCertStore {
 
 /// A TLS client over HTTP/1.1: connects, waits, does the handshake, waits,
 /// then requests in order - all but the last on the same connection.
-/// Returns `(hs_ms, idle_ms_per_request)` measured on the client so OS sleep
+/// Returns `(hs_ms, idle_per_request)` measured on the client so OS sleep
 /// overshoots under CPU load shift the expected band without loosening it.
-fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
+fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<Idle>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut conf = ClientConfig::builder().with_root_certificates(roots()).with_no_client_auth();
     conf.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -236,12 +258,14 @@ fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
     let sock = TcpStream::connect(fe).expect("connect");
     sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let mut s = StreamOwned::new(conn, sock);
+    taken(&s.sock);
     let t_hs = Instant::now();
     thread::sleep(HANDSHAKE_DELAY);
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock).expect("handshake");
     }
-    let hs_ms = t_hs.elapsed().as_millis() as i64;
+    taken(&s.sock);
+    let hs_ms = ms(t_hs);
     assert_eq!(s.conn.alpn_protocol(), Some(&b"http/1.1"[..]), "alpn");
     let mut idles = Vec::with_capacity(paths.len());
     let mut t_idle = Instant::now();
@@ -253,7 +277,7 @@ fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
             // the shape both implementations produce.
             thread::sleep(Duration::from_millis(200));
         }
-        idles.push(t_idle.elapsed().as_millis() as i64);
+        let mut idle = Idle { sent: ms(t_idle), answered: 0 };
         // The last request of the session asks the server to close, so the
         // session (and its log line) ends right after the response.
         let req = if i + 1 == paths.len() {
@@ -270,7 +294,7 @@ fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
         let started = Instant::now();
         loop {
             match s.read(&mut b) {
-                Ok(0) => return (hs_ms, idles),
+                Ok(0) => panic!("closed before the whole answer to {path}: {:?}", String::from_utf8_lossy(&buf)),
                 Ok(n) => buf.extend_from_slice(&b[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     assert!(started.elapsed() < Duration::from_secs(10), "timeout waiting for {path} response");
@@ -286,6 +310,8 @@ fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
                     .max()
                     .unwrap_or(0);
                 if buf.len() >= end + 4 + cl {
+                    idle.answered = ms(t_idle);
+                    idles.push(idle);
                     t_idle = Instant::now();
                     break;
                 }
@@ -297,24 +323,27 @@ fn tls_rows(fe: SocketAddr, paths: &[&str]) -> (i64, Vec<i64>) {
 
 /// A TLS client that negotiates `h2`: connects, waits, does the handshake,
 /// waits, then sends one `GET /` (END_STREAM) and lets the connection end.
-fn h2_row(fe: SocketAddr) -> (i64, i64) {
+fn h2_row(fe: SocketAddr) -> (i64, Idle) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut conf = ClientConfig::builder().with_root_certificates(roots()).with_no_client_auth();
     conf.alpn_protocols = vec![b"h2".to_vec()];
     let conn = ClientConnection::new(Arc::new(conf), ServerName::try_from(NAME).expect("name")).expect("client");
     let sock = TcpStream::connect(fe).expect("connect");
-    sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let mut s = StreamOwned::new(conn, sock);
+    taken(&s.sock);
     let t_hs = Instant::now();
     thread::sleep(HANDSHAKE_DELAY);
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock).expect("handshake");
     }
-    let hs_ms = t_hs.elapsed().as_millis() as i64;
+    taken(&s.sock);
+    let hs_ms = ms(t_hs);
     assert_eq!(s.conn.alpn_protocol(), Some(&b"h2"[..]), "alpn");
+    s.sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
     let t_idle = Instant::now();
     thread::sleep(REQUEST_DELAY);
-    let idle_ms = t_idle.elapsed().as_millis() as i64;
+    let sent = ms(t_idle);
     // The client preface, an empty SETTINGS, one HEADERS for `GET /`
     // (END_STREAM | END_HEADERS) with literal HPACK fields: `:method GET`,
     // `:scheme https`, `:path /`, `:authority www.test1.com`.
@@ -342,14 +371,15 @@ fn h2_row(fe: SocketAddr) -> (i64, i64) {
     let start = Instant::now();
     loop {
         match s.read(&mut b) {
-            Ok(0) => return (hs_ms, idle_ms),
+            Ok(0) => return (hs_ms, Idle { sent, answered: ms(t_idle) }),
             Ok(n) => got.extend_from_slice(&b[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => return (hs_ms, idle_ms),
+            Err(_) => return (hs_ms, Idle { sent, answered: ms(t_idle) }),
         }
         if got.windows(9).any(|w| w[3..9] == [0x01, 0x05, 0, 0, 0, 1]) {
+            let answered = ms(t_idle);
             thread::sleep(Duration::from_millis(100));
-            return (hs_ms, idle_ms);
+            return (hs_ms, Idle { sent, answered });
         }
         assert!(start.elapsed() < Duration::from_secs(5), "h2: no response: {got:?}");
         thread::sleep(Duration::from_millis(50));
@@ -361,9 +391,9 @@ fn h2_row(fe: SocketAddr) -> (i64, i64) {
 fn handshake_timer_plain() {
     let _g = SERIALIZER.lock().unwrap();
     let p = start();
-    let idle_ms = plain_row(p.plain, "/plain");
+    let idle = plain_row(p.plain, "/plain");
     let (th, ti, tr, hf) = fields(&p, "/plain");
-    row("plain", th, ti, tr, hf, 0, 100, (idle_ms - 100).max(400), idle_ms + 250, 0, 200);
+    row("plain", th, ti, tr, hf, 0, 100, (idle.sent - 100).max(400), idle.answered + 250, 0, 200);
 }
 
 /// The PROXY line is the handshake: `th` counts the 300 ms before it, `ti`
@@ -372,9 +402,9 @@ fn handshake_timer_plain() {
 fn handshake_timer_accept_proxy() {
     let _g = SERIALIZER.lock().unwrap();
     let p = start();
-    let (hs_ms, idle_ms) = proxy_row(p.prox, "/prox");
+    let (hs_ms, idle) = proxy_row(p.prox, "/prox");
     let (th, ti, tr, hf) = fields(&p, "/prox");
-    row("accept-proxy", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idle_ms + 250, 0, 200);
+    row("accept-proxy", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idle.answered + 250, 0, 200);
 }
 
 /// The TLS accept is the handshake: `th` counts the 300 ms before the
@@ -386,9 +416,9 @@ fn handshake_timer_tls_keepalive() {
     let p = start();
     let (hs_ms, idles) = tls_rows(p.tls, &["/ka1", "/ka2"]);
     let (th, ti, tr, hf) = fields(&p, "/ka1");
-    row("tls first request", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idles[0] + 250, 0, 200);
+    row("tls first request", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idles[0].answered + 250, 0, 200);
     let (th, ti, tr, hf) = fields(&p, "/ka2");
-    row("tls keep-alive second request", th, ti, tr, hf, 0, 100, 100, idles[1] + 250, 0, 200);
+    row("tls keep-alive second request", th, ti, tr, hf, 0, 100, 100, idles[1].answered + 250, 0, 200);
 }
 
 /// HTTP/2 over TLS: the handshake is the TLS accept, as on the HTTP/1.1 one.
@@ -398,7 +428,7 @@ fn handshake_timer_tls_keepalive() {
 fn handshake_timer_h2_over_tls() {
     let _g = SERIALIZER.lock().unwrap();
     let p = start();
-    let (hs_ms, idle_ms) = h2_row(p.h2);
+    let (hs_ms, idle) = h2_row(p.h2);
     let (th, ti, tr, hf) = fields(&p, "https://www.test1.com/");
-    row("h2 over tls", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idle_ms + 250, 0, 200);
+    row("h2 over tls", th, ti, tr, hf, 250, (hs_ms + 600).max(900), 100, idle.answered + 250, 0, 200);
 }
