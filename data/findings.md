@@ -15,12 +15,12 @@ needs `fixed_on`; `fixed` (time) feeds the mean time to fix. Check with
 never an open finding. Then `python3 tools/findings.py --md` and commit the CSVs and this file.
 
 ```
-== (a) open findings: 1 of 105
-severity      flaky  total
-critical          0      0
-high              0      0
-medium            0      0
-low               1      1
+== (a) open findings: 0 of 116
+severity    total
+critical        0
+high            0
+medium          0
+low             0
 
 == (b) new findings per method per day
 day               vv-battery           vv-soak          vv-probe           redteam    fuzz-libfuzzer fuzz-differential            review              gate
@@ -37,6 +37,7 @@ day               vv-battery           vv-soak          vv-probe           redte
 2026-12-23                 0                 0                 2                 0                 0                 1                 0                 0
 2026-12-24                 0                 0                 6                 0                 0                 0                 0                 0
 2026-12-25                 0                 0                 2                 0                 0                 0                 2                 3
+2026-12-26                 0                 0                 0                 0                 0                 0                 9                 2
 
 == (c) clean hours since the method's last new finding (runs on the main lineage)
 method               hours  last finding     runs
@@ -47,9 +48,9 @@ vv-recheck             1.3  never            9
 redteam                5.6  2026-10-12 12:31 37
 fuzz-libfuzzer         3.0  2026-10-10 22:18 4
 fuzz-differential      0.0  2026-12-23 05:02 0
-review                 0.0  2026-12-25 12:36 0
-gate                   0.0  2026-12-25 12:58 0
+review                 0.0  2026-12-26 18:30 0
+gate                   0.0  2026-12-26 17:25 0
 
 == (d) mean time found -> fixed
-85.0 h over 75 findings with both timestamps (102 fixed in all)
+95.2 h over 87 findings with both timestamps (114 fixed in all)
 ```

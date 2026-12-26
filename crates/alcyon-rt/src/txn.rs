@@ -2413,6 +2413,18 @@ impl ClientMethod {
     }
 }
 
+/// Whether a request's rules gave it a longer `Content-Length` than its body
+/// ([`HttpTxn::req_len_long`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongLen {
+    No,
+    /// They did, and there is no body: the server may answer all the same.
+    Long,
+    /// They did, and the end of the body is still to be treated as an error
+    /// (`EngineDispatcher::short_request`).
+    Short,
+}
+
 /// One request and its response.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2511,7 +2523,7 @@ pub struct HttpTxn {
     /// The rules gave the request a `Content-Length` longer than its body: the server
     /// connection is not used again, or the server reads the next request as the rest of the
     /// body (`HAProxy` closes it, T442).
-    pub req_len_long: bool,
+    pub req_len_long: LongLen,
     /// A client's `CONNECT` or upgrade request, as it was sent: what follows it before
     /// the answer is tunnel data ([`Self::refuse_early_data`]).
     pub tunnel_attempt: bool,
@@ -2677,7 +2689,7 @@ impl HttpTxn {
             req_body_dropped: false,
             close_opt: false,
             srv_kal_rule: false,
-            req_len_long: false,
+            req_len_long: LongLen::No,
             tunnel_attempt: false,
             rsp_dechunk: None,
             wait_client_gone: false,

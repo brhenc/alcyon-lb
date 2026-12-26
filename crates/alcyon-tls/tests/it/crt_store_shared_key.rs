@@ -65,6 +65,8 @@ fn base_bind() -> BindConfig {
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     }
 }
@@ -87,6 +89,7 @@ fn store_for(store_name: &str, alias: &str, crt_path: &Path) -> Arc<alcyon_tls::
             crt: crt_path.to_string_lossy().to_string(),
             key: None,
             alias: Some(alias.to_string()),
+            dir: None,
             store_key: key,
             jwt: false,
             line: 2,

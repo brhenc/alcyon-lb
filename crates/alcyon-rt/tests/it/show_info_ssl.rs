@@ -102,13 +102,20 @@ fn cert(tag: &str) -> (std::path::PathBuf, rustls::pki_types::CertificateDer<'st
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-fn tls_connect(addr: SocketAddr, cert: &rustls::pki_types::CertificateDer<'static>) -> Tls {
+fn client_config(cert: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.clone()).expect("root");
-    let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+}
+
+fn tls_connect(addr: SocketAddr, cert: &rustls::pki_types::CertificateDer<'static>) -> Tls {
+    tls_connect_with(addr, client_config(cert))
+}
+
+fn tls_connect_with(addr: SocketAddr, cfg: Arc<rustls::ClientConfig>) -> Tls {
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-    let conn = rustls::ClientConnection::new(Arc::new(cfg), name).expect("client");
+    let conn = rustls::ClientConnection::new(cfg, name).expect("client");
     let tcp = TcpStream::connect(addr).expect("connect");
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     rustls::StreamOwned::new(conn, tcp)
@@ -179,6 +186,51 @@ fn show_info_ssl_counters() {
     cli(&sock, "clear counters");
     let f = four(&sock, base);
     assert_eq!((f[1], f[3]), (11, 0), "clear counters resets only MaxSslRate");
+    let _ = std::fs::remove_file(&pem);
+}
+
+/// A handshake that resumes a session makes no key: the key rates count the others, each side
+/// its own, and the reuse percentage is what is left of the connection rate
+/// (`ssl_sock_update_counters`, `stats_fill_info`).
+#[test]
+fn key_rates_and_session_reuse() {
+    let (pem, der) = cert("keys");
+    let (front, back) = (common::reserve_addr(), common::reserve_addr());
+    let cfg = http_cfg(
+        "  nbthread 1\n",
+        &format!(
+            "frontend fe\n  bind {front} ssl crt {pem}\n  http-request return status 200 content-type text/plain string ok unless {{ path /s }}\n  default_backend be\n\
+             backend be\n  server s {back} ssl verify none no-ssl-reuse\n\
+             frontend up\n  bind {back} ssl crt {pem}\n  http-request return status 200 content-type text/plain string ok\n",
+            pem = pem.display()
+        ),
+    );
+    let (_alcyon, sock) = start("keys", &cfg, &[front, back]);
+    let keys = |k: [&str; 5]| {
+        let i = info(&sock);
+        k.map(|k| num(&i, k))
+    };
+    let names = ["SslFrontendKeyRate", "SslFrontendMaxKeyRate", "SslFrontendSessionReuse_pct", "SslBackendKeyRate", "SslBackendMaxKeyRate"];
+    assert_eq!(keys(names), [0; 5], "at start");
+
+    let client = client_config(&der);
+    for _ in 0..20 {
+        let mut t = tls_connect_with(front, Arc::clone(&client));
+        assert!(tls_request(&mut t, true).starts_with("HTTP/1.1 200"));
+    }
+    let i = info(&sock);
+    assert_eq!((num(&i, "SslFrontendMaxKeyRate"), num(&i, "SslBackendMaxKeyRate")), (1, 0), "one full handshake, 19 resumed");
+    assert_eq!(i["SslFrontendSessionReuse_pct"], "95");
+
+    cli(&sock, "clear counters");
+    assert_eq!(num(&info(&sock), "SslFrontendMaxKeyRate"), 0, "clear counters");
+    let mut t = tls_connect_with(front, client);
+    t.write_all(b"GET /s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = Vec::new();
+    let _ = t.read_to_end(&mut out);
+    assert!(out.starts_with(b"HTTP/1.1 200"));
+    let i = info(&sock);
+    assert_eq!((num(&i, "SslBackendMaxKeyRate"), num(&i, "SslBackendKeyRate") <= 1), (1, true), "the server connection");
     let _ = std::fs::remove_file(&pem);
 }
 

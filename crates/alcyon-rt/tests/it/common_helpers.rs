@@ -50,6 +50,35 @@ fn a_free_port_is_bindable() {
 
 /// Bound is not listening, for a port and for a socket file; and a socket renamed after its
 /// bind, as `alcyon` and `HAProxy` do, is found by the name it has now.
+/// A connection in the backlog is not taken, nor is one with bytes the other end has not read.
+#[test]
+fn wait_taken_returns_once_the_connection_is_accepted_and_read() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+    let pause = Duration::from_millis(150);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let mut client = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+    let began = Instant::now();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(pause);
+        listener.accept().expect("accept").0
+    });
+    assert!(common::wait_taken(&client));
+    assert!(began.elapsed() >= pause, "not before the accept: {:?}", began.elapsed());
+    let mut taken = late.join().expect("join");
+    client.write_all(b"x").expect("write");
+    let began = Instant::now();
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(pause);
+        taken.read_exact(&mut [0u8; 1]).expect("read");
+        taken
+    });
+    assert!(common::wait_taken(&client));
+    assert!(began.elapsed() >= pause, "not before the read: {:?}", began.elapsed());
+    drop(late.join().expect("join"));
+    assert!(common::wait_taken(&client), "one the other end has closed was taken");
+}
+
 #[test]
 fn wait_bound_tells_a_listening_socket_from_a_bound_one() {
     use rustix::net::{AddressFamily, SocketType};

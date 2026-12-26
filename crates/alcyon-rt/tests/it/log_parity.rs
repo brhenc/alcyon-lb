@@ -240,8 +240,9 @@ fn tcplog_lines_equal_haproxys() {
 }
 
 #[test]
-fn default_format_logs_one_connect_line_per_connection() {
-    let got = run("http", "", 2, |port| {
+fn default_format_logs_one_connect_line_per_request() {
+    // Three requests on one connection and one on another (measured: `HAProxy` 3.6-dev1).
+    let got = run("http", "", 4, |port| {
         let mut keepalive = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\n\r\n".to_vec();
         keepalive.extend(get("/c"));
         exchange(port, &keepalive);
@@ -258,7 +259,7 @@ fn default_format_logs_one_connect_line_per_connection() {
         })
         .collect();
     let line = "Connect from 127.0.0.1:P to 127.0.0.1:P (fe/HTTP)";
-    assert_eq!(lines, [line, line], "\n{lines:#?}");
+    assert_eq!(lines, [line; 4], "\n{lines:#?}");
 }
 
 #[test]

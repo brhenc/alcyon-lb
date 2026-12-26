@@ -166,15 +166,25 @@ fn load_output(bind_opts: &str, defaults_extra: &str, fe_extra: &str, be_extra: 
     (out.status.code().unwrap_or(-1), combined)
 }
 
+/// How long the proxy kept a connection. Its timer started between the two instants these count
+/// from: under load it accepts, or reads, later than the client connects or writes (357 ms were
+/// seen), and that is no part of the timeout.
+struct Held {
+    since_connect: Duration,
+    since_taken: Duration,
+}
+
 /// Connect, send `send` (if any), then read until the proxy closes; return the
 /// elapsed time and the bytes received.
-fn read_until_close(addr: SocketAddr, send: &[u8]) -> (Duration, Vec<u8>) {
+fn read_until_close(addr: SocketAddr, send: &[u8]) -> (Held, Vec<u8>) {
     let start = Instant::now();
     let mut c = TcpStream::connect(addr).expect("connect");
     c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     if !send.is_empty() {
         c.write_all(send).expect("write");
     }
+    assert!(common::wait_taken(&c), "the proxy never took the connection");
+    let taken = Instant::now();
     let mut received = Vec::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -186,7 +196,7 @@ fn read_until_close(addr: SocketAddr, send: &[u8]) -> (Duration, Vec<u8>) {
             Err(e) => panic!("read: {e:?}"),
         }
     }
-    (start.elapsed(), received)
+    (Held { since_connect: start.elapsed(), since_taken: taken.elapsed() }, received)
 }
 
 /// The test certificate as a root store.
@@ -206,7 +216,7 @@ fn roots() -> RootCertStore {
 
 /// A TLS client: connects, does the handshake, then sends nothing and reads until
 /// the proxy closes; return the elapsed time and the (decrypted) bytes received.
-fn tls_handshake_then_wait(addr: SocketAddr) -> (Duration, Vec<u8>) {
+fn tls_handshake_then_wait(addr: SocketAddr) -> (Held, Vec<u8>) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut conf = ClientConfig::builder().with_root_certificates(roots()).with_no_client_auth();
     conf.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -218,6 +228,8 @@ fn tls_handshake_then_wait(addr: SocketAddr) -> (Duration, Vec<u8>) {
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock).expect("handshake");
     }
+    assert!(common::wait_taken(&s.sock), "the proxy never read the end of the handshake");
+    let taken = Instant::now();
     let mut received = Vec::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -229,7 +241,7 @@ fn tls_handshake_then_wait(addr: SocketAddr) -> (Duration, Vec<u8>) {
             Err(e) => panic!("read: {e:?}"),
         }
     }
-    (start.elapsed(), received)
+    (Held { since_connect: start.elapsed(), since_taken: taken.elapsed() }, received)
 }
 
 /// Poll until a log line containing `needle` appears, or time out.
@@ -250,12 +262,11 @@ fn wait_for_log(p: &Proxy, needle: &str) -> Option<String> {
 }
 
 /// Assert the close time is `want_ms` ± `tol_ms`.
-fn assert_close(what: &str, elapsed: Duration, want_ms: u64, tol_ms: u64) {
-    let got = elapsed.as_millis() as u64;
+fn assert_close(what: &str, held: Held, want_ms: u64, tol_ms: u64) {
+    let (longest, shortest) = (held.since_connect.as_millis() as u64, held.since_taken.as_millis() as u64);
     assert!(
-        ((want_ms - tol_ms)..=(want_ms + tol_ms)).contains(&got),
-        "{what}: closed after {} ms, not {}±{} ms",
-        got, want_ms, tol_ms
+        longest >= want_ms - tol_ms && shortest <= want_ms + tol_ms,
+        "{what}: closed {longest} ms after the connect, {shortest} ms after the proxy took it, not {want_ms}±{tol_ms} ms"
     );
 }
 

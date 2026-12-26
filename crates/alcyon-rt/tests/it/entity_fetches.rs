@@ -384,6 +384,19 @@ fn pause_hold_rst_reports_the_pause_rule() {
     assert_eq!(field(&line, "wait").as_deref(), Some(expected.as_str()), "line: {line}");
 }
 
+/// The same for a `wait-for-body` whose client leaves with the body open.
+#[test]
+fn a_client_that_leaves_a_body_wait_leaves_the_rule_named() {
+    let p = start(false);
+    let expected = format!("{}:{}", p._cfg.path().display(), p.wait2_line);
+    rst_after(&p, b"POST /wait2 HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\nabc", Duration::from_millis(400));
+    let Some(line) = log_line(&p, "/wait2") else {
+        panic!("no log line for /wait2");
+    };
+    assert_eq!(field(&line, "last").as_deref(), Some("-"), "line: {line}");
+    assert_eq!(field(&line, "wait").as_deref(), Some(expected.as_str()), "line: {line}");
+}
+
 /// A `tarpit` denies and then holds the client in its own analyser: `last_entity` names
 /// the rule (it answered the request), `waiting_entity` names nothing (measured on the
 /// oracle: the rule is denied, not waiting).

@@ -38,6 +38,12 @@ use std::sync::Arc;
 
 pub use rustls24::TlsInputBuffer as InputBuffer;
 
+/// Whether the handshake resumed a session (`SSL_session_reused`).
+#[must_use]
+pub fn is_resumed(outputs: &ConnectionOutputs) -> bool {
+    matches!(outputs.handshake_kind(), Some(HandshakeKind::Resumed | HandshakeKind::ResumedWithHelloRetryRequest))
+}
+
 /// What a handshake settled, for the logs and the `ssl_*` fetches.
 pub(crate) fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, sni: Option<String>, is_server: bool) {
     info.sni = sni;
@@ -48,8 +54,7 @@ pub(crate) fn fill_info(info: &mut RustlsTlsInfo, outputs: &ConnectionOutputs, s
     info.protocol_version =
         outputs.protocol_version().map(|pv| if pv == ProtocolVersion::TLSv1_3 { "TLSv1.3" } else { "TLSv1.2" }.to_string());
     info.alpn = outputs.alpn_protocol().map(|p| p.as_ref().to_vec());
-    info.session_resumed =
-        matches!(outputs.handshake_kind(), Some(HandshakeKind::Resumed | HandshakeKind::ResumedWithHelloRetryRequest));
+    info.session_resumed = is_resumed(outputs);
     let has_peer = outputs.peer_identity().is_some();
     info.peer_has_cert = has_peer;
     // The client certificate the client presented (`cert-cn` PROXY v2 sub-TLV): keep the

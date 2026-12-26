@@ -109,7 +109,6 @@ fn print_size_map() {
             field!(Route, srv_served),
             field!(Route, bs_id),
             field!(Route, log_line),
-            field!(Route, log_err),
             field!(Route, log_sd),
             field!(Route, buf_wait),
         ],

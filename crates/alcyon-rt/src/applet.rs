@@ -2525,6 +2525,9 @@ impl CliApplet {
                 return;
             }
         };
+        if let Some(ssl) = server.ssl.as_mut() {
+            crate::srv_tls::fill_defaults(ssl);
+        }
         // The h2 mux carries HTTP only (`cli_parse_add_server`).
         if server.proto_h2 && px.mode == alcyon_config::Mode::Tcp {
             self.finish_err("MUX protocol is not usable for server.");
