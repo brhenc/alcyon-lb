@@ -3436,7 +3436,6 @@ fn progress_tcp_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
-                            check.server_left();
                             cleanup_check_socket(check, fdtab, poller);
                             let event = check.on_failure_full(
                                 "L7RSP",
@@ -4243,7 +4242,6 @@ fn progress_redis_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4376,7 +4374,6 @@ fn progress_smtp_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4463,7 +4460,6 @@ fn progress_smtp_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4744,7 +4740,6 @@ fn progress_ldap_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4910,7 +4905,6 @@ fn progress_mysql_check(
                         return Ok(CheckStep::pending(Some(check.exp)));
                     }
                     Ok(Io::Closed | Io::Eof) | Err(_) => {
-                        check.server_left();
                         cleanup_check_socket(check, fdtab, poller);
                         let event = check.on_failure_full(
                             "L7RSP",
@@ -5018,7 +5012,6 @@ fn progress_pgsql_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -5126,7 +5119,6 @@ fn progress_ssl_hello_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L6RSP",
@@ -5221,7 +5213,6 @@ fn progress_spop_check(
                     return Ok(CheckStep::pending(Some(check.exp)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
-                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                     let event = check.on_failure_full(  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                         "L7RSP",  // covercheck: waived C-BATCH1221-challenge-defensive-residue

@@ -160,7 +160,8 @@ fn a_server_that_fails() {
     after_a_request("BLAH\r\n\r\n", "", "", "502");
 }
 
-/// Each request binds the one source port again while the server still holds the last connection.
+/// Each request binds the one source port again as soon as the last connection is closed. (The
+/// client has its answer a little before that: another thread may take its next request first.)
 #[test]
 fn the_source_port_is_free_at_once() {
     let s = server(OK_CLOSE);
@@ -168,6 +169,7 @@ fn the_source_port_is_free_at_once() {
     for i in 0..5 {
         let (_, got) = p.ask(GET);
         assert!(got.starts_with("HTTP/1.1 200"), "request {i}: {got}");
+        s.wait("the close", |s| s.ends.lock().expect("lock").len() > i);
     }
 }
 
@@ -197,12 +199,15 @@ fn an_agent_check_that_is_over() {
 /// `tcp-check connect linger` is for servers that take a reset badly.
 #[test]
 fn a_check_told_to_linger() {
-    let s = server("hi");
-    let rules = "  option tcp-check\n  tcp-check connect linger\n  tcp-check send x\n  tcp-check expect string hi\n";
-    let _p = start("http", rules, &s, "check inter 200ms");
-    s.saw(End::Fin);
-    s.wait("FIN_WAIT2", |s| s.sockets().contains(&"05".to_string()));
-    assert!(!s.ends.lock().expect("lock").contains(&End::Rst));
+    let tcp = "  option tcp-check\n  tcp-check connect linger\n  tcp-check send x\n  tcp-check expect string hi\n";
+    let http = "  option httpchk\n  http-check connect linger\n  http-check send meth GET uri /\n  http-check expect status 200\n";
+    for (answer, rules) in [("hi", tcp), (OK, http)] {
+        let s = server(answer);
+        let _p = start("http", rules, &s, "check inter 200ms");
+        s.saw(End::Fin);
+        s.wait("FIN_WAIT2", |s| s.sockets().contains(&"05".to_string()));
+        assert!(!s.ends.lock().expect("lock").contains(&End::Rst), "{rules}");
+    }
 }
 
 /// A tunnel whose client is done: the server is told so, and may still answer.
