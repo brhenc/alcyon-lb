@@ -7361,9 +7361,9 @@ pub(crate) fn waits_for_http_head(expr: &Expr, req_bytes: &[u8]) -> bool {
     reads_http_head(expr) && alcyon_sample::raw_http_head_may_come(req_bytes)
 }
 
-/// Whether `expr`, which has not matched yet, may still match when more data comes: its sample is
-/// one `HAProxy` flags `SMP_F_MAY_CHANGE`, or is missing for want of data.
-fn may_match_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
+/// Whether the sample of `expr` may be another when more data comes: it is one `HAProxy` flags
+/// `SMP_F_MAY_CHANGE`, or is missing for want of data.
+pub(crate) fn may_change_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
     match expr.fetch_name.as_str() {
         // No sample until the rules cannot wait any longer; `smp_fetch_len` always sets the flag.
         "wait_end" | "req.len" | "req_len" => true,
@@ -7409,7 +7409,7 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
             hit = true;
             break;
         }
-        miss |= can_wait && may_match_with_more(line, ctx, req_bytes);
+        miss |= can_wait && may_change_with_more(line, ctx, req_bytes);
     }
     if !hit && miss {
         AclEvalResult::MissingData

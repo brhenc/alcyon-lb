@@ -12740,6 +12740,20 @@ fn eval_tcp_req_content(
             }
             crate::proxy::AclEvalResult::Matched => {}
         }
+        // `tcp_action_track_sc` and `tcp_action_capture` yield while their sample may still change,
+        // whether it has a value already or not, unless they have nothing to do.
+        let keeps_sample = match &rule.action {
+            alcyon_config::TcpReqContentAction::TrackSc { slot, .. } => sess.core.tracked_sc.get(*slot as usize).is_none(),
+            alcyon_config::TcpReqContentAction::Capture { .. } => std::ptr::eq(proxy, &proxies[fe_idx]),
+            _ => false,
+        };
+        if can_wait
+            && keeps_sample
+            && rc.expr.as_ref().is_some_and(|e| crate::proxy::may_change_with_more(e, &ctx.as_ctx(), req_bytes))
+        {
+            sess.core.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, 0);
+            return ContentEvalResult::Waiting;
+        }
         match &rule.action {
             alcyon_config::TcpReqContentAction::SilentDrop => {
                 note_last_rule(sess, rule.line.get());
@@ -12775,10 +12789,6 @@ fn eval_tcp_req_content(
                             sess.core.tracked_sc.set_content(slot, (t_idx, key, handle));
                         }
                     }
-                } else if can_wait && ctx.raw_req.is_some() && rc.expr.as_ref().is_some_and(|e| crate::proxy::waits_for_http_head(e, req_bytes)) {
-                    // `tcp_action_track_sc` yields while the key may still come.
-                    sess.core.dr_wait = crate::resolvers::dr_wait_pack(rule_idx, 0);
-                    return ContentEvalResult::Waiting;
                 }
             }
             alcyon_config::TcpReqContentAction::SetSrc { expr: _ } => {
