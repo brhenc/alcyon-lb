@@ -115,6 +115,7 @@ mod bind_crl;
 mod bind_tls_tickets_alpn;
 mod tls_ticket_keys;
 mod bind_failure_messages;
+mod empty_crt_list;
 mod bind_shards;
 mod bind_maxconn;
 mod bind_name;

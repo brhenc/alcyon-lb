@@ -7040,6 +7040,7 @@ fn resolve_log_targets(
 /// The first bind whose certificates cannot be loaded, with the frontend and address
 /// named.
 pub fn validate_tls(config: &Config) -> io::Result<()> {
+    let mut bare = Vec::new();
     crate::logfwd::check_debug_sinks(config)?;
     crate::crypto_provider::apply(config)?;
     // Load the `crt-store` entries once, shared by every bind that references them.
@@ -7052,14 +7053,17 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
             continue;
         }
         for bind in fe.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&fe.name, bind, &stores, config)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&fe.name, bind, &stores, config))?;
         }
     }
     // A `disabled` listen is checked too: `HAProxy` loads its certificates at parse time.
     for l in &config.listens {
         for bind in l.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&l.name, bind, &stores, config)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&l.name, bind, &stores, config))?;
         }
+    }
+    if !bare.is_empty() {
+        return Err(NoCertificate(bare.join("\n")).into());
     }
     // Servers: `ca-file`, `crl-file` and `crt` are opened, and the `sni` expression
     // parsed, as `ssl_sock_prepare_srv_ctx` does at load.
@@ -7097,6 +7101,47 @@ fn bind_section(config: &Config, name: &str) -> &'static str {
     }
 }
 
+/// `ssl` binds with no certificate at all, one alert a line, with `{at:<line>}` for the place.
+/// `HAProxy` finds these once the configuration is parsed, reports every one of them, and prints
+/// neither `config :` before them nor `Fatal errors found in configuration.` after.
+#[derive(Debug)]
+pub struct NoCertificate(String);
+
+impl std::fmt::Display for NoCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoCertificate {}
+
+impl NoCertificate {
+    fn new(section: &str, bind: &alcyon_config::ast::BindConfig) -> Self {
+        Self(format!("Proxy '{section}': no SSL certificate specified for bind '{}' at [{{at:{}}}] (use 'crt').", bind.display_addr(), bind.line))
+    }
+
+    /// Whether `e` is one of these.
+    #[must_use]
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    /// Keeps the alert of a bind without a certificate; any other error is returned.
+    fn gather<T>(bare: &mut Vec<String>, built: io::Result<T>) -> io::Result<()> {
+        match built {
+            Err(e) if Self::is(&e) => bare.push(e.to_string()),
+            other => drop(other?),
+        }
+        Ok(())
+    }
+}
+
+impl From<NoCertificate> for io::Error {
+    fn from(e: NoCertificate) -> Self {
+        io::Error::new(io::ErrorKind::InvalidInput, e)
+    }
+}
+
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
 ///
 /// # Errors
@@ -7120,16 +7165,7 @@ pub(crate) fn bind_tls_for(
         return Ok(None);
     }
     if bind.crt.is_empty() && bind.crt_lists.is_none() && bind.default_crt.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "parsing [{{at:{}}}] : 'bind {}' in section '{}' : 'ssl' but no 'crt'; refusing to start \
-                 rather than serve cleartext on a port configured for TLS",
-                bind.line,
-                bind.display_addr(),
-                bind_section(config, section)
-            ),
-        ));
+        return Err(NoCertificate::new(section, bind).into());
     }
     // The global `tune.ssl.cachesize` and `tune.ssl.lifetime` shape every bind's session-ID
     // cache and session/ticket lifetime (HAProxy's `global_ssl`).
@@ -7137,6 +7173,9 @@ pub(crate) fn bind_tls_for(
     let cache_size = global.and_then(|g| g.tune_ssl_cachesize);
     let lifetime = global.and_then(|g| g.tune_ssl_lifetime);
     let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
+        if e == alcyon_tls::config::NO_CERTIFICATE {
+            return NoCertificate::new(section, bind).into();
+        }
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("parsing [{{at:{}}}] : 'bind {}' in section '{}' : {e}", bind.line, bind.display_addr(), bind_section(config, section)),

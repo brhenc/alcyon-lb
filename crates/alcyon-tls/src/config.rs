@@ -61,6 +61,9 @@ struct CertFiles {
     transaction: Option<(std::path::PathBuf, PendingCert)>,
 }
 
+/// The error of a `bind` whose `crt`, `crt-list` and stores name no certificate at all.
+pub const NO_CERTIFICATE: &str = "No certificates loaded for bind";
+
 static CERT_FILES: std::sync::Mutex<CertFiles> =
     std::sync::Mutex::new(CertFiles { files: std::collections::BTreeMap::new(), transaction: None });
 
@@ -670,7 +673,7 @@ impl BindPlan {
                     bind.line
                 );
             }
-            None => return Err("No certificates loaded for bind".to_string()),
+            None => return Err(NO_CERTIFICATE.to_string()),
         }
         // Complete the chain from `issuers-chain-path` (only when the PEM carries no chain of
         // its own) and drop self-issued CAs (`ssl-skip-self-issued-ca`). The issuer directory is
