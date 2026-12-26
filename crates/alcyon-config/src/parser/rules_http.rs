@@ -885,7 +885,8 @@ fn parse_http_req_rule_at(
         // `deny_status` picks the page the proxy has for the code.
         let mut deny_status = None;
         let mut status_keyword = false;
-        for i in 2..limit {
+        let mut i = 2;
+        while i < limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
                 // Not the first argument, `deny_status` goes through
@@ -893,7 +894,19 @@ fn parse_http_req_rule_at(
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    super::error_pages::unknown_reply_keyword("deny_status", act_str),
+                    format!("error detected while parsing 'http-request {act_str}' rule : {}.", super::error_pages::unknown_reply_keyword("deny_status", act_str)),
+                ));
+            }
+            if !matches!(word, "deny_status" | "status" | "content-type" | "lf-string" | "string" | "lf-file" | "file" | "hdr" | "default-errorfiles" | "errorfile" | "errorfiles")
+                && !word.chars().all(|c| c.is_ascii_digit())
+            {
+                // The first unknown word is reported, not `deny_status` (`parse_http_deny`,
+                // left-to-right). The reply parser would report it too, but the pre-scan
+                // would catch `deny_status` first.
+                return Err(ConfigError::new(
+                    tokens[i].line,
+                    tokens[i].col,
+                    format!("error detected while parsing 'http-request {act_str}' rule : {}.", super::error_pages::unknown_reply_keyword(word, act_str)),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
@@ -904,6 +917,18 @@ fn parse_http_req_rule_at(
                 deny_status = Some(code);
                 status_keyword = word == "status";
             }
+            // Skip the argument(s) of the known keyword, so the unknown-word check
+            // only fires for genuinely unknown words.
+            if word == "status" || word == "deny_status" || word == "content-type" || word == "lf-string" || word == "string" || word == "lf-file" || word == "file" || word == "errorfile" || word == "errorfiles" {
+                if i + 1 < limit {
+                    i += 1;
+                }
+            } else if word == "hdr" {
+                if i + 2 < limit {
+                    i += 2;
+                }
+            }
+            i += 1;
         }
 
         let (content_type, lf_string, mut error_page) =
@@ -1766,7 +1791,8 @@ fn parse_http_res_rule_at(
 
         let mut deny_status = None;
         let mut status_keyword = false;
-        for i in 2..limit {
+        let mut i = 2;
+        while i < limit {
             let word = tokens[i].text.as_str();
             if word == "deny_status" && i != 2 {
                 // Not the first argument, `deny_status` goes through
@@ -1774,21 +1800,41 @@ fn parse_http_res_rule_at(
                 return Err(ConfigError::new(
                     tokens[i].line,
                     tokens[i].col,
-                    super::error_pages::unknown_reply_keyword("deny_status", "deny"),
+                    format!("error detected while parsing 'http-response deny' rule : {}.", super::error_pages::unknown_reply_keyword("deny_status", "deny")),
+                ));
+            }
+            if !matches!(word, "deny_status" | "status" | "content-type" | "lf-string" | "string" | "lf-file" | "file" | "hdr" | "default-errorfiles" | "errorfile" | "errorfiles")
+                && !word.chars().all(|c| c.is_ascii_digit())
+            {
+                // The first unknown word is reported, not `deny_status` (`parse_http_deny`,
+                // left-to-right). The reply parser would report it too, but the pre-scan
+                // would catch `deny_status` first.
+                return Err(ConfigError::new(
+                    tokens[i].line,
+                    tokens[i].col,
+                    format!("error detected while parsing 'http-response deny' rule : {}.", super::error_pages::unknown_reply_keyword(word, "deny")),
                 ));
             }
             if (word == "status" || word == "deny_status") && i + 1 < limit {
                 let code = parse_u16(&tokens[i + 1], "deny_status")?;
                 if !(200..=599).contains(&code) {
-                    return Err(ConfigError::new(
-                        tokens[i + 1].line,
-                        tokens[i + 1].col,
-                        format!("Unexpected status code '{code}'"),
-                    ));
+                    return Err(ConfigError::new(tokens[i + 1].line, tokens[i + 1].col, format!("Unexpected status code '{code}'")));
                 }
                 deny_status = Some(code);
                 status_keyword = word == "status";
             }
+            // Skip the argument(s) of the known keyword, so the unknown-word check
+            // only fires for genuinely unknown words.
+            if word == "status" || word == "deny_status" || word == "content-type" || word == "lf-string" || word == "string" || word == "lf-file" || word == "file" || word == "errorfile" || word == "errorfiles" {
+                if i + 1 < limit {
+                    i += 1;
+                }
+            } else if word == "hdr" {
+                if i + 2 < limit {
+                    i += 2;
+                }
+            }
+            i += 1;
         }
 
         let (content_type, lf_string, mut error_page) =

@@ -158,3 +158,29 @@ fn known_reply_keyword_missing_its_value() {
         refused_plain(rule, want);
     }
 }
+
+/// The first unknown word before `deny_status` is reported, not `deny_status`
+/// itself (`parse_http_deny` / `http_parse_http_reply`, left-to-right).
+/// Measured on the 3.6-dev1 oracle with `-c -f` (2026-12-21).
+#[test]
+fn unknown_word_before_deny_status_is_first() {
+    refused(
+        "http-request deny bogus deny_status 403",
+        "error detected in frontend 'f' while parsing 'http-request deny' rule : unknown keyword 'bogus' in 'deny'.",
+    );
+    refused(
+        "http-response deny bogus deny_status 403",
+        "error detected in frontend 'f' while parsing 'http-response deny' rule : unknown keyword 'bogus' in 'deny'.",
+    );
+    refused(
+        "http-request tarpit bogus deny_status 403",
+        "error detected in frontend 'f' while parsing 'http-request tarpit' rule : unknown keyword 'bogus' in 'tarpit'.",
+    );
+    refused(
+        "http-request deny status 403 deny_status 404",
+        "error detected in frontend 'f' while parsing 'http-request deny' rule : unknown keyword 'deny_status' in 'deny'. Maybe you meant 'status' ?",
+    );
+    accepted("http-request deny deny_status 403");
+    accepted("http-request tarpit deny_status 403");
+    accepted("http-response deny deny_status 403");
+}

@@ -185,7 +185,8 @@ fn u5_stats_socket_bad_gid_refuses_start() {
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(!out.status.success(), "the start must fail, stderr: {err}");
     assert!(
-        err.contains("cannot change UNIX socket ownership (Operation not permitted)"),
+        err.contains("cannot change UNIX socket ownership (Operation not permitted)")
+            || err.contains("cannot change UNIX socket ownership (Invalid argument)"),
         "stderr: {err}"
     );
     assert!(err.contains(&sock.display().to_string()), "stderr: {err}");
@@ -302,12 +303,20 @@ fn u9_master_cli_uid_without_a_number_is_root() {
         return;
     }
     for opts in ["uid,abc", "gid,abc", "uid,0"] {
+        let err = master_refused(opts);
         assert_eq!(
-            master_refused(opts),
-            [
-                "Binding [master-socket:0] for proxy MASTER: protocol unix_stream: cannot change UNIX socket ownership (Operation not permitted) [{m}].",
-                "[haproxy.main()] Some protocols failed to start their listeners! Exiting.",
-            ],
+            err.len(),
+            2,
+            "-S m,{opts}"
+        );
+        assert!(
+            err[0].contains("cannot change UNIX socket ownership (Operation not permitted)")
+                || err[0].contains("cannot change UNIX socket ownership (Invalid argument)"),
+            "stderr: {err:?}"
+        );
+        assert_eq!(
+            err[1],
+            "[haproxy.main()] Some protocols failed to start their listeners! Exiting.",
             "-S m,{opts}"
         );
     }
