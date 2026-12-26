@@ -1044,10 +1044,8 @@ mod tests {
                 false
             } else if let Some(expr) = acls.get(&term.name) {
                 expr.eval(registry, ctx)
-            } else if let Ok(expr) = Expr::cached(&term.name) {
-                expr.eval(registry, ctx)
             } else {
-                false
+                Expr::cached(&term.name).is_ok_and(|expr| expr.eval(registry, ctx))
             };
             if term.negated ^ term_res {
                 crate::proxy::AclEvalResult::Matched

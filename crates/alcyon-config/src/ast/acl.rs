@@ -133,3 +133,17 @@ pub struct SampleRef {
     /// expressions in it are recorded on their own, before this one.
     pub whole_format: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn where_an_acl_was_written_does_not_make_it_another() {
+        let origin = crate::parse_str("defaults\n  mode http\nfrontend f\n  bind :1\n  acl a path /x\n").expect("parses");
+        let further = crate::parse_str("defaults\n  mode http\nfrontend f\n\n\n  bind :1\n  acl a path /x\n  acl b path /x\n").expect("parses");
+        let (one, two) = (&origin.frontends[0].acls, &further.frontends[0].acls);
+        assert_eq!(one[0], two[0]);
+        assert_ne!(one[0], two[1]);
+    }
+}

@@ -16659,8 +16659,11 @@ impl EngineDispatcher<'_> {
                 t.req_rules_done = false;
                 // The client was gone when the wait began: they go on at once. (Once: from
                 // then on no rule waits.)
-                let Some(w) = Self::end_rule_wait(entry, proxies, now) else { break };
-                left = Some(w);
+                let over = Self::end_rule_wait(entry, proxies, now);
+                left = over.or(left);
+                if over.is_none() {
+                    break;
+                }
             }
             if left.is_some_and(|w| !w.inspect) {
                 // It stays what the request was in when it ended, for the log (`waiting_entity`).
@@ -16753,6 +16756,10 @@ impl EngineDispatcher<'_> {
         let abortonclose = proxies.get(entry.route.proxy_idx).is_none_or(|p| p.abortonclose);
         let tunnel = entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.req == MsgState::Tunnel);
         let half_closed = tunnel && entry.sess.tunnel_half_closes();
+        let whole_head = entry.sess.core.cli_state == ScState::ShutR
+            && !abortonclose
+            && entry.sess.core.strm.txn.as_ref().is_some_and(|t| matches!(t.req, MsgState::Head { .. }))
+            && !request_body_open(&entry.sess.core, None);
         let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
             return admin;
         };
@@ -16776,13 +16783,7 @@ impl EngineDispatcher<'_> {
             }
             // `no option abortonclose`: a whole request, its body too, that is held by a rule,
             // queued or connecting goes on to the server.
-            ScState::ShutR if !abortonclose && matches!(txn.req, MsgState::Head { .. }) => {
-                txn.close_after = true;
-                if request_body_open(&entry.sess.core, None) {
-                    close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
-                    return admin;
-                }
-            }
+            ScState::ShutR if whole_head => txn.close_after = true,
             _ => {
                 close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
                 return admin;

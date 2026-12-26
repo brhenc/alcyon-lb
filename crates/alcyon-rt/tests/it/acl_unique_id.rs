@@ -223,8 +223,7 @@ fn acl_u_reaches_cli_and_data_path() {
     let g20 = cli(&sock, "get acl #20 twoval");
     assert!(g20.contains("Unknown ACL identifier"), "expected #20 unknown, got: {g20:?}");
 
-    let _ = child.kill();
-    let _ = child.wait();
+    common::stop(&mut child);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

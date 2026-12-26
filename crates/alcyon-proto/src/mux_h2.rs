@@ -1149,8 +1149,10 @@ impl H2MuxContext {
             // buffered body (keeping Eoh and optional Eom so the data path knows whether
             // END_STREAM arrived) and leave it for normal dispatch to run rules, log, count
             // stats, and release the stream without contacting a server.
-            let newly_reset = if let Some(stream) = self.streams.get_mut(&stream_id) {
-                let newly = !matches!(stream.state, H2StreamState::Reset(_));
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                if !matches!(stream.state, H2StreamState::Reset(_)) {
+                    self.undispatched_resets = self.undispatched_resets.saturating_add(1);
+                }
                 let eom = stream.rx_htx.is_eom();
                 stream.rx_htx.clear();
                 stream.rx_htx.push(HtxBlock::Eoh);
@@ -1161,12 +1163,6 @@ impl H2MuxContext {
                 stream.state = H2StreamState::Reset(error_code);
                 stream.reset_reason = Some(error_code);
                 stream.is_shut = true;
-                newly
-            } else {
-                false
-            };
-            if newly_reset {
-                self.undispatched_resets = self.undispatched_resets.saturating_add(1);
             }
         } else if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.state = H2StreamState::Reset(error_code);
@@ -3053,6 +3049,11 @@ mod tests {
         // Stream 3 had a complete head and was reset by the client before dispatch: it stays
         // marked Reset with no buffered body so the data path can run rules, log, and free it.
         assert_eq!(ctx.streams.get(&3).map(|s| (s.state, s.rx_buffered)), Some((H2StreamState::Reset(H2Error::Cancel), 0)));
+        assert_eq!(ctx.undispatched_resets, 1);
+        // The proxy resets it too: let go, and no longer counted.
+        ctx.send_rst_stream(3, H2Error::Cancel);
+        assert!(!ctx.streams.contains_key(&3));
+        assert_eq!(ctx.undispatched_resets, 0);
         // DATA on the reset stream being served is counted and dropped, END_STREAM too.
         mux.parse(&mut ctx, &data(1, 100, frame_flags::END_STREAM)).expect("data 1");
         assert_eq!(ctx.streams.get(&1).map(|s| (s.state, s.rx_buffered)), Some((H2StreamState::Reset(H2Error::Cancel), 0)));

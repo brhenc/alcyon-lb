@@ -312,3 +312,70 @@ fn a_body_that_never_ends() {
         assert_eq!(line, wanted, "{rule} {option}");
     }
 }
+
+/// The log lines that come, until none does for a while.
+fn lines(p: &Proxy) -> Vec<String> {
+    let mut line = [0u8; 2048];
+    p.log.set_read_timeout(Some(WAIT / 3)).expect("timeout");
+    std::iter::from_fn(|| {
+        let n = p.log.recv(&mut line).ok()?;
+        Some(String::from_utf8_lossy(&line[..n]).split("]: ").nth(1)?.trim().to_string())
+    })
+    .collect()
+}
+
+/// The log lines of a client that sends `request` and leaves after `after`.
+fn line_of(p: &Proxy, request: &[u8], after: Duration) -> Vec<String> {
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.write_all(request).expect("request");
+    std::thread::sleep(after);
+    c.shutdown(Shutdown::Write).expect("fin");
+    lines(p)
+}
+
+const OPEN: &str = "POST /b HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\nabc";
+
+/// The request and the end of the client's side are there before the proxy reads either: the
+/// client had left when the wait began.
+#[test]
+fn a_wait_that_begins_after_the_client_left() {
+    let p = start("http-request pause 2500ms", false, "");
+    let signal = |name: &str| {
+        let sent = Command::new("kill").args([name, &p.child.id().to_string()]).status().expect("kill");
+        assert!(sent.success());
+    };
+    for (request, wanted) in [(OPEN, "bk/<NOSRV> 400 CR-- ran"), ("GET / HTTP/1.1\r\nhost: h\r\n\r\n", "bk/<NOSRV> -1 CR-- ran")] {
+        signal("-STOP");
+        let mut c = TcpStream::connect(p.fe).expect("connect");
+        c.write_all(request.as_bytes()).expect("request");
+        c.shutdown(Shutdown::Write).expect("fin");
+        signal("-CONT");
+        assert_eq!(lines(&p), [wanted]);
+    }
+}
+
+/// A client `timeout client` found late leaves while the next rule waits: its request ends.
+/// (`HAProxy` ends it before that, without the other rules: T742.)
+#[test]
+fn a_late_client_leaves() {
+    let p = start("timeout client 300ms\n  http-request wait-for-body time 2500ms no-fail\n  http-request pause 2500ms", false, "");
+    let ended = line_of(&p, OPEN.as_bytes(), Duration::from_millis(700));
+    assert!(ended.len() == 1 && ended[0].contains("<NOSRV>") && ended[0].contains("R--"), "{ended:?}");
+}
+
+/// No rule waits and the request waits for a place at the server, its body still coming.
+#[test]
+fn a_body_that_ends_early_in_the_queue() {
+    let p = start("http-request set-var(txn.b) str(x)", false, "no option abortonclose\n  default-server maxconn 1");
+    let mut first = TcpStream::connect(p.fe).expect("connect");
+    first.write_all(b"GET / HTTP/1.1\r\nhost: h\r\n\r\n").expect("request");
+    let begin = Instant::now();
+    let _held = loop {
+        if let Ok(conn) = p.server.accept() {
+            break conn;
+        }
+        assert!(begin.elapsed() < WAIT, "the first request is not at the server");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(line_of(&p, OPEN.as_bytes(), Duration::from_millis(200)), ["bk/<NOSRV> -1 CQ-- ran"]);
+}
