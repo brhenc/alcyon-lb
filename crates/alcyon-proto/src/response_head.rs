@@ -570,7 +570,7 @@ fn harden_field(h: &Header<'_>, mask: u32) -> Harden {
     let underscore = mask & (HTTP_HRD_REJ_USCORE_HDR_NAM | HTTP_HRD_DEL_USCORE_HDR_NAM) != 0 && h.name.contains(&b'_');
     if underscore && mask & HTTP_HRD_REJ_USCORE_HDR_NAM != 0
         || h.folded && mask & HTTP_HRD_REJ_HDR_FOLD != 0
-        || mask & HTTP_HRD_REJ_CTL_IN_HDR != 0 && h.value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        || mask & HTTP_HRD_REJ_CTL_IN_HDR != 0 && crate::harden::has_ctl(&h.value)
     {
         return Harden::Refuse;
     }

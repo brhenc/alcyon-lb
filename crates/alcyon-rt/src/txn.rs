@@ -753,11 +753,25 @@ impl MsgState {
     /// position: a refused section is made one [`Self::check_body`] and [`Self::window`]
     /// refuse, by a NUL where its first name was, so nothing of it is ever forwarded and the
     /// message ends as one whose trailers do not parse does.
+    #[inline]
     pub fn refuse_trailers(&self, data: &mut [u8], hardening: u32) {
         use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
-        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) == 0 {
-            return;
+        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) != 0 && self.is_chunked() {
+            self.refuse_chunked_trailers(data, hardening);
         }
+    }
+
+    /// Whether what is left of this message is a chunked body, or a head and one.
+    #[must_use]
+    #[inline]
+    pub const fn is_chunked(&self) -> bool {
+        matches!(self, MsgState::Head { body: Framing::Chunked, .. } | MsgState::Body(Body::Chunked(_)))
+    }
+
+    /// [`Self::refuse_trailers`] of a chunked message, with a row that refuses.
+    #[inline(never)]
+    fn refuse_chunked_trailers(&self, data: &mut [u8], hardening: u32) {
+        use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
         let (mut i, mut c) = match *self {
             MsgState::Head { left, body: Framing::Chunked } => {
                 let head = if left == 0 { find_eoh(data).map(|(h, e)| h + e) } else { Some(left) };
