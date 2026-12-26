@@ -285,3 +285,30 @@ fn the_connection_serves_its_next_stream() {
     }
     assert_eq!(stat(&p, "ereq"), 0);
 }
+
+/// The body's end is not known by a length, or the end of the client's side is not one of the
+/// request (`no option abortonclose`): a body still coming is a request left all the same. And a
+/// client that is only late (`timeout client`) while a rule holds its request.
+#[test]
+fn a_body_that_never_ends() {
+    let chunked: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n";
+    let length: &[u8] = b"POST / HTTP/1.1\r\nhost: h\r\ncontent-length: 10\r\n\r\nabc";
+    let late = "timeout client 300ms\n  http-request wait-for-body time 2500ms no-fail";
+    for (rule, option, request, fin, wanted) in [
+        ("http-request pause 2500ms", "", chunked, true, "bk/<NOSRV> 400 CR-- ran"),
+        ("http-request pause 2500ms", "no option abortonclose", length, true, "bk/<NOSRV> 400 CR-- ran"),
+        (late, "", length, false, "bk/<NOSRV> 400 cR-- ran"),
+    ] {
+        let p = start(rule, false, option);
+        let mut c = TcpStream::connect(p.fe).expect("connect");
+        c.write_all(request).expect("request");
+        if fin {
+            c.shutdown(Shutdown::Write).expect("fin");
+        }
+        let mut line = [0u8; 2048];
+        p.log.set_read_timeout(Some(WAIT * 2)).expect("timeout");
+        let n = p.log.recv(&mut line).expect("a log line");
+        let line = String::from_utf8_lossy(&line[..n]).split("]: ").nth(1).expect("a log line").trim().to_string();
+        assert_eq!(line, wanted, "{rule} {option}");
+    }
+}
