@@ -389,7 +389,7 @@ pub fn is_unix(fd: BorrowedFd<'_>) -> io::Result<bool> {
     #[cfg(target_os = "linux")]
     return Ok(matches!(net::getsockname(fd)?, SocketAddrAny::Unix(_)));
     #[cfg(not(target_os = "linux"))]
-    return Ok(nix_addr(fd, false)?.family() == Some(nix::sys::socket::AddressFamily::Unix));
+    return Ok(nix::sys::socket::SockaddrLike::family(&nix_addr(fd, false)?) == Some(nix::sys::socket::AddressFamily::Unix));
 }
 
 /// Checks the connection status of a non-blocking connecting socket.

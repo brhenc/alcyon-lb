@@ -99,11 +99,9 @@ mod tests {
     #[test]
     fn a_reset_is_closed_for_a_writer() {
         let mut poller = Poller::new(4).unwrap();
-        let (a, mut b) = pair();
-        // Data unread when the socket closes makes the close a reset.
-        std::io::Write::write_all(&mut { &a }, b"unread").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::io::Write::write_all(&mut b, b"y").unwrap();
+        let (a, b) = pair();
+        // A zero linger makes the close a reset.
+        rustix::net::sockopt::set_socket_linger(&b, Some(std::time::Duration::ZERO)).unwrap();
         drop(b);
         std::thread::sleep(std::time::Duration::from_millis(20));
         poller.add(a.as_fd(), 7, false, true).unwrap();
