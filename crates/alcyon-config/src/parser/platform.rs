@@ -21,6 +21,11 @@ pub(crate) fn global_keyword(tok: &Token) -> Result<(), ConfigError> {
     refuse(tok, !cfg!(target_os = "linux") && tok.text.starts_with("tune.notsent-lowat."))
 }
 
+/// `clitcpka-*` / `srvtcpka-*` counts and times: OpenBSD has them for the whole system only.
+pub(crate) fn keepalive_keyword(tok: &Token) -> Result<(), ConfigError> {
+    refuse(tok, cfg!(target_os = "openbsd"))
+}
+
 /// An abstract socket name (`abns@`, `abnsz@`), written as `tok`.
 pub(crate) fn abstract_name(tok: &Token) -> Result<(), ConfigError> {
     refuse(tok, !cfg!(target_os = "linux"))

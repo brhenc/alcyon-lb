@@ -140,6 +140,8 @@ fn apply_tuning(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning) {
         #[cfg(not(target_os = "linux"))]
         warn_if_refused("the MSS", alcyon_mmsg::set_tcp_maxseg(fd.as_fd(), mss.cast_signed()));
     }
+    // `cc` is refused by the parser on OpenBSD.
+    #[cfg(not(target_os = "openbsd"))]
     if let Some(algo) = &tuning.congestion {
         warn_if_refused("the congestion control", net::sockopt::set_tcp_congestion(fd, algo));
     }

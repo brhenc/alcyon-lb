@@ -1736,6 +1736,11 @@ fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
         return;
     }
     let _ = rustix::net::sockopt::set_socket_keepalive(fd, true);
+    // OpenBSD has the counts and times for the whole system only: the parser refuses them.
+    #[cfg(target_os = "openbsd")]
+    let _ = (cnt, idle, intvl);
+    #[cfg(not(target_os = "openbsd"))]
+    {
     if cnt != 0 {
         let _ = rustix::net::sockopt::set_tcp_keepcnt(fd, cnt);
     }
@@ -1744,6 +1749,7 @@ fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
     }
     if intvl != 0 {
         let _ = rustix::net::sockopt::set_tcp_keepintvl(fd, Duration::from_secs(intvl as u64));
+    }
     }
 }
 

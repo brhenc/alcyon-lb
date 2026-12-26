@@ -315,6 +315,9 @@ pub fn connect_opts(
         net::sockopt::set_socket_reuseaddr(&fd, true)?;
         net::bind(&fd, &src)?;
     }
+    #[cfg(target_os = "openbsd")]
+    let _ = cc; // Refused by the parser there.
+    #[cfg(not(target_os = "openbsd"))]
     if let Some(name) = cc {
         // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
         // connect time and refuses a name it does not allow; the connection is still made
