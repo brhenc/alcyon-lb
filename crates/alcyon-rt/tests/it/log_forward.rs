@@ -396,25 +396,86 @@ fn a_ring_forwards_to_a_unix_socket_and_reconnects_when_it_drops() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A section at its `maxconn` accepts nobody else: the next client waits in the listener's
+/// backlog, its message is forwarded once a connection has ended, and nothing is lost. Alcyon
+/// accepted that client and closed it, message unread; `log/log_forward_tcp_close.vtc` failed on
+/// it whenever the proxy saw one client's close and the next one's connect together (T731).
+/// Measured on `HAProxy` 3.6-dev1, TCP: the second client is held open, and its message comes
+/// out when the first one leaves.
 #[test]
-fn a_section_over_its_maxconn_turns_a_connection_away_and_an_idle_one_is_closed() {
+fn a_section_at_its_maxconn_leaves_the_next_client_waiting() {
     let (col, cp) = collector();
     let port = start_on("t", |p| {
         format!("log-forward fwd_max\n  bind 127.0.0.1:{}\n  maxconn 1\n  timeout client 300ms\n  log 127.0.0.1:{cp} local0\n", p[0])
     })[0];
-    let mut first = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    first.write_all(b"<14>kept\n").expect("write");
-    assert!(recv(&col).is_some());
-    // The second is accepted by the kernel and dropped by the section: it reads end of file.
-    let mut second = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    second.set_read_timeout(Some(Duration::from_secs(2))).ok();
-    let mut b = [0u8; 1];
-    assert!(matches!(second.read(&mut b), Ok(0) | Err(_)));
+    let first = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    waits_for_the_first_to_leave(&col, first, || TcpStream::connect(("127.0.0.1", port)).expect("connect"));
     // Idle for longer than `timeout client`: closed, and the slot is free again.
-    std::thread::sleep(Duration::from_millis(600));
+    let mut idle = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     let mut third = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     third.write_all(b"<14>again\n").expect("write");
     assert!(recv(&col).expect("the slot was released").ends_with("again"));
+    assert!(matches!(idle.read(&mut [0u8; 1]), Ok(0)), "the idle client was closed");
+}
+
+/// [`a_section_at_its_maxconn_leaves_the_next_client_waiting`] on a UNIX socket.
+#[test]
+fn a_unix_section_at_its_maxconn_leaves_the_next_client_waiting() {
+    use std::os::unix::net::UnixStream;
+    let (col, cp) = collector();
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("fwd.sock");
+    start(&format!("log-forward fwd_max_unix\n  bind {}\n  maxconn 1\n  log 127.0.0.1:{cp} local0\n", path.display()));
+    let first = UnixStream::connect(&path).expect("connect");
+    waits_for_the_first_to_leave(&col, first, || UnixStream::connect(&path).expect("connect"));
+}
+
+/// `first` takes the only slot; the client `connect` opens then sends a message and leaves,
+/// and the message comes out when `first` has gone, not before.
+fn waits_for_the_first_to_leave<S: Write>(col: &UdpSocket, mut first: S, connect: impl Fn() -> S) {
+    first.write_all(b"<14>kept\n").expect("write");
+    assert!(recv(col).expect("the first client's message").ends_with("kept"));
+    let mut second = connect();
+    second.write_all(b"<14>queued\n").expect("write");
+    drop(second);
+    col.set_nonblocking(true).expect("nonblocking");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(col.recv(&mut [0u8; 64]).is_err(), "nothing is forwarded for a client over the maxconn");
+    col.set_nonblocking(false).expect("blocking");
+    drop(first);
+    assert!(recv(col).expect("the waiting client's message is forwarded").ends_with("queued"));
+}
+
+/// A soft stop reaches a section that is at its `maxconn`: its listener closes, so the client in
+/// the backlog is told, while the process still serves a client of a proxy.
+#[test]
+fn a_section_at_its_maxconn_closes_its_listener_at_a_soft_stop() {
+    let (col, cp) = collector();
+    let (fwd, fe) = (common::reserve_addr(), common::reserve_addr());
+    let cfg = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 10s\n  timeout connect 1s\n  timeout server 10s\n\
+         frontend f\n  bind {fe}\n  http-request return status 200\n\
+         log-forward fwd_stop\n  bind {fwd}\n  maxconn 1\n  log 127.0.0.1:{cp} local0\n"
+    );
+    let mut file = tempfile::NamedTempFile::new().expect("tmp");
+    file.write_all(cfg.as_bytes()).expect("cfg");
+    let mut child = common::alcyon_command(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(file.path()).spawn().expect("spawn");
+    assert!(common::wait_config(&cfg), "never listened");
+    // A request not finished keeps the process there after the signal.
+    let mut http = TcpStream::connect(fe).expect("connect");
+    http.write_all(b"GET / HTTP/1.1\r\n").expect("write");
+    let mut first = TcpStream::connect(fwd).expect("connect");
+    first.write_all(b"<14>kept\n").expect("write");
+    assert!(recv(&col).is_some());
+    let mut second = TcpStream::connect(fwd).expect("connect");
+    second.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let pid = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process(pid, rustix::process::Signal::Usr1).expect("signal");
+    let told = second.read(&mut [0u8; 1]);
+    assert!(matches!(&told, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset), "the listener closed: {told:?}");
+    assert!(matches!(child.try_wait(), Ok(None)), "the process still has a client");
+    drop((http, first, second));
+    common::stop(&mut child);
 }
 
 #[test]
