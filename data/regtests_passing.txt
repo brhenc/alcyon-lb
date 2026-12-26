@@ -198,7 +198,7 @@ sample_fetches/acl.vtc
 sample_fetches/cond_set_var.vtc
 sample_fetches/conn_addresses.vtc
 sample_fetches/cook.vtc
-sample_fetches/h2_stream_state.vtc  # flaky: c2 sends txreq+txrst back-to-back; unloaded runs log fs=0/- instead of fs=1/8
+sample_fetches/h2_stream_state.vtc
 sample_fetches/hashes.vtc
 sample_fetches/hdr_imbalanced_quotes.vtc
 sample_fetches/http_auth_bearer.vtc

@@ -742,6 +742,10 @@ pub struct H2MuxContext {
     /// frames remain in `rx_buf` and the connection must run again. Cleared by the next
     /// `parse`.
     pub frames_yielded: bool,
+    /// Undispatched client-reset streams waiting in `streams` to run their rules and close.
+    /// While non-zero, `wants_input()` pauses socket reads so rapid-reset bursts drain in
+    /// bounded memory (T235).
+    pub undispatched_resets: u32,
     /// Where a server connection's request heads are written (CP2, [`H2StreamCtx::rx_head`]):
     /// memory for a head of an estimated `need` bytes of HTX, `None` when there is none (the
     /// head is kept as its fields). The data path's pool (`Buf::take_rx_head`);
@@ -843,6 +847,7 @@ impl H2MuxContext {
             ws_key: heap_ws_key,
             rst_yielded: false,
             frames_yielded: false,
+            undispatched_resets: 0,
         }
     }
 
@@ -1017,7 +1022,11 @@ impl H2MuxContext {
     /// as HAProxy stops reading while its demux is blocked. The client is held by TCP.
     #[must_use]
     pub fn wants_input(&self) -> bool {
-        self.head_wait.is_none() && !self.rst_yielded && !self.frames_yielded && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
+        self.head_wait.is_none()
+            && !self.rst_yielded
+            && !self.frames_yielded
+            && self.undispatched_resets == 0
+            && self.rx_buf.len() < FRAME_HEADER_LEN + DEFAULT_MAX_FRAME_SIZE as usize
     }
 
     /// Demuxes what waits in `rx_buf` after what held it has drained.
@@ -1123,9 +1132,41 @@ impl H2MuxContext {
     /// head) is a stream error the data path may log; one the client sent is not.
     fn stream_reset(&mut self, stream_id: u32, error_code: H2Error, proxy_initiated: bool) {
         if self.streams.get(&stream_id).is_some_and(|s| !s.dispatched) {
-            self.streams.remove(&stream_id);
-            if proxy_initiated {
-                self.reset_undispatched = self.reset_undispatched.saturating_add(1);
+            let has_head = !proxy_initiated
+                && self.streams.get(&stream_id).is_some_and(|s| s.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh)));
+            if !has_head {
+                if let Some(removed) = self.streams.remove(&stream_id) {
+                    if matches!(removed.state, H2StreamState::Reset(_)) {
+                        self.undispatched_resets = self.undispatched_resets.saturating_sub(1);
+                    }
+                }
+                if proxy_initiated {
+                    self.reset_undispatched = self.reset_undispatched.saturating_add(1);
+                }
+                return;
+            }
+            // Client reset a stream whose head is already complete before dispatch: drop any
+            // buffered body (keeping Eoh and optional Eom so the data path knows whether
+            // END_STREAM arrived) and leave it for normal dispatch to run rules, log, count
+            // stats, and release the stream without contacting a server.
+            let newly_reset = if let Some(stream) = self.streams.get_mut(&stream_id) {
+                let newly = !matches!(stream.state, H2StreamState::Reset(_));
+                let eom = stream.rx_htx.is_eom();
+                stream.rx_htx.clear();
+                stream.rx_htx.push(HtxBlock::Eoh);
+                if eom {
+                    stream.rx_htx.push(HtxBlock::Eom);
+                }
+                stream.rx_buffered = 0;
+                stream.state = H2StreamState::Reset(error_code);
+                stream.reset_reason = Some(error_code);
+                stream.is_shut = true;
+                newly
+            } else {
+                false
+            };
+            if newly_reset {
+                self.undispatched_resets = self.undispatched_resets.saturating_add(1);
             }
         } else if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.state = H2StreamState::Reset(error_code);
@@ -1372,7 +1413,6 @@ impl crate::htx_mux::HtxMux for H2MuxContext {
             .find(|st| {
                 !st.dispatched
                     && st.state != H2StreamState::Closed
-                    && !matches!(st.state, H2StreamState::Reset(_))
                     && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
             })
             .map(|st| u64::from(st.id))
@@ -3010,7 +3050,9 @@ mod tests {
         mux.parse(&mut ctx, &rst(1)).expect("rst 1");
         mux.parse(&mut ctx, &rst(3)).expect("rst 3");
         assert_eq!(ctx.streams.get(&1).map(|s| s.state), Some(H2StreamState::Reset(H2Error::Cancel)));
-        assert!(!ctx.streams.contains_key(&3));
+        // Stream 3 had a complete head and was reset by the client before dispatch: it stays
+        // marked Reset with no buffered body so the data path can run rules, log, and free it.
+        assert_eq!(ctx.streams.get(&3).map(|s| (s.state, s.rx_buffered)), Some((H2StreamState::Reset(H2Error::Cancel), 0)));
         // DATA on the reset stream being served is counted and dropped, END_STREAM too.
         mux.parse(&mut ctx, &data(1, 100, frame_flags::END_STREAM)).expect("data 1");
         assert_eq!(ctx.streams.get(&1).map(|s| (s.state, s.rx_buffered)), Some((H2StreamState::Reset(H2Error::Cancel), 0)));
