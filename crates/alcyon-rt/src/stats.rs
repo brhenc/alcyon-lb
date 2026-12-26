@@ -294,8 +294,10 @@ impl StatRow {
     /// Appends field `f` as `HAProxy` writes a string in CSV (`csv_enc_append`): in quotes when it
     /// holds a comma, a quote or a line end, quotes doubled, on one line.
     fn push_csv(out: &mut String, f: &str) {
+        // The quotes are decided on before the spaces at the end are taken off.
+        let quote = f.contains([',', '"', '\n', '\r']);
         let f = f.trim_end_matches([' ', '\n', '\r']);
-        if !f.contains([',', '"', '\n', '\r']) {
+        if !quote {
             out.push_str(f);
             return;
         }
@@ -1772,6 +1774,16 @@ impl StatCursor {
 
 mod tests {
     use super::*;
+
+    /// `csv_enc_append(.., 0, 2, ..)` (src/tools.c): quotes only where needed, one line.
+    #[test]
+    fn csv_strings_are_quoted_like_haproxys() {
+        for (field, want) in [("a b", "a b"), ("end ", "end"), ("end \r\n", "\"end\""), ("a,b", "\"a,b\""), ("say \"x\"", "\"say \"\"x\"\"\""), ("a\r\nb", "\"a b\"")] {
+            let mut out = String::new();
+            StatRow::push_csv(&mut out, field);
+            assert_eq!(out, want, "{field:?}");
+        }
+    }
 
     /// `SslConnCount::default()` counts a TLS connection as `new()` does. No oracle value:
     /// the type is a private RAII guard; the observable counters (`CurrSslConns`,
