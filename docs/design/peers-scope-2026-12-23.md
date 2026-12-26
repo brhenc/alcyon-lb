@@ -427,15 +427,34 @@ two are enough. With HAProxy at the other end there is one session, and what hol
 | 20,000 | Alcyon | 28.7-30.3 | 29.2-30.2 | 34.0 |
 | 20,000 | HAProxy | 40 | 45.5 | |
 
-At low rates 8 lanes cost a third more CPU than 1 in that build: a change woke every lane of a peer. Since then it
-wakes only the lane that sends it. Old and new build in turn, 3 runs of 4 s each, at 21:00 with a soak running on the
-same machine, so only an indication (the CPU clock counts in steps of 2.5 us per request at 1,000/s):
+At low rates 8 lanes cost a third more CPU than 1 in that build: a change woke every lane of a peer. Since a7737b24 it
+wakes only the lane that sends it. A single new key reaches the other node as fast as before: median 1.8 ms and at
+most 2.9 ms in 1,000 with 8 lanes (before: 1.9 and 3.1).
 
-| Requests per second | 1 lane | 8 lanes, before | 8 lanes, now |
+**Repeated on 2026-12-26**, 05:32 to 05:39, on the quiet machine: eb4ed170 (before that change) and main fe19faed
+(both release-perf), HAProxy 3.6-dev1, all in turn. Every request inserts a key, 3 runs of 3 s at full load:
+
+| | Requests per second | Behind when the load stops | Until it has caught up |
 |---|---|---|---|
-| 1,000 | 82-88 | 102-115 | 95-102 |
-| 20,000 | 26-32 | 31-34 | 32-35 |
+| HAProxy | 468-498k | 0-111k keys | up to 0.21 s |
+| Alcyon eb4ed170, 1 lane | 555-556k | 186-232k keys | 0.4-0.5 s |
+| Alcyon fe19faed, 1 lane | 522-588k | 0 | - |
+| Alcyon fe19faed, 2 lanes | 558-588k | 0 | - |
+| Alcyon fe19faed, 8 lanes | 541-565k | 0 | - |
 
-About a third of the extra cost at 1,000/s is gone, and at 20,000/s no difference shows. 8 lanes still cost more than
-1, which is a reason to set no more than needed (2 to 4). A single new key reaches the other node as fast as before:
-median 1.8 ms and at most 2.9 ms in 1,000 with 8 lanes (before: 1.9 and 3.1).
+No key was missing in any run. One lane keeps up now. Between the two builds the receiving node also learned to take
+updates in 40% less time (T683), so which of the changes did it was not measured apart.
+
+CPU of the sending node, us per request, 3 runs of 4 s (the CPU clock counts in steps of 2.5 us at 1,000/s and of
+0.13 us at 20,000/s):
+
+| Requests per second | | No other node | 1 lane | 8 lanes, eb4ed170 | 8 lanes, fe19faed |
+|---|---|---|---|---|---|
+| 1,000 | Alcyon | 58-80 | 65-78 | 83-98 | 93 |
+| 1,000 | HAProxy | 73-75 | 90-93 | | |
+| 20,000 | Alcyon | 26.6-27.6 | 26.9-28.6 | 29.3-31.9 | 29.2-31.2 |
+| 20,000 | HAProxy | 36.5-38.1 | 42.1-43.0 | | |
+
+The sending node shows no clear difference between the two builds with 8 lanes; the receiving node takes 3.4-3.8 us
+per request instead of 4.9-5.0 at 20,000/s. So live updates need one lane only, which also costs the least. What more
+lanes are for is teaching a large table (above; not repeated on 12-26).

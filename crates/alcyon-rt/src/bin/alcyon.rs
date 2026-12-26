@@ -777,6 +777,7 @@ fn main() {
         std::env::current_dir().ok(),
     );
     let parsed = alcyon_config::parse_str(&combined_config);
+    alcyon_sample::patref::set_file_paths(alcyon_config::take_named_files());
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
     }
@@ -1297,15 +1298,6 @@ fn main() {
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
-    }, &|path, line| {
-        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
-        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
-        // sees the resolved path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (file, _) = locate(&config_starts, line);
-        config.global.as_ref()
-            .map(|g| g.default_path.resolve(path, &file, &cwd))
-            .unwrap_or_else(|| path.to_string())
     });
 
     // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'

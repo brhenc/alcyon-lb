@@ -258,7 +258,7 @@ fn main() {
                  backend be\n  mode http\n  timeout connect 5s\n  timeout server 5s\n  server s1 {sa}\n"
             );
             let cfg = alcyon_config::parse_str(&text).unwrap();
-            alcyon_rt::logfwd::start(&cfg).unwrap();
+            alcyon_rt::logfwd::start(&cfg, None).unwrap();
             std::mem::forget(collector);
             cfg
         }

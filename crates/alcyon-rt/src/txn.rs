@@ -753,11 +753,25 @@ impl MsgState {
     /// position: a refused section is made one [`Self::check_body`] and [`Self::window`]
     /// refuse, by a NUL where its first name was, so nothing of it is ever forwarded and the
     /// message ends as one whose trailers do not parse does.
+    #[inline]
     pub fn refuse_trailers(&self, data: &mut [u8], hardening: u32) {
         use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
-        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) == 0 {
-            return;
+        if hardening & (HTTP_HRD_REJ_CTL_IN_HDR | HTTP_HRD_REJ_HDR_FOLD | HTTP_HRD_REJ_USCORE_TLR_NAM) != 0 && self.is_chunked() {
+            self.refuse_chunked_trailers(data, hardening);
         }
+    }
+
+    /// Whether what is left of this message is a chunked body, or a head and one.
+    #[must_use]
+    #[inline]
+    pub const fn is_chunked(&self) -> bool {
+        matches!(self, MsgState::Head { body: Framing::Chunked, .. } | MsgState::Body(Body::Chunked(_)))
+    }
+
+    /// [`Self::refuse_trailers`] of a chunked message, with a row that refuses.
+    #[inline(never)]
+    fn refuse_chunked_trailers(&self, data: &mut [u8], hardening: u32) {
+        use alcyon_proto::http_hardening::{HTTP_HRD_REJ_CTL_IN_HDR, HTTP_HRD_REJ_HDR_FOLD, HTTP_HRD_REJ_USCORE_TLR_NAM};
         let (mut i, mut c) = match *self {
             MsgState::Head { left, body: Framing::Chunked } => {
                 let head = if left == 0 { find_eoh(data).map(|(h, e)| h + e) } else { Some(left) };
@@ -2399,6 +2413,18 @@ impl ClientMethod {
     }
 }
 
+/// Whether a request's rules gave it a longer `Content-Length` than its body
+/// ([`HttpTxn::req_len_long`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongLen {
+    No,
+    /// They did, and there is no body: the server may answer all the same.
+    Long,
+    /// They did, and the end of the body is still to be treated as an error
+    /// (`EngineDispatcher::short_request`).
+    Short,
+}
+
 /// One request and its response.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2497,7 +2523,7 @@ pub struct HttpTxn {
     /// The rules gave the request a `Content-Length` longer than its body: the server
     /// connection is not used again, or the server reads the next request as the rest of the
     /// body (`HAProxy` closes it, T442).
-    pub req_len_long: bool,
+    pub req_len_long: LongLen,
     /// A client's `CONNECT` or upgrade request, as it was sent: what follows it before
     /// the answer is tunnel data ([`Self::refuse_early_data`]).
     pub tunnel_attempt: bool,
@@ -2663,7 +2689,7 @@ impl HttpTxn {
             req_body_dropped: false,
             close_opt: false,
             srv_kal_rule: false,
-            req_len_long: false,
+            req_len_long: LongLen::No,
             tunnel_attempt: false,
             rsp_dechunk: None,
             wait_client_gone: false,

@@ -384,8 +384,11 @@ fn overflow_slot_count_path_runs_in_process() {
             thread::spawn(move || {
                 let mut s = stream;
                 let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf);
-                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                // Every request of a connection: closed after the first, it could be reused
+                // for the second just before the proxy saw it closed.
+                while s.read(&mut buf).is_ok_and(|n| n > 0) {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
             });
         }
     });

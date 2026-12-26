@@ -764,11 +764,18 @@ impl QuicListener {
         self.mux = true;
     }
 
-    /// `tune.quic.fe.stream.max-total` (T525): a connection that has finished this many request
-    /// streams is closed with `H3_NO_ERROR` (`HAProxy` stops granting stream credit at that
-    /// number and ends the connection when they are done). 0 is no limit.
+    /// `tune.quic.fe.stream.max-total` (T525): the last request stream it allows is answered
+    /// with a GOAWAY, and the connection is closed with `H3_NO_ERROR` once that many are
+    /// finished, as `HAProxy` does. 0 is no limit.
     pub fn set_stream_max_total(&mut self, n: u32) {
         self.stream_max_total = n;
+    }
+
+    /// Whether `next_request` (one past the highest request stream opened) is at or past the
+    /// end of what `tune.quic.fe.stream.max-total` allows: the time for the GOAWAY.
+    #[must_use]
+    pub const fn max_total_reached(&self, next_request: u64) -> bool {
+        self.stream_max_total != 0 && next_request >= self.stream_max_total as u64 * 4
     }
 
     /// Sets the handshake timeout (`timeout client-hs`, else `timeout client`, T715).
@@ -1222,6 +1229,13 @@ impl QuicListener {
         }
     }
 
+    fn session_resumed(&mut self, conn: ConnHandle) -> bool {
+        match &mut self.endpoint {
+            QuicBackend::Fused(e) => e.session_resumed(conn),
+            QuicBackend::Quinn(e) => e.tls_facts(conn).is_some_and(|i| i.session_resumed),
+        }
+    }
+
     /// Whether a connection waits for admission.
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -1616,6 +1630,9 @@ impl QuicListener {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
                     self.finish_handshake(conn);
+                    if !self.session_resumed(conn) {
+                        crate::engine::count_ssl_key(false);
+                    }
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
@@ -1627,6 +1644,7 @@ impl QuicListener {
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         if self.gated {
                             self.handshaken.push(conn);
                             if let Some(slot) = slot_of(&mut self.conns, conn) {
@@ -1646,6 +1664,7 @@ impl QuicListener {
                     if serve && self.gated && alpn.as_deref() == Some(b"h3".as_slice()) {
                         slot.early = true;
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         self.handshaken.push(conn);
                     }
                 }
@@ -1679,8 +1698,10 @@ impl QuicListener {
                     let Some(slot) = slot_of(&mut self.conns, conn) else { continue };
                     // A client-initiated bidirectional stream (a request) is done once its
                     // response is acknowledged: the last one the limit allows ends the connection.
+                    // One opened past the limit does not count, or it would end the connection
+                    // under a request the limit allows.
                     let mut close = false;
-                    if self.stream_max_total != 0 && stream_id.0.trailing_zeros() >= 2 {
+                    if self.stream_max_total != 0 && stream_id.0.is_multiple_of(4) && stream_id.0 < u64::from(self.stream_max_total) * 4 {
                         slot.streams_done += 1;
                         close = slot.streams_done >= self.stream_max_total;
                     }
@@ -2052,10 +2073,14 @@ impl QuicListener {
         if self.owned_news(conn_id, Some(stream_id.0), None) {
             return;
         }
+        let last = opened && self.max_total_reached(stream_id.0 + 4);
         let Some(st) = h3_of(&mut self.conns, conn_id) else { return };
         if opened {
             st.req.entry(stream_id).or_default();
             st.next_request = st.next_request.max(stream_id.0 + 4);
+            if last {
+                Self::send_goaway(&mut self.endpoint, conn_id, st);
+            }
         }
         // A stream whose first flight already carries the whole request is opened and readable
         // at once, and quinn-proto raises no separate `Readable` for data that arrived before

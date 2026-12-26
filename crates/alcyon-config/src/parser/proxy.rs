@@ -199,6 +199,7 @@ pub(crate) fn parse_listen_header(
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -521,6 +522,7 @@ fn backend_from_parts(
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -663,6 +665,10 @@ pub(crate) fn parse_listen_directive(
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
+        "persist" => {
+            proxy.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -1069,6 +1075,8 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // Checked and without effect: a frontend has no server to choose (`HAProxy` says nothing).
+        "persist" => parse_persist_rdp_cookie(tokens, kw).map(|_| ()),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut fe.stick_rules, tokens, kw)
         }
@@ -1197,6 +1205,10 @@ pub(crate) fn parse_backend_directive(
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
+        "persist" => {
+            be.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -1543,6 +1555,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     };
     let mut guid_prefix: Option<String> = None;
@@ -1934,6 +1948,14 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 bind.ciphersuites = Some(a.text.clone());
                 i += 1;
             }
+            "curves" => {
+                bind.curves = Some(arg(i, "missing curve suite")?.text.clone());
+                i += 1;
+            }
+            "ecdhe" => {
+                bind.ecdhe = Some(arg(i, "missing named curve")?.text.clone());
+                i += 1;
+            }
             "prefer-client-ciphers" => {
                 bind.prefer_client_ciphers = true;
             }
@@ -1950,6 +1972,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
     // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
     // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
     // after the other and the next `bind` line goes on from the last of these.
+    if bind.ssl {
+        super::default_bind_lists(&mut bind);
+    }
     let mut binds = Vec::new();
     let mut idx = 0usize;
     for el in &elements {

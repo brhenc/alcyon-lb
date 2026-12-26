@@ -64,6 +64,8 @@ fn default_bind() -> BindConfig {
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     }
 }
@@ -303,6 +305,8 @@ mod alpn {
             http_hardening: None,
             ciphers: None,
             ciphersuites: None,
+            curves: None,
+            ecdhe: None,
             prefer_client_ciphers: false,
         }
     }
@@ -401,6 +405,8 @@ mod versions {
             http_hardening: None,
             ciphers: None,
             ciphersuites: None,
+            curves: None,
+            ecdhe: None,
             prefer_client_ciphers: false,
         };
         (dir, b)
@@ -600,14 +606,13 @@ fn ciphersuites_comma_separated_is_refused() {
     assert!(err.contains("unable to set TLS 1.3 cipher suites to 'TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384'"), "{err}");
 }
 
-/// An OpenSSL cipher string (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...) loads on the oracle; Alcyon
-/// takes a list of suite names only, and its refusal says so rather than calling the list wrong.
+/// An OpenSSL cipher string chooses and orders the suites of the bind.
 #[test]
-fn ciphers_an_openssl_cipher_string_is_refused_saying_names_only() {
+fn ciphers_an_openssl_cipher_string_is_applied() {
     let (_dir, crt) = a_test_cert();
     let mut bind = a_test_bind(crt);
-    bind.ciphers = Some("HIGH:!aNULL".to_string());
-    let err = from_bind_config(&bind).expect_err("a cipher string is refused");
-    assert!(err.contains("unable to set SSL cipher list to 'HIGH:!aNULL'"), "{err}");
-    assert!(err.contains("suite names only"), "{err}");
+    bind.ciphers = Some("ECDHE+AESGCM:!AES256:!aNULL".to_string());
+    let cfg = from_bind_config(&bind).expect("a cipher string");
+    let names: Vec<u16> = cfg.config.provider().tls12_cipher_suites.iter().map(|s| s.common.suite.0).collect();
+    assert_eq!(names, [0xc02b, 0xc02f]);
 }

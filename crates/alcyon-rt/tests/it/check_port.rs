@@ -76,11 +76,17 @@ fn verdict(backend_lines: &dyn Fn(u16, u16) -> String) -> (String, String) {
     while !sock.exists() && start.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(20));
     }
-    thread::sleep(Duration::from_millis(900));
-    let mut s = UnixStream::connect(&sock).expect("connect stats");
-    s.write_all(b"show stat\n").expect("write");
-    let mut out = String::new();
-    s.read_to_string(&mut out).expect("read");
+    let mut out;
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let mut s = UnixStream::connect(&sock).expect("connect stats");
+        s.write_all(b"show stat\n").expect("write");
+        out = String::new();
+        s.read_to_string(&mut out).expect("read");
+        if !out.contains("INI,") || start.elapsed() > Duration::from_secs(10) {
+            break;
+        }
+    }
     let mut lines = out.lines();
     let header: Vec<&str> = lines.next().expect("header").trim_start_matches("# ").split(',').collect();
     let row: Vec<&str> = lines.find(|l| l.split(',').nth(1) == Some("s")).expect("server row").split(',').collect();

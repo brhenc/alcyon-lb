@@ -3046,7 +3046,7 @@ impl TcpSession {
     /// a PROXY header or `tcp-request session set-src` made it, else the connection's.
     #[must_use]
     pub fn request_hardening(&self) -> u32 {
-        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_src().or(self.facts.fc_src))
+        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_addr.as_deref().and_then(|a| a.src.as_ref()).or(self.facts.fc_src.as_ref()))
     }
 
     /// The session's source address (`sess->src`), `None` when not set at session level.
@@ -3714,7 +3714,11 @@ impl TcpSession {
         let (Some(H2Role::Owner(o)), Some(h2)) = (self.h2_role.as_deref(), self.h2_ctx.as_mut()) else { return };
         // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
         // for the next streams (T437, H2-S).
-        h2.streams.retain(|id, s| o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_)));
+        h2.streams.retain(|id, s| {
+            !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
+                || !s.dispatched
+                || o.children.iter().any(|l| l.stream_id == *id)
+        });
         if h2.streams.is_empty() {
             h2.trim_idle();
         }
@@ -4036,12 +4040,17 @@ impl TcpSession {
             h2.streams.values().any(|st| {
                 !st.dispatched
                     && st.state != alcyon_proto::H2StreamState::Closed
-                    && !matches!(st.state, alcyon_proto::H2StreamState::Reset(_))
                     && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
             })
         } else {
             false
         }
+    }
+
+    /// Whether the client reset a stream that still waits for its turn: its rules are to run.
+    #[must_use]
+    pub fn h2_resets_waiting(&self) -> bool {
+        self.h2_ctx.as_ref().is_some_and(|h2| h2.undispatched_resets != 0)
     }
 
     pub fn enable_accept_proxy(&mut self, require_v2: bool) {
@@ -4332,11 +4341,17 @@ impl TcpSession {
     /// before any of it is: each trailer line ended by a lone LF ends by CRLF
     /// ([`txn::MsgState::trailer_bare_lf`]), each chunk-size line loses its extension
     /// ([`txn::MsgState::canonical_chunk_lines`]).
+    #[inline]
     fn rewrite_req_chunk_framing(&mut self) {
-        self.end_req_trailer_lines_with_crlf();
-        if self.facts.mode != Mode::Http {
-            return;
+        if self.facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| self.req_msg(t).is_chunked()) {
+            self.rewrite_chunked_req();
         }
+    }
+
+    /// [`Self::rewrite_req_chunk_framing`] of a request that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_req(&mut self) {
+        self.end_req_trailer_lines_with_crlf();
         let Some(t) = &self.strm.txn else { return };
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
@@ -4350,12 +4365,22 @@ impl TcpSession {
 
     /// [`Self::rewrite_req_chunk_framing`] for a chunked response body in `rep`, once its
     /// head has been processed: each chunk-size line loses its extension.
+    #[inline]
     pub fn rewrite_rep_chunk_framing(&mut self, hardening: u32) {
         if self.facts.mode != Mode::Http {
             return;
         }
         let Some(t) = &mut self.core.strm.txn else { return };
         t.rsp_hardening = hardening;
+        if t.rsp.is_chunked() {
+            self.rewrite_chunked_rep(hardening);
+        }
+    }
+
+    /// [`Self::rewrite_rep_chunk_framing`] of a response that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_rep(&mut self, hardening: u32) {
+        let Some(t) = &self.core.strm.txn else { return };
         t.rsp.refuse_trailers(self.core.rep.readable_mut(), hardening);
         let n = t
             .rsp
@@ -4474,9 +4499,6 @@ impl TcpSession {
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
     /// CRLF, before any of it is forwarded (see [`txn::MsgState::trailer_bare_lf`]).
     fn end_req_trailer_lines_with_crlf(&mut self) {
-        if self.facts.mode != Mode::Http {
-            return;
-        }
         let Some(t) = &self.core.strm.txn else { return };
         while let Some(at) = self.req_msg(t).trailer_bare_lf(self.core.req.readable()) {
             let mut fixed = Vec::with_capacity(at + 2);
@@ -5218,7 +5240,15 @@ impl TcpSession {
     /// connection when they had to be and are not. A PROXY or NetScaler header still to come
     /// is not the preface: the bytes are looked at once the header is taken off them, and
     /// that may be the only time, everything having come in one read.
+    #[inline]
     fn detect_h2_preface(&mut self) -> bool {
+        (self.req.readable().first() == Some(&H2_CONN_PREFACE[0]) || self.h2_preface_pending()) && self.start_h2_on_preface()
+    }
+
+    /// [`Self::detect_h2_preface`] of a request whose first byte is the preface's, or on a
+    /// connection that owes one.
+    #[inline(never)]
+    fn start_h2_on_preface(&mut self) -> bool {
         if self.req.readable().starts_with(H2_CONN_PREFACE) && !self.handshake_pending() {
             // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
             // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
@@ -7313,27 +7343,6 @@ pub fn apply_del_header(hdr_str: &str, name: &str) -> String {
     })
 }
 
-#[must_use]
-pub fn eval_acl_term(
-    term: &alcyon_config::AclTerm,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    let res = if let Some(expr) = acls.get(&term.name) {
-        expr.eval(registry, ctx)
-    } else if let Ok(expr) = Expr::cached(&term.name) {
-        expr.eval(registry, ctx)
-    } else {
-        false
-    };
-    if term.negated {
-        !res
-    } else {
-        res
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclEvalResult {
     Matched,
@@ -7352,9 +7361,9 @@ pub(crate) fn waits_for_http_head(expr: &Expr, req_bytes: &[u8]) -> bool {
     reads_http_head(expr) && alcyon_sample::raw_http_head_may_come(req_bytes)
 }
 
-/// Whether `expr`, which has not matched yet, may still match when more data comes: its sample is
-/// one `HAProxy` flags `SMP_F_MAY_CHANGE`, or is missing for want of data.
-fn may_match_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
+/// Whether the sample of `expr` may be another when more data comes: it is one `HAProxy` flags
+/// `SMP_F_MAY_CHANGE`, or is missing for want of data.
+pub(crate) fn may_change_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
     match expr.fetch_name.as_str() {
         // No sample until the rules cannot wait any longer; `smp_fetch_len` always sets the flag.
         "wait_end" | "req.len" | "req_len" => true,
@@ -7400,7 +7409,7 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
             hit = true;
             break;
         }
-        miss |= can_wait && may_match_with_more(line, ctx, req_bytes);
+        miss |= can_wait && may_change_with_more(line, ctx, req_bytes);
     }
     if !hit && miss {
         AclEvalResult::MissingData
@@ -7412,17 +7421,10 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
 }
 
 /// `acl_exec_cond` (src/acl.c): within an alternative the first term that fails or is missing
-/// data decides, and the terms after it are not looked at; across alternatives a passing one passes and a miss
-/// leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
-pub fn combine_condition(
-    cond: &alcyon_config::AclCondition,
-    term: impl FnMut(&alcyon_config::AclTerm) -> AclEvalResult,
-) -> AclEvalResult {
-    combine_suites(cond.is_if, cond.suites(), term)
-}
-
-/// [`combine_condition`] of the alternatives `suites` (an `if` when `is_if`, else an
-/// `unless`), for a condition compiled at load ([`crate::rule_compiled::Cond`]) as well.
+/// data decides, and the terms after it are not looked at; across alternatives a passing one
+/// passes and a miss leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
+///
+/// The alternatives are `suites`; the condition is an `if` when `is_if`, else an `unless`.
 pub(crate) fn combine_suites<'t, T: 't>(
     is_if: bool,
     suites: impl Iterator<Item = &'t [T]>,
@@ -7466,22 +7468,6 @@ pub(crate) fn combine_suites<'t, T: 't>(
     } else {
         AclEvalResult::Matched
     }
-}
-
-#[must_use]
-pub fn eval_acl_condition(
-    cond: &alcyon_config::AclCondition,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    combine_condition(cond, |term| {
-        if eval_acl_term(term, acls, registry, ctx) {
-            AclEvalResult::Matched
-        } else {
-            AclEvalResult::NotMatched
-        }
-    }) == AclEvalResult::Matched
 }
 
 /// The request line an HTTP/3 request is logged with: `HAProxy` keeps the absolute URI the

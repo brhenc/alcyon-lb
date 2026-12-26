@@ -128,8 +128,15 @@ fn start(addr: SocketAddr, srv: &Path, ca: &Path) -> Daemon {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn proxy");
-    let daemon = Daemon { child, _dir: dir };
-    assert!(common::wait_config(&cfg), "proxy never listened on {addr}");
+    let mut daemon = Daemon { child, _dir: dir };
+    if !common::wait_config(&cfg) {
+        // Seen twice in full runs (12-23, 12-24) and never explained: say what the proxy said.
+        let ended = daemon.child.try_wait();
+        common::stop(&mut daemon.child);
+        let mut said = String::new();
+        let _ = daemon.child.stderr.take().map(|mut e| e.read_to_string(&mut said));
+        panic!("proxy never listened on {addr}; it had ended: {ended:?}; it said:\n{said}");
+    }
     daemon
 }
 

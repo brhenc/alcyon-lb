@@ -51,6 +51,8 @@ fn bind(crt: Vec<String>) -> BindConfig {
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     }
 }

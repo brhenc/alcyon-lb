@@ -34,6 +34,7 @@ ap.add_argument("--no-triage", action="store_true")
 ap.add_argument("--timeout", type=float, default=30.0)
 ap.add_argument("--binary", required=True)
 ap.add_argument("--json", required=True)
+ap.add_argument("--force-features", action="store_true")
 ap.add_argument("vtc")
 args = ap.parse_args()
 
@@ -54,6 +55,11 @@ plan_file = os.path.join(state_dir, "plan.json")
 plan = json.load(open(plan_file))
 action = plan.get(rel, ["PASS"])
 outcome = action[min(n, len(action) - 1)]
+
+# "FORCED:<status>": a test whose `feature cmd` condition does not hold is SKIP unless
+# --force-features lifts the condition.
+if outcome.startswith("FORCED:"):
+    outcome = outcome.split(":", 1)[1] if args.force_features else "SKIP"
 
 if outcome.startswith("HANG:"):
     pid_file = outcome.split(":", 1)[1]
@@ -241,6 +247,43 @@ class RegtestsCase(unittest.TestCase):
             "c/new_last.vtc",
         ])
 
+    def test_force_features_entry_is_enforced(self) -> None:
+        self.make_vtc("a/alpn.vtc", "a/plain.vtc")
+        self.write_list("a/alpn.vtc  # force-features\na/plain.vtc\n")
+        self.write_plan({"a/alpn.vtc": ["FORCED:PASS"], "a/plain.vtc": ["PASS"]})
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.run_count("a/alpn.vtc"), 1)
+
+        # A failure is retried alone with the same flag, then counted as lost.
+        self.write_plan({"a/alpn.vtc": ["FORCED:FAIL"], "a/plain.vtc": ["PASS"]})
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("a/alpn.vtc (FAIL)", p.stdout)
+        self.assertEqual(self.run_count("a/alpn.vtc"), 4)
+
+    def test_force_features_mark_goes_with_a_flaky_note(self) -> None:
+        self.make_vtc("a/alpn.vtc")
+        self.write_list("a/alpn.vtc  # force-features; flaky: slow handshake\n")
+        self.write_plan({"a/alpn.vtc": ["FORCED:FAIL"]})
+        p = self.run_tool()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("a/alpn.vtc (FAIL; flaky: slow handshake)", p.stdout)
+
+    def test_add_passing_marks_a_skip_that_passes_with_force_features(self) -> None:
+        self.make_vtc("a/alpn.vtc", "a/lua.vtc", "b/plain.vtc")
+        self.write_list("b/plain.vtc\n")
+        self.write_plan({
+            "a/alpn.vtc": ["FORCED:PASS"],
+            "a/lua.vtc": ["FORCED:FAIL"],
+            "b/plain.vtc": ["PASS"],
+        })
+        p = self.run_tool("--add-passing")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(self.list_path, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "a/alpn.vtc  # force-features\nb/plain.vtc\n")
+        self.assertIn("1 SKIP", p.stdout)
+
     def test_deadline_kills_process_group_leaves_no_child(self) -> None:
         pid_file = os.path.join(self.root, "grandchild.pid")
         self.make_vtc("a/hang.vtc")
@@ -266,6 +309,64 @@ class RegtestsCase(unittest.TestCase):
                 dead = True
                 break
         self.assertTrue(dead, f"grandchild pid {gpid} survived deadline kill")
+
+
+class StageBuildFailureTest(unittest.TestCase):
+    """A stage of tools/checkin.sh that builds the alcyon it runs must fail when the build does:
+    otherwise it judges whatever binary an earlier build left there."""
+
+    def run_stage(self, stage: str, cargo: str) -> tuple[str, str, bool]:
+        with open(os.path.join(REPO, "tools", "checkin.sh"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        # The one-line helpers and `build_for_stage`, then the stage itself.
+        code: list[str] = []
+        keep = False
+        for line in lines:
+            if line.startswith(("note_fail()", "check()", "note_skip()")):
+                code.append(line)
+            elif line in ("build_for_stage() {", f"stage_{stage}() {{"):
+                keep = True
+            if keep:
+                code.append(line)
+                keep = line != "}"
+        with tempfile.TemporaryDirectory(prefix="test-stage-") as td:
+            _write_exec(os.path.join(td, "bin", "cargo"), cargo)
+            # Stands for the harness script; a mark says it was started.
+            _write_exec(os.path.join(td, "bin", "python3"), f"#!/bin/sh\ntouch {td}/ran\n")
+            os.makedirs(os.path.join(td, "ref", "haproxy", "reg-tests"))
+            env = dict(os.environ, PATH=os.path.join(td, "bin") + ":" + os.environ["PATH"],
+                       FAIL_FILE=os.path.join(td, "fail"), RUN_DIR=td,
+                       ALCYON_REFERENCE=os.path.join(td, "ref"))
+            p = subprocess.run(["bash", "-c", "\n".join(code) + f"\nstage_{stage}"], cwd=td,
+                               env=env, capture_output=True, text=True, timeout=30)
+            try:
+                with open(os.path.join(td, "fail"), encoding="utf-8") as f:
+                    failed = f.read()
+            except OSError:
+                failed = ""
+            return failed, p.stdout + p.stderr, os.path.exists(os.path.join(td, "ran"))
+
+    def test_a_failed_build_fails_the_stage(self) -> None:
+        broken = "#!/bin/sh\necho 'error[E0425]: cannot find value' >&2\nexit 101\n"
+        for stage in ("smoke", "regtests", "diff-fuzz"):
+            with self.subTest(stage=stage):
+                failed, out, ran = self.run_stage(stage, broken)
+                self.assertIn("build", failed)
+                self.assertIn("error[E0425]", out)
+                self.assertFalse(ran, "the stage went on with an old binary")
+
+    def test_a_failed_generator_build_fails_diff_fuzz(self) -> None:
+        only_fuzz = "#!/bin/sh\ncase \"$*\" in *fuzz*) exit 101;; esac\n"
+        failed, _out, ran = self.run_stage("diff-fuzz", only_fuzz)
+        self.assertIn("build", failed)
+        self.assertFalse(ran)
+
+    def test_a_good_build_runs_the_stage(self) -> None:
+        for stage in ("smoke", "regtests", "diff-fuzz"):
+            with self.subTest(stage=stage):
+                failed, out, ran = self.run_stage(stage, "#!/bin/sh\nexit 0\n")
+                self.assertEqual(failed, "", out)
+                self.assertTrue(ran)
 
 
 class RepoListFileTest(unittest.TestCase):
