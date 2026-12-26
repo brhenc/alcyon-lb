@@ -162,6 +162,13 @@ impl H2Layer {
         let _ = self.flush(fd);
     }
 
+    /// Ends a request body shorter than its length ([`H2SrvCodec::end_short_body`]).
+    pub fn end_short_body(&mut self, fd: BorrowedFd<'_>) {
+        self.codec.end_short_body();
+        // As in `end_tunnel`.
+        let _ = self.flush(fd);
+    }
+
     /// Before a head: see [`H2SrvCodec::made_key`].
     pub fn set_made_key(&mut self, made: bool) {
         self.codec.made_key = made;

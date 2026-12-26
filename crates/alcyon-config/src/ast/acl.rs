@@ -5,8 +5,21 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// The place in the configuration an ACL expression was written at. A rule of a `defaults`
+/// section is copied into every proxy that inherits it, its origin with it: the copies'
+/// patterns are one reference, as in `HAProxy`, whose proxies share the rule itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AclOrigin {
+    /// Which parse of a configuration read it, as a process can parse several (tests do).
+    pub load: u32,
+    /// 1-based line of that configuration.
+    pub line: usize,
+    /// Which of the line's anonymous ACLs (`{ ... }`) it is, from 0; 0 for an `acl` line.
+    pub nth: usize,
+}
+
 /// ACL condition with `if` or `unless` and multiple ACL terms.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AclCondition {
     /// True for `if`, false for `unless`.
     pub is_if: bool,
@@ -14,7 +27,18 @@ pub struct AclCondition {
     /// named [`AclCondition::OR`] separates alternatives: `a b || c` is `(a && b) || c`,
     /// as `HAProxy` reads it (`build_acl_cond`, src/acl.c).
     pub terms: Vec<AclTerm>,
+    /// Where it was written; `None` for a condition made without a configuration line.
+    pub origin: Option<AclOrigin>,
 }
+
+/// Two conditions that say the same are equal, wherever they were written.
+impl PartialEq for AclCondition {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_if == other.is_if && self.terms == other.terms
+    }
+}
+
+impl Eq for AclCondition {}
 
 impl AclCondition {
     /// The name of the separator term between alternatives (`||` or `or` in the config).
@@ -36,14 +60,24 @@ pub struct AclTerm {
 }
 
 /// Declared ACL rule (`acl <name> <expr>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AclRule {
     /// ACL name (e.g. `is_static`).
     pub name: String,
     /// Raw sample expression & matcher pattern (e.g. `path_beg /static` or `req.hdr(Host),lower -m str example.com`).
     pub expr: String,
+    /// Where it was written; `None` for a rule made without a configuration line.
+    pub origin: Option<AclOrigin>,
 }
 
+/// Two lines that say the same are equal, wherever they were written.
+impl PartialEq for AclRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.expr == other.expr
+    }
+}
+
+impl Eq for AclRule {}
 
 /// The kind of section a [`SampleRef`] was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3714,7 +3714,11 @@ impl TcpSession {
         let (Some(H2Role::Owner(o)), Some(h2)) = (self.h2_role.as_deref(), self.h2_ctx.as_mut()) else { return };
         // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
         // for the next streams (T437, H2-S).
-        h2.streams.retain(|id, s| o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_)));
+        h2.streams.retain(|id, s| {
+            !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
+                || !s.dispatched
+                || o.children.iter().any(|l| l.stream_id == *id)
+        });
         if h2.streams.is_empty() {
             h2.trim_idle();
         }
@@ -4036,12 +4040,17 @@ impl TcpSession {
             h2.streams.values().any(|st| {
                 !st.dispatched
                     && st.state != alcyon_proto::H2StreamState::Closed
-                    && !matches!(st.state, alcyon_proto::H2StreamState::Reset(_))
                     && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
             })
         } else {
             false
         }
+    }
+
+    /// Whether the client reset a stream that still waits for its turn: its rules are to run.
+    #[must_use]
+    pub fn h2_resets_waiting(&self) -> bool {
+        self.h2_ctx.as_ref().is_some_and(|h2| h2.undispatched_resets != 0)
     }
 
     pub fn enable_accept_proxy(&mut self, require_v2: bool) {
@@ -7334,27 +7343,6 @@ pub fn apply_del_header(hdr_str: &str, name: &str) -> String {
     })
 }
 
-#[must_use]
-pub fn eval_acl_term(
-    term: &alcyon_config::AclTerm,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    let res = if let Some(expr) = acls.get(&term.name) {
-        expr.eval(registry, ctx)
-    } else if let Ok(expr) = Expr::cached(&term.name) {
-        expr.eval(registry, ctx)
-    } else {
-        false
-    };
-    if term.negated {
-        !res
-    } else {
-        res
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclEvalResult {
     Matched,
@@ -7433,17 +7421,10 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
 }
 
 /// `acl_exec_cond` (src/acl.c): within an alternative the first term that fails or is missing
-/// data decides, and the terms after it are not looked at; across alternatives a passing one passes and a miss
-/// leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
-pub fn combine_condition(
-    cond: &alcyon_config::AclCondition,
-    term: impl FnMut(&alcyon_config::AclTerm) -> AclEvalResult,
-) -> AclEvalResult {
-    combine_suites(cond.is_if, cond.suites(), term)
-}
-
-/// [`combine_condition`] of the alternatives `suites` (an `if` when `is_if`, else an
-/// `unless`), for a condition compiled at load ([`crate::rule_compiled::Cond`]) as well.
+/// data decides, and the terms after it are not looked at; across alternatives a passing one
+/// passes and a miss leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
+///
+/// The alternatives are `suites`; the condition is an `if` when `is_if`, else an `unless`.
 pub(crate) fn combine_suites<'t, T: 't>(
     is_if: bool,
     suites: impl Iterator<Item = &'t [T]>,
@@ -7487,22 +7468,6 @@ pub(crate) fn combine_suites<'t, T: 't>(
     } else {
         AclEvalResult::Matched
     }
-}
-
-#[must_use]
-pub fn eval_acl_condition(
-    cond: &alcyon_config::AclCondition,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    combine_condition(cond, |term| {
-        if eval_acl_term(term, acls, registry, ctx) {
-            AclEvalResult::Matched
-        } else {
-            AclEvalResult::NotMatched
-        }
-    }) == AclEvalResult::Matched
 }
 
 /// The request line an HTTP/3 request is logged with: `HAProxy` keeps the absolute URI the

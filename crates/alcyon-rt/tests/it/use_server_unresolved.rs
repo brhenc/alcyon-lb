@@ -15,7 +15,7 @@ fn unresolved_use_server_fails_engine_load_as_haproxy() {
          backend b\n  server s1 127.0.0.1:8080\n",
     )
     .expect("parse");
-    let cond = alcyon_config::AclCondition { is_if: true, terms: Vec::new() };
+    let cond = alcyon_config::AclCondition { origin: None, is_if: true, terms: Vec::new() };
     cfg.backends[0].use_servers.push(alcyon_config::UseServerRule { server: "missing".into(), cond: cond.clone() });
     let err = match Engine::new(&cfg, 64) {
         Ok(_) => panic!("expected Engine::new to fail for unresolved backend use-server"),

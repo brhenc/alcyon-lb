@@ -16,7 +16,7 @@ pub(crate) fn parse_acl(acls: &mut Vec<AclRule>, tokens: &[Token], kw: &Token) -
     validate_acl_regexes(&tokens[2..])?;
     let expr = acl_expr_parts(&tokens[2..]).join(" ");
     acl_scope::declare(&name, &expr);
-    acls.push(AclRule { name, expr });
+    acls.push(AclRule { name, expr, origin: acl_scope::origin(kw.line) });
     Ok(())
 }
 
@@ -60,8 +60,11 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
     let mut i = 1;
     while i < tokens.len() {
         let tok = &tokens[i];
-        if tok.text == "!" {
-            negate_next = !negate_next;
+        // Any number of `!` before a term, each negating it; alone, they are for the next one.
+        let text = tok.text.trim_start_matches('!');
+        let bang = (tok.text.len() - text.len()) % 2 == 1;
+        if text.is_empty() {
+            negate_next ^= bang;
             i += 1;
             continue;
         }
@@ -72,11 +75,6 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
             continue;
         }
         let before = terms.len();
-        // `!` attached to a term negates it, a brace included (`!is_n`, `!{ path /a }`).
-        let (bang, text) = match tok.text.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, tok.text.as_str()),
-        };
         if text == "{" {
             let open = &tokens[i];
             i += 1;
@@ -112,7 +110,7 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
         }
     }
 
-    Ok(Some(AclCondition { is_if, terms }))
+    Ok(Some(AclCondition { is_if, terms, origin: acl_scope::origin(tokens[0].line) }))
 }
 
 /// Refuses at load an ACL whose `-m reg` (or `*_reg`) pattern does not compile, as

@@ -1690,15 +1690,33 @@ pub fn validate_pool_conn_name(config: &Config, registry: &Registry) -> Result<(
 /// # Errors
 /// The first `acl` line that does not compile, with its proxy and ACL named.
 pub fn validate_acls(config: &Config) -> Result<(), String> {
+    let mut read: Vec<(usize, &str, String)> = Vec::new();
     let listens = config.listens.iter().map(|l| ("proxy", &l.name, &l.acls));
     let frontends = config.frontends.iter().map(|f| ("frontend", &f.name, &f.acls));
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
-                format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
-            })?;
+            let place = format!("error detected in {kind} '{name}' while parsing ACL '{}'", rule.name);
+            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| format!("{place} : {e}"))?;
+            read.push((rule.origin.map_or(0, |o| o.line), &rule.expr, place));
         }
+    }
+    for r in &config.sample_refs {
+        if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
+            let place = format!("error detected while parsing an '{}' condition", r.directive);
+            alcyon_sample::Expr::parse_syntax(full).map_err(|e| format!("{place} : {e}"))?;
+            read.push((r.line, full, place));
+        }
+    }
+    // The ids of `-u`, in the order the configuration is written: whether `-1` is free depends
+    // on what was loaded before.
+    read.sort_by_key(|(line, ..)| *line);
+    let mut ids = alcyon_sample::expr::IdCheck::default();
+    for (line, expr, place) in &read {
+        if config.first_map_line.is_some_and(|map| map <= *line) {
+            ids.loaded();
+        }
+        ids.read(expr).map_err(|e| format!("{place} : {e}"))?;
     }
     Ok(())
 }

@@ -512,6 +512,15 @@ impl H2SrvCodec {
         }
     }
 
+    /// The request's body is over before the length its `content-length` gives: an empty DATA
+    /// with END_STREAM. The server sees a malformed request, and need not wait for the rest.
+    pub fn end_short_body(&mut self) {
+        if matches!(self.req, ReqBody::Length(_)) {
+            push_frame_header(&mut self.out, 0, FrameType::Data, frame_flags::END_STREAM, self.cur);
+            self.req = ReqBody::Done;
+        }
+    }
+
     /// A new stream may be opened on this connection.
     #[must_use]
     pub fn reusable(&self) -> bool {

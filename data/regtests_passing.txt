@@ -96,6 +96,7 @@ http-messaging/h1_absolute_uri_empty_host.vtc
 http-messaging/h1_absolute_uri_no_host.vtc
 http-messaging/h1_authority_fragment_char.vtc
 http-messaging/h1_chunked_resp_to_http10.vtc
+http-messaging/h1_clen_short_payload.vtc
 http-messaging/h1_connect_no_host_no_body.vtc
 http-messaging/h1_connect_target_validation.vtc
 http-messaging/h1_error_after_content_length.vtc
@@ -130,6 +131,7 @@ http-messaging/truncated.vtc
 http-messaging/truncated_response.vtc
 http-messaging/websocket.vtc
 http-rules/acl_cli_spaces.vtc
+http-rules/acl_icase_tree.vtc
 http-rules/acl_map_updates.vtc
 http-rules/acl_str_embedded_nul.vtc
 http-rules/capture_len_listen_as_backend.vtc
@@ -213,7 +215,7 @@ sample_fetches/acl.vtc
 sample_fetches/cond_set_var.vtc
 sample_fetches/conn_addresses.vtc
 sample_fetches/cook.vtc
-sample_fetches/h2_stream_state.vtc  # flaky: c2 sends txreq+txrst back-to-back; unloaded runs log fs=0/- instead of fs=1/8
+sample_fetches/h2_stream_state.vtc
 sample_fetches/hashes.vtc
 sample_fetches/hdr_imbalanced_quotes.vtc
 sample_fetches/http_auth_bearer.vtc
