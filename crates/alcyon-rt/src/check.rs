@@ -578,6 +578,13 @@ pub(crate) fn spread_ms(base: u32, pct: u8) -> u32 {
 }
 
 impl ServerCheckState {
+    /// The server closed the check's connection first: nothing to reset.
+    fn server_left(&self) {
+        if let Some(sock) = self.sock.as_ref() {
+            raw::close_with_fin(sock.as_fd());
+        }
+    }
+
     /// Creates a new health check state for a server.
     #[must_use]
     pub fn new(
@@ -2790,7 +2797,7 @@ fn progress_http_check(
 
     while step_idx < chk.steps.len() {
         match &chk.steps[step_idx] {
-            ResolvedHttpStep::Connect { addr, port, send_proxy } => {
+            ResolvedHttpStep::Connect { addr, port, send_proxy, linger } => {
                 if phase == HttpStepPhase::Connecting {
                     let (Some(raw_fd), Some(sock)) = (check.run.check_fd, check.sock.as_ref()) else {
                         cleanup_check_socket(check, fdtab, poller);
@@ -2852,6 +2859,9 @@ fn progress_http_check(
 
                 match connect_check(proxies, check, Some(target_addr), true) {
                     Ok((sock, _)) => {
+                        if *linger {
+                            raw::close_with_fin(sock.as_fd());
+                        }
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         fdtab.insert(raw_fd, FdState::Conn { task: check.task, conn: 0 }, Interest::WRITE);
@@ -2910,6 +2920,7 @@ fn progress_http_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            check.server_left();
                             return Ok(fail_http_step(check, fdtab, poller, now, duration, "L7RSP", "Connection closed by server", None, None));
                         }
                     }
@@ -2938,7 +2949,7 @@ fn progress_http_check(
                     match check.xprt.recv(sock.as_fd(), &mut buf[..room]) {
                         Ok(Io::Done(n)) => recv_buf.extend_from_slice(&buf[..n]),
                         Ok(Io::WouldBlock) => break,
-                        Ok(Io::Eof) => { eof = true; break; }
+                        Ok(Io::Eof) => { check.server_left(); eof = true; break; }
                         Ok(Io::Closed) | Err(_) => { broken = true; break; }
                     }
                 }
@@ -3287,7 +3298,7 @@ fn progress_tcp_check(
 
     while step_idx < steps.len() {
         match &steps[step_idx] {
-            ResolvedTcpStep::Connect { port, implicit, send_proxy, .. } => {
+            ResolvedTcpStep::Connect { port, implicit, send_proxy, linger, .. } => {
                 let allow_socks4 = *implicit;
                 // `tcpcheck_eval_connect`: the `addr` address if there is one, else the
                 // server's; the port is the rule's, then `port`, then the one the `addr`
@@ -3362,6 +3373,9 @@ fn progress_tcp_check(
 
                 let connected = connect_check(proxies, check, Some(target_addr), allow_socks4);
                 if let Ok((sock, _)) = connected {
+                        if *linger {
+                            raw::close_with_fin(sock.as_fd());
+                        }
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
@@ -3422,6 +3436,7 @@ fn progress_tcp_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            check.server_left();
                             cleanup_check_socket(check, fdtab, poller);
                             let event = check.on_failure_full(
                                 "L7RSP",
@@ -3532,6 +3547,7 @@ fn progress_tcp_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            check.server_left();
                             cleanup_check_socket(check, fdtab, poller);
                             let event = check.on_failure_full(
                                 "L7RSP",
@@ -3579,6 +3595,7 @@ fn progress_tcp_check(
                             break;
                         }
                         Ok(Io::Eof | Io::Closed) | Err(_) => {
+                            check.server_left();
                             eof = true;
                             break;
                         }
@@ -4226,6 +4243,7 @@ fn progress_redis_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4358,6 +4376,7 @@ fn progress_smtp_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4444,6 +4463,7 @@ fn progress_smtp_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4724,6 +4744,7 @@ fn progress_ldap_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -4889,6 +4910,7 @@ fn progress_mysql_check(
                         return Ok(CheckStep::pending(Some(check.exp)));
                     }
                     Ok(Io::Closed | Io::Eof) | Err(_) => {
+                        check.server_left();
                         cleanup_check_socket(check, fdtab, poller);
                         let event = check.on_failure_full(
                             "L7RSP",
@@ -4996,6 +5018,7 @@ fn progress_pgsql_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L7RSP",
@@ -5103,6 +5126,7 @@ fn progress_ssl_hello_check(
                     return Ok(CheckStep::pending(Some(check.exp)));
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);
                     let event = check.on_failure_full(
                         "L6RSP",
@@ -5197,6 +5221,7 @@ fn progress_spop_check(
                     return Ok(CheckStep::pending(Some(check.exp)));  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                 }
                 Ok(Io::Closed | Io::Eof) | Err(_) => {
+                    check.server_left();
                     cleanup_check_socket(check, fdtab, poller);  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                     let event = check.on_failure_full(  // covercheck: waived C-BATCH1221-challenge-defensive-residue
                         "L7RSP",  // covercheck: waived C-BATCH1221-challenge-defensive-residue
@@ -5418,7 +5443,7 @@ mod tests {
         assert_eq!(word(&s), "no check");
     }
     fn connect(implicit: bool, rule_port: Option<u16>, comment: Option<&str>) -> ResolvedTcpStep {
-        ResolvedTcpStep::Connect { port: rule_port, send_proxy: CheckSendProxy::None, implicit, rule_port, comment: comment.map(String::from) }
+        ResolvedTcpStep::Connect { port: rule_port, send_proxy: CheckSendProxy::None, linger: false, implicit, rule_port, comment: comment.map(String::from) }
     }
 
     fn expect(pattern: ResolvedTcpExpectPattern, negate: bool, comment: Option<&str>) -> ResolvedTcpStep {
@@ -5867,7 +5892,7 @@ mod tests {
         let chk = ResolvedHttpCheck {
             send_state: false,
             steps: vec![
-                ResolvedHttpStep::Connect { addr: None, port: None, send_proxy: CheckSendProxy::V1 },
+                ResolvedHttpStep::Connect { addr: None, port: None, send_proxy: CheckSendProxy::V1, linger: false },
                 ResolvedHttpStep::Send(send.clone()),
                 ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: HttpCheckExpectPattern::Status(vec![(200, 299)]),
@@ -5983,6 +6008,7 @@ mod tests {
         let config = ServerCheckConfig::default();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::None,
             implicit: true,
@@ -6183,6 +6209,7 @@ mod tests {
         let (_listener, fd) = stalled_socket();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::V1,
             implicit: true,
@@ -6212,6 +6239,7 @@ mod tests {
         let (_listener, fd) = stalled_socket();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::V1,
             implicit: true,

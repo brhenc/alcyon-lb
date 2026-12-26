@@ -416,6 +416,7 @@ fn drive_reading(
     while buf.len() < MAX_AGENT_REPLY {
         match raw::recv(sock.as_fd(), &mut tmp) {
             Ok(Io::Done(0) | Io::Eof) => {
+                raw::close_with_fin(sock.as_fd());
                 last_read = true;
                 break;
             }

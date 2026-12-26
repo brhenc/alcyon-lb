@@ -89,7 +89,12 @@ pub fn connect_opts(
         }
         None => target,
     };
-    crate::raw::connect_opts(dst, tfo, md5sig, source, cc, tcp_ut)
+    let (fd, connected) = crate::raw::connect_opts(dst, tfo, md5sig, source, cc, tcp_ut)?;
+    // Closed by the proxy first, it is reset (`FD_LINGER_RISK`, set by `tcp_connect_server`):
+    // an ordinary close would keep its source port in `FIN_WAIT2` and `TIME_WAIT` for a minute.
+    // Once the server's close is read there is nothing to fear (`raw::close_with_fin`).
+    crate::raw::abort_with_rst(std::os::fd::AsFd::as_fd(&fd));
+    Ok((fd, connected))
 }
 
 /// The two phases of a handshake in flight, one per `CO_FL_SOCKS4_*`.

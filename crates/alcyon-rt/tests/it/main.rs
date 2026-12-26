@@ -174,6 +174,7 @@ mod cli_ssl_cert_newdel;
 mod cli_dump_stats_file;
 mod cli_show_errors;
 mod source_addr;
+mod server_conn_reset;
 mod check_reply_buffer_bound;
 mod check_spread;
 mod check_transport;

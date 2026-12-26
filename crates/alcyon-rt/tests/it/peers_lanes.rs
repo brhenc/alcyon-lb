@@ -52,7 +52,8 @@ fn pair(a: (&std::path::Path, &dyn Fn(&Node)), b: (&std::path::Path, &dyn Fn(&No
         if i > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        connections(&addrs) == wanted
+        // (The kernel's table is not read in one step: a connection can be missed.)
+        (0..3).any(|_| connections(&addrs) == wanted)
     });
     assert!(until(stay), "{} connections, not {wanted}\n{}", connections(&addrs), a.cli("show peers"));
     a.count("a1");
