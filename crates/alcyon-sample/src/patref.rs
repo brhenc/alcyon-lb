@@ -20,8 +20,9 @@
 //! `tests/ops_patref_cli.rs`).
 
 use crate::matcher::Matcher;
+pub use alcyon_config::AclOrigin;
 use crate::pattable::PatTable;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -164,11 +165,9 @@ pub struct PatRef {
     /// [`scan_config`] recorded only to number and list it has no matcher, and a change
     /// to it is refused rather than answered with success and dropped.
     live: bool,
-    /// The proxy whose ACLs were being compiled when [`crate::expr::Expr::parse`] made
-    /// this reference (set by [`with_build_proxy`]), so [`scan_config`]'s adoption can
-    /// tell two identical expressions in different proxies apart; `None` for a reference
-    /// made outside a proxy's ACLs (a rule's inline condition, a file).
-    proxy: Option<String>,
+    /// Where an inline ACL's reference was written, for [`scan_config`] to number it there;
+    /// `None` for a file and for an expression that is on no line of the configuration.
+    origin: Option<AclOrigin>,
 }
 
 /// Locks, taking the data of a lock a panicking thread poisoned: the registry holds plain
@@ -186,6 +185,10 @@ fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 static REFS: Mutex<Vec<Arc<PatRef>>> = Mutex::new(Vec::new());
+/// The references of the inline ACLs by the place they were written at. A rule of a `defaults`
+/// section is compiled once for each proxy that inherits it, a backend added at run time
+/// included; all of them read the reference found here.
+static INLINE: Mutex<BTreeMap<AclOrigin, Arc<PatRef>>> = Mutex::new(BTreeMap::new());
 static NEXT_ENTRY: AtomicU64 = AtomicU64::new(0x5581_0000);
 
 /// Whether a panic unwound through a change of a pattern reference (T447): its registry, or
@@ -267,7 +270,7 @@ impl PatRef {
             version: AtomicU64::new(1),
             written: AtomicBool::new(false),
             live,
-            proxy: None,
+            origin: None,
         }
     }
 
@@ -616,38 +619,31 @@ fn read_acl_file(path: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
-thread_local! {
-    /// The proxy whose ACLs [`crate::expr::Expr::parse`] is compiling, set by
-    /// [`with_build_proxy`] while a proxy's ACLs are built: [`inline_ref`] stamps the
-    /// reference it makes with it. Build is single-threaded and the stamp is only read
-    /// by the config scan that follows it.
-    static BUILD_PROXY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Run `f` with `name` as the proxy being built, so an inline reference [`inline_ref`]
-/// makes during it carries the proxy (see [`PatRef::proxy`]).
-pub fn with_build_proxy<T>(name: &str, f: impl FnOnce() -> T) -> T {
-    let prev = BUILD_PROXY.with(|c| c.borrow_mut().replace(name.to_string()));
-    let out = f();
-    BUILD_PROXY.with(|c| *c.borrow_mut() = prev);
-    out
-}
-
 /// A reference for an ACL expression's inline patterns (it has no file), created by
 /// [`crate::expr::Expr::parse`] and bound to the expression's matcher with a reader: the
 /// one copy of the patterns, so `add`/`del`/`clear acl #<id>` change what the next
 /// request matches, as `HAProxy`'s `pat_ref_add` on the expression's own reference does.
 /// [`scan_config`] adopts it (its where and its id) once the configuration is loaded.
 pub(crate) fn inline_ref(patterns: &[String], explicit_id: Option<i32>) -> Arc<PatRef> {
+    new_inline_ref(patterns, explicit_id, None)
+}
+
+fn new_inline_ref(patterns: &[String], explicit_id: Option<i32>, origin: Option<AclOrigin>) -> Arc<PatRef> {
     let mut refs = lock(&REFS);
     let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.clone(), String::new())).collect();
     let initial = explicit_id.filter(|&id| id != -1).unwrap_or_else(|| i32::try_from(refs.len()).unwrap_or(i32::MAX));
     let mut r = PatRef::new(initial, RefKind::Acl, "", pairs, true);
     r.explicit_id = explicit_id.filter(|&id| id != -1);
-    r.proxy = BUILD_PROXY.with(|c| c.borrow().clone());
+    r.origin = origin;
     let r = Arc::new(r);
     refs.push(Arc::clone(&r));
     r
+}
+
+/// [`inline_ref`] for the expression written at `origin`: made the first time it is asked for,
+/// and the same one for every other copy of the rule.
+pub(crate) fn inline_ref_at(patterns: &[String], explicit_id: Option<i32>, origin: AclOrigin) -> Arc<PatRef> {
+    Arc::clone(lock(&INLINE).entry(origin).or_insert_with(|| new_inline_ref(patterns, explicit_id, Some(origin))))
 }
 
 /// A reference for an ACL expression's inline patterns (it has no file), recorded by
@@ -927,19 +923,15 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
     // First line at which each reference is read, and whether it is a file: the ids are
     // renumbered in configuration order (line, file before inline) so they match `HAProxy`'s.
     let mut ordered: Vec<(Arc<PatRef>, usize, bool)> = Vec::new();
-    // The section the current line is in (`frontend`/`backend`/`listen` header): an
-    // adoption matches on it, so identical expressions in different proxies keep their
-    // own references (see [`PatRef::proxy`]).
-    let mut section: Option<String> = None;
+    // The references the proxies' ACLs made while they were built, by line and place in it.
+    let written_at: BTreeMap<(usize, usize), Arc<PatRef>> =
+        list(RefKind::Acl).into_iter().filter_map(|r| r.origin.map(|o| ((o.line, o.nth), r))).collect();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split(" #").next().unwrap_or(raw);
         let line = if line.trim_start().starts_with('#') { "" } else { line };
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.is_empty() {
             continue;
-        }
-        if matches!(tokens[0], "frontend" | "backend" | "listen") {
-            section = tokens.get(1).map(|s| s.to_string());
         }
         let (file, fline) = locate(n + 1);
         // Each ACL expression is a reference of its own (patterns written inline), after the
@@ -949,13 +941,14 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             groups.push(&tokens[2..]);
         } else {
             for (i, t) in tokens.iter().enumerate() {
-                if *t == "{" {
+                // Any `!` before the brace negate the condition.
+                if t.trim_start_matches('!') == "{" {
                     let end = tokens[i..].iter().position(|t| *t == "}").map_or(tokens.len(), |e| i + e);
                     groups.push(&tokens[i + 1..end]);
                 }
             }
         }
-        for group in groups {
+        for (nth, group) in groups.into_iter().enumerate() {
             let Some(fetch) = group.first() else { continue };
             let name = fetch.split('(').next().unwrap_or(fetch);
             // The patterns written inline, and the files the `-f` options name: the file
@@ -966,7 +959,6 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             let mut patterns: Vec<&str> = Vec::new();
             let mut files: Vec<Arc<PatRef>> = Vec::new();
             let mut method = None;
-            let mut case_insensitive = false;
             let mut explicit_id: Option<i32> = None;
             let mut i = 1;
             let mut flags = true;
@@ -984,15 +976,11 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
                         method = Some(group[i + 1].to_string());
                         i += 2;
                     }
-                    "-i" if flags => {
-                        case_insensitive = true;
-                        i += 1;
-                    }
                     "-u" if flags && i + 1 < group.len() => {
                         explicit_id = crate::expr::parse_unique_id(group[i + 1]).filter(|&id| id != -1);
                         i += 2;
                     }
-                    "-n" | "-M" if flags => i += 1,
+                    "-i" | "-n" | "-M" if flags => i += 1,
                     "--" if flags => {
                         flags = false;
                         i += 1;
@@ -1003,19 +991,19 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
                     }
                 }
             }
-            let method_override = method.clone();
             let method = method.unwrap_or_else(|| match_method_of(name));
-            let n_files = files.len();
             for r in files {
                 r.add_method(&method);
                 record_first(&mut ordered, r, n + 1, true);
             }
-            // The live reference `Expr::parse` created for this group, adopted so that
-            // its id and where are numbered in configuration order; the recorded
-            // reference is the fallback when no parse made one.
+            // The live reference the build made for this place in the configuration gets its
+            // where and its id here; the recorded one stands in when there is none (an ACL
+            // without patterns, or a scan with no engine built).
             let desc = format!("acl '{name}' file '{file}' line {fline}");
-            if let Some(adopted) = adopt_inline(&ordered, &desc, fetch, method_override.as_deref(), &patterns, n_files, case_insensitive, explicit_id, section.as_deref()) {
-                record_first(&mut ordered, adopted, n + 1, false);
+            if let Some(live) = written_at.get(&(n + 1, nth)) {
+                live.add_user(desc);
+                live.add_method(&method);
+                record_first(&mut ordered, Arc::clone(live), n + 1, false);
             } else {
                 let r = acl_expr(desc, &patterns, explicit_id);
                 r.add_method(&method);
@@ -1081,94 +1069,6 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             next_id = next_id.saturating_add(1);
         }
     }
-}
-
-/// The live reference [`crate::expr::Expr::parse`] created for this group, if any: the
-/// one whose single reader is the group's method and case flag and whose entries are
-/// exactly the group's patterns as the parse normalized them, and which no earlier group
-/// has adopted. Adopting it gives it the group's where and its id in configuration
-/// order, as the file references get theirs. `None` when no parse made one (a
-/// validation-only pass, or a scan with no engine built): the caller records a
-/// listing-only reference instead.
-#[allow(clippy::too_many_arguments)]
-fn adopt_inline(
-    ordered: &[(Arc<PatRef>, usize, bool)],
-    desc: &str,
-    fetch: &str,
-    forced: Option<&str>,
-    raw_patterns: &[&str],
-    n_files: usize,
-    case_insensitive: bool,
-    explicit_id: Option<i32>,
-    section: Option<&str>,
-) -> Option<Arc<PatRef>> {
-    // The method and patterns as `Expr::parse_with` computes them: an ACL keyword's own
-    // method, else the fetch's (or its last converter's) output type; the `int`
-    // operators folded in. A group the parse refused (an unknown `-m`, a bad range)
-    // makes no live reference, so a failure here is no adoption.
-    let mut segments = fetch.split(',');
-    let raw_name = segments.next().unwrap_or(fetch).split('(').next().unwrap_or(fetch);
-    let converters: Vec<(String, Vec<String>)> = segments
-        .map(|s| (s.split('(').next().unwrap_or(s).to_string(), Vec::new()))
-        .collect();
-    let (canonical, default_method) = crate::expr::acl_keyword(raw_name)
-        .map_or((raw_name, "found"), |(f, m)| (f, m));
-    let canonical = crate::expr::fetch_alias(canonical).unwrap_or(canonical);
-    let has_patterns = n_files > 0 || !raw_patterns.is_empty();
-    let method = if let Some(forced) = forced {
-        forced
-    } else if has_patterns && default_method == "found" {
-        crate::expr::default_match_method(canonical, &converters)
-    } else {
-        default_method
-    };
-    if !has_patterns || method == "found" {
-        return None;
-    }
-    let patterns = normalize_patterns(method, canonical, raw_patterns)?;
-    list(RefKind::Acl).into_iter().find(|r| {
-        r.live
-            && r.file.is_empty()
-            && r.explicit_id == explicit_id
-            // When both know their proxy, an identical expression in another proxy is
-            // not this group's: the proxies build in listen/backend/frontend order, not
-            // configuration order, so first-match alone swaps them (C0228).
-            && !matches!((section, r.proxy.as_deref()), (Some(s), Some(p)) if s != p)
-            && !ordered.iter().any(|(x, _, _)| Arc::ptr_eq(x, r))
-            && {
-                let readers = read(&r.entries).reader_methods();
-                readers.len() == 1 && readers[0] == (method.to_string(), case_insensitive)
-                    && r.entries().into_iter().map(|e| e.key).collect::<Vec<_>>() == patterns
-            }
-    }).map(|r| {
-        r.add_user(desc.to_string());
-        r.add_method(method);
-        r
-    })
-}
-
-/// The patterns of a group as [`crate::expr::Expr::parse_with`] stores them: unescaped,
-/// with the `int` operators (`eq`, `ge`, ...) folded into ranges.
-fn normalize_patterns(method: &str, fetch_name: &str, raw: &[&str]) -> Option<Vec<String>> {
-    if method != "int" {
-        return Some(raw.iter().map(|w| crate::expr::unescape_pattern(w)).collect());
-    }
-    let mut op = "eq";
-    let mut out = Vec::with_capacity(raw.len());
-    for word in raw {
-        if matches!(*word, "eq" | "ge" | "gt" | "le" | "lt") {
-            op = word;
-            continue;
-        }
-        let word = crate::expr::unescape_pattern(word);
-        let word = if fetch_name == "req.ssl_ver" {
-            crate::expr::dotted_ver(&word).ok()?  // covercheck: waived C-BATCH1221-challenge-defensive-residue
-        } else {
-            word
-        };
-        out.push(crate::expr::int_pattern_with_op(op, &word).ok()?);
-    }
-    Some(out)
 }
 
 /// Add a reference to `ordered` the first time it is met (its first line), keeping the

@@ -2479,13 +2479,13 @@ impl std::ops::Deref for Proxies {
 #[derive(Debug, Clone)]
 pub struct Monitor {
     pub uri: Box<str>,
-    pub fail: Vec<alcyon_config::AclCondition>,
+    pub fail: Vec<crate::rule_compiled::Cond>,
 }
 
 impl Monitor {
     /// `None` without a `monitor-uri`: `monitor fail` acts on that request only.
-    fn boxed(uri: Option<&str>, fail: &[alcyon_config::AclCondition]) -> Option<Box<Self>> {
-        uri.map(|uri| Box::new(Self { uri: uri.into(), fail: fail.to_vec() }))
+    fn boxed(uri: Option<&str>, fail: &[alcyon_config::AclCondition], acls: &alcyon_sample::Acls) -> Option<Box<Self>> {
+        uri.map(|uri| Box::new(Self { uri: uri.into(), fail: crate::rule_compiled::conds(fail, acls) }))
     }
 }
 
@@ -4424,12 +4424,8 @@ fn socket_file_ident(path: &Path) -> Option<(u64, u64)> {
 /// A proxy's ACLs by name: its own, then the predefined ones, shared by every proxy
 /// (`find_acl_by_name` is searched before `find_acl_default`, so an ACL of the same name
 /// replaces one). T175: compiling the predefined ACLs into each proxy took 20 KB a backend.
-fn compile_acls(name: &str, acl_rules: &[alcyon_config::AclRule]) -> alcyon_sample::Acls {
-    // The proxy name stamps the inline references the parse makes, so `scan_config`
-    // adopts each proxy's own when two proxies write the same expression (C0228).
-    alcyon_sample::patref::with_build_proxy(name, || {
-        alcyon_sample::Acls::compile(acl_rules.iter().map(|r| (r.name.as_str(), r.expr.as_str())))
-    })
+fn compile_acls(acl_rules: &[alcyon_config::AclRule]) -> alcyon_sample::Acls {
+    alcyon_sample::Acls::compile_at(acl_rules.iter().map(|r| (r.name.as_str(), r.expr.as_str(), r.origin)))
 }
 
 fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> StickTable {
@@ -7400,7 +7396,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         .map(|ast| Arc::new(init_stick_table(ast, &listen.name)));
 
 
-    let acls = compile_acls(&listen.name, &listen.acls);
+    let acls = compile_acls(&listen.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         redirects_at: alcyon_config::redirects_at(&http_req_rules),
@@ -7415,8 +7411,10 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         use_server: crate::rule_compiled::use_server(&listen.use_servers, &acls, &listen.servers, "proxy", &listen.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-        force_be: crate::rule_compiled::force_be(&listen.force_be_switch, &acls),
+        force_be: crate::rule_compiled::conds(&listen.force_be_switch, &acls),
         persist_rules: crate::rule_compiled::persist_rules(&listen.persist_rules, &acls),
+        stats_http: crate::rule_compiled::http_req(listen.stats.http_req_rules(), &acls),
+        stats_admin: listen.stats.admin_rules.iter().map(|c| c.as_ref().map(|c| crate::rule_compiled::Cond::compile(c, &acls))).collect(),
         reply_pages: crate::rule_compiled::reply_pages(&listen.error_replies),
         res_stream: false,
         req_stream: false,
@@ -7519,7 +7517,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
         force_be_switch: listen.force_be_switch.clone(),
         disabled_backends: Arc::default(),
         routes: None,
-        monitor: Monitor::boxed(listen.monitor_uri.as_deref(), &listen.monitor_fail),
+        monitor: Monitor::boxed(listen.monitor_uri.as_deref(), &listen.monitor_fail, &acls),
         acls,
         stick_table,
         stick_rules: listen.stick_rules.clone(),
@@ -7661,7 +7659,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         .as_ref()
         .map(|ast| Arc::new(init_stick_table(ast, &fe.name)));
 
-    let acls = compile_acls(&fe.name, &fe.acls);
+    let acls = compile_acls(&fe.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         redirects_at: alcyon_config::redirects_at(&http_req_rules),
@@ -7675,8 +7673,10 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         use_backend: crate::rule_compiled::use_backend(&fe.use_backends, &acls)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         use_server: Vec::new(),
-        force_be: crate::rule_compiled::force_be(&fe.force_be_switch, &acls),
+        force_be: crate::rule_compiled::conds(&fe.force_be_switch, &acls),
         persist_rules: crate::rule_compiled::persist_rules(&[], &acls),
+        stats_http: crate::rule_compiled::http_req(fe.stats.http_req_rules(), &acls),
+        stats_admin: fe.stats.admin_rules.iter().map(|c| c.as_ref().map(|c| crate::rule_compiled::Cond::compile(c, &acls))).collect(),
         reply_pages: crate::rule_compiled::reply_pages(&fe.error_replies),
         res_stream: false,
         req_stream: false,
@@ -7767,7 +7767,7 @@ fn init_proxy_from_frontend(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, 
         force_be_switch: fe.force_be_switch.clone(),
         disabled_backends: Arc::default(),
         routes: None,
-        monitor: Monitor::boxed(fe.monitor_uri.as_deref(), &fe.monitor_fail),
+        monitor: Monitor::boxed(fe.monitor_uri.as_deref(), &fe.monitor_fail, &acls),
         acls,
         stick_table,
         stick_rules: fe.stick_rules.clone(),
@@ -7851,7 +7851,7 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         .map(|ast| Arc::new(init_stick_table(ast, &be.name)));
 
 
-    let acls = compile_acls(&be.name, &be.acls);
+    let acls = compile_acls(&be.acls);
     let rules = Box::new(crate::rule_compiled::Rules {
         http_req: crate::rule_compiled::http_req(&http_req_rules, &acls),
         redirects_at: alcyon_config::redirects_at(&http_req_rules),
@@ -7865,8 +7865,10 @@ pub(crate) fn init_proxy_from_backend(proxy_idx: usize, ids: alcyon_config::ast:
         use_backend: crate::rule_compiled::use_backend(&[], &acls).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
         use_server: crate::rule_compiled::use_server(&be.use_servers, &acls, &be.servers, "backend", &be.name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-        force_be: crate::rule_compiled::force_be(&[], &acls),
+        force_be: crate::rule_compiled::conds(&[], &acls),
         persist_rules: crate::rule_compiled::persist_rules(&be.persist_rules, &acls),
+        stats_http: crate::rule_compiled::http_req(be.stats.http_req_rules(), &acls),
+        stats_admin: be.stats.admin_rules.iter().map(|c| c.as_ref().map(|c| crate::rule_compiled::Cond::compile(c, &acls))).collect(),
         reply_pages: crate::rule_compiled::reply_pages(&be.error_replies),
         res_stream: false,
         req_stream: false,
@@ -20246,13 +20248,13 @@ impl EngineDispatcher<'_> {
 
     /// Whether a `stats` rule's condition holds for the request (no condition: always). The
     /// condition sees the request line, headers and addresses of the stream.
-    fn stats_cond_holds(sess: &crate::proxy::TcpSession, proxies: &Proxies, serving: usize, cond: Option<&alcyon_config::AclCondition>) -> bool {
+    fn stats_cond_holds(sess: &crate::proxy::TcpSession, proxies: &Proxies, serving: usize, cond: Option<&crate::rule_compiled::Cond>) -> bool {
         let registry = sample_registry();
         let Some(cond) = cond else { return true };
         let view = ProxiesView(proxies);
         let live = sess.live();
         let ctx = Self::stats_ctx(&live, &view, serving);
-        eval_condition(cond, &ctx.as_ctx(), &proxies[serving].acls, registry)
+        cond.eval(&ctx.as_ctx(), &proxies[serving].acls, registry)
     }
 
     /// `stats http-request` (and the rule `stats auth` became): the first rule whose condition
@@ -20267,8 +20269,8 @@ impl EngineDispatcher<'_> {
         let registry = sample_registry();
         let fe_idx = entry.route.proxy_idx;
         let sess = &mut entry.sess;
-        for rule in rules {
-            let matches = Self::stats_cond_holds(sess, proxies, serving, rule.cond.as_ref());
+        for (rule, compiled) in rules.iter().zip(&proxies[serving].rules.stats_http) {
+            let matches = Self::stats_cond_holds(sess, proxies, serving, compiled.cond.as_ref());
             if !matches {
                 continue;
             }
@@ -20328,7 +20330,7 @@ impl EngineDispatcher<'_> {
     fn stats_admin_allowed(sess: &crate::proxy::TcpSession, proxies: &Proxies, serving: usize) -> bool {
         let cfg = &proxies[serving].stats_config;
         // No rule recorded (a configuration built without the parser) is `stats admin` alone.
-        cfg.admin && (cfg.admin_rules.is_empty() || cfg.admin_rules.iter().any(|c| Self::stats_cond_holds(sess, proxies, serving, c.as_ref())))
+        cfg.admin && (cfg.admin_rules.is_empty() || proxies[serving].rules.stats_admin.iter().any(|c| Self::stats_cond_holds(sess, proxies, serving, c.as_ref())))
     }
 
     /// The stats page's URI prefix as the redirect and the banner's link name it, with the
@@ -21000,7 +21002,7 @@ impl EngineDispatcher<'_> {
                     let stick = StickView::new(proxies, &entry.sess.tracked_sc);
                     let ctx = Self::request_ctx(&entry.sess, proxy, &view, &stick);
                     let registry = sample_registry();
-                    mon.fail.iter().any(|c| crate::proxy::eval_acl_condition(c, &proxy.acls, registry, &ctx.as_ctx()))
+                    mon.fail.iter().any(|c| c.eval(&ctx.as_ctx(), &proxy.acls, registry))
                 };
                 if failed {
                     reply_error(entry, proxies, 503, step_emit);
@@ -25589,32 +25591,6 @@ pub(crate) fn write_req_head(sess: &mut TcpSession) {
         new_hdr.push_str("\r\n");
         sess.req.replace_prefix(old, new_hdr.as_bytes());
     }
-}
-
-pub(crate) fn eval_condition(
-    cond: &alcyon_config::AclCondition,
-    ctx: &SampleContext,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-) -> bool {
-    crate::proxy::combine_condition(cond, |term| {
-        let term_res = if term.name == "always_true" {
-            true
-        } else if term.name == "always_false" {
-            false
-        } else if let Some(expr) = acls.get(&term.name) {
-            expr.eval(registry, ctx)
-        } else if let Ok(expr) = Expr::cached(&term.name) {
-            expr.eval(registry, ctx)
-        } else {
-            false
-        };
-        if term.negated ^ term_res {
-            crate::proxy::AclEvalResult::Matched
-        } else {
-            crate::proxy::AclEvalResult::NotMatched
-        }
-    }) == crate::proxy::AclEvalResult::Matched
 }
 
 /// The status line `HTTP/1.1 <3 digits> <the usual reason>` (an optional `\r` ends it) as its

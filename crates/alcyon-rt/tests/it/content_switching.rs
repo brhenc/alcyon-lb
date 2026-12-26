@@ -73,10 +73,12 @@ fn test_acl_content_switching_path_and_default_backend() {
             default_backend: Some("be_default".into()),
             acls: vec![
                 AclRule {
+                    origin: None,
                     name: "is_api".into(),
                     expr: "path_beg /api".into(),
                 },
                 AclRule {
+                    origin: None,
                     name: "is_static".into(),
                     expr: "path_beg /static".into(),
                 },
@@ -85,6 +87,7 @@ fn test_acl_content_switching_path_and_default_backend() {
                 UseBackendRule {
                     backend: "be_api".into(),
                     cond: Some(AclCondition {
+                        origin: None,
                         is_if: true,
                         terms: vec![AclTerm {
                             name: "is_api".into(),
@@ -95,6 +98,7 @@ fn test_acl_content_switching_path_and_default_backend() {
                 UseBackendRule {
                     backend: "be_static".into(),
                     cond: Some(AclCondition {
+                        origin: None,
                         is_if: true,
                         terms: vec![AclTerm {
                             name: "is_static".into(),

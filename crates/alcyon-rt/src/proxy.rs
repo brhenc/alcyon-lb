@@ -7337,27 +7337,6 @@ pub fn apply_del_header(hdr_str: &str, name: &str) -> String {
     })
 }
 
-#[must_use]
-pub fn eval_acl_term(
-    term: &alcyon_config::AclTerm,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    let res = if let Some(expr) = acls.get(&term.name) {
-        expr.eval(registry, ctx)
-    } else if let Ok(expr) = Expr::cached(&term.name) {
-        expr.eval(registry, ctx)
-    } else {
-        false
-    };
-    if term.negated {
-        !res
-    } else {
-        res
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclEvalResult {
     Matched,
@@ -7436,17 +7415,10 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
 }
 
 /// `acl_exec_cond` (src/acl.c): within an alternative the first term that fails or is missing
-/// data decides, and the terms after it are not looked at; across alternatives a passing one passes and a miss
-/// leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
-pub fn combine_condition(
-    cond: &alcyon_config::AclCondition,
-    term: impl FnMut(&alcyon_config::AclTerm) -> AclEvalResult,
-) -> AclEvalResult {
-    combine_suites(cond.is_if, cond.suites(), term)
-}
-
-/// [`combine_condition`] of the alternatives `suites` (an `if` when `is_if`, else an
-/// `unless`), for a condition compiled at load ([`crate::rule_compiled::Cond`]) as well.
+/// data decides, and the terms after it are not looked at; across alternatives a passing one
+/// passes and a miss leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
+///
+/// The alternatives are `suites`; the condition is an `if` when `is_if`, else an `unless`.
 pub(crate) fn combine_suites<'t, T: 't>(
     is_if: bool,
     suites: impl Iterator<Item = &'t [T]>,
@@ -7490,22 +7462,6 @@ pub(crate) fn combine_suites<'t, T: 't>(
     } else {
         AclEvalResult::Matched
     }
-}
-
-#[must_use]
-pub fn eval_acl_condition(
-    cond: &alcyon_config::AclCondition,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    combine_condition(cond, |term| {
-        if eval_acl_term(term, acls, registry, ctx) {
-            AclEvalResult::Matched
-        } else {
-            AclEvalResult::NotMatched
-        }
-    }) == AclEvalResult::Matched
 }
 
 /// The request line an HTTP/3 request is logged with: `HAProxy` keeps the absolute URI the

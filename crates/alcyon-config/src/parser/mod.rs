@@ -224,6 +224,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut healthchecks: Vec<crate::ast::HealthcheckSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
+    let mut first_map_line = None;
     // The proxy sections in the order written, and the explicit `id` of each, for the
     // numbering of the others (`Config::proxy_ids`) and for refusing a reused one.
     let mut proxy_order: Vec<(ProxyKind, usize)> = Vec::new();
@@ -744,6 +745,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     .as_mut()
                     .ok_or_else(|| ConfigError::new(kw.line, kw.col, "<listen> expected."))?;
                 sample_refs::collect(section, tokens, &mut sample_refs);
+                if first_map_line.is_none() && tokens.iter().any(|t| sample_refs::reads_map(&t.text)) {
+                    first_map_line = Some(kw.line);
+                }
                 if matches!(section, CurrentSection::Defaults(d) if d.name.is_none())
                     && kw.text == "option"
                     && tokens.get(1).is_some_and(|t| t.text == "httpchk")
@@ -910,6 +914,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         peers,
         section_tables,
         sample_refs,
+        first_map_line,
         userlists,
         proxy_order,
         proxy_lines,

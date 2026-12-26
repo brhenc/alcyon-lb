@@ -50,8 +50,11 @@ fn check_cfg(tag: &str, body: &str) -> (bool, String) {
         port = common::reserve_port(),
     );
     let path = dir.join("test.cfg");
-    std::fs::write(&path, cfg).expect("write cfg");
-    let out = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    std::fs::write(dir.join("f.acl"), "/f\n").expect("write f.acl");
+    std::fs::write(dir.join("m.map"), "/f 1\n").expect("write m.map");
+    std::fs::write(&path, cfg.replace("<D>", dir.to_str().expect("utf-8 path"))).expect("write cfg");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let out = Command::new(bin)
         .args(["-c", "-f", path.to_str().expect("utf-8 path")])
         .output()
         .expect("run alcyon -c");
@@ -262,4 +265,33 @@ fn acl_u_rejects_bad_and_duplicate_ids() {
          acl c path -u -5 -m beg /y",
     );
     assert!(ok, "valid -u control config was rejected:\n{out}");
+}
+
+/// Every `-u` is checked where it is read: against the ids above it, one that a later `-u`
+/// replaces included, and `-1` against everything loaded so far that has no id yet, maps and
+/// ACL files too. Measured on HAProxy 3.6-dev1 (`T281_ORACLE` runs the table there).
+#[test]
+fn acl_u_is_checked_in_the_order_it_is_read() {
+    let used = "the id is already used";
+    for (tag, body, refusal) in [
+        ("first_taken", "acl a path -u 5 /x\nacl b path -u 5 -u 6 /y", used),
+        ("replaced_is_free", "acl a path -u 5 -u 6 /x\nacl b path -u 5 /y", ""),
+        ("own_twice", "acl a path -u 5 -u 5 /x", ""),
+        ("two_on_a_line", "http-request return status 201 if { path -u 5 /x } or { path -u 5 /y }", used),
+        ("negated", "acl a path -u 5 /x\nhttp-request return status 201 if !{ path -u 5 /y }", used),
+        ("blank", "acl a path -u \" 7\" /x\nacl b path -u 7 /y", used),
+        ("blank_only", "acl a path -u \" \" /x", "the argument of -u must be an integer"),
+        ("m1_first", "acl a path -u -1 /x\nacl b path /y", ""),
+        ("m1_after_map", "http-request set-header a %[path,map(<D>/m.map)]\nacl a path -u -1 /x", used),
+        ("m1_after_map_expr", "http-request set-var(txn.a) path,map_beg(<D>/m.map)\nacl a path -u -1 /x", used),
+        ("m1_before_map", "acl a path -u -1 /x\nhttp-request set-header a %[path,map(<D>/m.map)]", ""),
+        ("m1_after_own_file", "acl a path -f <D>/f.acl -u -1 /x", used),
+        ("m1_before_own_file", "acl a path -u -1 -f <D>/f.acl /x", ""),
+        ("m1_after_set_map", "http-request set-map(<D>/m.map) %[path] 1\nacl a path -u -1 /x", ""),
+        ("after_flags", "acl a path -i -m beg -u 5 /x\nacl b path -m beg -u 5 /y", used),
+        ("after_dashes", "acl a path -u 5 /x\nacl b path -- -u 5 /y", ""),
+    ] {
+        let (ok, out) = check_cfg(tag, body);
+        assert!(ok == refusal.is_empty() && out.contains(refusal), "{tag}: ok={ok}\n{out}");
+    }
 }
