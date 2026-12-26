@@ -791,6 +791,7 @@ fn a_slow_peer_gets_all_and_one_that_goes_is_left() {
     assert!(hello.contains("|b|a "), "{hello}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_address_of_a_section_withstands_strangers() {
     let (a, at, _b) = against_the_test();

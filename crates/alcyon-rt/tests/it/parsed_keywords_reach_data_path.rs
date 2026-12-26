@@ -95,6 +95,7 @@ fn cc_sets_the_congestion_control() {
     assert!(!l.is_empty() && l.iter().all(|l| l.contains("reno")), "{l:?}");
 }
 
+#[cfg(target_os = "linux")]
 /// `tcp-ut` is not shown by `ss`: read it back from the socket `Listener` opens, the one
 /// the engine opens for a bind line.
 #[test]

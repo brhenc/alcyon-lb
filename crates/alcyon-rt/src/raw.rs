@@ -174,7 +174,12 @@ pub fn send_uncounted(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
 #[cold]
 pub fn send_more(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
     WRITES.with(|c| c.set(c.get() + 1));
-    let r = sent(rustix::net::send(fd, buf, rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL));
+    // The BSDs have no `MSG_MORE` (`HAProxy` passes 0 there).
+    #[cfg(target_os = "linux")]
+    let more = rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let more = rustix::net::SendFlags::NOSIGNAL;
+    let r = sent(rustix::net::send(fd, buf, more));
     if let Ok(Io::Done(n)) = r {
         count_out(n);
     }
@@ -291,6 +296,9 @@ pub fn connect_opts(
     // `tune.{rcvbuf,sndbuf,notsent-lowat}.server`: socket options set on every connection to a
     // server, before `connect()` (`proto_tcp.c`, `tcp_connect`). No-op when none are set.
     crate::tune::apply_server_tuning(&fd);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (tfo, tcp_ut); // Both refused by the parser there.
+    #[cfg(target_os = "linux")]
     if tfo {
         // Best effort, like HAProxy: without kernel support the connect is a plain one.
         let _ = nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpFastOpenConnect, &true);
@@ -313,6 +321,7 @@ pub fn connect_opts(
         // with the default and no line is logged per connection.
         let _ = net::sockopt::set_tcp_congestion(&fd, name);
     }
+    #[cfg(target_os = "linux")]
     if let Some(ms) = tcp_ut {
         // Best effort, like `HAProxy` (`proto_tcp.c`): a refused user timeout is minor.
         let _ = net::sockopt::set_tcp_user_timeout(&fd, ms);
@@ -399,11 +408,16 @@ pub fn saved_syn(fd: BorrowedFd<'_>) -> Option<Box<[u8]>> {
 /// scratch socket, since the answer is the process's and does not change.
 #[must_use]
 pub fn can_tcp_repair() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    return false;
+    #[cfg(target_os = "linux")]
+    {
     static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CAN.get_or_init(|| {
         net::socket(AddressFamily::INET, SocketType::STREAM, None)
             .is_ok_and(|fd| nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpRepair, &1u32).is_ok())
     })
+    }
 }
 
 /// Discards the connection quietly. `ttl` 0 is plain `silent-drop`: as `HAProxy` (`tcp_exec_action_silent_drop`)
@@ -412,6 +426,7 @@ pub fn can_tcp_repair() -> bool {
 /// set to `ttl` and linger to 0, so the reset the close emits expires `ttl` hops away.
 pub fn silent_drop(fd: BorrowedFd<'_>, is_ipv6: bool, ttl: u8) {
     let ttl = if ttl == 0 {
+        #[cfg(target_os = "linux")]
         if nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpRepair, &1u32).is_ok() {
             return;
         }

@@ -128,12 +128,17 @@ pub struct Listener {
 /// loaded, say) is reported and the socket is served without the option, as `HAProxy` does
 /// (`tcp_bind_listener` warns and keeps the listener).
 fn apply_tuning(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning) {
+    // `tcp-ut` is refused by the parser where there is no `TCP_USER_TIMEOUT`.
+    #[cfg(target_os = "linux")]
     if let Some(ut) = tuning.tcp_user_timeout {
         let ms = u32::try_from(ut.as_millis()).unwrap_or(u32::MAX);
         warn_if_refused("the TCP user timeout", net::sockopt::set_tcp_user_timeout(fd, ms));
     }
     if let Some(mss) = tuning.mss {
+        #[cfg(target_os = "linux")]
         warn_if_refused("the MSS", nix::sys::socket::setsockopt(fd, nix::sys::socket::sockopt::TcpMaxSeg, &mss));
+        #[cfg(not(target_os = "linux"))]
+        warn_if_refused("the MSS", alcyon_mmsg::set_tcp_maxseg(fd.as_fd(), mss.cast_signed()));
     }
     if let Some(algo) = &tuning.congestion {
         warn_if_refused("the congestion control", net::sockopt::set_tcp_congestion(fd, algo));
@@ -259,6 +264,8 @@ impl Listener {
         // The whole point: every thread binds the same address, and the kernel
         // distributes connections across them.
         net::sockopt::set_socket_reuseport(&fd, true)?;
+        #[cfg(not(target_os = "linux"))]
+        alcyon_mmsg::set_reuseport_lb(fd.as_fd())?;
         if family == AddressFamily::INET6 {
             // `v6only` / `v4v6` on the bind line; otherwise Alcyon's own default (v6 only).
             let _ = net::sockopt::set_ipv6_v6only(&fd, tuning.v6only.unwrap_or(true));
@@ -466,12 +473,11 @@ impl Listener {
     /// The name is too long, or bind/listen fails (`EADDRINUSE` while another process holds
     /// the name).
     pub fn bind_abstract(name: &str, padded: bool, backlog: i32, proxy: u32) -> io::Result<Self> {
-        use std::os::linux::net::SocketAddrExt;
         let mut bytes = name.as_bytes().to_vec();
         if padded {
             bytes.resize(107, 0);
         }
-        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
+        let addr = crate::abstract_unix::addr(&bytes)?;
         let l = std::os::unix::net::UnixListener::bind_addr(&addr)?;
         l.set_nonblocking(true)?;
         // bind_addr listens with the default backlog; re-apply the bind's backlog.
@@ -764,7 +770,11 @@ impl Listener {
         if self.transparent || own.is_ipv6() {
             return own;
         }
-        net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4)
+        // `SO_ORIGINAL_DST` is netfilter's; a BSD redirection keeps the address on the socket.
+        #[cfg(target_os = "linux")]
+        return net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4);
+        #[cfg(not(target_os = "linux"))]
+        own
     }
 
     /// Accepts one connection on a UNIX domain stream listener.
@@ -1199,6 +1209,7 @@ mod tests {
         assert!(reg.exists(), "TempSocketGuard must not unlink a regular file");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn abstract_bind_accept_adopt_and_fail_closed_checks() {
         use std::os::unix::net::UnixStream;

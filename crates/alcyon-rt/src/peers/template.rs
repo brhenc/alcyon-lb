@@ -93,7 +93,7 @@ impl Template {
         }
         if let Some(last) = taken.iter().max() {
             s.used.fetch_max(first + last + 1, Ordering::AcqRel);
-            let _ = rustix::io::write(&s.grown, &1u64.to_ne_bytes());
+            s.grown.wake();
         }
         drop(members);
         s.resync().named(now);

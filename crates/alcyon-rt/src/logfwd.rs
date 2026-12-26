@@ -183,6 +183,8 @@ pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<
         let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
+        #[cfg(not(target_os = "linux"))]
+        alcyon_mmsg::set_reuseport_lb(std::os::fd::AsFd::as_fd(&fd))?;
         net::bind(&fd, &addr)?;
         if kind == Kind::Tcp {
             net::listen(&fd, backlog)?;

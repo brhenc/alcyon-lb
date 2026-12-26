@@ -4022,11 +4022,10 @@ impl Engine {
     /// when its bind finds one in use, as `HAProxy`'s does (T354). The TCP ones stop
     /// listening (unless handed over). Both leave the poller until `SIGTTIN`.
     fn pause_cli_on_signal(&mut self) {
-        use std::os::linux::net::SocketAddrExt;
         let abstract_name = |l: &crate::cli_listener::CliListener| -> Option<Vec<u8>> {
             match l {
                 crate::cli_listener::CliListener::Unix(u) => {
-                    u.local_addr().ok()?.as_abstract_name().map(<[u8]>::to_vec)
+                    crate::abstract_unix::name(&u.local_addr().ok()?).map(<[u8]>::to_vec)
                 }
                 crate::cli_listener::CliListener::Tcp(_) => None,
             }
@@ -4090,10 +4089,9 @@ impl Engine {
     /// [WARNING]  (pid) : Some proxies refused to resume, probably due to a conflict on a listening port. You may want to try again after the conflicting application is stopped, otherwise a restart might be needed to resume safe operations.
     /// ```
     fn resume_abns_cli(&mut self) -> bool {
-        use std::os::linux::net::SocketAddrExt;
         let mut refused = false;
         for (which, bytes) in std::mem::take(&mut self.paused_abns) {
-            let bound = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)
+            let bound = crate::abstract_unix::addr(&bytes)
                 .and_then(|a| std::os::unix::net::UnixListener::bind_addr(&a))
                 .and_then(|l| l.set_nonblocking(true).map(|()| l));
             let l = match bound {

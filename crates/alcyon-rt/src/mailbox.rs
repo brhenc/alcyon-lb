@@ -17,7 +17,8 @@
 
 use alcyon_sched::task::TaskRef;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::waker::Waker;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -156,7 +157,7 @@ struct Inbox {
 
 struct Mailbox {
     inbox: Mutex<Inbox>,
-    efd: OwnedFd,
+    efd: Waker,
     /// The worker is stopping and has nothing left to serve, or is gone ([`Mailboxes::all_done`]).
     done: AtomicBool,
     /// [`Signal`]s posted without a message (no allocation): bits, cleared by [`Mailboxes::take_signals`].
@@ -194,7 +195,7 @@ impl Mailboxes {
     pub fn new(workers: usize) -> io::Result<Arc<Self>> {
         let boxes = (0..workers.max(1))
             .map(|_| {
-                let efd = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK)?;
+                let efd = Waker::new()?;
                 Ok(Mailbox { inbox: Mutex::new(Inbox::default()), efd, done: AtomicBool::new(false), signals: AtomicU8::new(0) })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -232,14 +233,14 @@ impl Mailboxes {
         }
         inbox.msgs.push(msg);
         drop(inbox);
-        let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+        b.efd.wake();
     }
 
     /// Tells worker `wid` `sig` and wakes it: one atomic and an eventfd write, nothing allocated.
     pub fn signal(&self, wid: usize, sig: Signal) {
         if let Some(b) = self.boxes.get(wid) {
             b.signals.fetch_or(sig as u8, Ordering::Release);
-            let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+            b.efd.wake();
         }
     }
 
@@ -262,7 +263,7 @@ impl Mailboxes {
     /// without a timeout while it has no deadline.
     pub fn kick_all(&self) {
         for b in &self.boxes {
-            let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+            b.efd.wake();
         }
     }
 
@@ -272,8 +273,7 @@ impl Mailboxes {
         let Some(b) = self.boxes.get(wid) else {
             return Vec::new();
         };
-        let mut buf = [0u8; 8];
-        let _ = rustix::io::read(&b.efd, &mut buf);
+        b.efd.drain();
         std::mem::take(&mut b.inbox.lock().unwrap_or_else(PoisonError::into_inner).msgs)
     }
 

@@ -17,6 +17,8 @@ pub use linux::*;
 mod bsd;
 #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 pub use bsd::*;
+#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+pub mod kqueue;
 
 pub struct RecvMsg<'a> {
     pub buf: &'a mut [u8],

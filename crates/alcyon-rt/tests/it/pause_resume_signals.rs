@@ -312,6 +312,7 @@ fn sigttin_leaves_a_listener_full_at_frontend_maxconn_stopped() {
     sigttin_leaves_a_full_listener_to_its_limit("fmax", "", "  maxconn 1\n");
 }
 
+#[cfg(target_os = "linux")]
 /// An abstract stats socket whose name something else holds at SIGTTIN, and still holds at
 /// the next one. `HAProxy` 3.5-dev8-885761-29 (nbthread 4; SIGTTOU, the name bound from
 /// outside, SIGTTIN, SIGTTIN, the name freed, SIGTTIN) logs the frontend resumed first, then

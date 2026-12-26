@@ -330,6 +330,15 @@ pub fn get_tcp_info(fd: i32) -> Option<TcpInfo> {
     })
 }
 
+/// `TCP_MAXSEG`, the `mss` of a `bind` line.
+///
+/// # Errors
+///
+/// Returns an error if the underlying `setsockopt` syscall fails.
+pub fn set_tcp_maxseg(fd: BorrowedFd<'_>, mss: libc::c_int) -> io::Result<()> {
+    set_int_opt_fd(fd, libc::IPPROTO_TCP, libc::TCP_MAXSEG, mss)
+}
+
 /// `HAProxy`'s `sock_set_mark`: `SO_USER_COOKIE` on FreeBSD, `SO_RTABLE` (the routing table)
 /// on OpenBSD. A refused call is ignored, as `HAProxy` does.
 pub fn set_mark(fd: i32, mark: i32) {
