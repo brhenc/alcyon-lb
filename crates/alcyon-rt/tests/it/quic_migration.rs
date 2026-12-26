@@ -430,6 +430,9 @@ fn during_an_upload(threads: usize, active: bool) {
         let id = c.open("/up", 300_000);
         c.step();
         c.hop(active, i);
+        // The whole upload may have been acknowledged before the move: the client says
+        // something, or the server never hears of the new address.
+        c.conn.ping();
         assert_eq!(c.wait(id, &format!("move {i} during an upload")), b"300000");
     }
 }

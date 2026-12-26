@@ -95,6 +95,24 @@ fn stop_and_wait(child: &std::process::Child) -> rustix::process::Pid {
     pid
 }
 
+/// Waits until the kernel has handled the reset the client `me` sent to `fe`: on a busy machine
+/// it may still be on its way when `close()` returns, and the proxy would find a live client.
+fn wait_reset(fe: SocketAddr, me: &str) {
+    let me: SocketAddr = me.parse().expect("addr");
+    let ends = [fe, me].map(|a| format!(":{:04X}", a.port()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let there = || {
+        std::fs::read_to_string("/proc/net/tcp").expect("/proc/net/tcp").lines().any(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            ends.iter().all(|e| f.next().is_some_and(|a| a.ends_with(e.as_str())))
+        })
+    };
+    while there() {
+        assert!(std::time::Instant::now() < deadline, "the reset of {me} never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Runs one stream; returns its log line, `<status> <termination state> <retries>`.
 fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> String {
     let server = TcpListener::bind("127.0.0.1:0").expect("server");
@@ -164,6 +182,7 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
             s = None;
         }
         if let Some(pid) = pid {
+            wait_reset(fe, &me);
             rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
         }
         let mut b = [0u8; 1024];

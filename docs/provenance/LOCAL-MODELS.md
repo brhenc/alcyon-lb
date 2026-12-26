@@ -59,7 +59,8 @@ How the code came in:
 | gemini-4-carbon-medium | 2 |
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
-| Gemini Neon | 17 |
+| Gemini Neon | 19 |
+| Neutrino-2 | 1 |
 
 ## Commits
 
@@ -561,12 +562,15 @@ How the code came in:
 | 2026-12-25 | High | Gemini Neon | `e3d3e4695c` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `3448ba27ea` | not recorded | unmodified model output |
 | 2026-12-25 | High | Gemini Neon | `16e15f6db5` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `0404607da3` | not recorded | unmodified model output |
+| 2026-12-25 | Medium | Gemini Neon | `fbbad70b3b` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `4cee630965` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `e0cdd3bca6` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `0047390077` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `7a01235325` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `96a097f21b` | not recorded | unmodified model output |
 | 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `49a7cd2541` | 0 | unmodified model output |
 
 ## Squashed in this history
 

@@ -12481,6 +12481,10 @@ fn eval_tcp_req_content_rules(
         proxies: Some(&ProxiesView(proxies)),
         fe_name: Some(&fe.name),
         fe_id: Some(fe.ids.iid),
+        be_name: Some(&proxy.name),
+        be_id: Some(proxy.ids.iid),
+        be_max_retries: Some(proxy.retries),
+        cur_max_retries: Some(sess.core.max_retries),
         fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
         sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
         is_first_req: sess.local.is_first_req,
@@ -13244,8 +13248,11 @@ fn timeouts_ms(t: &alcyon_config::TimeoutConfig, backend: bool) -> [u32; 6] {
     #[cfg(debug_assertions)]
     alcyon_sample::work::note(alcyon_sample::work::Op::RunSetup, 1);
     // Without their own, the queue's and the tarpit's are `timeout connect`
-    // (`proxy_finalize`); a frontend has no `timeout connect`.
-    let connect = t.connect.filter(|_| backend);
+    // (`proxy_finalize`); a frontend has no `timeout connect`, `server`, `queue` or `tunnel`.
+    if !backend {
+        return [t.client, None, None, None, None, t.tarpit].map(|v| v.map_or(0, millis_to_u32));
+    }
+    let connect = t.connect;
     [t.client, t.server, t.connect, t.queue.or(connect), t.tunnel, t.tarpit.or(connect)].map(|v| v.map_or(0, millis_to_u32))
 }
 
@@ -13977,7 +13984,8 @@ fn init_client_session(
 ) -> Option<(TcpSession, Option<SocketAddr>, Option<RawFd>)> {
     let mode = proxies[proxy_idx].mode;
     let timeouts = proxies[proxy_idx].timeouts;
-    let retries = proxies[proxy_idx].retries;
+    // A frontend has no backend yet (`s->si[1].conn_retries = 0` until a backend is assigned).
+    let retries = if proxies[proxy_idx].has_backend { proxies[proxy_idx].retries } else { 0 };
     let cliexp = proxies[proxy_idx].cliexp.clone();
     let srvexp = proxies[proxy_idx].srvexp.clone();
     // The TLS transport is built on the accepted socket before the session owns it, so
@@ -20875,7 +20883,7 @@ impl EngineDispatcher<'_> {
             entry.route.backend_idx = proxy_idx;
             // Each request is a new stream in HAProxy, with the retry budget of its proxy
             // (`stream_new`); what the last request spent or `set-retries` does not carry over.
-            entry.sess.set_retries(proxies[proxy_idx].retries);
+            entry.sess.set_retries(if proxies[proxy_idx].has_backend { proxies[proxy_idx].retries } else { 0 });
         }
         // `proxy_inc_fe_req_ctr`: the request counts for the frontend before any rule sees it.
         if resume.is_none() {
@@ -20999,7 +21007,7 @@ impl EngineDispatcher<'_> {
                 fe_name,
                 be_name,
                 fe_id: fe_name.and_then(|n| proxies.iter().find(|p| p.has_frontend && p.name == n)).map(|p| p.ids.iid),
-                be_id: be_name.and_then(|n| proxies.iter().find(|p| p.has_backend && p.name == n)).map(|p| p.ids.iid),
+                be_id: Some(proxies[pages_idx].ids.iid),
                 accept_date: Some(entry.sess.strm.log.date()),
                 request_date: Some(request_date(&entry.sess.strm.log)),
                 // The request's time to its first byte after the connection's handshakes
@@ -22000,7 +22008,7 @@ impl EngineDispatcher<'_> {
             let fe_rules = &proxies[proxy_idx].http_req_rules[..proxies[proxy_idx].rules.redirects_at];
             let fe_acls = &proxies[proxy_idx].acls;
             let start = resume.map_or(0, |w| w.rule);
-            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), None, proxy_idx, false, start);
+            let flow = eval_http_rules(fe_rules, &proxies[proxy_idx].rules.http_req, fe_acls, entry, proxies[proxy_idx].retries, Some(&proxies[proxy_idx].name), Some(&proxies[proxy_idx].name), proxy_idx, false, start);
             match flow {
                 Ok(RuleFlow::Replied) => {
                     entry.sess.core.strm.log.term.get_or_insert(*b"LR");
@@ -22101,7 +22109,7 @@ impl EngineDispatcher<'_> {
         let redirects_at = proxies[proxy_idx].rules.redirects_at;
         if !resume_be && redirects_at < proxies[proxy_idx].http_req_rules.len() {
             let fe = &proxies[proxy_idx];
-            if let Ok(RuleFlow::Replied) = eval_http_rules(&fe.http_req_rules, &fe.rules.http_req, &fe.acls, entry, fe.retries, Some(&fe.name), None, proxy_idx, false, redirects_at) {
+            if let Ok(RuleFlow::Replied) = eval_http_rules(&fe.http_req_rules, &fe.rules.http_req, &fe.acls, entry, fe.retries, Some(&fe.name), Some(&fe.name), proxy_idx, false, redirects_at) {
                 entry.sess.core.strm.log.term.get_or_insert(*b"LR");
                 return None;
             }
@@ -27211,14 +27219,20 @@ fn send_redir_reply(sess: &mut TcpSession, proxies: &crate::table::Table, fe_idx
     crate::reuse::with_bytes2(|buf| {
         buf.clear();
         buf.extend_from_slice(b"HTTP/1.1 302 Found\r\ncache-control: no-cache\r\ncontent-length: 0\r\nlocation: ");
-        if prefix != "/" {
+        let has_prefix = prefix != "/" && !prefix.is_empty();
+        if has_prefix {
             buf.extend_from_slice(prefix.as_bytes());
         }
         // The path is read from the session now, not passed in: holding it as a borrow while the
         // session is borrowed mutably to write the reply is not expressible.
         // `http_parse_path`: an absolute URI contributes what follows its authority, not the
-        // whole target.
+        // whole target. When no prefix was written (`redir /`), protect a path starting with
+        // `//` or `/\` with `/.` so the browser stays on this host (`http_perform_server_redirect`
+        // + `http_redirect_protect_self_path`, `src/http_ana.c`).
         if let Some(path) = sess.req_uri.as_deref().map(redir_path) {
+            if !has_prefix && matches!(path.as_bytes(), [b'/', b'/' | b'\\', ..]) {
+                buf.extend_from_slice(b"/.");
+            }
             buf.extend_from_slice(path.as_bytes());
         }
         // No `connection: close`: the 302 is a plain keep-alive response (`http_perform_server_redirect`).
