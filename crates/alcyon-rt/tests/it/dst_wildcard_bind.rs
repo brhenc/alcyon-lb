@@ -26,6 +26,7 @@ fn ask(to: &str) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(target_os = "openbsd", ignore = "no IPv6 socket there takes IPv4 connections: `v4v6` is refused")]
 fn a_wildcard_bind_gives_the_address_the_client_connected_to() {
     let [v4, v46, tcp, any] = std::array::from_fn(|_| common::reserve_port());
     let mut cfg = tempfile::NamedTempFile::new().expect("config file");

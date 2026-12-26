@@ -194,6 +194,7 @@ fn server_tfo_sets_fastopen_on_the_connecting_socket() {
 
 /// HAProxy (`cc no_such_algo`): a warning per listener, and the listener still serves.
 #[test]
+#[cfg_attr(target_os = "openbsd", ignore = "no congestion control option there: `cc` is refused")]
 fn a_refused_socket_option_warns_and_the_listener_still_serves() {
     let a = common::reserve_addr();
     let mut f = NamedTempFile::new().expect("tmp");

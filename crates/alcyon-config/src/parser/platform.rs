@@ -6,9 +6,9 @@
 use crate::parser::Token;
 use crate::ConfigError;
 
-/// A `bind` keyword.
+/// A `bind` keyword. An IPv6 socket of OpenBSD never takes IPv4 connections (`v4v6`).
 pub(crate) fn bind_keyword(tok: &Token) -> Result<(), ConfigError> {
-    refuse(tok, linux_only_bind(&tok.text) || (cfg!(target_os = "openbsd") && matches!(tok.text.as_str(), "tfo" | "defer-accept" | "cc")))
+    refuse(tok, linux_only_bind(&tok.text) || (cfg!(target_os = "openbsd") && matches!(tok.text.as_str(), "tfo" | "defer-accept" | "cc" | "v4v6")))
 }
 
 /// A `server` or `default-server` keyword.

@@ -202,7 +202,7 @@ fn keywords_without_a_system_call_behind_them_are_refused() {
     };
     let (yes, no) = (true, false);
     refused("nothing", check("", "", "", ""), no);
-    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tcp-ss 1", yes), ("interface lo0", yes), ("tfo", openbsd), ("defer-accept", openbsd), ("cc cubic", openbsd), ("mss 1400", no), ("transparent", no)] {
+    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tcp-ss 1", yes), ("interface lo0", yes), ("tfo", openbsd), ("defer-accept", openbsd), ("cc cubic", openbsd), ("v4v6", openbsd), ("mss 1400", no), ("transparent", no)] {
         refused(w, check("", w, "", ""), want);
     }
     for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tfo", yes), ("cc cubic", openbsd)] {

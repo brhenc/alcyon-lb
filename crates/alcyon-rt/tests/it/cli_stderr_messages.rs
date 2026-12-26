@@ -132,7 +132,8 @@ fn daemon_mode_failures_are_reported() {
     }
     // A process limit of 1 (the user already runs more) makes the daemon's fork fail.
     let cfg = write_cfg("daemon", common::reserve_addr());
-    let out = Command::new("sh")
+    // Not `sh`: OpenBSD's `ulimit` has no `-u`.
+    let out = Command::new("bash")
         .arg("-c")
         .arg(format!("ulimit -S -u 1; exec {} -D -f {}", env!("CARGO_BIN_EXE_alcyon"), cfg.display()))
         .stdin(Stdio::null())

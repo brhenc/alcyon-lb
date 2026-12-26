@@ -92,11 +92,15 @@ fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// `getsid` of a process of another session is refused on OpenBSD: `ps` says who leads one.
+/// `getsid` of a process of another session is refused on OpenBSD, and its `ps` marks no
+/// session leader: a group of its own and no terminal say the same.
 #[cfg(not(target_os = "linux"))]
 fn is_background(pid: i32) {
-    let state = Command::new("ps").args(["-o", "state=", "-p", &pid.to_string()]).output().unwrap().stdout;
-    assert!(state.contains(&b's'), "not in a session of its own: {state:?}");
+    let out = Command::new("ps").args(["-o", "pgid=", "-o", "tpgid=", "-p", &pid.to_string()]).output().unwrap().stdout;
+    let out = String::from_utf8(out).unwrap();
+    let ids: Vec<i32> = out.split_whitespace().map(|n| n.parse().unwrap()).collect();
+    // No terminal is -1 on OpenBSD, 0 on FreeBSD.
+    assert!(ids[0] == pid && ids[1] <= 0, "not in a session of its own: {out}");
 }
 
 #[cfg(target_os = "linux")]

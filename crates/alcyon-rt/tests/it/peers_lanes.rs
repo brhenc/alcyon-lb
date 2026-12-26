@@ -252,6 +252,8 @@ fn nothing_is_lost_when_a_lane_breaks() {
         for key in 0..60 {
             a.count(&format!("k{key}"));
             if key == 20 + round {
+                // The proxy counts a lane open before the relay's thread has kept it.
+                assert!(until(|| open.lock().expect("open").len() >= 4), "no four connections");
                 let mut open = open.lock().expect("open");
                 // The newest four are the group.
                 let which = open.len() - 1 - round % 4;

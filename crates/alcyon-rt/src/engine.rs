@@ -4643,9 +4643,7 @@ fn hostname() -> String {
     Some(rustix::system::uname().nodename().to_string_lossy().into_owned())
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty() && !h.contains(' '))
-        .map_or_else(|| "-".to_string(), |h| {
-            h.split('.').next().unwrap_or("-").to_string()
-        })
+        .unwrap_or_else(|| "-".to_string())
 }
 
 /// A syslog tag as sent: `tag[pid]`. Built once per proxy, after `-D` has re-executed,
@@ -16877,6 +16875,7 @@ impl EngineDispatcher<'_> {
         let drained = !entry.sess.has_pending_output();
         // An h2 server's connection outlives the tunnel, once its stream is closed (T548).
         if tunnel {
+            entry.sess.end_h2_tunnel_request();
             entry.sess.keep_tunnel_server();
         }
         let Some(txn) = entry.sess.strm.txn.as_ref() else {
