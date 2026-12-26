@@ -35,4 +35,4 @@ systemd, an upgrade with traffic, other distributions, other architectures.
 requires it where `selinux-policy-targeted` is installed. It runs the service in `alcyon_t`;
 see [docs/selinux.md](../../docs/selinux.md). The module is compiled against the build host's
 policy, so build for each distribution release. Restart, not reload, after its first
-installation. Test it on a VM with `tools/selinux-check.sh root@ADDRESS`.
+installation. Test it on a VM with `packaging/selinux/check.sh root@ADDRESS`.

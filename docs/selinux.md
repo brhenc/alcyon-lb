@@ -6,7 +6,7 @@ Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 The `alcyon-selinux` package puts Alcyon in its own domain, `alcyon_t`. It is installed with
 `alcyon` wherever the `targeted` policy is. Tested on Fedora 44, enforcing. The sources are in
-`packaging/selinux/`; `tools/selinux-check.sh` repeats the tests on a VM.
+`packaging/selinux/`; `packaging/selinux/check.sh` repeats the tests on a VM.
 
 After installing or upgrading it, **restart** a running Alcyon (`systemctl restart alcyon`): a
 process keeps the domain it was started in, and a reload does not change it. Check with

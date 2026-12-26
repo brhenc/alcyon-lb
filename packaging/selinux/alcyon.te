@@ -2,7 +2,7 @@
 # Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 #
 # Alcyon's own domain. Every rule says what needs it; docs/selinux.md is for operators and
-# tools/selinux-check.sh exercises it on a VM.
+# packaging/selinux/check.sh exercises it on a VM.
 
 policy_module(alcyon, 1.0.0)
 
