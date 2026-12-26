@@ -49,7 +49,7 @@ redteam                5.6  2026-10-12 12:31 37
 fuzz-libfuzzer         3.0  2026-10-10 22:18 4
 fuzz-differential      0.0  2026-12-23 05:02 0
 review                 0.0  2026-12-25 12:36 0
-gate                   0.0  2026-12-26 16:45 0
+gate                   0.0  2026-12-26 16:26 0
 
 == (d) mean time found -> fixed
 83.9 h over 76 findings with both timestamps (103 fixed in all)
