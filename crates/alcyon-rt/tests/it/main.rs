@@ -157,6 +157,7 @@ mod crt_store;
 mod crt_store_bind_isolation;
 mod server_check_addr;
 mod server_from;
+mod persist_rdp_cookie;
 mod server_non_stick;
 mod server_name_from_errors;
 mod server_socks4;
