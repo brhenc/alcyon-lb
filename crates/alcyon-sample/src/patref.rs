@@ -21,9 +21,9 @@
 
 use crate::matcher::Matcher;
 use crate::pattable::PatTable;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 /// Whether a reference backs an ACL or a map.
@@ -133,7 +133,9 @@ struct GenSet {
 pub struct PatRef {
     /// The id, set at load and renumbered in configuration order by [`scan_config`]; it is
     /// read from the request/CLI threads, so it is an atomic.
-    id: AtomicUsize,
+    id: AtomicI32,
+    /// Explicit `-u <id>` unique id from the ACL expression, if any (`None` = auto-assigned).
+    explicit_id: Option<i32>,
     pub kind: RefKind,
     pub file: String,
     /// The match methods (fetches) that read this reference: `entry_cnt` is the entries
@@ -242,7 +244,7 @@ fn parse_lines(content: &str) -> Vec<(String, String)> {
 }
 
 impl PatRef {
-    fn new(id: usize, kind: RefKind, file: &str, pairs: Vec<(String, String)>, live: bool) -> Self {
+    fn new(id: i32, kind: RefKind, file: &str, pairs: Vec<(String, String)>, live: bool) -> Self {
         // HAProxy's `pat_ref_new` starts with an empty generation tree; a loaded file
         // creates the node of generation 0 on its first append. An append never deletes a
         // node (a `del` leaves an emptied one), so the node set is tracked on its own.
@@ -251,7 +253,8 @@ impl PatRef {
             nodes.insert(0);
         }
         Self {
-            id: AtomicUsize::new(id),
+            id: AtomicI32::new(id),
+            explicit_id: None,
             kind,
             file: file.to_string(),
             methods: Mutex::new(Vec::new()),
@@ -277,7 +280,7 @@ impl PatRef {
 
     /// The reference's id, set once at load in configuration order.
     #[must_use]
-    pub fn id(&self) -> usize {
+    pub fn id(&self) -> i32 {
         self.id.load(Ordering::Acquire)
     }
 
@@ -590,7 +593,7 @@ pub fn acl_file(path: &str) -> Result<Arc<PatRef>, String> {
         Some(ref p) => read_acl_file(p).ok_or_else(failed)?,
         None => Vec::new(),
     };
-    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, &name, pairs, true));
+    let r = Arc::new(PatRef::new(i32::try_from(refs.len()).unwrap_or(i32::MAX), RefKind::Acl, &name, pairs, true));
     *lock(&r.stamp) = stamp;
     refs.push(Arc::clone(&r));
     Ok(r)
@@ -635,10 +638,12 @@ pub fn with_build_proxy<T>(name: &str, f: impl FnOnce() -> T) -> T {
 /// one copy of the patterns, so `add`/`del`/`clear acl #<id>` change what the next
 /// request matches, as `HAProxy`'s `pat_ref_add` on the expression's own reference does.
 /// [`scan_config`] adopts it (its where and its id) once the configuration is loaded.
-pub(crate) fn inline_ref(patterns: &[String]) -> Arc<PatRef> {
+pub(crate) fn inline_ref(patterns: &[String], explicit_id: Option<i32>) -> Arc<PatRef> {
     let mut refs = lock(&REFS);
     let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.clone(), String::new())).collect();
-    let mut r = PatRef::new(refs.len(), RefKind::Acl, "", pairs, true);
+    let initial = explicit_id.filter(|&id| id != -1).unwrap_or_else(|| i32::try_from(refs.len()).unwrap_or(i32::MAX));
+    let mut r = PatRef::new(initial, RefKind::Acl, "", pairs, true);
+    r.explicit_id = explicit_id.filter(|&id| id != -1);
     r.proxy = BUILD_PROXY.with(|c| c.borrow().clone());
     let r = Arc::new(r);
     refs.push(Arc::clone(&r));
@@ -651,10 +656,13 @@ pub(crate) fn inline_ref(patterns: &[String]) -> Arc<PatRef> {
 /// them, but no matcher reads it, so its entries cannot be changed at runtime.
 /// `patterns` are the patterns written inline, recorded so that `show acl #<id>` lists
 /// them.
-fn acl_expr(desc: String, patterns: &[&str]) -> Arc<PatRef> {
+fn acl_expr(desc: String, patterns: &[&str], explicit_id: Option<i32>) -> Arc<PatRef> {
     let mut refs = lock(&REFS);
     let pairs: Vec<(String, String)> = patterns.iter().map(|p| (p.to_string(), String::new())).collect();
-    let r = Arc::new(PatRef::new(refs.len(), RefKind::Acl, "", pairs, false));
+    let initial = explicit_id.filter(|&id| id != -1).unwrap_or_else(|| i32::try_from(refs.len()).unwrap_or(i32::MAX));
+    let mut r = PatRef::new(initial, RefKind::Acl, "", pairs, false);
+    r.explicit_id = explicit_id.filter(|&id| id != -1);
+    let r = Arc::new(r);
     r.add_user(desc);
     refs.push(Arc::clone(&r));
     r
@@ -802,7 +810,7 @@ pub fn map_file_typed(path: &str, keys: MapKeys, vals: MapVals, user: Option<Str
             .as_deref()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map_or_else(Vec::new, |c| parse_lines(&c));
-        let r = Arc::new(PatRef::new(refs.len(), RefKind::Map, &name, pairs, true));
+        let r = Arc::new(PatRef::new(i32::try_from(refs.len()).unwrap_or(i32::MAX), RefKind::Map, &name, pairs, true));
         *lock(&r.map_keys) = keys;
         *lock(&r.map_vals) = vals;
         refs.push(Arc::clone(&r));
@@ -857,7 +865,7 @@ fn find(kind: RefKind, ident: &str) -> Result<Arc<PatRef>, String> {
     let unknown = || format!("Unknown {} identifier. Please use #<id> or <file>.", if kind == RefKind::Map { "map" } else { "ACL" });
     let refs = list(kind);
     if let Some(id) = ident.strip_prefix('#') {
-        let id: usize = id.parse().map_err(|_| unknown())?;
+        let id: i32 = id.parse().map_err(|_| unknown())?;
         refs.into_iter().find(|r| r.id() == id).ok_or_else(unknown)
     } else {
         lookup(kind, ident).ok_or_else(unknown)
@@ -886,7 +894,7 @@ fn find_any(name: &str, ident: &str) -> Result<Arc<PatRef>, String> {
     let unknown = || format!("Unknown {name} identifier. Please use #<id> or <file>.");
     let refs = list(RefKind::Acl).into_iter().chain(list(RefKind::Map)).collect::<Vec<_>>();
     if let Some(id) = ident.strip_prefix('#') {
-        let id: usize = id.parse().map_err(|_| unknown())?;
+        let id: i32 = id.parse().map_err(|_| unknown())?;
         refs.into_iter().find(|r| r.id() == id).ok_or_else(unknown)
     } else {
         let file = ident.strip_prefix("file@").or_else(|| ident.strip_prefix("opt@")).unwrap_or(ident);
@@ -959,6 +967,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             let mut files: Vec<Arc<PatRef>> = Vec::new();
             let mut method = None;
             let mut case_insensitive = false;
+            let mut explicit_id: Option<i32> = None;
             let mut i = 1;
             let mut flags = true;
             while i < group.len() {
@@ -979,7 +988,11 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
                         case_insensitive = true;
                         i += 1;
                     }
-                    "-n" | "-M" | "-u" if flags => i += if w == "-u" { 2 } else { 1 },
+                    "-u" if flags && i + 1 < group.len() => {
+                        explicit_id = crate::expr::parse_unique_id(group[i + 1]).filter(|&id| id != -1);
+                        i += 2;
+                    }
+                    "-n" | "-M" if flags => i += 1,
                     "--" if flags => {
                         flags = false;
                         i += 1;
@@ -1001,10 +1014,10 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             // its id and where are numbered in configuration order; the recorded
             // reference is the fallback when no parse made one.
             let desc = format!("acl '{name}' file '{file}' line {fline}");
-            if let Some(adopted) = adopt_inline(&ordered, &desc, fetch, method_override.as_deref(), &patterns, n_files, case_insensitive, section.as_deref()) {
+            if let Some(adopted) = adopt_inline(&ordered, &desc, fetch, method_override.as_deref(), &patterns, n_files, case_insensitive, explicit_id, section.as_deref()) {
                 record_first(&mut ordered, adopted, n + 1, false);
             } else {
-                let r = acl_expr(desc, &patterns);
+                let r = acl_expr(desc, &patterns, explicit_id);
                 r.add_method(&method);
                 record_first(&mut ordered, r, n + 1, false);
             }
@@ -1048,8 +1061,25 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
     let all: Vec<Arc<PatRef>> = list(RefKind::Acl).into_iter().chain(list(RefKind::Map)).collect();
     let mut sorted: Vec<(usize, bool, Arc<PatRef>)> = all.into_iter().map(|r| (meta(&r).0, meta(&r).1, r)).collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (!a.1).cmp(&!b.1)));
-    for (i, (_, _, r)) in sorted.iter().enumerate() {
-        r.id.store(i, Ordering::Relaxed);
+    // HAProxy's `pattern_finalize_config`: references with an explicit `-u <id>` keep it;
+    // the rest take sequential ids starting at 0, skipping every claimed explicit id.
+    let mut claimed: HashSet<i32> = HashSet::new();
+    for (_, _, r) in &sorted {
+        if let Some(id) = r.explicit_id {
+            r.id.store(id, Ordering::Relaxed);
+            claimed.insert(id);
+        }
+    }
+    let mut next_id: i32 = 0;
+    for (_, _, r) in &sorted {
+        if r.explicit_id.is_none() {
+            while claimed.contains(&next_id) {
+                next_id = next_id.saturating_add(1);
+            }
+            r.id.store(next_id, Ordering::Relaxed);
+            claimed.insert(next_id);
+            next_id = next_id.saturating_add(1);
+        }
     }
 }
 
@@ -1060,6 +1090,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
 /// order, as the file references get theirs. `None` when no parse made one (a
 /// validation-only pass, or a scan with no engine built): the caller records a
 /// listing-only reference instead.
+#[allow(clippy::too_many_arguments)]
 fn adopt_inline(
     ordered: &[(Arc<PatRef>, usize, bool)],
     desc: &str,
@@ -1068,6 +1099,7 @@ fn adopt_inline(
     raw_patterns: &[&str],
     n_files: usize,
     case_insensitive: bool,
+    explicit_id: Option<i32>,
     section: Option<&str>,
 ) -> Option<Arc<PatRef>> {
     // The method and patterns as `Expr::parse_with` computes them: an ACL keyword's own
@@ -1097,6 +1129,7 @@ fn adopt_inline(
     list(RefKind::Acl).into_iter().find(|r| {
         r.live
             && r.file.is_empty()
+            && r.explicit_id == explicit_id
             // When both know their proxy, an identical expression in another proxy is
             // not this group's: the proxies build in listen/backend/frontend order, not
             // configuration order, so first-match alone swaps them (C0228).
@@ -1619,7 +1652,7 @@ mod tests {
     fn an_inline_matcher_takes_the_static_path_until_a_change() {
         let _serial = serial();
         let patterns: Vec<String> = vec!["/x".to_string()];
-        let r = inline_ref(&patterns);
+        let r = inline_ref(&patterns, None);
         assert!(!r.written());
         let m = FileMatcher::new_inline(Arc::clone(&r), &patterns, "beg", false).expect("matcher");
         let s = |t: &str| Sample::Str(t.to_string());

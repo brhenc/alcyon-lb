@@ -1690,13 +1690,44 @@ pub fn validate_pool_conn_name(config: &Config, registry: &Registry) -> Result<(
 /// # Errors
 /// The first `acl` line that does not compile, with its proxy and ACL named.
 pub fn validate_acls(config: &Config) -> Result<(), String> {
+    let mut seen_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    let mut has_unassigned = false;
+    let mut check_uid = |uid: Option<i32>| -> Result<(), &'static str> {
+        match uid {
+            Some(-1) => {
+                if has_unassigned || !seen_ids.insert(-1) {
+                    return Err("the id is already used");
+                }
+            }
+            Some(id) => {
+                if !seen_ids.insert(id) {
+                    return Err("the id is already used");
+                }
+            }
+            None => has_unassigned = true,
+        }
+        Ok(())
+    };
     let listens = config.listens.iter().map(|l| ("proxy", &l.name, &l.acls));
     let frontends = config.frontends.iter().map(|f| ("frontend", &f.name, &f.acls));
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
+            let expr = alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
                 format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
+            })?;
+            check_uid(expr.unique_id).map_err(|e| {
+                format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
+            })?;
+        }
+    }
+    for r in &config.sample_refs {
+        if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
+            let expr = alcyon_sample::Expr::parse_syntax(full).map_err(|e| {
+                format!("error detected while parsing an '{}' condition : {e}", r.directive)
+            })?;
+            check_uid(expr.unique_id).map_err(|e| {
+                format!("error detected while parsing an '{}' condition : {e}", r.directive)
             })?;
         }
     }

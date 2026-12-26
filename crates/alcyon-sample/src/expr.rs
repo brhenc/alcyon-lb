@@ -17,6 +17,8 @@ pub struct Expr {
     pub fetch_args: Vec<String>,
     pub converters: Vec<(String, Vec<String>)>,
     pub matcher: Option<Matcher>,
+    /// Explicit `-u <id>` unique identifier for this ACL expression, if given.
+    pub unique_id: Option<i32>,
     /// The other `acl` lines of the same name: an ACL declared several times matches if
     /// any of its lines does (`find_acl_by_name` + `acl_exec_cond` walk the whole list).
     pub alternates: Vec<Expr>,
@@ -35,6 +37,31 @@ const CONST_FETCHES: [&str; 7] = ["str", "int", "bin", "bool", "ipv4", "ipv6", "
 /// `is_idchar` (include/haproxy/tools.h): what a fetch or converter name may contain.
 fn is_idchar(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | ':')
+}
+
+/// Parses the integer argument of ACL `-u <id>` as `HAProxy`'s `strtol(arg, &end, 10)`
+/// cast to `int`: non-empty, optional `+`/`-`, decimal digits only, saturating to `i64`
+/// before truncating to `i32`.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn parse_unique_id(s: &str) -> Option<i32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, rest) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if rest.is_empty() || !rest.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for &b in rest {
+        acc = acc.saturating_mul(10).saturating_add(i128::from(b - b'0'));
+    }
+    let v = if neg { (-acc).max(i128::from(i64::MIN)) as i64 } else { acc.min(i128::from(i64::MAX)) as i64 };
+    Some(v as i32)
 }
 
 thread_local! {
@@ -207,12 +234,20 @@ impl Expr {
         let mut forced = false;
         let mut case_insensitive = false;
         let mut files_loaded = false;
-        let mut acl_files: Vec<std::sync::Arc<crate::patref::PatRef>> = Vec::new();
+        let mut unique_id: Option<i32> = None;
+        let mut acl_files: Vec<(std::sync::Arc<crate::patref::PatRef>, bool)> = Vec::new();
         let mut idx = 0;
         while idx < tokens.len() && tokens[idx].starts_with('-') {
             match tokens[idx].as_str() {
                 "-i" => case_insensitive = true,
                 "-n" => {}
+                "-u" => {
+                    idx += 1;
+                    let arg = tokens.get(idx).map_or("", String::as_str);
+                    let id = parse_unique_id(arg)
+                        .ok_or_else(|| "the argument of -u must be an integer".to_string())?;
+                    unique_id = Some(id);
+                }
                 "-m" => {
                     if files_loaded {
                         return Err("'-m' must only be specified before patterns and files in parsing ACL expression".to_string());
@@ -260,7 +295,7 @@ impl Expr {
                     let path = tokens
                         .get(idx)
                         .ok_or_else(|| "Missing file name after -f".to_string())?;
-                    acl_files.push(crate::patref::acl_file(path)?);
+                    acl_files.push((crate::patref::acl_file(path)?, case_insensitive));
                     files_loaded = true;
                 }
                 "--" => {
@@ -324,11 +359,11 @@ impl Expr {
             // file-only expression gets one too, empty: `HAProxy` gives every expression
             // its own reference, and `add acl` on it takes effect there.
             let mut list = Vec::with_capacity(patterns.len() + acl_files.len() + 1);
-            for file in acl_files {
-                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(file, match_method, case_insensitive)?)));
+            for (file, file_ci) in acl_files {
+                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(file, match_method, file_ci)?)));
             }
             if inline_refs {
-                let pat = crate::patref::inline_ref(&patterns);
+                let pat = crate::patref::inline_ref(&patterns, unique_id);
                 // The static copy keeps the request path lock-free until the first
                 // CLI change to the reference (FB-C0228).
                 list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new_inline(pat, &patterns, match_method, case_insensitive)?)));
@@ -355,6 +390,7 @@ impl Expr {
             fetch_args,
             converters,
             matcher,
+            unique_id,
             alternates: Vec::new(),
             constant: std::sync::OnceLock::new(),
             compiled,

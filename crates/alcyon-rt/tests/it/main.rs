@@ -75,6 +75,7 @@ mod option_nolinger;
 mod acl_keyword_families;
 mod acl_pattern_lists;
 mod acl_pattern_tokens;
+mod acl_unique_id;
 mod action_fetch_names;
 mod after_response_generated;
 mod agent_check;
