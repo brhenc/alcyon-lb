@@ -131,7 +131,7 @@ fn parse_line(line: &str, at: &str, ca_base: &str) -> Result<Option<Parsed>, Str
     let filters = args.split_off(close.unwrap_or(first));
     let options = CrtListOptions::parse(args.get(first..).unwrap_or_default(), ca_base).map_err(|e| format!("parsing [{at}]: {e}"))?;
     for w in options.iter().flat_map(CrtListOptions::warnings) {
-        eprintln!("[WARNING]  ({}) : parsing [{at}]: {w}", std::process::id());
+        alcyon_config::stderr_line!("[WARNING]  ({}) : parsing [{at}]: {w}", std::process::id());
     }
     args.truncate(1);
     Ok(args.pop().map(|crt| Parsed { crt, options, filters }))
