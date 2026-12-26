@@ -38,10 +38,10 @@ impl Waker {
     /// Makes [`Self::as_fd`] readable. A full pipe already is.
     pub(crate) fn wake(&self) {
         #[cfg(not(target_os = "openbsd"))]
-        let fd = &self.fd;
+        let _ = rustix::io::write(&self.fd, &1u64.to_ne_bytes());
+        // One byte, so that the reads of 8 the pollers make take up to 8 wake-ups.
         #[cfg(target_os = "openbsd")]
-        let fd = &self.write;
-        let _ = rustix::io::write(fd, &1u64.to_ne_bytes());
+        let _ = rustix::io::write(&self.write, &[1]);
     }
 
     /// Takes the wake-ups made so far.
