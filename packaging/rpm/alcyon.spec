@@ -7,6 +7,9 @@
 %{!?alcyon_commit: %global alcyon_commit unknown}
 %{!?alcyon_jobs: %global alcyon_jobs %{_smp_build_ncpus}}
 
+%global selinuxtype targeted
+%global modulename alcyon
+
 Name:           alcyon
 Version:        %{?alcyon_version}%{!?alcyon_version:0.1.0}
 Release:        %{?alcyon_release}%{!?alcyon_release:1}%{?dist}
@@ -26,11 +29,26 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  zstd
 Requires(pre):  shadow-utils
 %{?systemd_requires}
+# Wherever the targeted policy is, Alcyon runs confined.
+Requires:       (%{name}-selinux = %{version}-%{release} if selinux-policy-%{selinuxtype})
 
 %description
 Alcyon is a load balancer and proxy for TCP and HTTP (HTTP/1.1, HTTP/2 and HTTP/3) written in
 Rust. It reads HAProxy configuration files and has HAProxy's run-time commands. What it refuses
 or does differently is listed in differences.md.
+
+%package selinux
+Summary:        SELinux policy for Alcyon
+License:        GPL-2.0-or-later
+BuildArch:      noarch
+BuildRequires:  selinux-policy-devel
+BuildRequires:  make
+Requires:       selinux-policy-%{selinuxtype}
+Requires(post): selinux-policy-%{selinuxtype}
+%{?selinux_requires}
+
+%description selinux
+The SELinux policy module that runs Alcyon in its own domain, alcyon_t.
 
 %prep
 %autosetup -n %{name}-%{version} -a1
@@ -51,6 +69,8 @@ export CARGO_HOME=$PWD/.cargo
 export RUSTFLAGS="-Cforce-frame-pointers=yes -Cstrip=none"
 export ALCYON_BUILD_VERSION=%{version}-%{release} ALCYON_BUILD_COMMIT=%{alcyon_commit}
 cargo build --locked --offline -j %{alcyon_jobs} --profile release-perf -p alcyon-rt --bin alcyon
+make -C packaging/selinux -f %{_datadir}/selinux/devel/Makefile %{modulename}.pp
+bzip2 -9f packaging/selinux/%{modulename}.pp
 
 %install
 install -Dpm 0755 target/release-perf/alcyon %{buildroot}%{_bindir}/alcyon
@@ -60,6 +80,9 @@ install -Dpm 0644 packaging/rpm/alcyon.sysusers %{buildroot}%{_sysusersdir}/alcy
 install -d %{buildroot}%{_unitdir} %{buildroot}%{_sharedstatedir}/alcyon
 sed 's|/usr/local/sbin/alcyon|%{_bindir}/alcyon|' contrib/systemd/alcyon.service > %{buildroot}%{_unitdir}/alcyon.service
 chmod 0644 %{buildroot}%{_unitdir}/alcyon.service
+install -Dpm 0644 packaging/rpm/alcyon.tmpfiles %{buildroot}%{_tmpfilesdir}/alcyon.conf
+install -d %{buildroot}/run/alcyon
+install -Dpm 0644 packaging/selinux/%{modulename}.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
 
 %check
 %{buildroot}%{_bindir}/alcyon -vv | head -n 5
@@ -76,9 +99,30 @@ sed '/^ *\(user\|group\|chroot\) /d' packaging/rpm/alcyon.cfg > check.cfg
 %postun
 %systemd_postun_with_reload alcyon.service
 
+%pre selinux
+%selinux_relabel_pre -s %{selinuxtype}
+
+%post selinux
+%selinux_modules_install -s %{selinuxtype} %{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+
+%posttrans selinux
+%selinux_relabel_post -s %{selinuxtype}
+
+# On removal the files get the labels of the system's policy back.
+%preun selinux
+if [ $1 -eq 0 ]; then
+%selinux_relabel_pre -s %{selinuxtype}
+fi
+
+%postun selinux
+if [ $1 -eq 0 ]; then
+%selinux_modules_uninstall -s %{selinuxtype} %{modulename}
+%selinux_relabel_post -s %{selinuxtype}
+fi
+
 %files
 %license LICENSE LICENSE.GPL-2.0 LICENSE.LGPL-2.1
-%doc README.md docs/operating.md docs/differences.md
+%doc README.md docs/operating.md docs/differences.md docs/selinux.md
 %{_bindir}/alcyon
 %{_unitdir}/alcyon.service
 %{_sysusersdir}/alcyon.conf
@@ -86,3 +130,10 @@ sed '/^ *\(user\|group\|chroot\) /d' packaging/rpm/alcyon.cfg > check.cfg
 %config(noreplace) %attr(0640,root,alcyon) %{_sysconfdir}/alcyon/alcyon.cfg
 %config(noreplace) %{_sysconfdir}/sysconfig/alcyon
 %dir %attr(0755,root,root) %{_sharedstatedir}/alcyon
+%{_tmpfilesdir}/alcyon.conf
+%ghost %dir %attr(0755,root,alcyon) /run/alcyon
+
+%files selinux
+%license LICENSE LICENSE.GPL-2.0
+%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+%ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{modulename}

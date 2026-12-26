@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+/usr/bin/alcyon			--	gen_context(system_u:object_r:alcyon_exec_t,s0)
+/etc/alcyon(/.*)?			gen_context(system_u:object_r:alcyon_conf_t,s0)
+/var/lib/alcyon(/.*)?			gen_context(system_u:object_r:alcyon_var_lib_t,s0)
+/run/alcyon(/.*)?			gen_context(system_u:object_r:alcyon_var_run_t,s0)
+/run/alcyon\.pid		--	gen_context(system_u:object_r:alcyon_var_run_t,s0)
+/run/alcyon\.sock.*		-s	gen_context(system_u:object_r:alcyon_var_run_t,s0)
+/run/alcyon-master\.sock.*	-s	gen_context(system_u:object_r:alcyon_var_run_t,s0)
