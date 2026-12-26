@@ -120,6 +120,7 @@ fn ask(c: &mut TcpStream) -> String {
     let mut buf = [0u8; 4096];
     while !resp.ends_with(b"ok") {
         match c.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Ok(0) | Err(_) => break,
             Ok(n) => resp.extend_from_slice(&buf[..n]),
         }
