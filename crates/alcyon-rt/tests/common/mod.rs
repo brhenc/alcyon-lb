@@ -41,25 +41,32 @@ static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
 /// could take the port; the lock only excludes other users of this helper.
 pub fn reserve_addr() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let dir = std::env::temp_dir().join("alcyon-test-ports");
-    std::fs::create_dir_all(&dir).expect("create the port lock directory");
     // Start each process somewhere different so concurrent runs rarely contend for a lock.
     let start = u16::try_from(std::process::id().wrapping_mul(97) % u32::from(COUNT)).unwrap_or(0);
     for _ in 0..COUNT {
         let i = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
         let port = FIRST + (start + i) % COUNT;
-        let Ok(file) = File::create(dir.join(port.to_string())) else { continue };
-        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
-            continue;
+        if reserve_this(port) {
+            return SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         }
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        if !bindable(addr) {
-            continue; // in use by something outside the tests
-        }
-        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
-        return addr;
     }
     panic!("no free test port in {FIRST}..{}", FIRST + COUNT);
+}
+
+/// Reserves `port` as [`reserve_addr`] does, for a test that needs one at a distance from
+/// another. `false` when some test has it or something outside the tests uses it.
+pub fn reserve_this(port: u16) -> bool {
+    let dir = std::env::temp_dir().join("alcyon-test-ports");
+    std::fs::create_dir_all(&dir).expect("create the port lock directory");
+    let Ok(file) = File::create(dir.join(port.to_string())) else { return false };
+    if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        return false;
+    }
+    let free = bindable(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    if free {
+        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
+    }
+    free
 }
 
 /// Whether `addr` can be bound: for TCP the way alcyon binds (`SO_REUSEADDR`) and without

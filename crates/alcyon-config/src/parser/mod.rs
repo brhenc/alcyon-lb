@@ -901,7 +901,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     crate::server_state_file::read_names(global.as_ref(), &mut listens, &mut backends);
     let mut init_notices = resolve_server_addrs(&mut listens, &mut backends, &mut peers)?;
 
-    let config = Config {
+    let mut config = Config {
         global,
         defaults,
         defaults_sections,
@@ -934,6 +934,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     };
     register_checks_from_config(&config);
 
+    // A section's list of servers grows by doubling, from four: most backends have fewer.
+    for servers in config.backends.iter_mut().map(|b| &mut b.servers).chain(config.listens.iter_mut().map(|l| &mut l.servers)) {
+        servers.shrink_to_fit();
+    }
     Ok(config)
 }
 
