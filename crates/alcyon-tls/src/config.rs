@@ -1353,8 +1353,14 @@ fn load_entry(
     crt_base: Option<&str>,
     key_base: Option<&str>,
 ) -> Result<CrtStoreEntry, String> {
-    let crt_path = resolve_path(crt_base, entry.crt.as_str());
-    let key_path = entry.key.as_ref().map(|k| resolve_path(key_base, k.as_str()));
+    // `default-path` moves the working directory a relative result starts from (`join` keeps an
+    // absolute one).
+    let locate = |base, path: &str| {
+        let path = resolve_path(base, path);
+        entry.dir.as_ref().map_or_else(|| path.clone(), |dir| std::path::Path::new(dir).join(&path))
+    };
+    let crt_path = locate(crt_base, entry.crt.as_str());
+    let key_path = entry.key.as_ref().map(|k| locate(key_base, k.as_str()));
     load_store_entry(&crt_path, key_path.as_deref())
         .map_err(|bad| format!("crt-store line {}: '{}' cannot be read or parsed.", entry.line, bad.display()))
 }

@@ -725,3 +725,122 @@ fn observe_l4_connection_reuse_and_non_observed_backend() {
     assert_eq!(c3, 200);
     sink.stop();
 }
+
+/// A server that answers a request for `/chk` with 200 and any other with 500; counts the first.
+fn spawn_checked_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind server");
+    let (addr, checks) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+    let count = Arc::clone(&checks);
+    thread::spawn(move || {
+        for mut c in l.incoming().flatten() {
+            let count = Arc::clone(&count);
+            thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let check = head.starts_with(b"GET /chk ");
+                let status = if check { "200 OK" } else { "500 Error" };
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                if check {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    (addr, checks)
+}
+
+/// Every `on-error` mode asks for `fastinter` at once (`__health_adjust`, `src/check.c`): the
+/// check due in a minute runs after `fastinter`, and as it passes the next one is after `inter`
+/// again. A server marked down is on `downinter` for its first check. The checks may be another
+/// thread's.
+#[test]
+fn on_error_brings_the_next_check_forward() {
+    // (on-error, server settings, checks run after the third error)
+    let rows = [
+        ("fastinter", "fastinter 100ms", 1),
+        ("fail-check", "fastinter 100ms", 1),
+        ("sudden-death", "fastinter 100ms", 1),
+        ("mark-down", "fastinter 100ms", 0),
+        ("mark-down", "fastinter 100ms downinter 200ms", 2),
+        ("fastinter", "", 0),
+        ("fail-check", "", 0),
+    ];
+    for threads in [1, 4] {
+        let fe = common::reserve_addr();
+        let servers: Vec<_> = rows.iter().map(|_| spawn_checked_server()).collect();
+        let mut cfg = format!(
+            "global\n    nbthread {threads}\n    max-spread-checks 100ms\n    stats socket __SOCK__ level admin\ndefaults\n    mode http\n    \
+             timeout connect 2s\n    timeout client 5s\n    timeout server 5s\n\
+             frontend fe\n    bind {fe}\n    use_backend %[path,field(2,/)]\n"
+        );
+        for (i, ((mode, set, _), (addr, _))) in rows.iter().zip(&servers).enumerate() {
+            cfg.push_str(&format!(
+                "backend b{i}\n    option httpchk GET /chk\n    server s {addr} check inter 60s rise 2 fall 3 {set} \
+                 observe layer7 error-limit 3 on-error {mode}\n"
+            ));
+        }
+        let (_dir, _sock, _proc) = spawn_proxy(&cfg);
+        let counts = || servers.iter().map(|(_, n)| n.load(Ordering::SeqCst)).collect::<Vec<_>>();
+        // The first check of each server, and those that follow at `fastinter` until its health is
+        // full: a server starts `fall - 1` short of that.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while counts().contains(&0) {
+            assert!(Instant::now() < deadline, "{threads} threads: first checks missing: {:?}", counts());
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(1000));
+        let before = counts();
+        for i in 0..rows.len() {
+            for _ in 0..3 {
+                assert_eq!(http_get(fe, &format!("/b{i}/x")).0, 500, "row {i}");
+            }
+        }
+        let want: Vec<usize> = rows.iter().map(|r| r.2).collect();
+        let ran = || counts().iter().zip(&before).map(|(n, b)| n - b).collect::<Vec<_>>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ran() != want && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        // And no more than those.
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(ran(), want, "{threads} threads: checks after the errors, one count a row");
+    }
+}
+
+/// A failed check that observed errors stand for is counted in `chkfail`, and its text, which has a
+/// comma, is one quoted column of the CSV.
+#[test]
+fn a_health_analyze_failure_is_counted_and_quoted() {
+    let (addr, checks) = spawn_checked_server();
+    let fe = common::reserve_addr();
+    let (_dir, sock, _proc) = spawn_proxy(&format!(
+        "global\n    nbthread 1\n    stats socket __SOCK__ level admin\ndefaults\n    mode http\n    \
+         timeout connect 2s\n    timeout client 5s\n    timeout server 5s\n\
+         frontend fe\n    bind {fe}\n    default_backend be\n\
+         backend be\n    option httpchk GET /chk\n    \
+         server s {addr} check inter 60s fall 3 observe layer7 error-limit 2 on-error fail-check\n"
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while checks.load(Ordering::SeqCst) == 0 || stat_col(&sock, "be", "check_status") != "L7OK" {
+        assert!(Instant::now() < deadline, "the first check did not pass");
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..2 {
+        assert_eq!(http_get(fe, "/x").0, 500);
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while stat_col(&sock, "be", "check_status") != "HANA" {
+        assert!(Instant::now() < deadline, "the errors were not taken into account");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(stat_col(&sock, "be", "chkfail"), "1");
+    assert_eq!(stat_col(&sock, "be", "hanafail"), "1");
+    let csv = query(&sock, "show stat be 4 1");
+    assert!(csv.contains(",\"Detected 2 consecutive errors, last one was: Wrong http response\","), "{csv}");
+}

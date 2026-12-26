@@ -244,10 +244,11 @@ Not refused, on purpose:
 
 ## Logs and `show stat` (T165)
 
-Same as HAProxy (measured, 3.5-dev8-885761-29): `option httplog`, `httpslog`, `tcplog` and the default format (one `Connect from` line per connection) byte for byte except timings; a datagram or line ends with one line feed that `len` counts; `show stat` frontend, backend and server rows for `status scur stot bin bout dreq ereq econ eresp wretr wredis weight act bck chkfail chkdown lastchg downtime qcur rate rate_max hrsp_* req_tot lbtot cli_abrt srv_abrt lastsess qtime ctime rtime ttime *_max mode`.
+Same as HAProxy (measured, 3.5-dev8-885761-29): `option httplog`, `httpslog`, `tcplog` and the default format (`mode http`: one `Connect from` line per request; `mode tcp`: one per connection) byte for byte except timings; a datagram or line ends with one line feed that `len` counts; `show stat` frontend, backend and server rows for `status scur stot bin bout dreq ereq econ eresp wretr wredis weight act bck chkfail chkdown lastchg downtime qcur rate rate_max hrsp_* req_tot lbtot cli_abrt srv_abrt lastsess qtime ctime rtime ttime *_max mode`.
 
 Different, and what to do instead:
 
+- `%[status]` in the format of a `log-profile` gives the status; HAProxy 3.6-dev1 gives `-` at the close, when the response is gone. `%ST` is the same on both.
 | what | HAProxy | Alcyon |
 |---|---|---|
 | `fc_err` (in `option httpslog`) | the connection error code (48 for a client that reset) | always `0` |

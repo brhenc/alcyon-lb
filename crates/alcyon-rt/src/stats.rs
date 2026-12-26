@@ -291,6 +291,26 @@ impl StatRow {
         }
     }
 
+    /// Appends field `f` as `HAProxy` writes a string in CSV (`csv_enc_append`): in quotes when it
+    /// holds a comma, a quote or a line end, quotes doubled, on one line.
+    fn push_csv(out: &mut String, f: &str) {
+        let f = f.trim_end_matches([' ', '\n', '\r']);
+        if !f.contains([',', '"', '\n', '\r']) {
+            out.push_str(f);
+            return;
+        }
+        out.push('"');
+        for c in f.chars() {
+            match c {
+                '\n' => out.push(' '),
+                '\r' => {}
+                '"' => out.push_str("\"\""),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
     /// Sets `name` to `value` unless the row already has one.
     fn default_to(&mut self, name: &str, value: &str) {
         let field = FIELD_INDEX.get(name).and_then(|&i| self.fields.get_mut(i));
@@ -357,7 +377,7 @@ impl StatRow {
             StatFormat::Csv => {
                 // `HAProxy` ends every row with a comma after the last column.
                 for f in &self.fields {
-                    out.push_str(f);
+                    Self::push_csv(out, f);
                     out.push(',');
                 }
                 out.push('\n');
@@ -368,7 +388,13 @@ impl StatRow {
 
     #[must_use]
     pub fn finish(&self) -> String {
-        let mut s = self.fields.join(",");
+        let mut s = String::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            Self::push_csv(&mut s, f);
+        }
         s.push('\n');
         s
     }
@@ -1260,6 +1286,10 @@ pub(crate) fn write_server_row(
         r.set("agent_status", Star(a.in_progress, a.last_status_code));
         if a.last_status_code != "INI" {
             r.set("agent_duration", a.duration_ms);
+        }
+        // From `HCHK_STATUS_L57DATA` on; an agent sets no code.
+        if matches!(a.last_status_code, "L7OK" | "L7OKC" | "L7STS") {
+            r.set("agent_code", 0);
         }
         r.set("last_agt", a.last_status_info.as_deref().unwrap_or(""));
         r.set("agent_desc", a.last_status_desc);

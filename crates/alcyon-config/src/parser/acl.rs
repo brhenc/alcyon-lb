@@ -20,16 +20,15 @@ pub(crate) fn parse_acl(acls: &mut Vec<AclRule>, tokens: &[Token], kw: &Token) -
     Ok(())
 }
 
-/// Build the expression text from the given tokens, resolving any `-f <path>` file path against
-/// the current `default-path` base. The resolved path is stored in the expression so that the
-/// engine can load the file without re-resolving it (Alcyon never `chdir()`s).
+/// Build the expression text from the given tokens. The file of a `-f` keeps its name as written,
+/// the one the CLI knows it by; `default_path::note_files` noted where it is.
 fn acl_expr_parts(tokens: &[Token]) -> Vec<String> {
     let mut parts = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].text == "-f" && i + 1 < tokens.len() {
             parts.push("-f".to_string());
-            parts.push(crate::default_path::resolve_path(&tokens[i + 1].text, tokens[i + 1].line));
+            parts.push(tokens[i + 1].text.clone());
             i += 2;
         } else {
             parts.push(expr_word(&tokens[i].text).into_owned());

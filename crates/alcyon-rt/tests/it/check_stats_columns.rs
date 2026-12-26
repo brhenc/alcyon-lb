@@ -117,7 +117,13 @@ fn columns_desc(
         thread::sleep(Duration::from_millis(20));
     }
     thread::sleep(wait);
-    let stat = query(&sock, "show stat");
+    // On a busy machine the first check may take longer than `wait`; `timeout check` is 5 s, so a
+    // check that never ends is still running here.
+    let mut stat = query(&sock, "show stat");
+    while stat.contains(",* INI,") && start.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(50));
+        stat = query(&sock, "show stat");
+    }
     let mut lines = stat.lines();
     let header: Vec<&str> = lines.next().expect("header").trim_start_matches("# ").split(',').collect();
     let row: Vec<&str> = lines.find(|l| l.split(',').nth(1) == Some("s")).expect("server row").split(',').collect();

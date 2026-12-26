@@ -550,10 +550,24 @@ fn pat_file_name(path: &str) -> (String, Option<String>) {
     if path.starts_with("virt@") {
         (path.to_string(), None)
     } else if let Some(p) = path.strip_prefix("file@").or_else(|| path.strip_prefix("opt@")) {
-        (p.to_string(), Some(p.to_string()))
+        (p.to_string(), Some(on_disk(p)))
     } else {
-        (path.to_string(), Some(path.to_string()))
+        (path.to_string(), Some(on_disk(path)))
     }
+}
+
+/// Where the files that a configuration with `default-path` names are ([`set_file_paths`]).
+static FILE_PATHS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Sets the path of each file that is not read from the working directory, by its name in the
+/// configuration, before anything reads one.
+pub fn set_file_paths(paths: Vec<(String, String)>) {
+    *lock(&FILE_PATHS) = paths;
+}
+
+/// The path of the file named `name`.
+fn on_disk(name: &str) -> String {
+    lock(&FILE_PATHS).iter().find(|(n, _)| n == name).map_or_else(|| name.to_string(), |(_, p)| p.clone())
 }
 
 /// The reference of ACL file `path`, created (and read) when none is registered. A
@@ -761,10 +775,11 @@ pub fn map_file_error(path: &str, keys: MapKeys, vals: MapVals) -> Option<String
     if path.starts_with("virt@") || path.starts_with("opt@") {
         return None;
     }
-    if std::path::Path::new(path).is_dir() {
+    let file = on_disk(path);
+    if std::path::Path::new(&file).is_dir() {
         return Some(format!("error encountered while reading  <{path}> : Is a directory."));
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = std::fs::read_to_string(&file) else {
         return Some(format!("failed to open pattern file <{path}>."));
     };
     text.lines().enumerate().find_map(|(n, l)| {
@@ -913,9 +928,8 @@ fn match_method_of(fetch: &str) -> String {
 
 /// Scans the configuration text for the files its ACLs and maps read, so that they are
 /// registered in the order they are written, with where they are used. `locate` turns a
-/// line of `text` into the file and line it came from; `resolve` turns a relative path named
-/// at `line` into the absolute path to read (the global `default-path` decides the base).
-pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolve: &dyn Fn(&str, usize) -> String) {
+/// line of `text` into the file and line it came from.
+pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize)) {
     // First line at which each reference is read, and whether it is a file: the ids are
     // renumbered in configuration order (line, file before inline) so they match `HAProxy`'s.
     let mut ordered: Vec<(Arc<PatRef>, usize, bool)> = Vec::new();
@@ -965,7 +979,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
                 let w = group[i];
                 match w {
                     "-f" if flags && i + 1 < group.len() => {
-                        if let Ok(r) = acl_file(&resolve(group[i + 1], n + 1)) {
+                        if let Ok(r) = acl_file(group[i + 1]) {
                             r.add_user(format!("acl at file '{file}' line {fline}"));
                             files.push(r);
                         }
@@ -1030,7 +1044,7 @@ pub fn scan_config(text: &str, locate: &dyn Fn(usize) -> (String, usize), resolv
             let end = args.find([',', ')']).unwrap_or(args.len());
             let path = args[..end].trim_matches(['"', '\'']);
             if !path.is_empty() {
-                if let Some(r) = map_file_typed(&resolve(path, n + 1), keys, vals, Some(format!("map at file '{file}' line {fline}"))) {
+                if let Some(r) = map_file_typed(path, keys, vals, Some(format!("map at file '{file}' line {fline}"))) {
                     r.add_method(&match_method_of(name));
                     record_first(&mut ordered, r, n + 1, true);
                 }
@@ -1737,7 +1751,7 @@ mod tests {
         let map = tmp("s.map", "k v\n");
         let (mi, mp, mr) = (tmp("s_i.map", "1 a\n"), tmp("s_p.map", "1.1.1.1 a\n"), tmp("s_r.map", "^a b\n"));
         let text = format!("frontend f\n  acl a path -f {acl}\n  http-request set-var(txn.x) path,map_beg({map},d)\n  use_backend b if {{ path -f {acl} }} # c\n  http-request set-var(txn.y) path,map_int({mi},0),map_ip({mp},0),map_reg({mr},0)\n");
-        scan_config(&text, &|l| ("c.cfg".to_string(), l), &|p, _| p.to_string());
+        scan_config(&text, &|l| ("c.cfg".to_string(), l));
         let shown = command("show", RefKind::Acl, &[], None);
         assert!(shown.contains("used by acl at file 'c.cfg' line 2, by acl at file 'c.cfg' line 4"), "{shown}");
         assert!(shown.contains("acl 'path' file 'c.cfg' line 2."), "{shown}");
@@ -1759,7 +1773,7 @@ mod tests {
     fn inline_acl_flags_are_skipped() {
         let _serial = serial();
         let text = "frontend f\n  acl fl src -m ip -n -M -u 7 -i -- 10.0.0.1 10.0.0.2\n";
-        scan_config(text, &|l| ("flags.cfg".to_string(), l), &|p, _| p.to_string());
+        scan_config(text, &|l| ("flags.cfg".to_string(), l));
         let expr = list(RefKind::Acl)
             .into_iter()
             .find(|r| lock(&r.users).iter().any(|u| u.contains("'flags.cfg'")))
