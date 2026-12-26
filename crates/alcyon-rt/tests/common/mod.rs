@@ -176,6 +176,7 @@ pub fn wait_config(cfg: &str) -> bool {
 }
 
 /// Whether `/proc/net/tcp` (or `tcp6`) has a socket in the state LISTEN (`0A`) on `addr`.
+#[cfg(target_os = "linux")]
 pub fn tcp_listens(addr: SocketAddr) -> bool {
     // Each 32-bit word of the address as the host reads it, the port in host order.
     let word = |w: &[u8]| format!("{:08X}", u32::from_ne_bytes([w[0], w[1], w[2], w[3]]));
@@ -193,6 +194,7 @@ pub fn tcp_listens(addr: SocketAddr) -> bool {
 /// Whether the socket file `path` is there and its socket listens. `/proc/net/unix` keeps the
 /// name a socket was bound with: `<path>.<pid>.tmp`, renamed since, for `alcyon` and `HAProxy`.
 /// The flag is `__SO_ACCEPTCON`.
+#[cfg(target_os = "linux")]
 pub fn unix_listens(path: &std::path::Path) -> bool {
     let name = path.to_string_lossy();
     path.exists()
@@ -201,6 +203,23 @@ pub fn unix_listens(path: &std::path::Path) -> bool {
             let listens = f.next() == Some("00010000");
             listens && f.nth(3).and_then(|p| p.strip_prefix(&*name)).is_some_and(|rest| rest.is_empty() || rest.ends_with(".tmp"))
         })
+}
+
+/// The BSDs have no `/proc/net`: `netstat` lists the listening sockets, as `address.port`.
+#[cfg(not(target_os = "linux"))]
+pub fn tcp_listens(addr: SocketAddr) -> bool {
+    let out = std::process::Command::new("netstat").args(["-an", "-p", "tcp"]).output().expect("netstat");
+    let local = format!("{}.{}", addr.ip(), addr.port());
+    String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+        let f: Vec<_> = l.split_whitespace().collect();
+        f.get(3) == Some(&local.as_str()) && f.last() == Some(&"LISTEN")
+    })
+}
+
+/// Whether the socket file `path` is there: the BSDs' `netstat` does not say who listens.
+#[cfg(not(target_os = "linux"))]
+pub fn unix_listens(path: &std::path::Path) -> bool {
+    path.exists()
 }
 
 /// Stops a spawned `alcyon` the way it exits cleanly -- `SIGUSR1`, the soft stop -- and waits
