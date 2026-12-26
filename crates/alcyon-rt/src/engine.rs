@@ -5623,7 +5623,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     let ta = l.ms(Some(crate::txnlog::loop_now()));
     let answered = s.core().strm.log.data.is_some();
     // The request's body was shorter than its rules announced; whether none of it was sent.
-    let short = s.core().strm.txn.as_ref().filter(|t| t.req_len_long == crate::txn::LongLen::Short).map(|t| t.req_body_dropped);
+    let short = |s: &S| s.core().strm.txn.as_ref().filter(|t| t.req_len_long == crate::txn::LongLen::Short).map(|t| t.req_body_dropped);
     let srv_idx = s.route().target_server_idx.filter(|_| routed);
     let be_idx = s.route().backend_idx;
     let srv_be = s.route().srv_backend_idx;
@@ -5702,7 +5702,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             b"CC" => (0, 0, 0),
             // A body shorter than the length its rules announced: one, and the server's
             // connection counts as aborted when none of the body went to it (3.6-dev1, T720).
-            b"IH" | b"ID" if short.is_some() => (0, u64::from(short == Some(true)), 1),
+            b"IH" | b"ID" if short(s).is_some() => (0, u64::from(short(s) == Some(true)), 1),
             [b'C', _] => (1, 0, 0),
             _ => (0, 0, 0),
         };
@@ -17068,17 +17068,20 @@ impl EngineDispatcher<'_> {
 
     /// How the server side ended, if it has, for a response the server is sending.
     fn http_server_side(entry: &mut SessionEntry, proxies: &crate::table::Table, has_observe: bool, step_emit: Option<&LogEmit<'_>>) {
-        if entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.req_len_long == crate::txn::LongLen::Short) {
-            Self::short_request(entry, proxies, step_emit);
-        }
-        let srv_eof = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed);
+        let mut srv_eof = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed);
         let srv_err = entry.sess.srv_state == ScState::Error;
         let h2_child = entry.sess.is_h2_child();
         let srv_be_idx = entry.route.srv_backend_idx;
         let target_srv_idx = entry.route.target_server_idx;
-        let Some(txn) = entry.sess.core.strm.txn.as_mut() else {
+        let Some(mut txn) = entry.sess.core.strm.txn.as_mut() else {
             return;
         };
+        if txn.req_len_long == crate::txn::LongLen::Short {
+            Self::short_request(entry, proxies, step_emit);
+            srv_eof = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed);
+            let Some(t) = entry.sess.core.strm.txn.as_mut() else { return };
+            txn = t;
+        }
         // The write path set `SL` when a byte of the request could not reach the
         // server that has already sent a complete response and closed: the client
         // still sends its request (no `option http-buffer-request`) and the next
