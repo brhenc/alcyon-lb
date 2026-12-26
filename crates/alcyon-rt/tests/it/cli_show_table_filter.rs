@@ -385,3 +385,43 @@ fn t10_operators_and_signed_integer_keys() {
     assert_eq!(out, "\n", "T10d got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
     let _ = proc;
 }
+
+/// T281_ORACLE: `show table <unknown> key <k>` at `level user` answers `No such
+/// table` (the table lookup precedes the level check), and the key-type check precedes
+/// the level check too: a binary table answers the "other than ip, ipv6, string and
+/// integer" error, not `Permission denied`. `ptr` and the `data.*` filter path follow
+/// the same order. Measured on `HAProxy` 3.6-dev1 (with `T281_ORACLE=<haproxy>` this
+/// file runs against it).
+#[test]
+fn t281_oracle_user_level() {
+    let (proc, adm, _op, usr, _fe, err) = start();
+    seed(&adm);
+    // U1: unknown table, key action, level user.
+    let out = cli(&usr, "show table nosuch key 1.2.3.4");
+    assert_eq!(out, "No such table\n\n", "T281 U1 got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    // U2: binary table, key action, level user.
+    let out = cli(&usr, "show table be_bin key 01020304");
+    assert_eq!(out, "Showing keys from tables of type other than ip, ipv6, string and integer is not supported\n\n", "T281 U2 got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    // U3: real ip table, key action, level user (control: still requires operator).
+    let out = cli(&usr, "show table be_ip key 127.0.0.2");
+    assert_eq!(out, "Permission denied\n\n", "T281 U3 got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    // U4: bare dump and unknown table still answer at user level.
+    let out = cli(&usr, "show table be_ip");
+    check(
+        "T281 U4a",
+        &out,
+        &[
+            "# table: be_ip, type: ip, size:100, used:3",
+            "# contents not dumped due to insufficient privileges",
+        ],
+        &err,
+    );
+    let out = cli(&usr, "show table nosuch");
+    assert_eq!(out, "No such table\n\n", "T281 U4b got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    // U5: unknown table with a data filter, and a ptr that does not match.
+    let out = cli(&usr, "show table nosuch data.gpc0 gt 0");
+    assert_eq!(out, "No such table\n\n", "T281 U5a got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    let out = cli(&usr, "show table be_ip ptr 0x1");
+    assert_eq!(out, "No entry can be found matching ptr.\n\n", "T281 U5b got {out:?} stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+    let _ = proc;
+}
