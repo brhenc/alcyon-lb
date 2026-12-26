@@ -12,6 +12,11 @@ process per `.vtc` file, in parallel (`--jobs 16`). Reads each test's verdict fr
   2 more times (`--solo-retries 2`). It counts as lost only if it fails all solo retries.
 - A test annotated with `# flaky: <reason>` in `data/regtests_passing.txt` is reported as known
   flaky rather than failing the stage if it still fails alone.
+- A test annotated with `# force-features` passes only when its `feature cmd` conditions are not
+  evaluated (Alcyon's rustls build fails `ssllib_name_startswith(OpenSSL)`, for instance); it is
+  always run with `vtc_runner.py --force-features`. The two notes combine as
+  `# force-features; flaky: <reason>`. Without the mark such a test is a SKIP, and
+  `--add-passing` tries every SKIP once with the flag.
 - Newly passing tests are reported, not failed; `--add-passing` appends them to the list file
   in sorted order.
 - If `$ALCYON_REFERENCE` is unset or `$ALCYON_REFERENCE/haproxy/reg-tests` does not exist, the
@@ -50,12 +55,16 @@ DEFAULT_BINARY = os.path.join(
     "alcyon",
 )
 
+# The mark in the list file, and vtc_runner.py's option without its dashes.
+FORCE_FEATURES = "force-features"
+
 
 @dataclass
 class ListEntry:
     path: str
     comment: str = ""
     flaky_reason: str | None = None
+    force_features: bool = False
 
     def format_line(self) -> str:
         if self.comment:
@@ -93,16 +102,21 @@ def load_list(path: str) -> tuple[list[str], dict[str, ListEntry]]:
             seen_entry = True
             comment = ""
             flaky_reason: str | None = None
+            force_features = False
             if "#" in line:
                 left, right = line.split("#", 1)
                 rel = left.strip()
                 comment = right.strip()
-                if comment.lower().startswith("flaky:"):
-                    flaky_reason = comment.split(":", 1)[1].strip() or "known flaky"
+                note = comment
+                if note == FORCE_FEATURES or note.startswith(FORCE_FEATURES + ";"):
+                    force_features = True
+                    note = note[len(FORCE_FEATURES) + 1:].strip()
+                if note.lower().startswith("flaky:"):
+                    flaky_reason = note.split(":", 1)[1].strip() or "known flaky"
             else:
                 rel = stripped
             if rel:
-                entries[rel] = ListEntry(path=rel, comment=comment, flaky_reason=flaky_reason)
+                entries[rel] = ListEntry(rel, comment, flaky_reason, force_features)
     return headers, entries
 
 
@@ -194,6 +208,7 @@ def run_one(
     tmp_dir: str,
     tag: str,
     tracker: ProcessTracker,
+    force_features: bool = False,
 ) -> RunResult:
     if tracker.stop_event.is_set() or time.monotonic() >= deadline_mono:
         tracker.stop_event.set()
@@ -215,6 +230,8 @@ def run_one(
         json_path,
         vtc_path,
     ]
+    if force_features:
+        cmd.insert(2, "--" + FORCE_FEATURES)
     t0 = time.monotonic()
     timed_out = False
     proc: subprocess.Popen | None = None
@@ -358,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     headers, expected = load_list(args.list_path)
+    forced = {rel for rel, entry in expected.items() if entry.force_features}
     t0 = time.monotonic()
     deadline_mono = t0 + args.deadline
     tracker = ProcessTracker()
@@ -394,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
                         tmp_dir,
                         "p1",
                         tracker,
+                        rel in forced,
                     ): rel
                     for rel in vtc_files
                 }
@@ -408,10 +427,11 @@ def main(argv: list[str] | None = None) -> int:
 
             # Optional Pass 2 at lower concurrency for non-expected failures when updating the list.
             if args.add_passing:
+                # A SKIP is tried with --force-features; it stays a SKIP unless it passes that way.
                 other_fails = [
                     rel
                     for rel, res in sorted(results.items())
-                    if rel not in expected and res.status not in ("PASS", "SKIP")
+                    if rel not in expected and res.status != "PASS"
                 ]
                 if other_fails and not tracker.stop_event.is_set():
                     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.retry_jobs)) as pool:
@@ -427,12 +447,15 @@ def main(argv: list[str] | None = None) -> int:
                                 tmp_dir,
                                 "p2",
                                 tracker,
+                                results[rel].status == "SKIP",
                             ): rel
                             for rel in other_fails
                         }
                         for fut in concurrent.futures.as_completed(futs):
                             res = fut.result()
                             if res.status == "PASS":
+                                if results[res.rel].status == "SKIP":
+                                    forced.add(res.rel)
                                 results[res.rel] = res
 
             # Solo retries for committed passing tests that failed pass 1.
@@ -465,6 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                         tmp_dir,
                         f"s{attempt}",
                         tracker,
+                        rel in forced,
                     )
                     last_res = r
                     if r.status == "PASS":
@@ -521,7 +545,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  + {rel}")
         if args.add_passing:
             for rel in new_passes:
-                expected[rel] = ListEntry(path=rel)
+                force = rel in forced
+                expected[rel] = ListEntry(rel, FORCE_FEATURES if force else "", None, force)
             save_list(args.list_path, headers, expected)
             print(f"regtests: added {len(new_passes)} test(s) to {args.list_path} (total {len(expected)})")
 

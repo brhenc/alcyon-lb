@@ -101,6 +101,8 @@ struct Client {
     buf: Vec<u8>,
     /// How the connection was lost and when.
     lost: Option<(String, Instant)>,
+    /// The server's unidirectional streams and what came on each.
+    uni: Vec<(StreamId, Vec<u8>)>,
 }
 
 impl Client {
@@ -118,7 +120,7 @@ impl Client {
         sock.set_nonblocking(true).expect("nonblocking");
         let mut ep = Endpoint::new(std::sync::Arc::new(EndpointConfig::default()), None, true, None);
         let (handle, conn) = ep.connect(Instant::now(), client_cfg, server, "localhost").expect("connect");
-        Self { sock, ep, handle, conn, buf: vec![0u8; 65536], lost: None }
+        Self { sock, ep, handle, conn, buf: vec![0u8; 65536], lost: None, uni: Vec::new() }
     }
 
     fn connect(server: SocketAddr) -> Self {
@@ -240,6 +242,37 @@ impl Client {
     }
 }
 
+impl Client {
+    /// The identifier of the GOAWAY frame the server sent, if its control stream has one so far.
+    fn goaway(&mut self) -> Option<u64> {
+        while let Some(id) = self.conn.streams().accept(Dir::Uni) {
+            self.uni.push((id, Vec::new()));
+        }
+        for (id, got) in &mut self.uni {
+            let mut rs = self.conn.recv_stream(*id);
+            if let Ok(mut chunks) = rs.read(true) {
+                while let Ok(Some(ch)) = chunks.next(usize::MAX) {
+                    got.extend_from_slice(&ch.bytes);
+                }
+                let _ = chunks.finalize();
+            }
+            // Stream type 0 is the control stream; frames follow it.
+            let Some((0, mut b)) = got.split_first().map(|(ty, rest)| (*ty, rest)) else { continue };
+            loop {
+                let mut off = 0;
+                let Ok(ty) = alcyon_proto::h3::parse_varint(b, &mut off) else { break };
+                let Ok(len) = alcyon_proto::h3::parse_varint(b, &mut off) else { break };
+                let Some(payload) = b.get(off..off + usize::try_from(len).expect("length")) else { break };
+                if ty == 0x07 {
+                    return alcyon_proto::h3::parse_varint(payload, &mut 0).ok();
+                }
+                b = &b[off + payload.len()..];
+            }
+        }
+        None
+    }
+}
+
 /// A literal field line with a literal name (RFC 9204 4.5.6), static table only.
 fn lit(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     let mut n = Vec::new();
@@ -349,6 +382,59 @@ crate::h3_both_paths! {
         let mut cl = Client::connect(alcyon.quic);
         let id = cl.try_get().expect("first stream of a new connection");
         assert_eq!(cl.status(id, Duration::from_secs(3)), Some(200));
+    }
+}
+
+crate::h3_both_paths! {
+    /// The last request the limit allows is answered with a GOAWAY ahead of its response, as
+    /// `HAProxy` does (`qcs_attach_sc`, "max remote bidi stream reached"). Without it a client
+    /// that sent its next request at once put it on a connection about to close, and lost it.
+    fn max_total_announces_the_end_before_the_last_response() {
+        let alcyon = alcyon("tune.quic.fe.stream.max-total 3", "timeout client 10s");
+        let mut cl = Client::connect(alcyon.quic);
+        for n in 1..=3 {
+            assert_eq!(cl.goaway(), None, "before stream {n}");
+            let id = cl.try_get().unwrap_or_else(|| panic!("stream {n} not opened"));
+            assert_eq!(cl.status(id, Duration::from_secs(3)), Some(200), "stream {n}");
+        }
+        assert_eq!(cl.goaway(), Some(12), "no GOAWAY by the end of the last response");
+        let (why, _) = cl.closed(Duration::from_secs(3)).expect("closed after the third stream");
+        assert_eq!(why, "app 0x100");
+    }
+}
+
+crate::h3_both_paths! {
+    /// A stream past the limit does not count toward it: the requests the limit allows are all
+    /// answered before the connection closes. (`HAProxy` gives no credit for such a stream.)
+    fn a_stream_past_max_total_does_not_end_the_connection_early() {
+        let alcyon = alcyon("tune.quic.fe.stream.max-total 3", "timeout client 10s\n    timeout http-request 10s");
+        let mut cl = Client::connect(alcyon.quic);
+        let first = cl.conn.streams().open(Dir::Bi).expect("stream 1");
+        let req = get();
+        // Streams 2 and 3 have sent the first byte of their request only.
+        let slow: Vec<StreamId> = (0..2).map(|_| cl.conn.streams().open(Dir::Bi).expect("stream")).collect();
+        for id in &slow {
+            assert_eq!(cl.conn.send_stream(*id).write(&req[..1]).expect("write"), 1);
+        }
+        assert_eq!(cl.conn.send_stream(first).write(&req).expect("write"), req.len());
+        cl.conn.send_stream(first).finish().expect("finish");
+        assert_eq!(cl.status(first, Duration::from_secs(3)), Some(200));
+        // The first one is done with: its credit, if any comes, opens a fourth stream.
+        let mut extra = None;
+        cl.run_until(Duration::from_millis(300), |c| {
+            extra = c.try_get();
+            extra.is_some()
+        });
+        if let Some(id) = extra {
+            let _ = cl.status(id, Duration::from_millis(300));
+        }
+        for id in slow {
+            assert_eq!(cl.conn.send_stream(id).write(&req[1..]).expect("write"), req.len() - 1);
+            cl.conn.send_stream(id).finish().expect("finish");
+            assert_eq!(cl.status(id, Duration::from_secs(3)), Some(200), "{id}: {:?}", cl.lost);
+        }
+        let (why, _) = cl.closed(Duration::from_secs(3)).expect("closed after the third stream");
+        assert_eq!(why, "app 0x100");
     }
 }
 

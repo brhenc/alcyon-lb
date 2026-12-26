@@ -1070,14 +1070,16 @@ Implemented, each measured on the QUIC oracle (HAProxy 3.5-dev7-e6f616-55) and t
 `crates/alcyon-rt/tests/it/quic_knobs.rs` (both h3 paths) and `crates/alcyon-config/tests/it/quic_tune.rs`:
 `tune.quic.fe.sec.retry-threshold` (T492), `tune.quic.fe.max-idle-timeout` (transport parameter and
 idle close), `tune.quic.fe.stream.max-concurrent` (`initial_max_streams_bidi`),
-`tune.quic.fe.stream.max-total` (credit is the smaller of the two; the connection is closed with
-`H3_NO_ERROR` once that many request streams are done), `tune.quic.listen` (`off`: no UDP socket for
+`tune.quic.fe.stream.max-total` (credit is the smaller of the two; the last allowed request is
+answered with a GOAWAY ahead of its response, and the connection is closed with `H3_NO_ERROR` once
+that many request streams are done), `tune.quic.listen` (`off`: no UDP socket for
 a `quic4@`/`quic6@` bind, its frontend's other binds are served, no message as on HAProxy), and the
 bind keyword `quic-force-retry`.
 
 Gaps in what is implemented: a client that opens stream `max-total + 1` while earlier ones are
 still in flight gets the credit quinn-proto extends as streams end (HAProxy stops extending at the
-total); the connection is closed when the last allowed stream is done either way.
+total); on the `mux` path that stream is refused with `H3_REQUEST_REJECTED`, and it never cuts an
+allowed one short.
 `max-concurrent` above 100 still queues at 100 on the `mux` path (`mux_h3::MAX_CONCURRENT`).
 The `quic_enabled` fetch still answers `false` whatever `tune.quic.listen` says.
 

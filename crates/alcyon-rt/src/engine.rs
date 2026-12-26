@@ -17417,7 +17417,10 @@ impl EngineDispatcher<'_> {
         // The GOAWAY of a soft stop goes out in this pass: framed after the write, it was
         // what kept an idle owner from closing, nothing waking it to write it (T511).
         let goaway_before = h3.mux.goaway_sent.is_some();
-        if stopping && !fresh {
+        // The last request `tune.quic.fe.stream.max-total` allows is here: the GOAWAY leaves
+        // ahead of its response, so that the client opens another connection for the next one
+        // instead of losing it with this one (`qcs_attach_sc`).
+        if (stopping && !fresh) || ql.max_total_reached(h3.mux.next_request) {
             h3.mux.send_goaway();
         }
         ql.owner_send(conn, &mut h3.mux, |id| !served(id));
