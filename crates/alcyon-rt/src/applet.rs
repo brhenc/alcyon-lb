@@ -521,7 +521,10 @@ impl CliLevel {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         // One entry of a table, and what a ring holds: more than their names and sizes.
         let word = |n| cmd.split_whitespace().nth(n);
-        if (is("show table") && matches!(word(3), Some("key" | "ptr"))) || (is("show events") && word(2).is_some()) {
+        if is("show table") && matches!(word(3), Some("key" | "ptr")) {
+            return Self::User;
+        }
+        if is("show events") && word(2).is_some() {
             return Self::Operator;
         }
         for p in [
@@ -3566,9 +3569,15 @@ impl CliApplet {
                 return;
             }
         };
+        // `table_process_entry`: the type check and the level check happen before the
+        // entry dump, and the level check happens before the entry lookup is even used.
+        if self.level < CliLevel::Operator {
+            self.finish_err("Permission denied");
+            return;
+        }
         match table.get_entry(&key) {
             Ok(Some(_)) => {
-                // `CliLevel::required_for` has asked for `operator`. One entry: the dump streams it with the `key` filter.
+                // One entry: the dump streams it with the `key` filter.
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
