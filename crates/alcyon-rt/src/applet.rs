@@ -519,12 +519,9 @@ impl CliLevel {
     #[must_use]
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
-        // One entry of a table, and what a ring holds: more than their names and sizes.
-        let word = |n| cmd.split_whitespace().nth(n);
-        if is("show table") && matches!(word(3), Some("key" | "ptr")) {
-            return Self::User;
-        }
-        if is("show events") && word(2).is_some() {
+        // What a ring holds: more than its name and size. (One entry of a table needs the same
+        // level, but only after the table and key checks: `show_table_key` asks for it.)
+        if is("show events") && cmd.split_whitespace().nth(2).is_some() {
             return Self::Operator;
         }
         for p in [
@@ -3542,7 +3539,7 @@ impl CliApplet {
     }
 
     /// The `key <key>` path (`table_process_entry_per_key`): a single entry, or an error. The
-    /// level check happens only for a found entry (`table_process_entry`), matching `HAProxy`.
+    /// level check comes after the table and key checks (`table_process_entry`), as in `HAProxy`.
     fn show_table_key(
         &mut self,
         table: &alcyon_stick_table::table::StickTable,
@@ -3569,8 +3566,8 @@ impl CliApplet {
                 return;
             }
         };
-        // `table_process_entry`: the type check and the level check happen before the
-        // entry dump, and the level check happens before the entry lookup is even used.
+        // `table_process_entry`: the level is checked after the key type, and before the answer
+        // could tell whether the entry exists.
         if self.level < CliLevel::Operator {
             self.finish_err("Permission denied");
             return;
