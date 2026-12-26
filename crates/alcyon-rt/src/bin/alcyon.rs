@@ -997,11 +997,18 @@ fn main() {
         }
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
-        if let Err(e) = alcyon_rt::validate_tls(&config) {
-            for line in name_places(&config_starts, &e.to_string()).lines() {
-                config_alert(line);
+        if let Err(e) = alcyon_rt::validate_tls(&config, &config_starts) {
+            let text = e.to_string();
+            if text.starts_with("Proxy '") {
+                for line in text.lines() {
+                    config_alert_plain(line);
+                }
+            } else {
+                for line in name_places(&config_starts, &text).lines() {
+                    config_alert(line);
+                }
+                config_alert("Fatal errors found in configuration.");
             }
-            config_alert("Fatal errors found in configuration.");
             process::exit(1);
         }
         if warned {

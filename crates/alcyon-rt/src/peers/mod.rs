@@ -314,7 +314,7 @@ type SectionTls = (Option<Arc<BindTls>>, Vec<Option<Arc<ServerTls>>>);
 /// # Errors
 /// Those of the `bind` and `server` lines of a proxy.
 pub(crate) fn tls(section: &PeersSection, stores: &Arc<CrtStoreMap>, config: &Config) -> io::Result<SectionTls> {
-    let listener = section.tls.as_ref().map_or(Ok(None), |b| crate::engine::bind_tls_for(&section.local, b, stores, config))?;
+    let listener = section.tls.as_ref().map_or(Ok(None), |b| crate::engine::bind_tls_for(&section.local, b, stores, config, &[]))?;
     let peers = section.remotes.iter().map(|p| (p.name.as_str(), &p.connect));
     let peers = peers.chain(section.template.iter().map(|t| (&*t.name.fqdn, &t.connect))).chain([(section.local.as_str(), &section.local_connect)]);
     let peers = peers.map(|(name, connect)| {
