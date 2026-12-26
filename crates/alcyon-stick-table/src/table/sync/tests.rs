@@ -482,3 +482,18 @@ fn an_entry_learned_again_in_a_full_table_evicts_nothing() {
     assert!(t.get_entry(&StickKey::Integer(keys[4].into())).unwrap().is_some());
     assert_eq!(there(&t), t.len());
 }
+
+/// A panic while the order of the changes for peers is rewritten may leave a change out of it:
+/// the table says so, and the process does not go on with it (T622).
+#[test]
+fn a_panic_inside_the_order_of_changes_leaves_the_table_poisoned() {
+    let t = table(16);
+    bump(&t, 1);
+    assert!(!t.is_poisoned());
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _log = t.sync.as_ref().unwrap().log(3);
+        panic!("half-updated");
+    }));
+    assert!(r.is_err());
+    assert!(t.is_poisoned());
+}

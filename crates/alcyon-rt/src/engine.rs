@@ -18764,8 +18764,8 @@ impl EngineDispatcher<'_> {
     }
 
     /// The shared state a panic can have left half-changed, if any (T447): a lock the
-    /// panicking thread held is poisoned. Every lock a stream's run takes on structured data
-    /// is here; the others hold rate estimates only (`tasks/T447-progress.md`).
+    /// panicking thread held is poisoned. The locks not checked here, and what a panic
+    /// under them can leave behind: `tasks/T622-panic-containment-outside-stream-run.md`.
     fn shared_state_poisoned(&self) -> Option<&'static str> {
         let per_proxy = self.proxies.iter().find_map(|p| {
             p.stick_table.as_ref().is_some_and(|t| t.is_poisoned()).then_some("a stick table")
@@ -18775,6 +18775,7 @@ impl EngineDispatcher<'_> {
         per_proxy
             .or_else(|| self.idle_backend_pool.poisoned().then_some("the idle server connections"))
             .or_else(|| crate::ring::poisoned().then_some("a ring"))
+            .or_else(|| alcyon_stick_table::server_key::poisoned().then_some("the server names of stick tables"))
             .or_else(|| crate::crash::fault_poisoned().then_some("the alcyon.debug.panic lock"))
             .or_else(alcyon_sample::shared_state_poisoned)
     }
