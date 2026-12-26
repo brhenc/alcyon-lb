@@ -69,3 +69,11 @@ compile check with each gate once slice 2 is in.
 
 **Recommendation:** slices 1 to 3 first, FreeBSD leading and OpenBSD compiled along, then decide on
 the rest. It should not hold up M4 on Linux.
+
+## Found while porting (T737, same day)
+
+State and what is left: `tasks/T737-bsd-port.md`. Where the facts differ from the above:
+`rustix` 0.38 panics on a bound UNIX socket's address on FreeBSD; the BSDs' loopback does not
+deliver before the send returns, which several tests assume; OpenBSD does send all TCP
+connections of a shared port to one socket; `ring` runs on OpenBSD (TLS 1.3 and HTTP/3 served).
+
