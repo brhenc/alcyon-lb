@@ -80,14 +80,13 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
         alcyon_proto::H2StreamState::Reset(e) => Some(u32::from(e)),
         _ => None,
     };
-    let eom = stream.rx_htx.is_eom();
     // The head goes to the server as HTTP/1.1, and the body follows as the DATA frames
     // come (`pump_request_body`): with the length the client gave, else chunked, as
     // `HAProxy` writes it.
     let has_data = stream.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Data(_) | HtxBlock::RawData(_) | HtxBlock::Trailer(_)));
     // A CONNECT's DATA are the tunnel's, which no framing goes with (T692).
     // Every `content-length` the mux took is one length (E1), which it keeps.
-    let chunked = early_reset.is_none() && !stream.tunnel && stream.req_content_length.is_none() && (has_data || !eom);
+    let chunked = early_reset.is_none() && !stream.tunnel && stream.req_content_length.is_none() && (has_data || !stream.rx_htx.is_eom());
     let first_body = stream.rx_htx.blocks().iter().position(|b| matches!(b, HtxBlock::Eoh)).map_or(stream.rx_htx.blocks().len(), |i| i + 1);
     // `%U`, and the line `%r` prints, are those of the message the client sent:
     // `transfer-encoding: chunked` is added on output only, so the rules do not see it
@@ -119,7 +118,7 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
     Some(H2Dispatch {
         stream: H2ActiveStream {
             id: stream_id,
-            body: H2ReqBody { cursor: first_body, off: 0, chunked, done: early_reset.is_some() && eom, ..H2ReqBody::default() },
+            body: H2ReqBody { cursor: first_body, off: 0, chunked, done: early_reset.is_some() && stream.rx_htx.is_eom(), ..H2ReqBody::default() },
             chunk_out: chunked,
         },
         head,
@@ -921,17 +920,9 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
         if txn.local {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
-            if core.strm.log.connect.is_none()
-                && core.srv.is_none()
-                && core.srv_state == ScState::Init
-                && !core.retry_after.is_set()
-                && !core.queue.is_some()
-            {
-                // Client reset before server routing: `CR--`, status 400 when the request
-                // body had not ended (`open`), `-1` when `END_STREAM` was already received.
-                core.strm.log.term = Some(*b"CR");
-                core.strm.log.status = open.then_some(400);
-            } else {
+            // One whose rules were not over has its status and ending already
+            // (`EngineDispatcher::left_before_server`).
+            if !txn.wait_client_gone {
                 log_left_waiting(core);
             }
         } else {
@@ -950,19 +941,17 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
 }
 
 /// The client left a request no response came for: `400 ... CH--` once a server was connected
-/// to, `400 ... CR--` while the request was held for its body, and before a server took it
-/// `-1 ... CQ--` from the queue, `-1 ... CC--` otherwise (3.6-dev1, T704).
+/// to, and before a server took it `-1 ... CQ--` from the queue, `-1 ... CC--` otherwise
+/// (3.6-dev1, T704).
 fn log_left_waiting(core: &mut StreamCore) {
-    let held = core.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some());
     let queued = core.queue.leave();
     let log = &mut core.strm.log;
     if queued {
         log.queue.get_or_insert_with(crate::txnlog::loop_now);
     }
-    let (status, term) = match (log.connect.is_some(), held, queued) {
-        (true, ..) => (Some(400), *b"CH"),
-        (_, true, _) => (Some(400), *b"CR"),
-        (.., true) => (None, *b"CQ"),
+    let (status, term) = match (log.connect.is_some(), queued) {
+        (true, _) => (Some(400), *b"CH"),
+        (_, true) => (None, *b"CQ"),
         _ => (None, *b"CC"),
     };
     (log.status, log.term) = (status, Some(term));

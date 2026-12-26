@@ -3715,9 +3715,9 @@ impl TcpSession {
         // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
         // for the next streams (T437, H2-S).
         h2.streams.retain(|id, s| {
-            o.children.iter().any(|l| l.stream_id == *id)
+            !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
                 || !s.dispatched
-                || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
+                || o.children.iter().any(|l| l.stream_id == *id)
         });
         if h2.streams.is_empty() {
             h2.trim_idle();
@@ -4045,6 +4045,12 @@ impl TcpSession {
         } else {
             false
         }
+    }
+
+    /// Whether the client reset a stream that still waits for its turn: its rules are to run.
+    #[must_use]
+    pub fn h2_resets_waiting(&self) -> bool {
+        self.h2_ctx.as_ref().is_some_and(|h2| h2.undispatched_resets != 0)
     }
 
     pub fn enable_accept_proxy(&mut self, require_v2: bool) {

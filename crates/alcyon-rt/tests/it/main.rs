@@ -418,6 +418,7 @@ mod h2_cookie_merge;
 mod h2_pua_header;
 mod h2_field_validity;
 mod client_left_connecting;
+mod client_left_in_rules;
 mod client_timeout_between_retries;
 mod early_reply_upload;
 mod h2_head_bufsize;

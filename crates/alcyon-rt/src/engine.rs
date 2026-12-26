@@ -5611,6 +5611,11 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     let out = stream_out_diffs(s.core(), bin);
     let (t_queue, t_connect, t_data) = (l.ms(l.queue), l.ms(l.connect), l.ms(l.data));
     let t_request = l.ms(l.request).max(0);
+    // Failed for the frontend and its listener: a request that was never read whole, and one,
+    // whole, whose client left while a rule held it: no server was looked for and nothing
+    // answered it (`sess_set_term_flags`). One left with its body open is a 400 instead
+    // (`return_cli_abort`), which `HAProxy` does not count here.
+    let failed_req = l.request.is_none() || (status < 0 && s.core().strm.txn.as_ref().is_some_and(|t| t.wait_client_gone));
     let tw = if t_queue >= 0 { t_queue - t_request } else { -1 };
     let tc = if t_connect >= 0 { t_connect - t_queue } else { -1 };
     let tr = if t_data >= 0 { t_data - t_connect } else { -1 };
@@ -5626,7 +5631,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             if !keepalive_lost {
                 w.add(&fe.hrsp[class], 1);
             }
-            if s.core().strm.log.request.is_none() || (status == 400 && &term == b"CR") {
+            if failed_req {
                 w.add(&fe.ereq, 1);
             }
         }
@@ -5644,7 +5649,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     // increments, so its rows add up to the frontend's. No listener, or a proxy
     // without the option: `li_counters` is `None` and this is one comparison.
     if let Some(li) = proxies[s.route().proxy_idx].li_counters(s.facts().so_id_opt()) {
-        if http && (s.core().strm.log.request.is_none() || (status == 400 && &term == b"CR")) {
+        if http && failed_req {
             li.failed_req.fetch_add(1, Ordering::Relaxed);
         }
         if bin != 0 {
@@ -12436,8 +12441,11 @@ enum ContentEvalResult {
     SilentDrop(u8),
 }
 
-#[allow(clippy::too_many_lines)]
+/// The `tcp-request content` rules of `proxy`, from the one that waited. A request whose client
+/// left while they wait is waited for no longer: they run to their end, as the `http-request`
+/// rules do ([`EngineDispatcher::end_rule_wait`]).
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn eval_tcp_req_content_rules(
     proxy: &Proxy,
     fe_idx: usize,
@@ -12448,17 +12456,47 @@ fn eval_tcp_req_content_rules(
     start: usize,
     step_emit: Option<&LogEmit<'_>>,
 ) -> ContentEvalResult {
+    // Most proxies have none: no call for them.
     if proxy.tcp_req_content_rules.is_empty() {
         return ContentEvalResult::Done;
     }
+    let res = eval_tcp_req_content(proxy, fe_idx, proxies, registry, sess, now, start, step_emit);
+    if res != ContentEvalResult::Waiting || sess.facts.mode != Mode::Http || (!sess.has_htx && !sess.req_head_pending) {
+        return res;
+    }
+    // The end of the client's side alone ends this wait, whatever `abortonclose` says; what
+    // becomes of the request then is as for every rule.
+    let gone = client_left_rules(sess, proxies.get(fe_idx).is_none_or(|p| p.abortonclose));
+    if !gone && matches!(sess.cli_state, ScState::Ready | ScState::Established) {
+        return res;
+    }
+    if let Some(t) = sess.strm.txn.as_mut().filter(|_| gone) {
+        t.wait_client_gone = true;
+    }
+    sess.local.inspect_exp = now;
+    eval_tcp_req_content(proxy, fe_idx, proxies, registry, sess, now, start, step_emit)
+}
 
+#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
+fn eval_tcp_req_content(
+    proxy: &Proxy,
+    fe_idx: usize,
+    proxies: &crate::table::Table,
+    registry: &Registry,
+    sess: &mut TcpSession,
+    now: Tick,
+    start: usize,
+    step_emit: Option<&LogEmit<'_>>,
+) -> ContentEvalResult {
     let req_bytes = sess.core.req.readable();
     // An HTTP/2 or HTTP/3 head in its HTX alone is content (X4).
     let has_content = !req_bytes.is_empty() || sess.req_head_pending;
     let expired = sess.local.inspect_exp.is_expired(now);
     let client_closed = sess.cli_state == ScState::ShutR || sess.cli_state == ScState::Closed;
     // `tcp_inspect_request`: a full buffer has no room for the data a rule would wait for.
-    let can_wait = sess.local.inspect_exp.is_set() && !expired && !client_closed && !sess.core.req.is_full();
+    // (An HTTP client that left is the caller's matter: it needs to know that a rule waited.)
+    let can_wait = sess.local.inspect_exp.is_set() && !expired && !(client_closed && sess.facts.mode != Mode::Http) && !sess.core.req.is_full();
 
     // In HTTP mode `HAProxy` creates the stream, and so runs these rules, once the mux has a
     // whole, valid head (`h1_process_demux`): a connection closed, timed out or refused (400)
@@ -12623,7 +12661,7 @@ fn eval_tcp_req_content_rules(
                         if let Some(slot) = sess.core.strm.log.req_captures.get_mut(*id) {
                             *slot = Some(cut_at(&val, *len).into_owned());
                         }
-                        return eval_tcp_req_content_rules(proxy, fe_idx, proxies, registry, sess, now, rule_idx + 1, step_emit);
+                        return eval_tcp_req_content(proxy, fe_idx, proxies, registry, sess, now, rule_idx + 1, step_emit);
                     }
                 }
             }
@@ -16238,11 +16276,9 @@ impl EngineDispatcher<'_> {
         fc: Option<crate::proxy::ConnView<'_>>,
         has_observe: bool,
     ) -> Option<crate::stats_html::AdminAction> {
-        // An HTTP/2 connection serving a stream (or holding undispatched streams yet to be
-        // spawned) is not between requests: the streams are its children's, which end them (T280).
-        if entry.sess.h2_owner().is_some_and(|o| !o.children.is_empty())
-            || entry.sess.has_undispatched_h2_streams()
-        {
+        // An HTTP/2 connection serving a stream, or whose client reset one that waits for its
+        // turn, is not between requests: the stream is its child's, which ends it (T280).
+        if entry.sess.h2_owner().is_some_and(|o| !o.children.is_empty() || entry.sess.h2_resets_waiting()) {
             return None;
         }
         let Some(txn) = entry.sess.strm.txn.as_mut() else {
@@ -16410,20 +16446,19 @@ impl EngineDispatcher<'_> {
             return None;
         }
 
-        let tarpit_over = Self::tarpitted_client_left(entry, proxies, now);
-        let h2_reset = entry.sess.h2_child().is_some_and(|c| c.reset);
-        let rules_pending = entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req_rules_done);
-        if !tarpit_over && h2_reset && !rules_pending && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
+        // The rules of a request whose client left run to their end first, without waiting (below).
+        let rules_pending = |entry: &SessionEntry| entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req_rules_done);
+        let reset = entry.sess.h2_child().is_some_and(|c| c.reset);
+        if reset && !rules_pending(entry) && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
             return None;
         }
 
         // The HTTP/2 or HTTP/3 connection was lost under a stream (T682, T704). Seen before the
         // byte pass, which would pass the end on to the server as a FIN; an HTTP/2 client's
         // FIN is `h2_client_left`'s.
-        if !tarpit_over
-            && !rules_pending
-            && entry.sess.cli_state == ScState::Closed
+        if entry.sess.cli_state == ScState::Closed
             && entry.sess.ending == Some(crate::proxy::Ending::ClientAbort)
+            && !rules_pending(entry)
             && entry.sess.h2_child().map(|c| !c.stream.body.done).is_some_and(|open| crate::h2_bridge::abort_on_client_left(&mut entry.sess.core, open))
         {
             close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
@@ -16441,32 +16476,45 @@ impl EngineDispatcher<'_> {
             log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
         }
         if entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req_rules_done) && entry.sess.flags.has(sess_flags::TCP_INSPECT_DONE) {
-            if let Some(t) = entry.sess.strm.txn.as_mut() {
-                t.req_rules_done = true;
-            }
             let was_connected = track_connect && entry.sess.strm.log.connect.is_some();
-            admin = Self::connect_http_backend(entry, proxies, checks, pid, fdtab, poller, idle_pool, now, lb_snap, fc, step_emit);
-            log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
-            let sess = &mut entry.sess;
-            if let Some(t) = sess.core.strm.txn.as_mut() {
-                if t.body_wait.is_some() && !t.local {
-                    // Held for the body: the rules go on from the wait when it is here. Not
-                    // those of a request answered 408 at `timeout client`, whose wait stays
-                    // for the log (T717).
-                    t.req_rules_done = false;
-                } else {
+            // The wait the client left, if it did.
+            let mut left = None;
+            if reset || entry.sess.strm.txn.as_ref().is_some_and(|t| t.body_wait.is_some()) {
+                left = Self::end_rule_wait(entry, proxies, now);
+            }
+            loop {
+                if let Some(t) = entry.sess.strm.txn.as_mut() {
+                    t.req_rules_done = true;
+                }
+                admin = Self::connect_http_backend(entry, proxies, checks, pid, fdtab, poller, idle_pool, now, lb_snap, fc, step_emit);
+                let sess = &mut entry.sess;
+                let Some(t) = sess.core.strm.txn.as_mut() else { break };
+                if t.body_wait.is_none() || t.local {
                     // The rules have had their way with the head; it is final now.
                     t.req.measure_head_by(|| sess.core.req.eoh());
+                    break;
+                }
+                // Held for the body: the rules go on from the wait when it is here. Not
+                // those of a request answered 408 at `timeout client`, whose wait stays
+                // for the log (T717).
+                t.req_rules_done = false;
+                // The client was gone when the wait began: they go on at once. (Once: from
+                // then on no rule waits.)
+                let Some(w) = Self::end_rule_wait(entry, proxies, now) else { break };
+                left = Some(w);
+            }
+            if left.is_some_and(|w| !w.inspect) {
+                // It stays what the request was in when it ended, for the log (`waiting_entity`).
+                if let Some(t) = entry.sess.strm.txn.as_mut().filter(|t| t.wait_client_gone) {
+                    t.body_wait = left;
                 }
             }
-        }
-
-        // The stream the client reset is over with the tarpit's answer, which goes nowhere;
-        // a stream reset before dispatch ran its `http-request` rules and stops here without
-        // contacting a server.
-        let early_reset_done = h2_reset && rules_pending && entry.sess.strm.txn.as_ref().is_some_and(|t| t.req_rules_done);
-        if (tarpit_over || early_reset_done) && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
-            return admin;
+            log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
+            // The rules of the stream the client reset are over, and it with them; an answer of
+            // theirs goes nowhere.
+            if reset && !rules_pending(entry) && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
+                return admin;
+            }
         }
 
         // The response head, then whatever this pass made ready to move: a request the
@@ -16567,10 +16615,14 @@ impl EngineDispatcher<'_> {
                     txn.req = MsgState::Done;
                 }
             }
-            // `no option abortonclose`: a whole request still queued or connecting goes on
-            // to the server.
-            ScState::ShutR if !abortonclose && matches!(txn.req, MsgState::Head { body: crate::txn::Framing::None, .. }) => {
+            // `no option abortonclose`: a whole request, its body too, that is held by a rule,
+            // queued or connecting goes on to the server.
+            ScState::ShutR if !abortonclose && matches!(txn.req, MsgState::Head { .. }) => {
                 txn.close_after = true;
+                if request_body_open(&entry.sess.core, None) {
+                    close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
+                    return admin;
+                }
             }
             _ => {
                 close_http_session(entry, proxies, fdtab, poller, idle_pool, false);
@@ -16602,28 +16654,29 @@ impl EngineDispatcher<'_> {
         admin
     }
 
-    /// The client of a tarpitted request left: the tarpit is over, and the request logged as it
-    /// would have been at its end, `500 ... PT--` (`http_process_tarpit`, T704). Whether it did.
-    #[inline]
-    fn tarpitted_client_left(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick) -> bool {
-        let Some(w) = entry.sess.strm.txn.as_ref().and_then(|t| t.body_wait).filter(|w| w.tarpit) else { return false };
-        let fe = proxies.get(entry.route.proxy_idx);
-        let left = match entry.sess.cli_state {
-            ScState::Ready | ScState::Established => entry.sess.h2_child().is_some_and(|c| c.reset),
-            // Without `abortonclose` an HTTP/1 client that only ended its side still waits.
-            ScState::ShutR => entry.sess.is_h2_child() || fe.is_none_or(|p| p.abortonclose),
-            _ => true,
-        };
-        // `pause` holds a request the same way, and goes on with the rules behind it.
-        let rules = if w.backend { proxies.get(entry.route.backend_idx) } else { fe };
-        let tarpit = || rules.and_then(|p| p.http_req_rules.get(w.rule)).is_some_and(|r| matches!(r.action, alcyon_config::HttpReqAction::Tarpit { .. }));
-        if !left || !tarpit() {
-            return false;
+    /// The client of a request its rules hold (`wait-for-body`, `tarpit`, `pause`, `do-resolve`,
+    /// an `inspect-delay`) has left: the wait is over, no other begins, and the rules go on
+    /// (`ACT_OPT_FINAL`). Then the stream ends, with the status a rule gave it (`500 ... PT--`
+    /// after a tarpit, T704), else without looking for a server ([`Self::left_before_server`]).
+    /// The wait it ended; not again for the same request. Measured on `HAProxy` 3.6-dev1
+    /// (`tests/it/client_left_in_rules.rs`).
+    #[cold]
+    #[inline(never)]
+    fn end_rule_wait(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick) -> Option<crate::txn::BodyWait> {
+        if !client_left_rules(&entry.sess, proxies.get(entry.route.proxy_idx).is_none_or(|p| p.abortonclose)) {
+            return None;
         }
-        if let Some(w) = entry.sess.strm.txn.as_mut().and_then(|t| t.body_wait.as_mut()) {
+        let late = entry.sess.strm.log.term == Some(*b"cR");
+        let Some(t) = entry.sess.strm.txn.as_mut().filter(|t| !t.local && !t.aborted && (late || !t.wait_client_gone)) else { return None };
+        t.wait_client_gone = true;
+        if let Some(w) = t.body_wait.as_mut() {
             w.deadline = now;
         }
-        true
+        let wait = t.body_wait;
+        if late {
+            entry.sess.strm.log.term = Some(*b"CR");
+        }
+        wait
     }
 
     /// The client left before its response was complete: what `abortonclose` does with the
@@ -16661,6 +16714,8 @@ impl EngineDispatcher<'_> {
         let Some(txn) = s.core().strm.txn
             .as_ref()
             .filter(|t| !(t.local || t.aborted || t.req == MsgState::Tunnel || (t.rsp.is_done() && t.req.is_done())))
+            // One its rules still hold is `end_rule_wait`'s.
+            .filter(|t| t.req_rules_done)
         else {
             return false;
         };
@@ -16672,7 +16727,12 @@ impl EngineDispatcher<'_> {
             Some(_) => return false,
         };
         // A request with a body still coming is cut short whatever the option says.
-        let uploading = !txn.req.is_done() && !matches!(txn.req, MsgState::Head { body: crate::txn::Framing::None, .. });
+        let uploading = match txn.req {
+            MsgState::Head { body: crate::txn::Framing::None, .. } => false,
+            // (Not one whose body is all here, waiting for its server.)
+            MsgState::Head { .. } => request_body_open(s.core(), None),
+            req => !req.is_done(),
+        };
         if !reset && !uploading && !proxies.get(s.route().proxy_idx).is_none_or(|p| p.abortonclose) {
             return false;
         }
@@ -21298,7 +21358,7 @@ impl EngineDispatcher<'_> {
                             },
                             |w| w.deadline,
                         );
-                        if !deadline.is_expired(now) {
+                        if !deadline.is_expired(now) && !rule_waits_over(&entry.sess) {
                             if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline, tarpit: true, inspect: false, resolve: false });
                             }
@@ -21673,7 +21733,7 @@ impl EngineDispatcher<'_> {
                             None => crate::resolvers::dr_start(d.section_idx, d.prefer_ipv4, name, my_task, std::time::Instant::now()),
                         });
                         match step {
-                            crate::resolvers::DrStep::Wait if held.is_none_or(|w| !w.deadline.is_expired(now)) => {
+                            crate::resolvers::DrStep::Wait if held.is_none_or(|w| !w.deadline.is_expired(now)) && !rule_waits_over(&entry.sess) => {
                                 if held.is_none() {
                                     if let Some(t) = entry.sess.strm.txn.as_mut() {
                                         t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline: now.add(DO_RESOLVE_WAIT_MS), tarpit: false, inspect: false, resolve: true });
@@ -21938,7 +21998,7 @@ impl EngineDispatcher<'_> {
                             let ms = pause_ms(*time_ms, rc.expr.as_ref(), registry, &make_ctx!(&entry.sess));
                             (ms > 0).then(|| now.add(ms))
                         };
-                        if let Some(deadline) = deadline.filter(|d| !d.is_expired(now)) {
+                        if let Some(deadline) = deadline.filter(|d| !d.is_expired(now) && !rule_waits_over(&entry.sess)) {
                             if let Some(t) = entry.sess.strm.txn.as_mut() {
                                 t.body_wait = Some(crate::txn::BodyWait { backend: be_stage, rule: rule_idx, deadline, tarpit: true, inspect: false, resolve: false });
                             }
@@ -22346,28 +22406,13 @@ impl EngineDispatcher<'_> {
             }
         }
 
-        // A client that stopped writing while its body was awaited: `HAProxy` named the
-        // backend on its way past the switching rules and then the aborted client ends the
+        // The client left while a rule held the request, or reset its stream before a rule ran:
+        // `HAProxy` names the backend on its way past the switching rules and then ends the
         // stream, so no server is picked or connected and nothing is written back to a client
-        // that has gone (`http_wait_for_msg_body` leaves the wait on `SC_FL_EOS`/`SC_FL_ERROR`,
-        // and the request never reaches the server). The wait's own `ClientGone` recorded it
-        // on the transaction (`wait_client_gone`, alongside the `CR` it wrote for the log);
-        // that flag, not the log, decides here. Measured on the reference for a chunked body
-        // abandoned after `0\r\n`: `fe be/<NOSRV> 0/-1/-1/-1/0 400 0 - - CR--`, no bytes.
-        // One that is only late (`wait-for-body no-fail` ended by `timeout client`, `cR`) is told.
+        // that has gone. Whoever ended the wait recorded it on the transaction
+        // (`wait_client_gone`); that flag, not the log, decides here.
         if entry.sess.strm.txn.as_ref().is_some_and(|t| t.wait_client_gone) {
-            if entry.sess.strm.log.term == Some(*b"cR") {
-                reply_error(entry, proxies, 400, step_emit);
-                return None;
-            }
-            entry.sess.strm.log.status = Some(400);
-            if let Some(txn) = entry.sess.strm.txn.as_mut() {
-                txn.close_after = true;
-                txn.aborted = true;
-            }
-            entry.sess.cli_state = ScState::Closed;
-            entry.sess.srv_state = ScState::Closed;
-            return None;
+            return Self::left_before_server(entry, proxies, step_emit);
         }
 
         // `retry-on <status>`: the request is kept, once it is sent, to be sent again on an
@@ -22538,13 +22583,33 @@ impl EngineDispatcher<'_> {
         if !names_done && (lower || srv_table.is_some()) {
             entry.sess.req.edit_keeping_lines(|head, eoh| rewrite_header_names_before(head, eoh, srv_table, lower));
         }
-        // An H2 stream reset by the client before dispatch ran all frontend and backend
-        // `http-request` rules and chose its backend, but must never connect to a server:
-        // `h2_stream_reset` aborts it right after `connect_http_backend` returns.
+        Self::route_to_server(entry, proxies, fdtab, poller, idle_pool, now, be_idx, cookie_server, lb_snap, step_emit)
+    }
+
+    /// The end of a request whose client left before a server was looked for
+    /// ([`Self::end_rule_wait`]). Measured on 3.6-dev1: `-1 ... CR--`, or `400 ... CR--` when its
+    /// body was still coming, and no bytes. One that is only late (`wait-for-body no-fail` ended
+    /// by `timeout client`, `cR`) is told.
+    #[cold]
+    #[inline(never)]
+    fn left_before_server<T>(entry: &mut SessionEntry, proxies: &crate::table::Table, step_emit: Option<&LogEmit<'_>>) -> Option<T> {
+        if entry.sess.strm.log.term == Some(*b"cR") {
+            reply_error(entry, proxies, 400, step_emit);
+            return None;
+        }
+        entry.sess.strm.log.status = request_body_open(&entry.sess.core, entry.sess.h2_child()).then_some(400);
+        entry.sess.strm.log.term = Some(*b"CR");
+        // The connection of a stream that was reset goes on: `h2_stream_reset` ends the stream.
         if entry.sess.h2_child().is_some_and(|c| c.reset) {
             return None;
         }
-        Self::route_to_server(entry, proxies, fdtab, poller, idle_pool, now, be_idx, cookie_server, lb_snap, step_emit)
+        if let Some(txn) = entry.sess.strm.txn.as_mut() {
+            txn.close_after = true;
+            txn.aborted = true;
+        }
+        entry.sess.cli_state = ScState::Closed;
+        entry.sess.srv_state = ScState::Closed;
+        None
     }
 
     /// A header `HAProxy` fails the request over (`return_int_err`) did not fit: the 500.
@@ -24657,12 +24722,47 @@ fn add_req_connection(sess: &mut crate::proxy::StreamCore, facts: &crate::proxy:
     }
 }
 
+/// Whether the client of a request left while its rules run: it reset its HTTP/2 stream, its
+/// connection was lost, or it ended its side with `abortonclose` or before the end of the
+/// request's body. Not one that timed out.
+#[cold]
+#[inline(never)]
+fn client_left_rules(sess: &TcpSession, abortonclose: bool) -> bool {
+    match sess.cli_state {
+        ScState::Ready | ScState::Established => sess.h2_child().is_some_and(|c| c.reset),
+        ScState::ShutR => abortonclose || sess.is_h2_child() || request_body_open(&sess.core, sess.h2_child()),
+        _ => matches!(sess.ending, None | Some(crate::proxy::Ending::ClientAbort)),
+    }
+}
+
+/// Whether the body of a request its rules have not released is still coming.
+#[cold]
+#[inline(never)]
+fn request_body_open(core: &crate::proxy::StreamCore, child: Option<&crate::proxy::H2Child>) -> bool {
+    if let Some(c) = child {
+        return !c.stream.body.done;
+    }
+    let Some(MsgState::Head { body, .. }) = core.strm.txn.as_ref().map(|t| t.req) else { return false };
+    let data = &core.req.readable()[req_head_len(core)..];
+    match body {
+        crate::txn::Framing::None => false,
+        crate::txn::Framing::Length(n) => n > data.len() as u64,
+        framing => crate::txn::read_body(framing, data, &mut Vec::new()) != crate::txn::BodyProgress::Complete,
+    }
+}
+
+/// Whether no rule of this request waits any longer: its client left
+/// ([`EngineDispatcher::end_rule_wait`]). One that is only late (`cR`) is waited for.
+fn rule_waits_over(sess: &TcpSession) -> bool {
+    sess.strm.txn.as_ref().is_some_and(|t| t.wait_client_gone) && sess.strm.log.term != Some(*b"cR")
+}
+
 /// `wait-for-handshake`: whether the request waits. It is held as for a body, so `timeout
 /// client` ends the wait with a 408.
 #[cold]
 #[inline(never)]
 fn hold_for_handshake(sess: &mut TcpSession, backend: bool, rule: usize) -> bool {
-    let wait = sess.early_pending().then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
+    let wait = (sess.early_pending() && !rule_waits_over(sess)).then_some(crate::txn::BodyWait { backend, rule, deadline: Tick::ETERNITY, tarpit: false, inspect: false, resolve: false });
     if let Some(t) = sess.strm.txn.as_mut() {
         t.body_wait = wait;
     }
@@ -24853,7 +24953,7 @@ fn wait_for_request_body<S: StreamSlot>(
         BodyWait::Malformed
     } else if progress == crate::txn::BodyProgress::Complete || enough || full {
         BodyWait::Ready
-    } else if !matches!(s.core().cli_state, ScState::Ready | ScState::Established) {
+    } else if !matches!(s.core().cli_state, ScState::Ready | ScState::Established) || s.child().is_some_and(|c| c.reset) {
         BodyWait::ClientGone
     } else if deadline.is_expired(now) {
         BodyWait::TimedOut
@@ -24872,6 +24972,7 @@ fn wait_for_request_body<S: StreamSlot>(
     }
     let pending = matches!(outcome, BodyWait::Pending);
     let ready = matches!(outcome, BodyWait::Ready);
+    let here = matches!(s.core().cli_state, ScState::Ready | ScState::Established) && !s.child().is_some_and(|c| c.reset);
     for txn in s.core_mut().strm.txn.as_mut() {
         // (Ended by `timeout client`, the wait stays what the request was in: `waiting_entity`.)
         let late = matches!(outcome, BodyWait::TimedOut) && txn.wait_client_gone;
@@ -24879,7 +24980,7 @@ fn wait_for_request_body<S: StreamSlot>(
         txn.body_wait = (pending || late).then_some(crate::txn::BodyWait { backend, rule, deadline, tarpit: false, inspect: false, resolve: false });
         if ready {
             // (The body's end came with the client's timeout.)
-            txn.wait_client_gone = false;
+            txn.wait_client_gone &= !here;
             txn.req_body = Some(match in_place {
                 Some(_) => crate::txn::ReqBody::InPlace(body_len),
                 None => crate::txn::ReqBody::Owned(std::mem::take(&mut body)),

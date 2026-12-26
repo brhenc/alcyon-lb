@@ -4,8 +4,8 @@
 //! is dispatched): must run the full stream path (frontend/backend `http-request` rules,
 //! `set-var`, `capture`, `track-sc`, backend selection, `show stat` counters, all log options),
 //! never connect to a backend server (`lbtot=0`, 0 accepted connections), and log `CR--` with
-//! status `-1` when `END_STREAM` was set (`hrsp_other`, `ereq=0`) or `400` when the request
-//! body was still open (`hrsp_4xx`, `ereq=1`), `fs.id`, `fs.aborted=1`, `fs.rst_code=<err>`.
+//! status `-1` when `END_STREAM` was set (`hrsp_other`, one more `ereq`) or `400` when the request
+//! body was still open (`hrsp_4xx`, no `ereq`), `fs.id`, `fs.aborted=1`, `fs.rst_code=<err>`.
 //!
 //! Covers the race behind `reg-tests/sample_fetches/h2_stream_state.vtc`.
 //! Set `T281_ORACLE=/path/to/haproxy` to run against HAProxy 3.6-dev1: every test passes
@@ -213,7 +213,7 @@ fn same_packet_headers_and_rst_stream_runs_full_stream_across_log_options() {
         std::thread::sleep(Duration::from_millis(150));
         drain_udp(&udp);
 
-        // 1) END_STREAM set (flags=0x5): status -1, CR--, hrsp_other, ereq=0.
+        // 1) END_STREAM set (flags=0x5): status -1, CR--, hrsp_other, ereq + 1.
         {
             let mut c = h2_connect(fe);
             let mut burst = frame(0x1, 0x5, 1, &get_headers("/one"));
@@ -241,7 +241,7 @@ fn same_packet_headers_and_rst_stream_runs_full_stream_across_log_options() {
             );
         }
 
-        // 2) No END_STREAM (flags=0x4, open body): status 400, CR--, hrsp_4xx, ereq=1.
+        // 2) No END_STREAM (flags=0x4, open body): status 400, CR--, hrsp_4xx, no ereq.
         {
             let mut c = h2_connect(fe);
             let mut burst = frame(0x1, 0x4, 1, &get_headers("/one"));
