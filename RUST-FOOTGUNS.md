@@ -4,23 +4,38 @@ Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 -->
 # Rust footguns: how a safe Rust program still goes down
 
-Written 2026-10-17 for operators and reviewers; brought up to date with the code 2026-11-09.
+Written 2026-10-17 for operators and reviewers; brought up to date with the code 2026-11-09
+(panics and locks: 2026-12-26).
 Rust removes the memory-corruption bugs that turn a C proxy's crash into a remote code
 execution: use-after-free, buffer overflows, NULL dereferences. It does not remove crashes.
-Rust's answer to "this cannot go on" is to **stop the process**, and in Alcyon one process
-serves every connection. A crash an attacker can cause whenever they like is a denial of
+Rust's answer to "this cannot go on" is a panic or an abort, and in Alcyon one process
+serves every connection: some of these cost one stream, the rest the whole proxy. A crash an attacker can cause whenever they like is a denial of
 service. This file lists the ways that can happen, what Alcyon does about each today, and what
 is still open (T357).
 
-## 1. Why one failure takes down everything
+## 1. What one failure takes down
 
 - Alcyon serves from **one process with N worker threads** (one per core, `nbthread`). Each
   connection belongs to one thread. With `-W -S`, or `-W` with `user` / `group` / `chroot`, a
   master process runs beside it and starts it; plain `-W` and the default mode have no master.
-- Alcyon turns **every panic into an abort of the whole process** (`crates/alcyon-rt/src/crash.rs`,
-  T238). That is deliberate and matches HAProxy's `BUG_ON()`. Left to Rust's default, a panic
-  ends only its own thread: the proxy went on with fewer threads and, with one thread, exited
-  0, so systemd saw a clean stop and did not restart it.
+- **A panic while a stream is processed ends that stream only** (T447, `crash::contain` in
+  `crates/alcyon-rt/src/crash.rs`). The client's stream is closed without an answer, `eint` counts
+  it, an `[ALERT]` line on stderr says that the process serves on, and the worker goes on.
+- **Everything else aborts the whole process** (T238), which matches HAProxy's `BUG_ON()`:
+  - a panic outside a stream's run: accepting a connection and its `tcp-request connection`
+    rules, reading the frames of an HTTP/2 or HTTP/3 connection, the QUIC listener, the CLI,
+    resolvers, health checks (T622);
+  - a stream's panic while it held one of the locks `shared_state_poisoned` (`engine.rs`) lists: stick
+    tables, load balancers, server retry counters, idle server connections, rings, maps and ACLs,
+    variables, userlists;
+  - a second panic, while the stream is being closed;
+  - a failed allocation (section 2) and a stack overflow (section 5), which do not unwind.
+
+  Left to Rust's default, a panic would end only its own thread: the proxy went on with fewer
+  threads and, with one thread, exited 0, so systemd saw a clean stop and did not restart it.
+- Containment is the second line of defence, **not permission to panic**. A client that can trigger one
+  at will still ends its own streams with no answer and fills the log, and the same code may also
+  run outside a stream.
 - When the serving process dies, a master logs `Current worker (<pid>) exited with code 134
   (Aborted)`, stops any other workers and exits 134, as HAProxy's does (`exit-on-failure`,
   `bin/alcyon/master.rs`); without a master the process itself exits 134. The example systemd
@@ -28,7 +43,7 @@ is still open (T357).
   but **every open connection on every thread is lost** and new ones are refused until it has
   restarted.
 
-So "kills the worker" means the whole proxy, for a moment, for every visitor.
+So where this file says "aborts", it means the whole proxy, for a moment, for every visitor.
 
 ## 2. A failed memory allocation aborts the process
 
@@ -50,7 +65,7 @@ When malloc actually returns NULL on Linux:
 |---|---|
 | Default overcommit (`vm.overcommit_memory=0`), memory runs out | malloc rarely fails; the kernel OOM killer SIGKILLs the biggest process instead. The same happens to HAProxy. |
 | **`-m <megs>`** (Alcyon sets `RLIMIT_DATA`, as HAProxy does), `ulimit -d` / `-v`, or `vm.overcommit_memory=2` | malloc returns NULL. A pooled buffer or session that cannot be had fails its stream (below); any other allocation aborts, where HAProxy would fail one stream. |
-| **One request for a huge size** (a length read off the wire and passed to `Vec::with_capacity`) | fails at once **even with plenty of free memory**, so it aborts; above `isize::MAX` it is a `capacity overflow` panic, so it aborts too. This needs no memory pressure at all, so it is the attacker's best tool. |
+| **One request for a huge size** (a length read off the wire and passed to `Vec::with_capacity`) | fails at once **even with plenty of free memory**, so it aborts; above `isize::MAX` it is a `capacity overflow` panic, which costs the stream or the process (section 1). This needs no memory pressure at all, so it is the attacker's best tool. |
 | Slow, unbounded growth (a buffer, a table, a list that is never trimmed) | ends with the OOM killer, as in C. |
 
 What protects Alcyon today:
@@ -74,11 +89,12 @@ Still open:
 - What stays on the heap and is infallible: rustls 0.23 on QUIC and the log forwarder, the
   HPACK / QPACK decoders, and std internals (tradeoff.md §6.13, §6.22, §6.23). A failure there
   aborts.
-- No audit yet of every allocation whose size an attacker controls (T357).
+- Allocations whose size comes from outside were audited on 2026-12-27 (T357): each length is checked before
+  memory is taken. Not covered: rustls and the quinn transport inside.
 
-## 3. Panics: ordinary operations that stop the process
+## 3. Panics: ordinary operations that end a stream or the process
 
-Each of these is a panic, so (section 1) it aborts the whole proxy:
+Each of these is a panic. In a stream's run it costs that stream, elsewhere the whole proxy (section 1):
 
 | operation | panics when |
 |---|---|
@@ -93,17 +109,13 @@ Each of these is a panic, so (section 1) it aborts the whole proxy:
 | `unreachable!()`, `panic!()`, `assert!()` | the "impossible" happens |
 
 Today:
-- `clippy::panic`, `todo` and `unimplemented` are set to warn in the root `Cargo.toml`'s
-  `[workspace.lints]`, but only alcyon-mmsg and alcyon-quic inherit that section; the other
-  crates have lint sections of their own without them, so in most of the code they are off.
-  Warnings fail `make lint` (`-D warnings`) but not the check-in gate, whose lint stage fails only
-  on clippy errors; clippy reports about 2,040 warnings today (T629).
-- `unwrap_used`, `expect_used`, `indexing_slicing` and `arithmetic_side_effects` are **not**
-  enabled.
-- `src/` has about 437 `.unwrap()` and 675 `.expect(` sites (2026-11-09, unit tests included).
-  A static and fuzzed sweep of the request path (T357a, 2026-10-17) found no panic a client can
-  reach; measuring the rest and turning those lints to `deny` in the data-path crates is still
-  open (T357).
+- alcyon-proto, alcyon-quic, alcyon-sample, alcyon-sched and alcyon-tls refuse `unwrap_used`,
+  `expect_used` and `panic` outside tests (`deny` in `lib.rs`). alcyon-rt and alcyon-config do not yet
+  (T725).
+- Other lints only warn, and the check-in gate fails on clippy errors, not on warnings (T724, T629).
+- `indexing_slicing`, `string_slice` and `arithmetic_side_effects` are **not** enabled: there are
+  thousands of places (counts and order in T750 and T621).
+- A static and fuzzed sweep of the request path (T357a, 2026-10-17) found no panic a client can reach.
 
 ## 4. Integer overflow is silent in release builds
 
@@ -144,8 +156,12 @@ Today:
 
 ## 7. Smaller ones
 
-- **Mutex poisoning:** after a panic, `lock().unwrap()` panics again. This doesn't matter for
-  Alcyon, because the first panic already aborted.
+- **Mutex poisoning:** after a panic under a lock, `lock().unwrap()` panics again, and what the lock
+  protects may be half-changed. A stream's panic no longer ends the process, so this matters: if a
+  lock on the list in section 1 is poisoned, the process aborts. The other locks a stream can take
+  are taken so that they do not panic again (`PoisonError::into_inner`, or skipped), but the process
+  then serves on with whatever they hold. T622 lists them; a new lock in a stream's path goes on one of
+  the two lists.
 - **Hash flooding:** `std::collections::HashMap` uses a keyed SipHash, so it is safe. A fast
   unkeyed hasher on attacker-chosen keys would be an `O(n²)` DoS. The only one in the graph is
   FxHash (`rustc-hash`), through quinn-proto, which keeps it to keys it creates itself (its own

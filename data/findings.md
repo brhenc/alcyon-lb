@@ -15,7 +15,7 @@ needs `fixed_on`; `fixed` (time) feeds the mean time to fix. Check with
 never an open finding. Then `python3 tools/findings.py --md` and commit the CSVs and this file.
 
 ```
-== (a) open findings: 1 of 118
+== (a) open findings: 1 of 119
 severity     parity  total
 critical          0      0
 high              0      0
@@ -37,11 +37,11 @@ day               vv-battery           vv-soak          vv-probe           redte
 2026-12-23                 0                 0                 2                 0                 0                 1                 0                 0
 2026-12-24                 0                 0                 6                 0                 0                 0                 0                 0
 2026-12-25                 0                 0                 2                 0                 0                 0                 2                 3
-2026-12-26                 0                 0                 1                 0                 0                 0                 9                 3
+2026-12-26                 1                 0                 1                 0                 0                 0                 9                 3
 
 == (c) clean hours since the method's last new finding (runs on the main lineage)
 method               hours  last finding     runs
-vv-battery             1.4  2026-11-01 02:27 1
+vv-battery             0.0  2026-12-26 22:25 0
 vv-soak                7.9  2026-11-01 00:18 1
 vv-probe               0.0  2026-12-26 22:30 0
 vv-recheck             1.3  never            9
@@ -52,5 +52,5 @@ review                 0.0  2026-12-26 18:30 0
 gate                   0.0  2026-12-26 22:30 0
 
 == (d) mean time found -> fixed
-94.1 h over 88 findings with both timestamps (115 fixed in all)
+93.1 h over 89 findings with both timestamps (116 fixed in all)
 ```
