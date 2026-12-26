@@ -3046,7 +3046,7 @@ impl TcpSession {
     /// a PROXY header or `tcp-request session set-src` made it, else the connection's.
     #[must_use]
     pub fn request_hardening(&self) -> u32 {
-        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_src().or(self.facts.fc_src))
+        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_addr.as_deref().and_then(|a| a.src.as_ref()).or(self.facts.fc_src.as_ref()))
     }
 
     /// The session's source address (`sess->src`), `None` when not set at session level.
@@ -4332,11 +4332,17 @@ impl TcpSession {
     /// before any of it is: each trailer line ended by a lone LF ends by CRLF
     /// ([`txn::MsgState::trailer_bare_lf`]), each chunk-size line loses its extension
     /// ([`txn::MsgState::canonical_chunk_lines`]).
+    #[inline]
     fn rewrite_req_chunk_framing(&mut self) {
-        self.end_req_trailer_lines_with_crlf();
-        if self.facts.mode != Mode::Http {
-            return;
+        if self.facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| self.req_msg(t).is_chunked()) {
+            self.rewrite_chunked_req();
         }
+    }
+
+    /// [`Self::rewrite_req_chunk_framing`] of a request that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_req(&mut self) {
+        self.end_req_trailer_lines_with_crlf();
         let Some(t) = &self.strm.txn else { return };
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
@@ -4350,12 +4356,22 @@ impl TcpSession {
 
     /// [`Self::rewrite_req_chunk_framing`] for a chunked response body in `rep`, once its
     /// head has been processed: each chunk-size line loses its extension.
+    #[inline]
     pub fn rewrite_rep_chunk_framing(&mut self, hardening: u32) {
         if self.facts.mode != Mode::Http {
             return;
         }
         let Some(t) = &mut self.core.strm.txn else { return };
         t.rsp_hardening = hardening;
+        if t.rsp.is_chunked() {
+            self.rewrite_chunked_rep(hardening);
+        }
+    }
+
+    /// [`Self::rewrite_rep_chunk_framing`] of a response that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_rep(&mut self, hardening: u32) {
+        let Some(t) = &self.core.strm.txn else { return };
         t.rsp.refuse_trailers(self.core.rep.readable_mut(), hardening);
         let n = t
             .rsp
@@ -4474,9 +4490,6 @@ impl TcpSession {
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
     /// CRLF, before any of it is forwarded (see [`txn::MsgState::trailer_bare_lf`]).
     fn end_req_trailer_lines_with_crlf(&mut self) {
-        if self.facts.mode != Mode::Http {
-            return;
-        }
         let Some(t) = &self.core.strm.txn else { return };
         while let Some(at) = self.req_msg(t).trailer_bare_lf(self.core.req.readable()) {
             let mut fixed = Vec::with_capacity(at + 2);
@@ -5218,7 +5231,15 @@ impl TcpSession {
     /// connection when they had to be and are not. A PROXY or NetScaler header still to come
     /// is not the preface: the bytes are looked at once the header is taken off them, and
     /// that may be the only time, everything having come in one read.
+    #[inline]
     fn detect_h2_preface(&mut self) -> bool {
+        (self.req.readable().first() == Some(&H2_CONN_PREFACE[0]) || self.h2_preface_pending()) && self.start_h2_on_preface()
+    }
+
+    /// [`Self::detect_h2_preface`] of a request whose first byte is the preface's, or on a
+    /// connection that owes one.
+    #[inline(never)]
+    fn start_h2_on_preface(&mut self) -> bool {
         if self.req.readable().starts_with(H2_CONN_PREFACE) && !self.handshake_pending() {
             // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
             // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
