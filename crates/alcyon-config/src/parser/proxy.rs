@@ -1555,6 +1555,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     };
     let mut guid_prefix: Option<String> = None;
@@ -1947,6 +1949,14 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 bind.ciphersuites = Some(a.text.clone());
                 i += 1;
             }
+            "curves" => {
+                bind.curves = Some(arg(i, "missing curve suite")?.text.clone());
+                i += 1;
+            }
+            "ecdhe" => {
+                bind.ecdhe = Some(arg(i, "missing named curve")?.text.clone());
+                i += 1;
+            }
             "prefer-client-ciphers" => {
                 bind.prefer_client_ciphers = true;
             }
@@ -1963,6 +1973,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
     // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
     // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
     // after the other and the next `bind` line goes on from the last of these.
+    if bind.ssl {
+        super::default_bind_lists(&mut bind);
+    }
     let mut binds = Vec::new();
     let mut idx = 0usize;
     for el in &elements {

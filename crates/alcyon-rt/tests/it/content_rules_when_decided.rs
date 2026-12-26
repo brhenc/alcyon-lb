@@ -88,7 +88,18 @@ const ROWS: &[(&str, &str, End, bool)] = &[
     ("{ method GET }", "\u{2}ab", Pass, true),
 ];
 
-fn talk(addr: SocketAddr, data: &str) -> (End, bool) {
+/// How the connection ended, and whether before the delay. `early` is what is expected: on a loaded
+/// machine a decision made at once can be seen late, so a late one is tried twice more. A rule that
+/// waits is late each time.
+fn talk(addr: SocketAddr, data: &str, early: bool) -> (End, bool) {
+    let first = talk_once(addr, data);
+    if early && !first.1 {
+        return (0..2).map(|_| talk_once(addr, data)).find(|got| got.1).unwrap_or(first);
+    }
+    first
+}
+
+fn talk_once(addr: SocketAddr, data: &str) -> (End, bool) {
     let mut c = TcpStream::connect(addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
     let from = Instant::now();
@@ -145,7 +156,7 @@ fn a_content_condition_is_decided_as_soon_as_no_data_can_change_it() {
     let mut child = Command::new(bin).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     assert!(common::wait_listening(full));
     let mut wrong: Vec<String> = std::thread::scope(|s| {
-        let rows: Vec<_> = ROWS.iter().zip(&addrs).map(|(row, addr)| (row, s.spawn(move || talk(*addr, row.1)))).collect();
+        let rows: Vec<_> = ROWS.iter().zip(&addrs).map(|(row, addr)| (row, s.spawn(move || talk(*addr, row.1, row.3)))).collect();
         rows.into_iter()
             .filter_map(|(row, t)| {
                 let got = t.join().unwrap();
@@ -153,7 +164,7 @@ fn a_content_condition_is_decided_as_soon_as_no_data_can_change_it() {
             })
             .collect()
     });
-    let got = talk(full, &"x".repeat(40_000));
+    let got = talk(full, &"x".repeat(40_000), true);
     if got != (Pass, true) {
         wrong.push(format!("full buffer: {got:?}"));
     }

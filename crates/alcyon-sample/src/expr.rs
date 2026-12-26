@@ -17,6 +17,8 @@ pub struct Expr {
     pub fetch_args: Vec<String>,
     pub converters: Vec<(String, Vec<String>)>,
     pub matcher: Option<Matcher>,
+    /// Explicit `-u <id>` unique identifier for this ACL expression, if given.
+    pub unique_id: Option<i32>,
     /// The other `acl` lines of the same name: an ACL declared several times matches if
     /// any of its lines does (`find_acl_by_name` + `acl_exec_cond` walk the whole list).
     pub alternates: Vec<Expr>,
@@ -35,6 +37,85 @@ const CONST_FETCHES: [&str; 7] = ["str", "int", "bin", "bool", "ipv4", "ipv6", "
 /// `is_idchar` (include/haproxy/tools.h): what a fetch or converter name may contain.
 fn is_idchar(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+' | ':')
+}
+
+/// Parses the integer argument of ACL `-u <id>` as `HAProxy`'s `strtol(arg, &end, 10)`
+/// cast to `int`: optional leading blanks, optional `+`/`-`, decimal digits only,
+/// saturating to `i64` before truncating to `i32`.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn parse_unique_id(s: &str) -> Option<i32> {
+    let digits = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']).as_bytes();
+    let (neg, rest) = match digits.first() {
+        Some(b'-') => (true, &digits[1..]),
+        Some(b'+') => (false, &digits[1..]),
+        _ => (false, digits),
+    };
+    if rest.is_empty() || !rest.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    for &b in rest {
+        acc = acc.saturating_mul(10).saturating_add(i128::from(b - b'0'));
+    }
+    let v = if neg { (-acc).max(i128::from(i64::MIN)) as i64 } else { acc.min(i128::from(i64::MAX)) as i64 };
+    Some(v as i32)
+}
+
+/// Whether the ids `-u <id>` gives are still free, checked in the order the configuration is
+/// written, as `HAProxy` does while it reads each ACL (`pat_ref_lookupid`).
+#[derive(Default)]
+pub struct IdCheck {
+    /// The ids of the references met so far; -1 stands for those numbered later.
+    used: std::collections::HashSet<i32>,
+}
+
+impl IdCheck {
+    /// A reference without an id of its own (a map, an ACL file) has been loaded.
+    pub fn loaded(&mut self) {
+        self.used.insert(-1);
+    }
+
+    /// Reads the flags of the ACL expression `input`, which has parsed: every `-u` is checked,
+    /// also one that a later `-u` replaces. The expression then takes the last id given.
+    ///
+    /// # Errors
+    /// `the id is already used`.
+    pub fn read(&mut self, input: &str) -> Result<(), String> {
+        let (_, flags) = split_expr_and_matcher(input.trim());
+        let words = flags.map_or_else(Vec::new, tokenize_matcher_part);
+        let mut words = words.iter().map(String::as_str);
+        let mut own = -1;
+        while let Some(flag) = words.next().filter(|w| w.starts_with('-') && *w != "--") {
+            match flag {
+                "-u" => {
+                    own = words.next().and_then(parse_unique_id).unwrap_or(-1);
+                    if self.used.contains(&own) {
+                        return Err("the id is already used".to_string());
+                    }
+                }
+                "-f" => {
+                    self.loaded();
+                    words.next();
+                }
+                "-m" => {
+                    words.next();
+                }
+                _ => {}
+            }
+        }
+        self.used.insert(own);
+        Ok(())
+    }
+}
+
+/// Whether the inline patterns of a parsed expression become a reference the CLI can change.
+#[derive(Clone, Copy)]
+enum InlineRefs {
+    No,
+    /// One of its own.
+    Own,
+    /// The one of the place it was written at, shared by every copy of the rule.
+    At(crate::patref::AclOrigin),
 }
 
 thread_local! {
@@ -119,7 +200,16 @@ impl Expr {
     /// # Errors
     /// Returns an error if the expression syntax or matcher compilation fails.
     pub fn parse(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, true, true)
+        Self::parse_with(input, true, InlineRefs::Own)
+    }
+
+    /// As [`Self::parse`], for an expression written at `origin`: the copies of a `defaults`
+    /// section's rule, one per proxy that inherits it, all read the same reference.
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn parse_at(input: &str, origin: Option<crate::patref::AclOrigin>) -> Result<Self, String> {
+        Self::parse_with(input, true, origin.map_or(InlineRefs::Own, InlineRefs::At))
     }
 
     /// Parses an expression for configuration validation without registering map files into
@@ -129,7 +219,7 @@ impl Expr {
     /// # Errors
     /// As [`Self::parse`].
     pub fn parse_syntax(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, false, false)
+        Self::parse_with(input, false, InlineRefs::No)
     }
 
     /// Parses a predefined ACL: maps resolve, but its inline patterns keep the compiled
@@ -138,11 +228,11 @@ impl Expr {
     /// # Errors
     /// As [`Self::parse`].
     pub(crate) fn parse_shared(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, true, false)
+        Self::parse_with(input, true, InlineRefs::No)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parse_with(input: &str, resolve_maps: bool, inline_refs: bool) -> Result<Self, String> {
+    fn parse_with(input: &str, resolve_maps: bool, inline_refs: InlineRefs) -> Result<Self, String> {
         PARSES.with(|n| n.set(n.get() + 1));
         let mut input = input.trim();
         if input.starts_with('{') && input.ends_with('}') {
@@ -207,12 +297,20 @@ impl Expr {
         let mut forced = false;
         let mut case_insensitive = false;
         let mut files_loaded = false;
-        let mut acl_files: Vec<std::sync::Arc<crate::patref::PatRef>> = Vec::new();
+        let mut unique_id: Option<i32> = None;
+        let mut acl_files: Vec<(std::sync::Arc<crate::patref::PatRef>, bool)> = Vec::new();
         let mut idx = 0;
         while idx < tokens.len() && tokens[idx].starts_with('-') {
             match tokens[idx].as_str() {
                 "-i" => case_insensitive = true,
                 "-n" => {}
+                "-u" => {
+                    idx += 1;
+                    let arg = tokens.get(idx).map_or("", String::as_str);
+                    let id = parse_unique_id(arg)
+                        .ok_or_else(|| "the argument of -u must be an integer".to_string())?;
+                    unique_id = Some(id);
+                }
                 "-m" => {
                     if files_loaded {
                         return Err("'-m' must only be specified before patterns and files in parsing ACL expression".to_string());
@@ -260,7 +358,7 @@ impl Expr {
                     let path = tokens
                         .get(idx)
                         .ok_or_else(|| "Missing file name after -f".to_string())?;
-                    acl_files.push(crate::patref::acl_file(path)?);
+                    acl_files.push((crate::patref::acl_file(path)?, case_insensitive));
                     files_loaded = true;
                 }
                 "--" => {
@@ -324,11 +422,15 @@ impl Expr {
             // file-only expression gets one too, empty: `HAProxy` gives every expression
             // its own reference, and `add acl` on it takes effect there.
             let mut list = Vec::with_capacity(patterns.len() + acl_files.len() + 1);
-            for file in acl_files {
-                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(file, match_method, case_insensitive)?)));
+            for (file, file_ci) in acl_files {
+                list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new(file, match_method, file_ci)?)));
             }
-            if inline_refs {
-                let pat = crate::patref::inline_ref(&patterns);
+            let pat = match inline_refs {
+                InlineRefs::No => None,
+                InlineRefs::Own => Some(crate::patref::inline_ref(&patterns, unique_id)),
+                InlineRefs::At(origin) => Some(crate::patref::inline_ref_at(&patterns, unique_id, origin)),
+            };
+            if let Some(pat) = pat {
                 // The static copy keeps the request path lock-free until the first
                 // CLI change to the reference (FB-C0228).
                 list.push(Matcher::File(std::sync::Arc::new(crate::patref::FileMatcher::new_inline(pat, &patterns, match_method, case_insensitive)?)));
@@ -355,6 +457,7 @@ impl Expr {
             fetch_args,
             converters,
             matcher,
+            unique_id,
             alternates: Vec::new(),
             constant: std::sync::OnceLock::new(),
             compiled,

@@ -244,10 +244,11 @@ Not refused, on purpose:
 
 ## Logs and `show stat` (T165)
 
-Same as HAProxy (measured, 3.5-dev8-885761-29): `option httplog`, `httpslog`, `tcplog` and the default format (one `Connect from` line per connection) byte for byte except timings; a datagram or line ends with one line feed that `len` counts; `show stat` frontend, backend and server rows for `status scur stot bin bout dreq ereq econ eresp wretr wredis weight act bck chkfail chkdown lastchg downtime qcur rate rate_max hrsp_* req_tot lbtot cli_abrt srv_abrt lastsess qtime ctime rtime ttime *_max mode`.
+Same as HAProxy (measured, 3.5-dev8-885761-29): `option httplog`, `httpslog`, `tcplog` and the default format (`mode http`: one `Connect from` line per request; `mode tcp`: one per connection) byte for byte except timings; a datagram or line ends with one line feed that `len` counts; `show stat` frontend, backend and server rows for `status scur stot bin bout dreq ereq econ eresp wretr wredis weight act bck chkfail chkdown lastchg downtime qcur rate rate_max hrsp_* req_tot lbtot cli_abrt srv_abrt lastsess qtime ctime rtime ttime *_max mode`.
 
 Different, and what to do instead:
 
+- `%[status]` in the format of a `log-profile` gives the status; HAProxy 3.6-dev1 gives `-` at the close, when the response is gone. `%ST` is the same on both.
 | what | HAProxy | Alcyon |
 |---|---|---|
 | `fc_err` (in `option httpslog`) | the connection error code (48 for a client that reset) | always `0` |
@@ -299,7 +300,7 @@ go on. What differs:
 `del ssl crt-list` work as on HAProxy. What differs:
 
 - **Options refused by name**, at load and at runtime: `client-sigalgs`,
-  `curves`, `ecdhe`, `ktls`, `npn`, `sigalgs`, `ocsp-update`, the file keywords of a `crt-store`
+  `ktls`, `npn`, `sigalgs`, `ocsp-update`, the file keywords of a `crt-store`
   line (`ocsp`, `issuer`, `key`, `sctl`, `alias`), and a version below TLS 1.2. HAProxy accepts them.
 - On a QUIC `bind` (`quic4@`, `quic6@`) a line with options is refused; lines without them work.
 - A certificate named through a `crt-store` (`@store/name`) is listed under the path of its file.
@@ -1169,7 +1170,7 @@ rather than parsing and silently dropping it:
   `on-marked-up`, `init-state`, ...), each by its name, and a named `default-server` in a `defaults` section does not
   load.
 * **Refused (not implemented or no rustls equivalent)**: `allow-0rtt`, `check-pool-conn-name`,
-  `check-reuse-pool`, `ciphers`, `ciphersuites`, `client-sigalgs`, `curves`, `force-sslv3`,
+  `check-reuse-pool`, `client-sigalgs`, `force-sslv3`,
   `force-tlsv10`, `force-tlsv11`, `guid`, `hash-key`, `healthcheck`, `http-hardening`,
   `idle-ping`, `init-state`, `ktls`, `minconn`, `no-pha`, `no-renegotiate`, `no-tls-tickets`,
   `npn`, `on-marked-down`, `on-marked-up`, `pha`, `pool-conn-name`, `renegotiate`,
@@ -1204,34 +1205,33 @@ in the kernel backlog, nothing is refused); `0` lifts a limit. Measured in
 accept path: a `quic4@`/`quic6@` bind is neither stopped by the limits nor counted against
 them (the oracle checks and counts `cps_lim`/`sps_lim`/`ssl_lim` only in src/listener.c).
 
-## `ssl-default-{bind,server}-{options,ciphers,ciphersuites,curves}`: refused at load (T655 T0, tradeoff 6.38)
+## `ssl-default-{bind,server}-options`: some words are refused (T655 T0)
 
-HAProxy hands these to OpenSSL. Alcyon refuses `ssl-default-{bind,server}-ciphers`,
-`-ciphersuites` and `ssl-default-bind-curves` with the keyword's name, and accepts in `ssl-default-{bind,server}-options`
-the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`), and for binds
+Taken are the version words (`ssl-min-ver`, `ssl-max-ver`, `force-tlsvN`, `no-tlsvN`), and for binds
 `strict-sni`, `no-strict-sni`, `prefer-client-ciphers` and `tls-tickets` too; any other word is
-refused naming it. The oracle accepts all of them. Reg-tests that now fail at load: `ssl/ssl_ciphersuites.vtc`,
-`ssl/ssl_curves_selection.vtc`, `quic/ssl_ciphersuites.vtc`, `quic/ssl_curves_selection.vtc`,
-`checks/tcp-check-client-hello.vtc`.
+refused naming it. The oracle accepts all of them.
 
-`ssl-default-server-curves` is implemented: it sets the key-exchange groups of every `server` line that
-names none of its own (the server line's `curves` overrides it), filtered through the provider's
-`kx_groups`. A group the provider lacks is refused, naming the group (Alcyon's ring providers offer only
-`X25519`, `secp256r1` and `secp384r1`; OpenSSL also has `secp521r1`, `X448`, `X25519MLKEM768`, ...,
-so a list naming one of those is refused here where the oracle negotiates it). `curves` on a `server`
-line is implemented the same way; `curves` on a `listen` line and `ssl-default-bind-curves` stay refused.
+## Choosing cipher suites and groups (T732; changed by the user 2026-12-26, tradeoff 6.38)
 
-## `bind ... ssl`: `ciphers`, `ciphersuites` and `prefer-client-ciphers` (C0354)
+`ciphers`, `ciphersuites`, `curves` and `ecdhe` on `bind` and crt-list lines, `ciphers`,
+`ciphersuites` and `curves` on `server` lines (`add server` too), and
+`ssl-default-{bind,server}-{ciphers,ciphersuites,curves}` work as in HAProxy: a crt-list line goes
+before its bind, a bind or server before the default, `curves` before `ecdhe`, and a default counts
+for the lines below it. `ciphers` is an OpenSSL cipher string (aliases, `!`, `-`, `+`, `@STRENGTH`),
+and gives Alcyon's suites the order OpenSSL gives them. What differs:
 
-`ciphers` restricts the TLS 1.2 suites a bind offers (OpenSSL names, comma or colon separated,
-in the bind's order), `ciphersuites` the TLS 1.3 ones (IANA names, colon separated), and
-`prefer-client-ciphers` makes the server pick by the client's order; without it the server picks
-by its own order, as HAProxy does. The names are validated against the rustls provider at load:
-a name the provider lacks is refused naming the raw list (`unable to set SSL cipher list to '<raw>'`,
-`unable to set TLS 1.3 cipher suites to '<raw>'`), and a list with no name is refused the same way.
-OpenSSL cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, `DEFAULT`, `@SECLEVEL=2`, ...), which the
-oracle accepts, are refused: `ciphers` takes suite names only, and the refusal says so.
-The `add server` and `ssl-default-*-ciphers`/`-ciphersuites` refusals above are unchanged.
+- They choose among what Alcyon has: for TLS 1.2 ECDHE with AES-GCM or ChaCha20-Poly1305, the three
+  usual TLS 1.3 suites, and X25519, P-256 and P-384. Anything else a list names is dropped with a
+  warning naming it (`add server`, which has no place for one, refuses the line). A list with nothing
+  left is refused, where HAProxy serves it with, say, P-521 or `AES128-SHA`.
+- Refused, because Alcyon could not do what they ask exactly: `@SECLEVEL=3` and above, `SUITEB...`,
+  `PROFILE=...`, and in `curves` the `*`, `-`, `/` and `DEFAULT` of OpenSSL 3.5. `@SECLEVEL=0` to `2`
+  are taken: Alcyon's suites and keys always meet level 2, so a lower one does not allow more.
+- In TLS 1.2 the group is the first of the client's list that the bind takes, not the first of the
+  bind's (rustls). In TLS 1.3 both take the bind's first among the key shares the client sent.
+- Without any of these, Alcyon's order puts AES-128 before AES-256, OpenSSL's the other way round.
+- `sigalgs`, `client-sigalgs` and their defaults stay refused.
+- A crt-list line on a QUIC bind takes no options, these included.
 
 ## An idle process: what still wakes it (T659)
 

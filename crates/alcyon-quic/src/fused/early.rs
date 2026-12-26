@@ -347,6 +347,11 @@ impl FusedEndpoint {
         info.early_pending = served && !c.handshake_complete;
         Some(info)
     }
+
+    /// Whether the handshake of `conn` resumed a session: no new key (`SslFrontendKeyRate`).
+    pub fn session_resumed(&mut self, conn: ConnHandle) -> bool {
+        self.conn_mut(conn).is_some_and(|c| c.tls.resumed())
+    }
 }
 
 #[cfg(test)]

@@ -4,8 +4,8 @@
 //! T655 T0: the global TLS defaults Alcyon accepted and dropped (AGENTS.md rule 5).
 //!
 //! `ssl-default-{bind,server}-options` kept only the version words, `ssl-default-{bind,server}-ciphers`
-//! were stored and never read, `-ciphersuites` / `-curves` were "unknown keyword". Each is now
-//! refused, naming the keyword (tradeoff 6.38). The oracle accepts all of them.
+//! were stored and never read, `-ciphersuites` / `-curves` were "unknown keyword". The options left
+//! out are refused, naming the keyword; since T732 the lists reach the lines below them (tradeoff 6.38).
 
 use alcyon_config::parse_str;
 
@@ -54,7 +54,7 @@ fn server_options_other_than_versions_are_refused_by_name() {
 #[test]
 fn ssl_default_server_curves_is_accepted_and_stored() {
     let cfg = global("ssl-default-server-curves secp384r1").expect("loads");
-    assert_eq!(cfg.global.as_ref().unwrap().ssl_default_server_curves.as_deref(), Some(&["secp384r1"][..]));
+    assert_eq!(cfg.global.as_ref().unwrap().ssl_default_server.curves.as_deref(), Some("secp384r1"));
     // An empty entry in the list is refused with the oracle's message.
     refused("ssl-default-server-curves secp384r1:", "unable to set SSL curves list to 'secp384r1:'");
     // A list of nothing but empty entries is refused too.
@@ -66,11 +66,11 @@ fn ssl_default_server_curves_is_accepted_and_stored() {
     // The global reaches a server that names no `curves`: the default applies to it.
     let cfg = parse_str(&format!("global\n  ssl-default-server-curves secp384r1\n{BACKEND_TAIL}")).expect("loads");
     let server = cfg.backends[0].servers[0].ssl.as_ref().unwrap();
-    assert_eq!(server.curves.as_deref(), Some(&["secp384r1"][..]));
+    assert_eq!(server.curves.as_deref(), Some("secp384r1"));
     // A server that names its own `curves` keeps its own list.
     let cfg = parse_str(&format!("global\n  ssl-default-server-curves secp384r1\n{BACKEND_TAIL}").replace("server s 127.0.0.1:3 ssl verify none", "server s 127.0.0.1:3 ssl verify none curves X25519")).expect("loads");
     let server = cfg.backends[0].servers[0].ssl.as_ref().unwrap();
-    assert_eq!(server.curves.as_deref(), Some(&["x25519"][..]));
+    assert_eq!(server.curves.as_deref(), Some("X25519"));
 }
 
 #[test]
@@ -80,41 +80,42 @@ fn version_words_still_work() {
     assert!(global("ssl-default-bind-options").is_ok());
 }
 
+const SUITE12: &str = "ECDHE-RSA-AES256-GCM-SHA384";
+const SUITE13: &str = "TLS_AES_256_GCM_SHA384";
+
+/// A default counts for the lines below it that have no list of their own.
 #[test]
-fn cipher_curve_globals_are_refused_by_keyword() {
-    for kw in [
-        "ssl-default-bind-ciphers",
-        "ssl-default-server-ciphers",
-        "ssl-default-bind-ciphersuites",
-        "ssl-default-server-ciphersuites",
-        "ssl-default-bind-curves",
-    ] {
-        refused(&format!("{kw} ECDHE-RSA-AES256-GCM-SHA384"), &format!("'{kw}' is not supported"));
-    }
+fn the_default_lists_reach_the_lines_below_them() {
+    let lists = format!("global\n  ssl-default-bind-ciphers {SUITE12}\n  ssl-default-bind-ciphersuites {SUITE13}\n  ssl-default-bind-curves P-384\n  ssl-default-server-ciphers {SUITE12}\n  ssl-default-server-ciphersuites {SUITE13}\n");
+    let lines = "frontend f\n  bind 127.0.0.1:2 ssl crt /tmp/c.pem\n  bind 127.0.0.1:4 ssl crt /tmp/c.pem curves X25519\nbackend b\n  server s 127.0.0.1:3 ssl verify none\n";
+    let cfg = parse_str(&format!("{lists}{TAIL}{lines}")).unwrap();
+    let [first, second] = &cfg.frontends[0].binds[..] else { panic!("two binds") };
+    assert_eq!((first.ciphers.as_deref(), first.ciphersuites.as_deref(), first.curves.as_deref()), (Some(SUITE12), Some(SUITE13), Some("P-384")));
+    assert_eq!(second.curves.as_deref(), Some("X25519"));
+    let ssl = cfg.backends[0].servers[0].ssl.as_ref().unwrap();
+    assert_eq!((ssl.ciphers.as_deref(), ssl.ciphersuites.as_deref(), ssl.curves.as_deref()), (Some(SUITE12), Some(SUITE13), None));
+    let cfg = parse_str(&format!("{TAIL}{lines}{lists}")).unwrap();
+    assert_eq!(cfg.frontends[0].binds[0].ciphers, None, "a global below the line");
+    assert_eq!(cfg.backends[0].servers[0].ssl.as_ref().unwrap().ciphers, None, "a global below the line");
 }
 
 #[test]
-fn per_line_cipher_keywords_are_refused() {
-    let bind = |kw: &str| parse_str(&format!("{TAIL}  bind 127.0.0.1:2 ssl crt /tmp/c.pem {kw} NOPE\n"));
-    for kw in ["curves", "ecdhe"] {
-        let e = bind(kw).expect_err(kw).to_string();
-        assert!(e.contains(&format!("'{kw}'")), "{kw}: {e}");
+fn a_list_with_nothing_usable_is_refused_on_every_line() {
+    let texts = [
+        ("ciphers", "unable to set SSL cipher list to 'NOPE'"),
+        ("ciphersuites", "unable to set TLS 1.3 cipher suites to 'NOPE'"),
+        ("curves", "unable to set SSL curves list to 'NOPE'"),
+    ];
+    for (kw, text) in texts.into_iter().chain([("ecdhe", "unable to set elliptic named curve to 'NOPE'")]) {
+        let e = parse_str(&format!("{TAIL}  bind 127.0.0.1:2 ssl crt /tmp/c.pem {kw} NOPE\n")).expect_err(kw).to_string();
+        assert!(e.contains(text), "bind {kw}: {e}");
     }
-    // `ciphers` / `ciphersuites` are accepted on a bind line now; an unknown name is refused at
-    // the TLS build, not at the parser.
-    assert!(bind("ciphers").is_ok());
-    assert!(bind("ciphersuites").is_ok());
-    for kw in ["ciphers", "ciphersuites"] {
-        let e = parse_str(&format!("{TAIL}backend b\n  server s 127.0.0.1:3 ssl {kw} NOPE\n")).expect_err(kw).to_string();
-        assert!(e.contains(&format!("'{kw}'")), "server {kw}: {e}");
-        let e = parse_str(&format!("{TAIL}backend b\n  default-server ssl {kw} NOPE\n  server s 127.0.0.1:3\n")).expect_err(kw).to_string();
-        assert!(e.contains(&format!("'{kw}'")), "default-server {kw}: {e}");
+    for (kw, text) in texts {
+        for line in [format!("server s 127.0.0.1:3 ssl {kw} NOPE"), format!("default-server ssl {kw} NOPE\n  server s 127.0.0.1:3")] {
+            let e = parse_str(&format!("{TAIL}backend b\n  {line}\n")).expect_err(kw).to_string();
+            assert!(e.contains(text), "{line}: {e}");
+        }
     }
-    // `curves` is implemented: an unknown group is refused with the oracle's message.
-    let e = parse_str(&format!("{TAIL}backend b\n  server s 127.0.0.1:3 ssl curves NOPE\n")).expect_err("curves").to_string();
-    assert!(e.contains("unable to set SSL curves list to 'NOPE'"), "server curves: {e}");
-    let e = parse_str(&format!("{TAIL}backend b\n  default-server ssl curves NOPE\n  server s 127.0.0.1:3\n")).expect_err("curves").to_string();
-    assert!(e.contains("unable to set SSL curves list to 'NOPE'"), "default-server curves: {e}");
 }
 
 /// `tune.alcyon.reported-version` takes what the readers of `show info` can parse.

@@ -174,6 +174,8 @@ pub enum Signal {
     BuffersShelved = 2,
     /// Another thread read datagrams of this one's QUIC connections (T687).
     QuicSteered = 4,
+    /// Errors seen by another thread changed the state of this one's health checks.
+    CheckOps = 8,
 }
 
 /// One mailbox per worker.

@@ -542,6 +542,9 @@ impl TlsConn {
         if self.ctx.handshake_done {
             // Once: `handshake` returns before this step from now on.
             alcyon_tls::provider::count_handshake(self.provider);
+            if !self.ctx.tls_info.session_resumed {
+                crate::engine::count_ssl_key(!self.ctx.is_server);
+            }
             return Ok(true);
         }
         if !open {
@@ -1108,6 +1111,13 @@ impl ServerXprt {
     #[must_use]
     pub fn in_h2_tunnel(&self) -> bool {
         matches!(self, ServerXprt::H2(h) if h.in_tunnel())
+    }
+
+    /// Ends a request body shorter than its `content-length`, on an h2 server's stream.
+    pub fn end_short_body(&mut self, fd: BorrowedFd<'_>) {
+        if let ServerXprt::H2(h) = self {
+            h.end_short_body(fd);
+        }
     }
 
     /// Ends what the server is sent of a tunnel: an h2 stream's `END_STREAM`, else the

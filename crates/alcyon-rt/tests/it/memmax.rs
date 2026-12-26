@@ -459,38 +459,57 @@ fn a_connection_waits_in_the_backlog_while_memory_is_short() {
         let st = Command::new("prlimit").args(["--pid", &pid.to_string(), &format!("--data={soft}:67108864")]).status().expect("prlimit");
         assert!(st.success(), "prlimit: {st:?}");
     }
-    /// The start of the answer, or nothing within `wait`.
-    fn answer(c: &mut std::net::TcpStream, wait: std::time::Duration) -> Vec<u8> {
+    /// The start of the answer, empty if the proxy closed; `None` when the connection is still
+    /// open and nothing came within `wait`.
+    fn answer(c: &mut std::net::TcpStream, wait: std::time::Duration) -> Option<Vec<u8>> {
         c.set_read_timeout(Some(wait)).unwrap();
         let mut buf = [0u8; 512];
-        let n = c.read(&mut buf).unwrap_or(0);
-        buf[..n].to_vec()
+        match c.read(&mut buf) {
+            Ok(n) => Some(buf[..n].to_vec()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => None,
+            Err(_) => Some(Vec::new()),
+        }
     }
     let port = common::reserve_port();
     let (cfg, sock) = config("mshort", port, false, "");
     let text = std::fs::read_to_string(&cfg).unwrap().replace("timeout client 5s", "timeout client 60s");
     std::fs::write(&cfg, text).unwrap();
     let mut run = spawn("64", &cfg, sock, port);
+    // The port listens before the worker takes its reserve of memory (`reserve::arm`), and a
+    // worker that serves has it: without one, connections are closed and none waits.
+    let mut first = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    first.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert!(answer(&mut first, std::time::Duration::from_secs(10)).is_some_and(|a| a.starts_with(b"HTTP/1.1 200")), "not served at first");
     // Not 0, which Linux takes for no limit. What the process has it keeps; it gets no more.
     limit(run.child.id(), "4096");
-    // Each connection keeps a request's unfinished head, until one is not taken.
+    // Each connection keeps a request's unfinished head, until one is not taken. One
+    // before it may be closed: taken while there was memory, and the first refused a buffer.
     let mut held = Vec::new();
+    let mut closed = 0;
     let mut waiting = None;
     for _ in 0..1500 {
         let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        if answer(&mut c, std::time::Duration::from_secs(1)).is_empty() {
-            waiting = Some(c);
-            break;
+        match answer(&mut c, std::time::Duration::from_secs(1)) {
+            None => {
+                waiting = Some(c);
+                break;
+            }
+            Some(a) if a.is_empty() => {
+                closed += 1;
+                assert_eq!(closed, 1, "a second connection was closed instead of left waiting");
+                continue;
+            }
+            Some(_) => {}
         }
         c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Unfinished: ").unwrap();
         held.push(c);
     }
     let mut waiting = waiting.expect("memory never became short");
     assert!(run.child.try_wait().unwrap().is_none(), "alcyon exited after {} connections", held.len());
-    assert!(answer(&mut waiting, std::time::Duration::from_millis(500)).is_empty(), "served while memory was short");
+    assert_eq!(answer(&mut waiting, std::time::Duration::from_millis(500)), None, "served or closed while memory was short");
     limit(run.child.id(), "67108864");
-    let got = answer(&mut waiting, std::time::Duration::from_secs(5));
+    let got = answer(&mut waiting, std::time::Duration::from_secs(5)).expect("still waiting once there was memory");
     assert!(got.starts_with(b"HTTP/1.1 200"), "not served once there was memory: {:?}", String::from_utf8_lossy(&got));
     drop((held, waiting));
     std::thread::sleep(std::time::Duration::from_millis(300));

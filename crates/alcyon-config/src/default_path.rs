@@ -119,6 +119,8 @@ pub struct PathCtx {
     pub cwd: PathBuf,
     /// The `default-path` as parsed so far.
     pub default_path: DefaultPath,
+    /// The relative names of map and pattern files, and the file each one is ([`note_files`]).
+    named: Vec<(String, String)>,
 }
 
 impl Default for PathCtx {
@@ -127,6 +129,7 @@ impl Default for PathCtx {
             file_starts: None,
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             default_path: DefaultPath::default(),
+            named: Vec::new(),
         }
     }
 }
@@ -145,6 +148,16 @@ impl PathCtx {
             .and_then(|starts| starts.iter().rev().find(|(l, _)| *l <= line))
             .map(|(_, p)| p.as_str())
             .unwrap_or("")
+    }
+
+    /// Notes the file that `name`, read at `line`, is, unless an earlier line did.
+    fn note(&mut self, name: &str, line: usize) {
+        let name = name.strip_prefix("file@").or_else(|| name.strip_prefix("opt@")).unwrap_or(name);
+        if name.is_empty() || name.starts_with('/') || name.starts_with("virt@") || self.named.iter().any(|(n, _)| n == name) {
+            return;
+        }
+        let path = self.resolve(name, line);
+        self.named.push((name.to_string(), path));
     }
 
     /// Resolve a path named at `line` against the current default-path base.
@@ -181,7 +194,11 @@ pub fn set_path_ctx(file_starts: Option<Vec<(usize, String)>>, cwd: Option<PathB
 /// Reset the parsed `default-path` to the default, for a fresh parse. `parse_str` calls this so a
 /// mode set by a previous parse (in the same process) does not leak into this one.
 pub fn reset_path_ctx() {
-    PATH_CTX.with(|c| c.borrow_mut().default_path = DefaultPath::default());
+    PATH_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        ctx.default_path = DefaultPath::default();
+        ctx.named.clear();
+    });
 }
 
 /// Record a parsed `default-path` mode in the current parse context, so the read sites that follow
@@ -193,6 +210,50 @@ pub fn set_default_path(default_path: DefaultPath) {
 /// Resolve a configuration-relative path at `line` using the current parse context.
 pub fn resolve_path(path: &str, line: usize) -> String {
     PATH_CTX.with(|c| c.borrow().resolve(path, line))
+}
+
+/// The directory a relative path at `line` is in; `None` for the working directory.
+pub fn base_dir(line: usize) -> Option<String> {
+    PATH_CTX.with(|c| {
+        let ctx = c.borrow();
+        (ctx.default_path.mode != DefaultPathMode::Current)
+            .then(|| ctx.default_path.base_for(ctx.file_for(line), &ctx.cwd).to_string_lossy().into_owned())
+    })
+}
+
+/// Notes where the map and pattern files that a line names are (`map*(<file>)`,
+/// `set-map(<file>)`, `del-acl(<file>)`, `-f <file>` …). `HAProxy` reads such a file once,
+/// from the directory of the line that names it first, and knows it by the name written there.
+pub(crate) fn note_files(tokens: &[crate::lexer::Token]) {
+    PATH_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        if ctx.default_path.mode == DefaultPathMode::Current {
+            return;
+        }
+        for (i, tok) in tokens.iter().enumerate() {
+            if i > 0 && tokens[i - 1].text == "-f" {
+                ctx.note(&tok.text, tok.line);
+            }
+            for (at, _) in tok.text.match_indices('(') {
+                if names_a_file(&tok.text[..at]) {
+                    let rest = &tok.text[at + 1..];
+                    let name = rest.split([',', ')']).next().unwrap_or(rest);
+                    ctx.note(name.trim_matches(['"', '\'']), tok.line);
+                }
+            }
+        }
+    });
+}
+
+/// Whether the argument of the word that ends `text` is a map or pattern file.
+fn names_a_file(text: &str) -> bool {
+    let word = text.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').next().unwrap_or(text);
+    word == "map" || word.starts_with("map_") || matches!(word, "set-map" | "del-map" | "add-acl" | "del-acl")
+}
+
+/// What [`note_files`] noted since the parse began: each name and its path.
+pub fn take_named_files() -> Vec<(String, String)> {
+    PATH_CTX.with(|c| std::mem::take(&mut c.borrow_mut().named))
 }
 
 /// Resolve a TLS path against the current default-path base, using the last configuration file's

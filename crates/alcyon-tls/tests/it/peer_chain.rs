@@ -53,6 +53,8 @@ fn bind_config(crt: String, ca_file: String) -> BindConfig {
         tls_ticket_keys: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
         nice: 0,
     }

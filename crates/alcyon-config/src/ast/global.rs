@@ -757,12 +757,8 @@ pub struct GlobalSection {
     pub alcyon_ja4_compat_configured: bool,
     /// The version bounds `ssl-default-bind-options` sets: what a `bind` that names none gets.
     pub ssl_default_bind_versions: TlsRange,
-    /// The version bounds `ssl-default-server-options` sets, for `server` lines.
-    pub ssl_default_server_versions: TlsRange,
-    /// `ssl-default-server-curves`: the curves a `server` line that names none gets, as
-    /// canonical IANA names, in the order the list gave them. `None` when the global section
-    /// did not set it.
-    pub ssl_default_server_curves: Option<Vec<&'static str>>,
+    /// What `ssl-default-server-*` give the `server` lines, those of `add server` included.
+    pub ssl_default_server: ServerTlsDefaults,
     /// The words of `ssl-default-bind-options` that are not versions.
     pub ssl_default_bind_flags: BindFlags,
     /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
@@ -1022,6 +1018,33 @@ fn enabled(names: &[&str], list: &str) -> Result<u32, String> {
     Ok(mask)
 }
 
+/// What a `server` line that names none of its own gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerTlsDefaults {
+    /// `ssl-default-server-options`: its version bounds.
+    pub versions: TlsRange,
+    /// `ssl-default-server-ciphers`.
+    pub ciphers: Option<String>,
+    /// `ssl-default-server-ciphersuites`.
+    pub ciphersuites: Option<String>,
+    /// `ssl-default-server-curves`.
+    pub curves: Option<String>,
+}
+
+impl ServerTlsDefaults {
+    /// Gives `ssl` what it does not name.
+    pub fn fill(&self, ssl: &mut crate::ast::ServerSsl) {
+        let range = TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(self.versions);
+        ssl.min_ver = range.min;
+        ssl.max_ver = range.max;
+        for (own, default) in [(&mut ssl.ciphers, &self.ciphers), (&mut ssl.ciphersuites, &self.ciphersuites), (&mut ssl.curves, &self.curves)] {
+            if own.is_none() {
+                own.clone_from(default);
+            }
+        }
+    }
+}
+
 impl Default for GlobalSection {
     fn default() -> Self {
         Self {
@@ -1162,8 +1185,7 @@ impl Default for GlobalSection {
             alcyon_ja4_compat_spec: Default::default(),
             alcyon_ja4_compat_configured: Default::default(),
             ssl_default_bind_versions: Default::default(),
-            ssl_default_server_versions: Default::default(),
-            ssl_default_server_curves: Default::default(),
+            ssl_default_server: Default::default(),
             ssl_default_bind_flags: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),

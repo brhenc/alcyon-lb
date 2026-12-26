@@ -145,24 +145,6 @@ pub fn iana_name_by_name(name: &str) -> Option<&'static str> {
     Some(canon.iana)
 }
 
-/// Splits a HAProxy curves list (`"secp384r1:P-256"`) into its canonical IANA names,
-/// refusing an empty one or an unknown name. Entries are trimmed of surrounding
-/// whitespace.
-pub fn parse_curves_list(input: &str) -> Result<Vec<&'static str>, String> {
-    let mut out = Vec::new();
-    for entry in input.split(':') {
-        let e = entry.trim();
-        if e.is_empty() {
-            return Err(format!("unable to set SSL curves list to '{input}'"));
-        }
-        let Some(name) = iana_name_by_name(e) else {
-            return Err(format!("unable to set SSL curves list to '{input}'"));
-        };
-        out.push(name);
-    }
-    Ok(out)
-}
-
 /// The IANA ID of a canonical IANA name (`"secp256r1"`), or `None` when the name is unknown.
 pub fn iana_id_by_name(name: &str) -> Option<u32> {
     CURVES.iter().find(|e| e.iana == name).map(|e| e.id)

@@ -96,6 +96,7 @@ http-messaging/h1_absolute_uri_empty_host.vtc
 http-messaging/h1_absolute_uri_no_host.vtc
 http-messaging/h1_authority_fragment_char.vtc
 http-messaging/h1_chunked_resp_to_http10.vtc
+http-messaging/h1_clen_short_payload.vtc
 http-messaging/h1_connect_no_host_no_body.vtc
 http-messaging/h1_connect_target_validation.vtc
 http-messaging/h1_error_after_content_length.vtc
@@ -130,6 +131,7 @@ http-messaging/truncated.vtc
 http-messaging/truncated_response.vtc
 http-messaging/websocket.vtc
 http-rules/acl_cli_spaces.vtc
+http-rules/acl_icase_tree.vtc
 http-rules/acl_map_updates.vtc
 http-rules/acl_str_embedded_nul.vtc
 http-rules/capture_len_listen_as_backend.vtc
@@ -192,18 +194,28 @@ proxy/monitor.vtc
 proxy/proxy_id.vtc
 proxy/retry_on.vtc
 quic/0rtt_undecryptable.vtc
+quic/del_ssl_crt-list.vtc  # force-features
 quic/h3_get_request.vtc
 quic/h3_unknown_length_req.vtc
 quic/issuers_chain_path.vtc  # force-features
 quic/retry.vtc
 quic/retry_wildcard.vtc
+quic/set_ssl_bug_2265.vtc
+quic/ssl_ciphersuites.vtc  # force-features
+quic/ssl_curves_selection.vtc  # force-features
+quic/ssl_frontend_samples.vtc
+quic/ssl_server_samples.vtc
+quic/ssl_simple_crt-list.vtc
 quic/stream_max_total.vtc
+quic/tls13_resume_stateful.vtc  # force-features
+quic/tls13_resume_stateless.vtc  # force-features
+quic/tls13_ssl_crt-list_filters.vtc  # force-features
 resolvers/response_flag.vtc
 sample_fetches/acl.vtc
 sample_fetches/cond_set_var.vtc
 sample_fetches/conn_addresses.vtc
 sample_fetches/cook.vtc
-sample_fetches/h2_stream_state.vtc  # flaky: c2 sends txreq+txrst back-to-back; unloaded runs log fs=0/- instead of fs=1/8
+sample_fetches/h2_stream_state.vtc
 sample_fetches/hashes.vtc
 sample_fetches/hdr_imbalanced_quotes.vtc
 sample_fetches/http_auth_bearer.vtc
@@ -242,9 +254,18 @@ ssl/issuers_chain_path.vtc  # force-features
 ssl/log_forward_ssl.vtc
 ssl/set_ssl_bug_2265.vtc
 ssl/ssl_alpn.vtc  # force-features
+ssl/ssl_ciphersuites.vtc  # force-features
+ssl/ssl_crt-list_ciphers.vtc
+ssl/ssl_crt-list_ciphersuites.vtc  # force-features
+ssl/ssl_crt-list_curves.vtc  # force-features
+ssl/ssl_curves_selection.vtc  # force-features
 ssl/ssl_frontend_samples.vtc
 ssl/ssl_server_samples.vtc
 ssl/ssl_simple_crt-list.vtc
+ssl/tls12_resume_stateful.vtc  # force-features
+ssl/tls12_resume_stateless.vtc  # force-features
+ssl/tls13_resume_stateful.vtc  # force-features
+ssl/tls13_resume_stateless.vtc  # force-features
 ssl/verifyhost_san.vtc
 startup/check_condition.vtc
 startup/default_rules.vtc

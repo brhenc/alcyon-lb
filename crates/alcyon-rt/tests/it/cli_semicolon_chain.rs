@@ -49,7 +49,8 @@ fn start() -> Alcyon {
     );
     std::fs::write(&cfg, text).expect("write cfg");
     let child = Command::new(bin()).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
-    assert!(common::wait_listening(fe), "proxy never listened");
+    // No probe connection: the tests read the frontend's connection counters.
+    assert!(common::wait_bound(&[fe], &[&sock]), "proxy never listened");
     Alcyon { child, sock, cfg }
 }
 
@@ -70,7 +71,7 @@ fn assert_contains(line: &str, needle: &str) {
 
 #[test]
 fn v1_set_maxconn_frontend_then_show_stat() {
-    assert_contains("set maxconn frontend fe 12; show stat", "\nfe,FRONTEND,,,0,1,12,");
+    assert_contains("set maxconn frontend fe 12; show stat", "\nfe,FRONTEND,,,0,0,12,");
 }
 
 #[test]

@@ -41,25 +41,32 @@ static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
 /// could take the port; the lock only excludes other users of this helper.
 pub fn reserve_addr() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let dir = std::env::temp_dir().join("alcyon-test-ports");
-    std::fs::create_dir_all(&dir).expect("create the port lock directory");
     // Start each process somewhere different so concurrent runs rarely contend for a lock.
     let start = u16::try_from(std::process::id().wrapping_mul(97) % u32::from(COUNT)).unwrap_or(0);
     for _ in 0..COUNT {
         let i = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
         let port = FIRST + (start + i) % COUNT;
-        let Ok(file) = File::create(dir.join(port.to_string())) else { continue };
-        if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
-            continue;
+        if reserve_this(port) {
+            return SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         }
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        if !bindable(addr) {
-            continue; // in use by something outside the tests
-        }
-        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
-        return addr;
     }
     panic!("no free test port in {FIRST}..{}", FIRST + COUNT);
+}
+
+/// Reserves `port` as [`reserve_addr`] does, for a test that needs one at a distance from
+/// another. `false` when some test has it or something outside the tests uses it.
+pub fn reserve_this(port: u16) -> bool {
+    let dir = std::env::temp_dir().join("alcyon-test-ports");
+    std::fs::create_dir_all(&dir).expect("create the port lock directory");
+    let Ok(file) = File::create(dir.join(port.to_string())) else { return false };
+    if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
+        return false;
+    }
+    let free = bindable(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    if free {
+        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
+    }
+    free
 }
 
 /// Whether `addr` can be bound: for TCP the way alcyon binds (`SO_REUSEADDR`) and without
@@ -189,6 +196,57 @@ pub fn tcp_listens(addr: SocketAddr) -> bool {
         let mut f = l.split_whitespace().skip(1);
         f.next() == Some(local.as_str()) && f.nth(1) == Some("0A")
     })
+}
+
+/// Waits up to ten seconds until the proxy has accepted `client` (an IPv4 connection on this host)
+/// and read all that was sent on it so far, or has closed it.
+///
+/// The proxy's timers start when it does that, not when the client connects or writes, and on a
+/// loaded host it can be hundreds of milliseconds later: a test that measures one starts its own
+/// clock here.
+pub fn wait_taken(client: &std::net::TcpStream) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        // States: 1 established, 3 a handshake not over. In the backlog a connection has no inode.
+        if other_end(client).is_some_and(|(state, unread, inode)| unread == 0 && state != 3 && (state != 1 || inode != 0)) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    false
+}
+
+/// The state, the count of bytes not read yet and the inode of the socket at the other end of
+/// `client`, asked of the kernel for that one socket (`sock_diag(7)`). `/proc/net/tcp` has them
+/// too, but took 230 ms to read with 80,000 connections in TIME_WAIT on the host.
+fn other_end(client: &std::net::TcpStream) -> Option<(u8, u32, u32)> {
+    use rustix::net::{netlink, AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
+    let (Ok(SocketAddr::V4(me)), Ok(SocketAddr::V4(proxy))) = (client.local_addr(), client.peer_addr()) else {
+        panic!("wait_taken is for IPv4 connections");
+    };
+    // `struct nlmsghdr`, a request of type SOCK_DIAG_BY_FAMILY, then `struct inet_diag_req_v2`.
+    let mut req = Vec::with_capacity(72);
+    req.extend(72u32.to_ne_bytes());
+    req.extend(20u16.to_ne_bytes());
+    req.extend(1u16.to_ne_bytes());
+    req.extend([0; 8]);
+    req.extend([2, 6, 0, 0]); // AF_INET, TCP
+    req.extend(u32::MAX.to_ne_bytes()); // any state
+    req.extend(proxy.port().to_be_bytes());
+    req.extend(me.port().to_be_bytes());
+    for ip in [proxy.ip(), me.ip()] {
+        req.extend(ip.octets());
+        req.extend([0; 12]);
+    }
+    req.extend([0; 4]); // any interface
+    req.extend([0xff; 8]); // no cookie
+    let nl = rustix::net::socket_with(AddressFamily::NETLINK, SocketType::DGRAM, SocketFlags::CLOEXEC, Some(netlink::SOCK_DIAG)).expect("netlink");
+    rustix::net::send(&nl, &req, SendFlags::empty()).expect("ask sock_diag");
+    let mut msg = [0u8; 1024];
+    let n = rustix::net::recv(&nl, &mut msg[..], RecvFlags::empty()).expect("sock_diag's answer");
+    let word = |at: usize| u32::from_ne_bytes([msg[at], msg[at + 1], msg[at + 2], msg[at + 3]]);
+    // `struct inet_diag_msg` follows the header; an error (no such socket) has another type.
+    (n >= 88 && msg[4..6] == 20u16.to_ne_bytes()).then(|| (msg[17], word(72), word(84)))
 }
 
 /// Whether the socket file `path` is there and its socket listens. `/proc/net/unix` keeps the
