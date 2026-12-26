@@ -86,7 +86,9 @@ fn a_truncated_pktinfo_control_message_gives_no_destination() {
 
     let mut buf = [0u8; 64];
     let mut ctl = Aligned([0xAA; 40]);
-    let mut msgs = vec![RecvMsg::new(&mut buf, &mut ctl.0[..24])];
+    // Linux's `in_pktinfo` message is 28 bytes; the BSDs' `IP_RECVDSTADDR` one is 20.
+    let cut = if cfg!(target_os = "linux") { 24 } else { 18 };
+    let mut msgs = vec![RecvMsg::new(&mut buf, &mut ctl.0[..cut])];
     let n = recvmmsg(server.as_fd(), &mut msgs).expect("recvmmsg");
     assert_eq!(n, 1);
     assert_eq!(msgs[0].dst_addr, None);
