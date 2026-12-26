@@ -2104,6 +2104,11 @@ struct ThreadRates {
     sess: RateCtr,
     max_conn: AtomicU32,
     max_sess: AtomicU32,
+    /// TLS handshakes that made new keys, by side (`SslFrontendKeyRate`, `SslBackendKeyRate`).
+    fe_keys: RateCtr,
+    be_keys: RateCtr,
+    max_fe_keys: AtomicU32,
+    max_be_keys: AtomicU32,
     /// Streams made on this thread (`CumStreams`), written with a load and a store (T582 Q5).
     streams: AtomicU64,
     /// The `CLEAR_EPOCH` the maxima belong to; a share from before the last `clear counters` reads as 0.
@@ -2121,6 +2126,10 @@ thread_local! {
             sess: RateCtr::new(),
             max_conn: AtomicU32::new(0),
             max_sess: AtomicU32::new(0),
+            fe_keys: RateCtr::new(),
+            be_keys: RateCtr::new(),
+            max_fe_keys: AtomicU32::new(0),
+            max_be_keys: AtomicU32::new(0),
             streams: AtomicU64::new(0),
             epoch: AtomicU32::new(CLEAR_EPOCH.load(Ordering::Relaxed)),
         }));
@@ -2135,6 +2144,8 @@ fn tick_local(pick: impl Fn(&ThreadRates) -> (&RateCtr, &AtomicU32), calculate_m
         if r.epoch.load(Ordering::Relaxed) != epoch {
             r.max_conn.store(0, Ordering::Relaxed);
             r.max_sess.store(0, Ordering::Relaxed);
+            r.max_fe_keys.store(0, Ordering::Relaxed);
+            r.max_be_keys.store(0, Ordering::Relaxed);
             r.epoch.store(epoch, Ordering::Relaxed);
         }
         let (ctr, max) = pick(r);
@@ -2190,6 +2201,21 @@ pub fn max_conn_rate() -> u64 {
 #[must_use]
 pub fn max_sess_rate() -> u64 {
     sum_max(|r| &r.max_sess)
+}
+
+/// The key rate of one side and its maximum (`ssl_fe_keys_per_sec`, `ssl_be_keys_per_sec`).
+#[must_use]
+pub fn ssl_key_rate(backend: bool) -> (u64, u64) {
+    if backend {
+        (sum_rates(|r| r.be_keys.rate()), sum_max(|r| &r.max_be_keys))
+    } else {
+        (sum_rates(|r| r.fe_keys.rate()), sum_max(|r| &r.max_fe_keys))
+    }
+}
+
+/// A TLS handshake completed without resuming a session (`ssl_sock_update_counters`).
+pub(crate) fn count_ssl_key(backend: bool) {
+    tick_local(|r| if backend { (&r.be_keys, &r.max_be_keys) } else { (&r.fe_keys, &r.max_fe_keys) }, true);
 }
 
 /// `clear counters`: forget the maxima (each thread zeroes its own share when it next counts).
@@ -7427,6 +7453,8 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 http_hardening: None,
                 ciphers: None,
                 ciphersuites: None,
+                curves: None,
+                ecdhe: None,
                 prefer_client_ciphers: false,
             });
         }
@@ -8658,6 +8686,9 @@ impl Engine {
     pub fn build_shared_state(config: &Config) -> io::Result<Proxies> {
     // T460: before any TLS configuration (server lines here, binds in `new_worker`) is built.
     crate::crypto_provider::apply(config)?;
+    if let Some(g) = &config.global {
+        crate::srv_tls::set_defaults(&g.ssl_default_server);
+    }
     SSL_SERVER_VERIFY_NONE.store(
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
         Ordering::Relaxed,
@@ -9019,6 +9050,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     http_hardening: None,
                     ciphers: None,
                     ciphersuites: None,
+                    curves: None,
+                    ecdhe: None,
                     prefer_client_ciphers: false,
                 }]
             } else {

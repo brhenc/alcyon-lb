@@ -128,7 +128,7 @@ fn bind_keywords_missing_their_argument_are_refused() {
 #[test]
 fn unimplemented_security_keywords_are_refused_in_both_sections() {
     let refused = [
-        "ssl curves P-384",
+        "ssl sigalgs RSA-PSS+SHA256",
     ];
     for b in refused {
         for f in [in_listen, in_frontend] {

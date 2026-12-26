@@ -508,6 +508,12 @@ pub static SSL_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// T320: connections accepted on `ssl` binds over the last second (`SslRate`).
 pub static SSL_RATE: std::sync::Mutex<crate::engine::RateCtr> = std::sync::Mutex::new(crate::engine::RateCtr::new());
 
+/// `SslFrontendSessionReuse_pct`: the share of this second's client connections that made no
+/// new keys, 0 when the handshakes outnumber them (`stats_fill_info`).
+fn session_reuse_pct(keys: u64, conns: u64) -> u64 {
+    if keys < conns { 100 - (100 * keys).div_ceil(conns) } else { 0 }
+}
+
 /// T320: a connection was accepted on an `ssl` bind: counts it in the rate, raising the
 /// maximum (`listener_accept`).
 pub fn ssl_conn_accepted(calculate_max: bool) {
@@ -863,14 +869,17 @@ fn fill_info_pairs(
     p.put("SessRate", format_args!("{}", crate::engine::global_sess_rate()));
     p.put("SessRateLimit", format_args!("{}", crate::ratelimit::sess() as u32 as u64));
     p.put("MaxSessRate", format_args!("{}", crate::engine::max_sess_rate()));
-    p.put("SslRate", format_args!("{}", SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate()));
+    let ssl_rate = SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate();
+    p.put("SslRate", format_args!("{ssl_rate}"));
     p.put("SslRateLimit", format_args!("{}", crate::ratelimit::ssl() as u32 as u64));
     p.put("MaxSslRate", format_args!("{}", SSL_MAX.load(std::sync::atomic::Ordering::Relaxed)));
-    p.put("SslFrontendKeyRate", format_args!("{}", "0"));
-    p.put("SslFrontendMaxKeyRate", format_args!("{}", "0"));
-    p.put("SslFrontendSessionReuse_pct", format_args!("{}", "0"));
-    p.put("SslBackendKeyRate", format_args!("{}", "0"));
-    p.put("SslBackendMaxKeyRate", format_args!("{}", "0"));
+    let (fe_keys, fe_keys_max) = crate::engine::ssl_key_rate(false);
+    let (be_keys, be_keys_max) = crate::engine::ssl_key_rate(true);
+    p.put("SslFrontendKeyRate", format_args!("{fe_keys}"));
+    p.put("SslFrontendMaxKeyRate", format_args!("{fe_keys_max}"));
+    p.put("SslFrontendSessionReuse_pct", format_args!("{}", session_reuse_pct(fe_keys, ssl_rate)));
+    p.put("SslBackendKeyRate", format_args!("{be_keys}"));
+    p.put("SslBackendMaxKeyRate", format_args!("{be_keys_max}"));
     p.put("SslCacheLookups", format_args!("{}", "0"));
     p.put("SslCacheMisses", format_args!("{}", "0"));
     p.put("CompressBpsIn", format_args!("{}", "0"));

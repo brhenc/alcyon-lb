@@ -14,6 +14,7 @@
 pub mod ast;
 pub mod cond;
 pub mod curve;
+pub mod tls_lists;
 pub mod default_path;
 pub mod env;
 pub mod error;
