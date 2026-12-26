@@ -632,8 +632,8 @@
         "reg-tests/balance/balance-uri-path-only.vtc:99"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/balance/balance-uri-path-only.vtc:38"
   },
   {
@@ -4475,8 +4475,8 @@
         "reg-tests/checks/1be_40srv_odd_health_checks.vtc:117"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/1be_40srv_odd_health_checks.vtc:1"
   },
   {
@@ -5617,8 +5617,8 @@
         "reg-tests/checks/40be_2srv_odd_health_checks.vtc:616"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/40be_2srv_odd_health_checks.vtc:1"
   },
   {
@@ -6057,8 +6057,8 @@
         "reg-tests/checks/4be_1srv_health_checks.vtc:195"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/4be_1srv_health_checks.vtc:1"
   },
   {
@@ -6291,8 +6291,8 @@
         "reg-tests/checks/4be_1srv_smtpchk_httpchk_layer47errors.vtc:91"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/4be_1srv_smtpchk_httpchk_layer47errors.vtc:1"
   },
   {
@@ -6474,8 +6474,8 @@
         "reg-tests/checks/agent-check.vtc:46"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/agent-check.vtc:1"
   },
   {
@@ -6757,7 +6757,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_reason": "External checks (`external-check`) refused, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/checks/extcheck.vtc:1"
   },
   {
@@ -7344,7 +7344,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "TLS on `tcp-check connect`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/checks/healthcheck-section.vtc:3"
   },
   {
@@ -7577,8 +7577,8 @@
         "reg-tests/checks/http-check-expect.vtc:26"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/http-check-expect.vtc:1"
   },
   {
@@ -7909,8 +7909,8 @@
         "reg-tests/checks/http-check-send.vtc:110"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/http-check-send.vtc:1"
   },
   {
@@ -8319,8 +8319,8 @@
         "reg-tests/checks/http-check.vtc:92"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/http-check.vtc:149"
   },
   {
@@ -8453,8 +8453,8 @@
         "reg-tests/checks/http-monitor-uri.vtc:59"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/http-monitor-uri.vtc:1"
   },
   {
@@ -8709,8 +8709,8 @@
         "reg-tests/checks/ldap-check.vtc:52"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/ldap-check.vtc:1"
   },
   {
@@ -9024,7 +9024,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_reason": "`option mysql-check user ... post-80-sha2`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/checks/mysql-check.vtc:1"
   },
   {
@@ -9276,8 +9276,8 @@
         "reg-tests/checks/pgsql-check.vtc:50"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/pgsql-check.vtc:1"
   },
   {
@@ -9469,8 +9469,8 @@
         "reg-tests/checks/redis-check.vtc:31"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/redis-check.vtc:1"
   },
   {
@@ -9717,8 +9717,8 @@
         "reg-tests/checks/smtp-check.vtc:66"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/smtp-check.vtc:1"
   },
   {
@@ -9970,8 +9970,8 @@
         "reg-tests/checks/spop-check.vtc:50"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "SPOE",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/spop-check.vtc:6"
   },
   {
@@ -10240,8 +10240,8 @@
         "reg-tests/checks/ssl-hello-check.vtc:76"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/ssl-hello-check.vtc:1"
   },
   {
@@ -10569,7 +10569,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "TLS cipher and curve choice, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/checks/tcp-check-client-hello.vtc:5"
   },
   {
@@ -11012,8 +11012,8 @@
         "reg-tests/checks/tcp-check-ssl.vtc:117"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "TLS on `tcp-check connect`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/checks/tcp-check-ssl.vtc:59"
   },
   {
@@ -11243,8 +11243,8 @@
         "reg-tests/checks/tcp-check_min-recv.vtc:32"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/tcp-check_min-recv.vtc:1"
   },
   {
@@ -11427,8 +11427,8 @@
         "reg-tests/checks/tcp-check_multiple_ports.vtc:21"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/tcp-check_multiple_ports.vtc:1"
   },
   {
@@ -11594,8 +11594,8 @@
         "reg-tests/checks/tcp-checks-socks4.vtc:32"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/tcp-checks-socks4.vtc:1"
   },
   {
@@ -11973,8 +11973,8 @@
         "reg-tests/checks/tls_health_checks.vtc:90"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/tls_health_checks.vtc:2"
   },
   {
@@ -12130,8 +12130,8 @@
         "reg-tests/checks/unique_id.vtc:21"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/checks/unique_id.vtc:1"
   },
   {
@@ -14194,8 +14194,8 @@
         "reg-tests/connection/cli_src_dst.vtc:294"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/connection/cli_src_dst.vtc:1"
   },
   {
@@ -14334,8 +14334,8 @@
         "reg-tests/connection/h2_glitches.vtc:120"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/connection/h2_glitches.vtc:4"
   },
   {
@@ -14896,8 +14896,8 @@
         "reg-tests/connection/http_reuse_be_transparent.vtc:199"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "TPROXY (Transparent proxying)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "Reuse of connections to a transparent server, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/connection/http_reuse_be_transparent.vtc:2"
   },
   {
@@ -15213,7 +15213,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "Reuse of connections that carry a PROXY header, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/connection/http_reuse_conn_hash.vtc:2"
   },
   {
@@ -16563,8 +16563,8 @@
         "reg-tests/connection/proxy_protocol_send_unique_id_alpn.vtc:39"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/connection/proxy_protocol_send_unique_id_alpn.vtc:3"
   },
   {
@@ -17143,8 +17143,8 @@
         "reg-tests/connection/reverse_connect_full.vtc:72"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "Reverse HTTP (`rhttp@`), measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/connection/reverse_connect_full.vtc:31"
   },
   {
@@ -17312,8 +17312,8 @@
         "reg-tests/connection/reverse_server.vtc:72"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "Reverse HTTP (`rhttp@`), measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/connection/reverse_server.vtc:31"
   },
   {
@@ -17535,8 +17535,8 @@
         "reg-tests/connection/reverse_server_name.vtc:90"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "Reverse HTTP (`rhttp@`), measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/connection/reverse_server_name.vtc:32"
   },
   {
@@ -17709,8 +17709,8 @@
         "reg-tests/connection/tcp_md5_signature.vtc:56"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "TCP MD5 signature",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/connection/tcp_md5_signature.vtc:3"
   },
   {
@@ -18435,8 +18435,8 @@
         "reg-tests/converter/add_item.vtc:54"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/add_item.vtc:1"
   },
   {
@@ -18725,8 +18725,8 @@
         "reg-tests/converter/aes_cbc.vtc:83"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/aes_cbc.vtc:2"
   },
   {
@@ -19006,8 +19006,8 @@
         "reg-tests/converter/aes_gcm.vtc:79"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/aes_gcm.vtc:2"
   },
   {
@@ -19172,8 +19172,8 @@
         "reg-tests/converter/be2dec.vtc:60"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/be2dec.vtc:1"
   },
   {
@@ -19346,8 +19346,8 @@
         "reg-tests/converter/be2hex.vtc:64"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/be2hex.vtc:1"
   },
   {
@@ -19516,8 +19516,8 @@
         "reg-tests/converter/be_sort.vtc:52"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/be_sort.vtc:1"
   },
   {
@@ -20075,8 +20075,8 @@
         "reg-tests/converter/bytes.vtc:107"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/bytes.vtc:1"
   },
   {
@@ -20251,8 +20251,8 @@
         "reg-tests/converter/digest.vtc:60"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/digest.vtc:3"
   },
   {
@@ -20395,8 +20395,8 @@
         "reg-tests/converter/field.vtc:47"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/field.vtc:1"
   },
   {
@@ -20697,8 +20697,8 @@
         "reg-tests/converter/fix.vtc:234"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/fix.vtc:1"
   },
   {
@@ -21026,8 +21026,8 @@
         "reg-tests/converter/has_ctl.vtc:125"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/has_ctl.vtc:1"
   },
   {
@@ -21201,8 +21201,8 @@
         "reg-tests/converter/hmac.vtc:58"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/hmac.vtc:3"
   },
   {
@@ -21345,8 +21345,8 @@
         "reg-tests/converter/iif.vtc:49"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/iif.vtc:1"
   },
   {
@@ -21491,8 +21491,8 @@
         "reg-tests/converter/json.vtc:44"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/json.vtc:1"
   },
   {
@@ -21742,8 +21742,8 @@
         "reg-tests/converter/json_query.vtc:108"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/json_query.vtc:1"
   },
   {
@@ -21884,8 +21884,8 @@
         "reg-tests/converter/le2dec.vtc:55"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/le2dec.vtc:1"
   },
   {
@@ -22252,8 +22252,8 @@
         "reg-tests/converter/mqtt.vtc:238"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/mqtt.vtc:1"
   },
   {
@@ -22410,8 +22410,8 @@
         "reg-tests/converter/param.vtc:84"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/param.vtc:1"
   },
   {
@@ -22547,8 +22547,8 @@
         "reg-tests/converter/reverse.vtc:40"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/reverse.vtc:1"
   },
   {
@@ -22744,8 +22744,8 @@
         "reg-tests/converter/reverse_dom.vtc:93"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/reverse_dom.vtc:1"
   },
   {
@@ -22986,8 +22986,8 @@
         "reg-tests/converter/secure_memcmp.vtc:145"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/secure_memcmp.vtc:3"
   },
   {
@@ -23162,8 +23162,8 @@
         "reg-tests/converter/sha2.vtc:60"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/sha2.vtc:3"
   },
   {
@@ -23308,8 +23308,8 @@
         "reg-tests/converter/url_dec.vtc:41"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/url_dec.vtc:1"
   },
   {
@@ -23478,8 +23478,8 @@
         "reg-tests/converter/url_enc.vtc:45"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/url_enc.vtc:1"
   },
   {
@@ -23622,8 +23622,8 @@
         "reg-tests/converter/word.vtc:47"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample converters",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/converter/word.vtc:1"
   },
   {
@@ -25700,8 +25700,8 @@
         "reg-tests/http-cookies/h2_cookie_concat.vtc:30"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-cookies/h2_cookie_concat.vtc:23"
   },
   {
@@ -26915,8 +26915,8 @@
         "reg-tests/http-messaging/connect_tunnels.vtc:162"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/connect_tunnels.vtc:80"
   },
   {
@@ -27773,8 +27773,8 @@
         "reg-tests/http-messaging/h1_to_h1.vtc:294"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/h1_to_h1.vtc:135"
   },
   {
@@ -27909,8 +27909,8 @@
         "reg-tests/http-messaging/h1_to_h2_upgrade.vtc:72"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/h1_to_h2_upgrade.vtc:31"
   },
   {
@@ -28104,8 +28104,8 @@
         "reg-tests/http-messaging/h2_desync_attacks.vtc:155"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "HTTP/2 `host` different from `:authority` is refused, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/http-messaging/h2_desync_attacks.vtc:1"
   },
   {
@@ -28273,8 +28273,8 @@
         "reg-tests/http-messaging/h2_to_h1.vtc:285"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/h2_to_h1.vtc:64"
   },
   {
@@ -28461,8 +28461,8 @@
         "reg-tests/http-messaging/h2_trailers.vtc:224"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/h2_trailers.vtc:66"
   },
   {
@@ -29478,8 +29478,8 @@
         "reg-tests/http-messaging/http_bodyless_response.vtc:129"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "HTTP/2 HEAD answered by a server that is slow with the body, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/http-messaging/http_bodyless_response.vtc:56"
   },
   {
@@ -30076,7 +30076,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_reason": "Kernel splicing, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/http-messaging/http_splicing.vtc:71"
   },
   {
@@ -30270,7 +30270,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_reason": "Kernel splicing, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/http-messaging/http_splicing_chunk.vtc:73"
   },
   {
@@ -31051,8 +31051,8 @@
         "reg-tests/http-messaging/protocol_upgrade.vtc:388"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/protocol_upgrade.vtc:4"
   },
   {
@@ -31204,8 +31204,8 @@
         "reg-tests/http-messaging/scheme_based_normalize.vtc:109"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/scheme_based_normalize.vtc:33"
   },
   {
@@ -31597,8 +31597,8 @@
         "reg-tests/http-messaging/srv_ws.vtc:189"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/srv_ws.vtc:4"
   },
   {
@@ -31743,8 +31743,8 @@
         "reg-tests/http-messaging/truncated.vtc:105"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/truncated.vtc:79"
   },
   {
@@ -32137,8 +32137,8 @@
         "reg-tests/http-messaging/websocket.vtc:152"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-messaging/websocket.vtc:8"
   },
   {
@@ -32358,8 +32358,8 @@
         "reg-tests/http-rules/acl_cli_spaces.vtc:75"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/acl_cli_spaces.vtc:41"
   },
   {
@@ -33189,8 +33189,8 @@
         "reg-tests/http-rules/converters_ipmask_concat_strcmp_field_word.vtc:236"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/converters_ipmask_concat_strcmp_field_word.vtc:134"
   },
   {
@@ -35229,8 +35229,8 @@
         "reg-tests/http-rules/h1or2_to_h1c.vtc:202"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/h1or2_to_h1c.vtc:51"
   },
   {
@@ -35450,8 +35450,8 @@
         "reg-tests/http-rules/http-err-fail.vtc:87"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/http-err-fail.vtc:47"
   },
   {
@@ -36470,8 +36470,8 @@
         "reg-tests/http-rules/map_ordering.vtc:50"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Maps / ACL pattern matching",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/map_ordering.vtc:1"
   },
   {
@@ -36846,8 +36846,8 @@
         "reg-tests/http-rules/map_redirect.vtc:198"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/map_redirect.vtc:159"
   },
   {
@@ -36972,8 +36972,8 @@
         "reg-tests/http-rules/map_regm_in_acl.vtc:52"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Maps / ACL pattern matching",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/map_regm_in_acl.vtc:6"
   },
   {
@@ -37150,8 +37150,8 @@
         "reg-tests/http-rules/map_regm_with_backref.vtc:68"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Maps / ACL pattern matching",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/http-rules/map_regm_with_backref.vtc:2"
   },
   {
@@ -40287,7 +40287,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "`jwt.allow_none_alg`, certificate-only `jwt on` files, `jwt_verify_cert` with a variable, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/jwt/jws_verify.vtc:13"
   },
   {
@@ -40712,7 +40712,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "`key-base`, `default-path` for crt-store files, one decryption result, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/jwt/jwt_decrypt.vtc:19"
   },
   {
@@ -41625,7 +41625,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_reason": "`balance log-hash` and `balance sticky`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/log/log_backend.vtc:124"
   },
   {
@@ -41901,8 +41901,8 @@
         "reg-tests/log/log_cbor.vtc:82"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/log/log_cbor.vtc:85"
   },
   {
@@ -42143,8 +42143,8 @@
         "reg-tests/log/log_escaping.vtc:72"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/log/log_escaping.vtc:76"
   },
   {
@@ -42573,8 +42573,8 @@
         "reg-tests/log/log_json.vtc:51"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/log/log_json.vtc:55"
   },
   {
@@ -43523,8 +43523,8 @@
         "reg-tests/log/ring_sanitize.vtc:51"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/log/ring_sanitize.vtc:55"
   },
   {
@@ -46189,8 +46189,8 @@
         "reg-tests/mcli/mcli_proc_ids.vtc:94"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Master CLI / Multi-process",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "Global `worker-id`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/mcli/mcli_proc_ids.vtc:2"
   },
   {
@@ -48472,8 +48472,8 @@
         "reg-tests/protobuf/nested_and_flat.vtc:92"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Protobuf",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/protobuf/nested_and_flat.vtc:21"
   },
   {
@@ -48763,8 +48763,8 @@
         "reg-tests/proxy/cli_add_backend.vtc:92"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/proxy/cli_add_backend.vtc:51"
   },
   {
@@ -49138,8 +49138,8 @@
         "reg-tests/proxy/cli_del_backend.vtc:93"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Health checks",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/proxy/cli_del_backend.vtc:1"
   },
   {
@@ -49351,8 +49351,8 @@
         "reg-tests/proxy/proxy_id.vtc:57"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/proxy/proxy_id.vtc:20"
   },
   {
@@ -50779,8 +50779,8 @@
         "reg-tests/quic/h3_unknown_length_req.vtc:53"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "QUIC / HTTP/3",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/quic/h3_unknown_length_req.vtc:6"
   },
   {
@@ -50981,8 +50981,8 @@
         "reg-tests/quic/issuers_chain_path.vtc:10"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "QUIC / HTTP/3",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/quic/issuers_chain_path.vtc:6"
   },
   {
@@ -53307,8 +53307,8 @@
         "reg-tests/quic/retry.vtc:81"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "QUIC / HTTP/3",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/quic/retry.vtc:5"
   },
   {
@@ -59684,8 +59684,8 @@
         "reg-tests/resolvers/tcp_fallback.vtc:174"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "DNS Resolvers",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "`show stat domain resolvers`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/resolvers/tcp_fallback.vtc:35"
   },
   {
@@ -59827,8 +59827,8 @@
         "reg-tests/sample_fetches/acl.vtc:37"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/acl.vtc:1"
   },
   {
@@ -60825,8 +60825,8 @@
         "reg-tests/sample_fetches/cond_set_var.vtc:365"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/cond_set_var.vtc:20"
   },
   {
@@ -61260,8 +61260,8 @@
         "reg-tests/sample_fetches/cook.vtc:163"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/cook.vtc:1"
   },
   {
@@ -61520,8 +61520,8 @@
         "reg-tests/sample_fetches/hashes.vtc:103"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/hashes.vtc:1"
   },
   {
@@ -61632,8 +61632,8 @@
         "reg-tests/sample_fetches/so_name.vtc:27"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/so_name.vtc:1"
   },
   {
@@ -61788,8 +61788,8 @@
         "reg-tests/sample_fetches/srv_name.vtc:49"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/srv_name.vtc:1"
   },
   {
@@ -62273,8 +62273,8 @@
         "reg-tests/sample_fetches/tcpinfo_rtt.vtc:43"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/tcpinfo_rtt.vtc:1"
   },
   {
@@ -62452,8 +62452,8 @@
         "reg-tests/sample_fetches/tlvs.vtc:83"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/tlvs.vtc:1"
   },
   {
@@ -62593,8 +62593,8 @@
         "reg-tests/sample_fetches/ubase64.vtc:57"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Sample fetches",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/ubase64.vtc:1"
   },
   {
@@ -62848,8 +62848,8 @@
         "reg-tests/sample_fetches/vars.vtc:83"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/sample_fetches/vars.vtc:39"
   },
   {
@@ -63142,8 +63142,8 @@
         "reg-tests/server/abnsz.vtc:38"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "ABNS socket / Seamless reload",
+    "triage_bucket": "REACHABLE_LATER",
+    "triage_reason": "`abns@` and `abnsz@` server addresses, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/server/abnsz.vtc:5"
   },
   {
@@ -63820,8 +63820,8 @@
         "reg-tests/server/cli_add_server.vtc:89"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_add_server.vtc:57"
   },
   {
@@ -64118,8 +64118,8 @@
         "reg-tests/server/cli_add_ssl_server.vtc:64"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_add_ssl_server.vtc:4"
   },
   {
@@ -64684,8 +64684,8 @@
         "reg-tests/server/cli_add_track_server.vtc:214"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_add_track_server.vtc:4"
   },
   {
@@ -64904,8 +64904,8 @@
         "reg-tests/server/cli_delete_dynamic_server.vtc:89"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_delete_dynamic_server.vtc:44"
   },
   {
@@ -65153,8 +65153,8 @@
         "reg-tests/server/cli_delete_server.vtc:64"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_delete_server.vtc:34"
   },
   {
@@ -65408,8 +65408,8 @@
         "reg-tests/server/cli_set_fqdn.vtc:66"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "DNS Resolvers",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_set_fqdn.vtc:44"
   },
   {
@@ -65798,8 +65798,8 @@
         "reg-tests/server/cli_set_server_name.vtc:122"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/server/cli_set_server_name.vtc:46"
   },
   {
@@ -66059,7 +66059,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_reason": "`set server <b>/<s> ssl`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/server/cli_set_ssl.vtc:1"
   },
   {
@@ -66449,7 +66449,7 @@
       ]
     },
     "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_reason": "Named `default-server`, measured 2026-12-26 (T733)",
     "triage_citation": "reg-tests/server/from_keyword.vtc:64"
   },
   {
@@ -66541,8 +66541,8 @@
         "reg-tests/spoe/wrong_init.vtc:14"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "SPOE",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/spoe/wrong_init.vtc:2"
   },
   {
@@ -66943,8 +66943,8 @@
         "reg-tests/ssl/crt_store.vtc:32"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/crt_store.vtc:2"
   },
   {
@@ -67240,8 +67240,8 @@
         "reg-tests/ssl/del_ssl_crt-list.vtc:16"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/del_ssl_crt-list.vtc:3"
   },
   {
@@ -67758,8 +67758,8 @@
         "reg-tests/ssl/issuers_chain_path.vtc:10"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/issuers_chain_path.vtc:6"
   },
   {
@@ -67998,8 +67998,8 @@
         "reg-tests/ssl/log_forward_ssl.vtc:58"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/log_forward_ssl.vtc:3"
   },
   {
@@ -71072,8 +71072,8 @@
         "reg-tests/ssl/set_ssl_bug_2265.vtc:21"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/set_ssl_bug_2265.vtc:3"
   },
   {
@@ -74016,8 +74016,8 @@
         "reg-tests/ssl/ssl_alpn.vtc:218"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "HTTP/2 (H2)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/ssl_alpn.vtc:59"
   },
   {
@@ -77862,8 +77862,8 @@
         "reg-tests/ssl/ssl_frontend_samples.vtc:7"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/ssl_frontend_samples.vtc:4"
   },
   {
@@ -78464,8 +78464,8 @@
         "reg-tests/ssl/ssl_server_samples.vtc:7"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/ssl_server_samples.vtc:4"
   },
   {
@@ -78680,8 +78680,8 @@
         "reg-tests/ssl/ssl_simple_crt-list.vtc:8"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/ssl_simple_crt-list.vtc:5"
   },
   {
@@ -82814,8 +82814,8 @@
         "reg-tests/ssl/verifyhost_san.vtc:79"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/ssl/verifyhost_san.vtc:9"
   },
   {
@@ -83311,8 +83311,8 @@
         "reg-tests/startup/check_condition.vtc:5"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "TLS (rustls)",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/startup/check_condition.vtc:17"
   },
   {
@@ -84208,8 +84208,8 @@
         "reg-tests/startup/default_rules.vtc:275"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/startup/default_rules.vtc:244"
   },
   {
@@ -84364,8 +84364,8 @@
         "reg-tests/stats/clear_counters_all_survives.vtc:74"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stats/clear_counters_all_survives.vtc:57"
   },
   {
@@ -84580,8 +84580,8 @@
         "reg-tests/stats/clear_counters_server.vtc:88"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stats/clear_counters_server.vtc:53"
   },
   {
@@ -84781,8 +84781,8 @@
         "reg-tests/stats/stats-file.vtc:43"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stats/stats-file.vtc:1"
   },
   {
@@ -85031,8 +85031,8 @@
         "reg-tests/stick-table/converteers_ref_cnt_never_dec.vtc:78"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stick-table/converteers_ref_cnt_never_dec.vtc:2"
   },
   {
@@ -85172,8 +85172,8 @@
         "reg-tests/stick-table/src_conn_rate.vtc:47"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stick-table/src_conn_rate.vtc:1"
   },
   {
@@ -85302,8 +85302,8 @@
         "reg-tests/stick-table/unknown_key.vtc:36"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Stick tables",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stick-table/unknown_key.vtc:27"
   },
   {
@@ -86031,8 +86031,8 @@
         "reg-tests/stickiness/lb-services.vtc:300"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Servers found by name or address in a table (`server_key`, `srvkey`): not built",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stickiness/lb-services.vtc:57"
   },
   {
@@ -86772,8 +86772,8 @@
         "reg-tests/stickiness/srvkey-addr.vtc:269"
       ]
     },
-    "triage_bucket": "OUT_OF_SCOPE",
-    "triage_reason": "Servers found by name or address in a table (`server_key`, `srvkey`): not built",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stickiness/srvkey-addr.vtc:46"
   },
   {
@@ -87489,8 +87489,8 @@
         "reg-tests/stream/test_content_switching.vtc:181"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/stream/test_content_switching.vtc:128"
   },
   {
@@ -88073,8 +88073,8 @@
         "reg-tests/webstats/missing-stats-fields.vtc:13"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/webstats/missing-stats-fields.vtc:1"
   },
   {
@@ -88290,8 +88290,8 @@
         "reg-tests/webstats/webstats-scope-and-post-change.vtc:90"
       ]
     },
-    "triage_bucket": "REACHABLE_LATER",
-    "triage_reason": "Runtime socket / CLI",
+    "triage_bucket": "REACHABLE_NOW",
+    "triage_reason": "Passes on Alcyon (2026-12-26) and HAProxy (2026-12-24), T733",
     "triage_citation": "reg-tests/webstats/webstats-scope-and-post-change.vtc:1"
   }
 ]
