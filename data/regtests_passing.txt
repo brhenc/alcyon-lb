@@ -189,11 +189,17 @@ proxy/monitor.vtc
 proxy/proxy_id.vtc
 proxy/retry_on.vtc
 quic/0rtt_undecryptable.vtc
+quic/del_ssl_crt-list.vtc
 quic/h3_get_request.vtc
 quic/h3_unknown_length_req.vtc
 quic/retry.vtc
 quic/retry_wildcard.vtc
+quic/set_ssl_bug_2265.vtc
+quic/ssl_frontend_samples.vtc
+quic/ssl_server_samples.vtc
+quic/ssl_simple_crt-list.vtc
 quic/stream_max_total.vtc
+quic/tls13_ssl_crt-list_filters.vtc
 resolvers/response_flag.vtc
 sample_fetches/acl.vtc
 sample_fetches/cond_set_var.vtc
