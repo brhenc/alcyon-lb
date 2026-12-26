@@ -18,18 +18,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
-/// A backend that answers HTTP/1.1 requests on a connection and closes the connection after
-/// 200 ms of idleness: with a FIN, or with an RST (`SO_LINGER` 0). Serving a follow-up request
-/// that arrives within the 200 ms idle window matches a real HTTP/1.1 keep-alive server (so a
-/// proxy that reuses an idle connection during round 2 is not dropped mid-request). The counter
-/// says how many connections it has closed.
-fn closing_backend(rst: bool) -> (SocketAddr, Arc<AtomicUsize>) {
+/// A backend that answers HTTP/1.1 requests on a connection and closes each of the first
+/// `closing` connections after 200 ms of idleness: with a FIN, or with an RST (`SO_LINGER` 0).
+/// It keeps the later ones open: they carry the clients' second requests, one after the other on
+/// a connection the proxy reuses, and a close that crosses such a request leaves the client
+/// without an answer, on Alcyon as on `HAProxy` (measured on 3.6-dev1). The counter says how many
+/// connections it has closed.
+fn closing_backend(rst: bool, closing: usize) -> (SocketAddr, Arc<AtomicUsize>) {
     let closed = Arc::new(AtomicUsize::new(0));
     let done = Arc::clone(&closed);
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let addr = listener.local_addr().expect("addr");
     thread::spawn(move || {
-        for stream in listener.incoming() {
+        for (nth, stream) in listener.incoming().enumerate() {
             let Ok(mut s) = stream else { continue };
             let done = Arc::clone(&done);
             thread::spawn(move || {
@@ -53,7 +54,7 @@ fn closing_backend(rst: bool) -> (SocketAddr, Arc<AtomicUsize>) {
                             return;
                         }
                         served = true;
-                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.set_read_timeout((nth < closing).then_some(Duration::from_millis(200)));
                     }
                 }
                 if served {
@@ -132,7 +133,7 @@ fn ask(c: &mut TcpStream) -> String {
 /// returns the server connections the proxy still holds then (their lines of `/proc/net/tcp`),
 /// and the answers to a second request on each client.
 fn closed_by_server(rst: bool, n: usize) -> (Vec<String>, Vec<String>) {
-    let (be, closed) = closing_backend(rst);
+    let (be, closed) = closing_backend(rst, n);
     let fe = common::reserve_addr();
     let alcyon = start(
         &format!(
