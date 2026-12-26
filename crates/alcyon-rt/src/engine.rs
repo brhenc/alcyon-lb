@@ -5630,7 +5630,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             if !keepalive_lost {
                 w.add(&fe.hrsp[class], 1);
             }
-            if s.core().strm.log.request.is_none() {
+            if s.core().strm.log.request.is_none() || (status == 400 && &term == b"CR") {
                 w.add(&fe.ereq, 1);
             }
         }
@@ -5648,7 +5648,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     // increments, so its rows add up to the frontend's. No listener, or a proxy
     // without the option: `li_counters` is `None` and this is one comparison.
     if let Some(li) = proxies[s.route().proxy_idx].li_counters(s.facts().so_id_opt()) {
-        if http && s.core().strm.log.request.is_none() {
+        if http && (s.core().strm.log.request.is_none() || (status == 400 && &term == b"CR")) {
             li.failed_req.fetch_add(1, Ordering::Relaxed);
         }
         if bin != 0 {
@@ -10854,7 +10854,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         loop {
             let Some(owner) = self.sessions.get_mut(owner_idx).filter(|o| o.task == owner_task) else { return };
             if owner.sess.is_done()
-                || !matches!(owner.sess.cli_state, ScState::Ready | ScState::Established)
                 || owner.sess.h2_owner().is_none_or(|o| o.children.len() >= owner.sess.h2_max_children())
             {
                 return;
@@ -10866,6 +10865,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             };
             let Some(d) = d else { return };
             let stream_id = d.stream.id;
+            let early_reset = d.early_reset.is_some();
             // The session of a stream that is over serves this one, in place (O1b).
             if let Some(idx) = owner.sess.h2_owner_mut().and_then(|o| o.parked.pop()) {
                 let Some(task) = self.scheduler.create(WorkKind::new(Kind::MuxStream, idx)) else { self.streams.free_parked(idx); return };
@@ -10875,6 +10875,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                 h3_child_facts(&mut child.sess, &owner.sess, &self.quic_listeners);
                 child.task = task;
                 h2_child_start(owner, child, &mut self.fdtab, now, (idx, task, stream_id), d, wake_queue);
+                if early_reset {
+                    return;
+                }
                 continue;
             }
             let mut sess = TcpSession::h2_child_of(&mut owner.sess, (owner_idx, owner_task), d.stream);
@@ -10913,6 +10916,9 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             let Some(child) = self.streams.get_mut(child_idx) else { return };
             child.task = task;
             h2_child_start(owner, child, &mut self.fdtab, now, (child_idx, task, stream_id), d, wake_queue);
+            if early_reset {
+                return;
+            }
         }
     }
 
@@ -16230,9 +16236,11 @@ impl EngineDispatcher<'_> {
         fc: Option<crate::proxy::ConnView<'_>>,
         has_observe: bool,
     ) -> Option<crate::stats_html::AdminAction> {
-        // An HTTP/2 connection serving a stream is not between requests: the stream is its
-        // child's, which ends it (T280).
-        if entry.sess.h2_owner().is_some_and(|o| !o.children.is_empty()) {
+        // An HTTP/2 connection serving a stream (or holding undispatched streams yet to be
+        // spawned) is not between requests: the streams are its children's, which end them (T280).
+        if entry.sess.h2_owner().is_some_and(|o| !o.children.is_empty())
+            || entry.sess.has_undispatched_h2_streams()
+        {
             return None;
         }
         let Some(txn) = entry.sess.strm.txn.as_mut() else {
@@ -16401,7 +16409,9 @@ impl EngineDispatcher<'_> {
         }
 
         let tarpit_over = Self::tarpitted_client_left(entry, proxies, now);
-        if !tarpit_over && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
+        let h2_reset = entry.sess.h2_child().is_some_and(|c| c.reset);
+        let rules_pending = entry.sess.strm.txn.as_ref().is_some_and(|t| !t.req_rules_done);
+        if !tarpit_over && h2_reset && !rules_pending && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
             return None;
         }
 
@@ -16409,6 +16419,7 @@ impl EngineDispatcher<'_> {
         // byte pass, which would pass the end on to the server as a FIN; an HTTP/2 client's
         // FIN is `h2_client_left`'s.
         if !tarpit_over
+            && !rules_pending
             && entry.sess.cli_state == ScState::Closed
             && entry.sess.ending == Some(crate::proxy::Ending::ClientAbort)
             && entry.sess.h2_child().map(|c| !c.stream.body.done).is_some_and(|open| crate::h2_bridge::abort_on_client_left(&mut entry.sess.core, open))
@@ -16448,8 +16459,11 @@ impl EngineDispatcher<'_> {
             }
         }
 
-        // The stream the client reset is over with the tarpit's answer, which goes nowhere.
-        if tarpit_over && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
+        // The stream the client reset is over with the tarpit's answer, which goes nowhere;
+        // a stream reset before dispatch ran its `http-request` rules and stops here without
+        // contacting a server.
+        let early_reset_done = h2_reset && rules_pending && entry.sess.strm.txn.as_ref().is_some_and(|t| t.req_rules_done);
+        if (tarpit_over || early_reset_done) && Self::h2_stream_reset(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid) {
             return admin;
         }
 
@@ -17333,7 +17347,9 @@ impl EngineDispatcher<'_> {
                 self.wake_now.push(link.task);
             }
         }
-        if let Some(o) = self.sessions.get(owner_idx).filter(|o| !o.sess.is_done() && matches!(o.sess.cli_state, ScState::Ready | ScState::Established) && o.sess.has_undispatched_h2_streams()) {
+        if let Some(o) = self.sessions.get(owner_idx).filter(|o| {
+            !o.sess.is_done() && o.sess.has_undispatched_h2_streams()
+        }) {
             self.h2_spawn.push((owner_idx, o.task));
         }
     }
@@ -22519,6 +22535,12 @@ impl EngineDispatcher<'_> {
         };
         if !names_done && (lower || srv_table.is_some()) {
             entry.sess.req.edit_keeping_lines(|head, eoh| rewrite_header_names_before(head, eoh, srv_table, lower));
+        }
+        // An H2 stream reset by the client before dispatch ran all frontend and backend
+        // `http-request` rules and chose its backend, but must never connect to a server:
+        // `h2_stream_reset` aborts it right after `connect_http_backend` returns.
+        if entry.sess.h2_child().is_some_and(|c| c.reset) {
+            return None;
         }
         Self::route_to_server(entry, proxies, fdtab, poller, idle_pool, now, be_idx, cookie_server, lb_snap, step_emit)
     }
@@ -28694,6 +28716,7 @@ mod pending_req_head_tests {
             bad_request: false,
             no_memory: false,
             add_len: None,
+            early_reset: None,
         };
         let (core, conn, h2_child) = s.split_core_conn_h2();
         crate::h2_bridge::start_request(core, conn, h2_child, d);

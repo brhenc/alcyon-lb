@@ -41,6 +41,9 @@ pub struct H2Dispatch {
     /// length was not written once in its canonical form (`5, 5`, `005`, twice: `HAProxy` 3.5-dev7 forwards
     /// `content-length: 5`, T509).
     pub add_len: Option<u64>,
+    /// Client-initiated `RST_STREAM` received before dispatch (`Some(error_code)`): the
+    /// stream runs `http-request` rules, logs, and counts stats, then aborts before routing.
+    pub early_reset: Option<u32>,
 }
 
 /// The request head of a stream taken to be served.
@@ -68,19 +71,23 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
         h2.streams.get(&id).is_some_and(|st| {
             !st.dispatched
                 && st.state != alcyon_proto::H2StreamState::Closed
-                && !matches!(st.state, alcyon_proto::H2StreamState::Reset(_))
                 && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
         })
     })?;
     let stream = h2.streams.get_mut(&stream_id)?;
     stream.dispatched = true;
+    let early_reset = match stream.state {
+        alcyon_proto::H2StreamState::Reset(e) => Some(u32::from(e)),
+        _ => None,
+    };
+    let eom = stream.rx_htx.is_eom();
     // The head goes to the server as HTTP/1.1, and the body follows as the DATA frames
     // come (`pump_request_body`): with the length the client gave, else chunked, as
     // `HAProxy` writes it.
     let has_data = stream.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Data(_) | HtxBlock::RawData(_) | HtxBlock::Trailer(_)));
     // A CONNECT's DATA are the tunnel's, which no framing goes with (T692).
     // Every `content-length` the mux took is one length (E1), which it keeps.
-    let chunked = !stream.tunnel && stream.req_content_length.is_none() && (has_data || !stream.rx_htx.is_eom());
+    let chunked = early_reset.is_none() && !stream.tunnel && stream.req_content_length.is_none() && (has_data || !eom);
     let first_body = stream.rx_htx.blocks().iter().position(|b| matches!(b, HtxBlock::Eoh)).map_or(stream.rx_htx.blocks().len(), |i| i + 1);
     // `%U`, and the line `%r` prints, are those of the message the client sent:
     // `transfer-encoding: chunked` is added on output only, so the rules do not see it
@@ -106,10 +113,13 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
         (DispatchHead::None, None, 0, None)
     };
     let req_htx = req_htx.saturating_sub(u64::from(chunked));
+    if early_reset.is_some() {
+        h2.undispatched_resets = h2.undispatched_resets.saturating_sub(1);
+    }
     Some(H2Dispatch {
         stream: H2ActiveStream {
             id: stream_id,
-            body: H2ReqBody { cursor: first_body, off: 0, chunked, ..H2ReqBody::default() },
+            body: H2ReqBody { cursor: first_body, off: 0, chunked, done: early_reset.is_some() && eom, ..H2ReqBody::default() },
             chunk_out: chunked,
         },
         head,
@@ -118,6 +128,7 @@ pub fn dispatch_next(h2: &mut H2MuxContext, keep_request_line: bool) -> Option<H
         bad_request: stream.bad_request,
         no_memory: stream.no_memory,
         add_len,
+        early_reset,
     })
 }
 
@@ -155,6 +166,7 @@ pub fn dispatch_mux<M: HtxMux>(mux: &mut M, keep_request_line: bool, version: &'
             bad_request,
             no_memory: false,
             add_len: None,
+            early_reset: None,
         });
     }
     let no_memory = stream.no_memory();
@@ -182,6 +194,7 @@ pub fn dispatch_mux<M: HtxMux>(mux: &mut M, keep_request_line: bool, version: &'
         bad_request,
         no_memory,
         add_len,
+        early_reset: None,
     })
 }
 
@@ -204,6 +217,10 @@ pub fn start_request(core: &mut StreamCore, conn: ConnRef<'_>, mut h2_child: Opt
     let chunked = d.stream.chunk_out;
     if let Some(c) = h2_child.as_deref_mut() {
         c.stream = d.stream;
+        if let Some(code) = d.early_reset {
+            c.reset = true;
+            c.rst_code = Some(code);
+        }
     }
     core.strm.log.request = Some(crate::txnlog::loop_now());
     match d.head {
@@ -904,7 +921,19 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
         if txn.local {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
-            log_left_waiting(core);
+            if core.strm.log.connect.is_none()
+                && core.srv.is_none()
+                && core.srv_state == ScState::Init
+                && !core.retry_after.is_set()
+                && !core.queue.is_some()
+            {
+                // Client reset before server routing: `CR--`, status 400 when the request
+                // body had not ended (`open`), `-1` when `END_STREAM` was already received.
+                core.strm.log.term = Some(*b"CR");
+                core.strm.log.status = open.then_some(400);
+            } else {
+                log_left_waiting(core);
+            }
         } else {
             core.strm.log.term = Some(*b"CD");
         }
@@ -1147,6 +1176,7 @@ mod tests {
             bad_request: false,
             no_memory: false,
             add_len: None,
+            early_reset: None,
         }
     }
 

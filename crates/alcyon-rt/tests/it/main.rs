@@ -347,6 +347,7 @@ mod t702_h2;
 mod t702_http;
 mod h2_tune_36;
 mod fs_bs_aborted;
+mod h2_early_rst_log;
 mod fs_debug_str;
 mod h2_connect;
 mod h2_extended_connect;

@@ -3714,7 +3714,11 @@ impl TcpSession {
         let (Some(H2Role::Owner(o)), Some(h2)) = (self.h2_role.as_deref(), self.h2_ctx.as_mut()) else { return };
         // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
         // for the next streams (T437, H2-S).
-        h2.streams.retain(|id, s| o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_)));
+        h2.streams.retain(|id, s| {
+            o.children.iter().any(|l| l.stream_id == *id)
+                || !s.dispatched
+                || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
+        });
         if h2.streams.is_empty() {
             h2.trim_idle();
         }
@@ -4036,7 +4040,6 @@ impl TcpSession {
             h2.streams.values().any(|st| {
                 !st.dispatched
                     && st.state != alcyon_proto::H2StreamState::Closed
-                    && !matches!(st.state, alcyon_proto::H2StreamState::Reset(_))
                     && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
             })
         } else {
