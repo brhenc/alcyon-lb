@@ -5615,12 +5615,15 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     // whole, whose client left while a rule held it: no server was looked for and nothing
     // answered it (`sess_set_term_flags`). One left with its body open is a 400 instead
     // (`return_cli_abort`), which `HAProxy` does not count here.
-    let failed_req = l.request.is_none() || (status < 0 && s.core().strm.txn.as_ref().is_some_and(|t| t.wait_client_gone));
+    // (Looked at where it is counted: held from here, it costs every request a spilled register.)
+    let failed_req = |s: &S| s.core().strm.log.request.is_none() || (status < 0 && s.core().strm.txn.as_ref().is_some_and(|t| t.wait_client_gone));
     let tw = if t_queue >= 0 { t_queue - t_request } else { -1 };
     let tc = if t_connect >= 0 { t_connect - t_queue } else { -1 };
     let tr = if t_data >= 0 { t_data - t_connect } else { -1 };
     let ta = l.ms(Some(crate::txnlog::loop_now()));
     let answered = s.core().strm.log.data.is_some();
+    // The request's body was shorter than its rules announced; whether none of it was sent.
+    let short = s.core().strm.txn.as_ref().filter(|t| t.req_len_long == crate::txn::LongLen::Short).map(|t| t.req_body_dropped);
     let srv_idx = s.route().target_server_idx.filter(|_| routed);
     let be_idx = s.route().backend_idx;
     let srv_be = s.route().srv_backend_idx;
@@ -5631,7 +5634,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             if !keepalive_lost {
                 w.add(&fe.hrsp[class], 1);
             }
-            if failed_req {
+            if failed_req(s) {
                 w.add(&fe.ereq, 1);
             }
         }
@@ -5649,7 +5652,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     // increments, so its rows add up to the frontend's. No listener, or a proxy
     // without the option: `li_counters` is `None` and this is one comparison.
     if let Some(li) = proxies[s.route().proxy_idx].li_counters(s.facts().so_id_opt()) {
-        if http && failed_req {
+        if http && failed_req(s) {
             li.failed_req.fetch_add(1, Ordering::Relaxed);
         }
         if bin != 0 {
@@ -5697,6 +5700,9 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             b"SD" => (0, 1, 1),
             b"sD" => (0, 1, 0),
             b"CC" => (0, 0, 0),
+            // A body shorter than the length its rules announced: one, and the server's
+            // connection counts as aborted when none of the body went to it (3.6-dev1, T720).
+            b"IH" | b"ID" if short.is_some() => (0, u64::from(short == Some(true)), 1),
             [b'C', _] => (1, 0, 0),
             _ => (0, 0, 0),
         };
@@ -14995,7 +15001,10 @@ fn h2_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     }
     let before = (cs.core.rep.len(), t.rsp);
     if crate::h2_bridge::forward_response(h2, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut ch.late_trailers, &mut ch.rsp_head, cap) {
-        cs.core.strm.log.term = Some(*b"SD");
+        // (`ID` stays: the request's own body was too short, `short_request`.)
+        if cs.core.strm.log.term != Some(*b"ID") {
+            cs.core.strm.log.term = Some(*b"SD");
+        }
         moved = true;
     }
     // The server's connection is gone, not only its side of the tunnel: the client's side,
@@ -15093,7 +15102,10 @@ fn h3_bridge_moves(o: &mut SessionEntry, c: &mut SessionEntry, now: Tick) -> boo
     }
     let before = (cs.core.rep.len(), t.rsp);
     if crate::h2_bridge::forward_response_mux(mux, ch.stream.id, t, &mut cs.core.rep, srv_gone, &mut h3.body_scratch, &mut ch.late_trailers, &mut ch.rsp_head, cap) {
-        cs.core.strm.log.term = Some(*b"SD");
+        // (`ID` stays: the request's own body was too short, `short_request`.)
+        if cs.core.strm.log.term != Some(*b"ID") {
+            cs.core.strm.log.term = Some(*b"SD");
+        }
         moved = true;
     }
     moved |= before != (cs.core.rep.len(), t.rsp);
@@ -17007,8 +17019,58 @@ impl EngineDispatcher<'_> {
         Self::end_txn(entry, proxies, fdtab, poller, idle_pool, wake_queue, now, pid);
     }
 
+    /// A request whose rules announce more body than it has (`LongLen::Short`): the server
+    /// would wait for the rest until a timeout, so the end of the body is an error, as in
+    /// `h1_make_data` (3.6-dev1, `tests/it/h1_clen_short_payload.rs`).
+    ///
+    /// All of it here before the head goes to the server: the head goes alone, and the client gets
+    /// a 500, `IH`. Else the server gets what there is and its connection is closed: an HTTP/1
+    /// client gets the 502 of a server that closed, `SH` (`SD` once the response began), one of an
+    /// HTTP/2 or HTTP/3 stream a 500, `IH` (`ID`). A response already here whole is delivered.
+    #[cold]
+    #[inline(never)]
+    fn short_request(entry: &mut SessionEntry, proxies: &crate::table::Table, step_emit: Option<&LogEmit<'_>>) {
+        let h2_child = entry.sess.is_h2_child();
+        let to_h2 = entry.sess.core.srv_xprt.is_h2();
+        let open = request_body_open(&entry.sess.core, entry.sess.h2_child());
+        let core = &mut entry.sess.core;
+        let Some(txn) = core.strm.txn.as_mut().filter(|t| t.req_rules_done && !t.local && !t.aborted) else { return };
+        if matches!(txn.req, MsgState::Head { .. }) {
+            // (An HTTP/2 server's stream takes any body: it is that server which refuses it.)
+            txn.req_body_dropped |= !open && !to_h2;
+            return;
+        }
+        // (An HTTP/2 client's request is over with its END_STREAM, not with its last byte.)
+        let over = txn.req_body_dropped || (txn.req.is_done() && !open);
+        if !over || core.strm.log.term.is_some() {
+            return;
+        }
+        if to_h2 {
+            if let Some(srv) = core.srv.as_ref() {
+                core.srv_xprt.end_short_body(srv.as_fd());
+            }
+            txn.req_len_long = crate::txn::LongLen::Long;
+            return;
+        }
+        // The connection is not read any further, and closes with the transaction.
+        if matches!(core.srv_state, ScState::Ready | ScState::Established) {
+            core.srv_state = ScState::ShutR;
+        }
+        let by_mux = h2_child || txn.req_body_dropped;
+        if txn.rsp != MsgState::Waiting {
+            core.strm.log.term = Some(if by_mux { *b"ID" } else { *b"SD" });
+        } else if by_mux {
+            core.strm.log.term = Some(*b"IH");
+            core.rep.clear();
+            reply_error(entry, proxies, 500, step_emit);
+        }
+    }
+
     /// How the server side ended, if it has, for a response the server is sending.
     fn http_server_side(entry: &mut SessionEntry, proxies: &crate::table::Table, has_observe: bool, step_emit: Option<&LogEmit<'_>>) {
+        if entry.sess.core.strm.txn.as_ref().is_some_and(|t| t.req_len_long == crate::txn::LongLen::Short) {
+            Self::short_request(entry, proxies, step_emit);
+        }
         let srv_eof = matches!(entry.sess.srv_state, ScState::ShutR | ScState::Closed);
         let srv_err = entry.sess.srv_state == ScState::Error;
         let h2_child = entry.sess.is_h2_child();
@@ -19116,7 +19178,7 @@ impl EngineDispatcher<'_> {
             && !srv_has_close
             && !close_server
             && (txn.srv_kal_rule || !server_close(proxies, entry.route.proxy_idx, entry.route.backend_idx))
-            && !txn.req_len_long
+            && txn.req_len_long == crate::txn::LongLen::No
             && !matches!(framing, crate::txn::Framing::UntilClose | crate::txn::Framing::Tunnel);
         if framing != crate::txn::Framing::Tunnel {
             let early = entry.sess.core.req.len();
@@ -24608,7 +24670,7 @@ fn reread_request_length(sess: &mut TcpSession) -> bool {
     }
     if len > body {
         if let Some(t) = sess.strm.txn.as_mut() {
-            t.req_len_long = true;
+            t.req_len_long = if body > 0 { crate::txn::LongLen::Short } else { crate::txn::LongLen::Long };
         }
     }
     if body == 0 && len > 0 {

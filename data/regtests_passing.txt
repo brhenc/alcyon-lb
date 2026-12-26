@@ -95,6 +95,7 @@ http-messaging/h1_absolute_uri_empty_host.vtc
 http-messaging/h1_absolute_uri_no_host.vtc
 http-messaging/h1_authority_fragment_char.vtc
 http-messaging/h1_chunked_resp_to_http10.vtc
+http-messaging/h1_clen_short_payload.vtc
 http-messaging/h1_connect_no_host_no_body.vtc
 http-messaging/h1_connect_target_validation.vtc
 http-messaging/h1_error_after_content_length.vtc
