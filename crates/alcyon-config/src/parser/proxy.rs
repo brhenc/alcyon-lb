@@ -199,6 +199,7 @@ pub(crate) fn parse_listen_header(
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -521,6 +522,7 @@ fn backend_from_parts(
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -663,6 +665,10 @@ pub(crate) fn parse_listen_directive(
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
+        "persist" => {
+            proxy.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -1069,6 +1075,8 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // Checked and without effect: a frontend has no server to choose (`HAProxy` says nothing).
+        "persist" => parse_persist_rdp_cookie(tokens, kw).map(|_| ()),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut fe.stick_rules, tokens, kw)
         }
@@ -1197,6 +1205,10 @@ pub(crate) fn parse_backend_directive(
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
+        "persist" => {
+            be.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),

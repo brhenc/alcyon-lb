@@ -459,10 +459,13 @@ stage_lint() {
   local FUZZ_RC=$?
   cargo check -q --manifest-path fuzz/Cargo.toml --bins >> /tmp/alcyon-fuzz-check.$$ 2>&1
   [ $? -ne 0 ] && FUZZ_RC=1
+  # The allocation profiler too: only the measure stage builds it, and most gates skip that.
+  cargo check -q --manifest-path tools/allocprofile/Cargo.toml --bins >> /tmp/alcyon-fuzz-check.$$ 2>&1
+  [ $? -ne 0 ] && FUZZ_RC=1
   grep -E "^error" /tmp/alcyon-fuzz-check.$$ | head -20
   rm -f /tmp/alcyon-fuzz-check.$$
-  echo "fuzz/libfuzzer + fuzz/ check exit: $FUZZ_RC"
-  check "$FUZZ_RC" "fuzz targets compile"
+  echo "fuzz/libfuzzer + fuzz/ + tools/allocprofile check exit: $FUZZ_RC"
+  check "$FUZZ_RC" "fuzz targets and allocprofile compile"
 }
 
 stage_measure() {
