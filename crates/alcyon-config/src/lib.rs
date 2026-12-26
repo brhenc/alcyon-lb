@@ -65,7 +65,7 @@ pub use ast::{
     SpoeAgent, SpoeEvent, SpoeFilter, SpoeGroup, SpoeMessage, SpoeMessageArg,
 };
 pub use error::ConfigError;
-pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx};
+pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx, take_named_files};
 pub use parser::parse_str;
 pub use parser::checks::resolve_check_for_server;
 pub use parser::server::{parse_dynamic_server, DefaultServers, DYNAMIC_SERVER_HELP_KEYWORDS};

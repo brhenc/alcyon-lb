@@ -251,6 +251,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
 
         scope::check(tokens)?;
         acl_scope::enter_line(tokens);
+        crate::default_path::note_files(tokens);
         let kw = &tokens[0];
         match kw.text.as_str() {
             "global" => {

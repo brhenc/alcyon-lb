@@ -2350,6 +2350,9 @@ pub struct ProxyIdInfo {
     /// walks the proxies in declaration order a row at a time without sorting them (T572).
     /// Set once the list is built ([`link_declaration_order`]).
     pub next_decl: u32,
+    /// The `log-profile` of each log target, in the order of `Proxy::log_target_idx`; empty
+    /// when none has one ([`profiled_line`]).
+    pub log_profiles: Vec<Option<Arc<crate::syslog::ResolvedProfile>>>,
     /// The section has an `id` of its own (`bk_f_forced_id`).
     pub forced_id: bool,
     /// Other configuration points at this backend: a `use_backend`, a `default_backend`, a
@@ -3069,8 +3072,6 @@ pub struct Route {
     pub bs_id: u16,
     /// A finished transaction's log line, waiting to be sent to its frontend's targets.
     pub log_line: Option<Vec<u8>>,
-    /// `log_line` is a failed stream's: `option log-separate-errors` sends it at `err`.
-    pub log_err: bool,
     /// `log_line`'s level, fixed when the line was built (a later `set-log-level` may not
     /// change a line already queued, `HAProxy` sends each line at its own level).
     pub log_level: LogLevel,
@@ -5832,7 +5833,7 @@ fn stream_log_level_override(log_level: i8) -> Option<LogLevel> {
 
 #[cold]
 #[inline(never)]
-fn stream_log_line<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, bool, LogLevel)> {
+fn stream_log_line<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, LogLevel)> {
     let fe = &proxies[entry.route().proxy_idx];
     // `asap_done` means this stream's line already went out early -- with its response
     // head or its connect, a `log-format` no alias of which waits for the transfer's end,
@@ -5847,7 +5848,7 @@ fn stream_log_line<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Table, 
 
 #[cold]
 #[inline(never)]
-fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, bool, LogLevel)> {
+fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Table, pid: u32) -> Option<(Vec<u8>, u32, LogLevel)> {
     let fe = &proxies[entry.route().proxy_idx];
     // A request the mux refused (400, 408, 501: `<BADREQ>`) never became a stream, and
     // `HAProxy` logs it with `error-log-format` when there is one (`_sess_log`, not
@@ -5881,15 +5882,12 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     let Some(level) = stream_log_level(entry.core().strm.log.log_level, fe, err) else {
         return None;
     };
-    let Some(fmt) = fmt else {
-        // No `log-format`: the close step goes to `log-profile` targets only (an empty
-        // fallback line, which `send_stream_log_profiled` discards), never to a plain
-        // target -- `strm_log` writes nothing for a target that has no profile.
-        if fe.any_log_profile {
-            return Some((Vec::new(), 0, err, level));
-        }
+    // No `log-format`: a stream has a line only under `log-steps` (`logwait` is 0 without
+    // either), and a refused request always (`_sess_log`); what a `log-profile` target makes of
+    // it, as there is no line of the frontend's own.
+    if fmt.is_none() && !(fe.any_log_profile && (refused || fe.log_steps.is_some())) {
         return None;
-    };
+    }
     // `%sc` counts the other streams on the server: `HAProxy` logs after this one has
     // let go of it (measured: `1/1/0/0/0` for a lone request on a one-server backend).
     let cc = entry.cold_conn();
@@ -5914,9 +5912,65 @@ fn stream_log_line_unchecked<S: StreamSlot>(entry: &mut S, proxies: &crate::tabl
     // The one stream of an HTTP/1 connection; the others' count is their connection's.
     let h1 = (entry.child().is_none() && entry.facts().mode == Mode::Http).then_some(crate::proxy::ConnView::H1 { glitches: 0 });
     let ctx = SampleContext { phase: &alcyon_sample::PhaseCtx { at_log: true, log_origin: Some(origin.og_name()), res_status: txn_status, res_version, bs_id, t_close: data.t_close, ..stream_sample_ctx_of(entry.core(), entry.facts(), entry.local(), entry.child(), &cc, fe, be, &view, &stick, h1.as_ref()) }, live: None };
-    let (line, sd) = with_sd(fe.log_format_sd(), fmt, &data, &ctx);
+    let (line, sd) = match fmt {
+        _ if fe.any_log_profile => (profiled_line(fe, fmt, origin, &data, &ctx), 0),
+        Some(fmt) => with_sd(fe.log_format_sd(), fmt, &data, &ctx),
+        None => return None,
+    };
     fe.log_count.fetch_add(1, Ordering::Relaxed);
-    Some((line, sd, err, level))
+    Some((line, sd, level))
+}
+
+/// The line of a stream whose frontend has a target with a `log-profile`: what each target is
+/// sent, one after the other in the targets' order, each behind the lengths of its
+/// STRUCTURED-DATA and of its message ([`profiled_parts`] reads them back). A profiled target
+/// gets its profile's format for `origin`, nothing when the step is `drop`, and the frontend's
+/// own line (`fmt`) for a step the profile does not name, as `HAProxy` does
+/// (`_process_send_log_override`). All of them are made here, when the frontend's line is, and
+/// not when they are sent: the transaction is gone by then, and its status with it (T734).
+#[cold]
+#[inline(never)]
+fn profiled_line(
+    fe: &Proxy,
+    fmt: Option<&crate::logfmt::LogFormat>,
+    origin: alcyon_config::ast::logging::LogProfileStepKind,
+    data: &crate::logfmt::LogData,
+    ctx: &SampleContext,
+) -> Vec<u8> {
+    use crate::syslog::StepResolution as R;
+    let mut out = Vec::new();
+    for prof in &fe.ids.log_profiles {
+        let (format, psd) = match prof.as_ref().map_or(R::Normal, |p| p.resolve(origin)) {
+            R::Drop => (None, None),
+            R::Normal => (fmt, fe.log_format_sd()),
+            R::Override { format, sd } => (format.or(fmt), sd.or(fe.log_format_sd())),
+        };
+        let at = out.len();
+        out.extend_from_slice(&[0; 8]);
+        let Some(format) = format else { continue };
+        if let Some(psd) = psd {
+            psd.render_append(&mut out, data, sample_registry(), ctx);
+        }
+        let msg = out.len();
+        format.render_append(&mut out, data, sample_registry(), ctx);
+        let lens = [msg - at - 8, out.len() - msg].map(|n| u32::try_from(n).unwrap_or(0).to_le_bytes());
+        for (d, s) in out[at..at + 8].iter_mut().zip(lens.as_flattened()) {
+            *d = *s;
+        }
+    }
+    out
+}
+
+/// The (STRUCTURED-DATA, message) of each target in a [`profiled_line`].
+fn profiled_parts(mut line: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    std::iter::from_fn(move || {
+        let (sd, rest) = line.split_first_chunk::<4>()?;
+        let (msg, rest) = rest.split_first_chunk::<4>()?;
+        let (sd, rest) = rest.split_at_checked(u32::from_le_bytes(*sd) as usize)?;
+        let (msg, rest) = rest.split_at_checked(u32::from_le_bytes(*msg) as usize)?;
+        line = rest;
+        Some((sd, msg))
+    })
 }
 
 /// The step a stream's line is the log of, for a `log-profile`'s step lookup: `logasap`'s
@@ -6021,9 +6075,9 @@ fn set_stream_log_early<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Ta
     if fe.step_log_flags & STEP_LOG_STREAM_LINE != 0 {
         entry.core_mut().strm.log.asap_done = true;
         match stream_log_line_unchecked(entry, proxies, pid) {
-            Some((line, sd, err, level)) => {
+            Some((line, sd, level)) => {
                 let route = entry.route_mut();
-                (route.log_line, route.log_sd, route.log_err, route.log_level) = (Some(line), sd, err, level);
+                (route.log_line, route.log_sd, route.log_level) = (Some(line), sd, level);
             }
             None => entry.core_mut().strm.log.asap_done = false,
         }
@@ -6040,9 +6094,9 @@ fn set_stream_log_line<S: StreamSlot>(entry: &mut S, proxies: &crate::table::Tab
         && !(entry.facts().mode == Mode::Http && entry.core().strm.log.request.is_none());
     if !skip_close {
         match stream_log_line(entry, proxies, pid) {
-            Some((line, sd, err, level)) => {
+            Some((line, sd, level)) => {
                 let route = entry.route_mut();
-                (route.log_line, route.log_sd, route.log_err, route.log_level) = (Some(line), sd, err, level);
+                (route.log_line, route.log_sd, route.log_level) = (Some(line), sd, level);
             }
             None if entry.route().log_line.is_some() => entry.route_mut().log_line = None,
             None => {}
@@ -6063,9 +6117,7 @@ fn end_stream_build_log(
     if skip_close || (e.sess.facts.mode != Mode::Tcp && e.sess.strm.txn.is_none()) {
         return None;
     }
-    let (l, sd, err, level) = stream_log_line(e, proxies, pid)?;
-    e.route.log_err = err;
-    Some((l, sd, level))
+    stream_log_line(e, proxies, pid)
 }
 
 /// A `http-response` / `http-after-response` `do-log` that fired: where it ran, the level
@@ -6341,6 +6393,52 @@ fn emit_step_log_entry(
     origin: alcyon_config::ast::logging::LogProfileStepKind,
 ) {
     emit_step_log_entry_level(entry, proxies, emit, origin, entry.sess.strm.log.log_level, None);
+}
+
+/// The line of a stream on a frontend that logs with no format (`frontend_accept`,
+/// `src/frontend.c`).
+#[cold]
+#[inline(never)]
+fn connect_line_text(entry: &SessionEntry, fe: &Proxy) -> String {
+    let mode = if fe.mode == Mode::Http { "HTTP" } else { "TCP" };
+    if entry.sess.local.client_addr.is_none() && entry.sess.flags.has(sess_flags::CLI_UNIX) {
+        return format!("Connect to unix:{} ({}/{mode})", entry.sess.facts.so_id, fe.name);
+    }
+    let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
+    let (src, dst) = (entry.sess.local.client_addr.unwrap_or(unknown), entry.sess.local.server_addr.unwrap_or(unknown));
+    format!("Connect from {}:{} to {}:{} ({}/{mode})", src.ip(), src.port(), dst.ip(), dst.port(), fe.name)
+}
+
+/// Writes [`connect_line_text`] for a request.
+#[cold]
+#[inline(never)]
+fn emit_connect_line(entry: &SessionEntry, fe: &Proxy, emit: LogEmit<'_>) {
+    send_log_targets(fe, emit, LogLevel::Info, b"", connect_line_text(entry, fe).as_bytes());
+}
+
+/// The `accept` step of a stream of a `mode http` frontend under `log-steps` (`stream_new`): one
+/// for each request, none for a connection that never sent one.
+#[cold]
+#[inline(never)]
+fn log_stream_start(entry: &SessionEntry, proxies: &crate::table::Table, emit: LogEmit<'_>) {
+    let fe = &proxies[entry.route.proxy_idx];
+    if fe.mode == Mode::Http && fe.step_log_flags & STEP_LOG_ACCEPT != 0 {
+        emit_step_log_entry(entry, proxies, emit, alcyon_config::ast::logging::LogProfileStepKind::Accept);
+    }
+}
+
+/// The line of a `mode http` stream that a `tcp-request content` rule ends before its request
+/// is taken in: `HAProxy` wrote it when the stream started, before the rules ran.
+#[cold]
+#[inline(never)]
+fn log_refused_stream(entry: &SessionEntry, proxies: &crate::table::Table, emit: Option<&LogEmit<'_>>) {
+    let fe = &proxies[entry.route.proxy_idx];
+    if let Some(emit) = emit {
+        log_stream_start(entry, proxies, *emit);
+        if fe.mode == Mode::Http && fe.log_steps.is_none() && fe.step_log_flags & STEP_LOG_REQUEST != 0 {
+            emit_connect_line(entry, fe, *emit);
+        }
+    }
 }
 
 /// Emits a `log-steps` or `do-log` step for `entry` with an explicit `log_level`
@@ -6837,6 +6935,7 @@ fn resolve_log_targets(
         // through the profile-aware path only then, so a profile-less proxy is unchanged.
         // Read before `resolved` moves into the proxy.
         proxy.any_log_profile = resolved.iter().any(|&i| targets[i].profile().is_some());
+        proxy.ids.log_profiles = if proxy.any_log_profile { resolved.iter().map(|&i| targets[i].shared_profile()).collect() } else { Vec::new() };
         proxy.log_target_idx = resolved;
         let mut flags = proxy.step_log_flags & (STEP_LOG_RES_DO_LOG | STEP_LOG_ANY_DO_LOG);
         if !proxy.log_target_idx.is_empty() {
@@ -6846,6 +6945,9 @@ fn resolve_log_targets(
                 if m & alcyon_config::LOG_STEP_CONNECT != 0 { flags |= STEP_LOG_CONNECT; }
                 if m & alcyon_config::LOG_STEP_RESPONSE != 0 { flags |= STEP_LOG_RESPONSE; }
                 if m & alcyon_config::LOG_STEP_CLOSE == 0 { flags |= STEP_LOG_CLOSE_SKIP; }
+            } else if proxy.log_format.is_none() {
+                // The `Connect from` line, one for each stream (`emit_connect_line`).
+                flags |= STEP_LOG_REQUEST;
             } else if proxy.log_format.as_deref().is_some_and(|f| !f.is_empty())
                 && (proxy.log_opts & alcyon_config::LOG_OPT_ASAP != 0
                     || !proxy.log_format.as_deref().is_some_and(|f| f.waits_for_bytes())
@@ -8230,7 +8332,8 @@ fn start_checks(
                 check.config.spread_pct.store(spread_pct, std::sync::atomic::Ordering::Relaxed);
                 if let Some(task_ref) = scheduler.create(WorkKind::new(Kind::Check, usize_to_u32(ci))) {
                     check.task = task_ref;
-                    scheduler.queue_timer(task_ref, now.add(delay));
+                    check.next_check = now.add(delay);
+                    scheduler.queue_timer(task_ref, check.next_check);
                 }
                 srvpos = srvpos.saturating_add(1);
                 ci += 1;
@@ -9947,7 +10050,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         srv_served: 0,
                         bs_id: 0,
                         log_line: None,
-                        log_err: false,
                         log_level: LogLevel::Info,
                         log_sd: 0,
                         buf_wait: crate::buf_wait::WaitState::default(),
@@ -10713,7 +10815,11 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let tasks_run = self.scheduler.process_runnable_tasks(&mut dispatcher);
         let hk_due = dispatcher.hk_due;
         // What the other workers changed on the servers whose checks run here (T593).
-        crate::track::adopt_pending(dispatcher.proxies, dispatcher.checks);
+        crate::track::adopt_pending(dispatcher.proxies, dispatcher.checks, dispatcher.now, dispatcher.timer_updates);
+        // The checks are worker 0's.
+        if dispatcher.has_observe && crate::track::take_owner_wake() {
+            dispatcher.mailboxes.signal(0, crate::mailbox::Signal::CheckOps);
+        }
         // The server state changes the pass made (a check, the CLI, the stats page).
         if crate::srvlog::pending() {
             let proxies = dispatcher.proxies.clone();
@@ -10900,7 +11006,6 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     srv_served: 0,
                     bs_id: 0,
                     log_line: None,
-                    log_err: false,
                     log_level: LogLevel::Info,
                     log_sd: 0,
                     buf_wait: crate::buf_wait::WaitState::default(),
@@ -13525,7 +13630,7 @@ fn register_new_session(
         task: TaskRef::NONE,
         cli_raw_fd,
         cli_interest,
-        connect_log_due: proxy.log_format.is_none() && proxy.log_steps.is_none() && !proxy.log_target_idx.is_empty(),
+        connect_log_due: proxy.mode == Mode::Tcp && proxy.log_format.is_none() && proxy.log_steps.is_none() && !proxy.log_target_idx.is_empty(),
         actconn_reclaimed: false,
         rate_max_due: true,
         stats_done: false,
@@ -13540,7 +13645,6 @@ fn register_new_session(
             srv_served: 0,
             bs_id: 0,
             log_line: None,
-            log_err: false,
             log_level: LogLevel::Info,
             log_sd: 0,
             buf_wait: crate::buf_wait::WaitState::default(),
@@ -13638,7 +13742,8 @@ fn register_new_session(
         .tasklet_wakeup(task_ref, Class::Urgent, state::WOKEN_IO);
     if let Some(emit) = step_emit {
         let flags = engine.proxies[proxy_idx].step_log_flags;
-        if flags & STEP_LOG_ACCEPT != 0 {
+        // (The stream of an HTTP connection starts with its request: [`log_stream_start`].)
+        if flags & STEP_LOG_ACCEPT != 0 && engine.proxies[proxy_idx].mode == Mode::Tcp {
             emit_step_log_entry(entry, &engine.proxies, *emit, alcyon_config::ast::logging::LogProfileStepKind::Accept);
         }
         log_if_newly_connected(flags & STEP_LOG_CONNECT != 0, false, entry, &engine.proxies, Some(emit));
@@ -17721,37 +17826,18 @@ impl EngineDispatcher<'_> {
             // A source that armed a rare check and not `rare_armed` would have it skipped:
             // every test run in debug says so here (T599).
             debug_assert!(entry.sess.flags.has(sess_flags::RARE_ARMED) || !rare_check_armed(entry), "a rare check armed without `rare_armed`");
-            // A frontend that logs and has no `log-format` (no `option httplog`, `tcplog`) says
-            // only that it took the connection, once, and nothing when the request or the
-            // connection ends (`frontend_accept`, `frontend.c`): after the PROXY header and
-            // the TLS handshake, which a connection that fails never gets past.
+            // A TCP frontend that logs and has no `log-format` (no `option tcplog`) says only that
+            // it took the connection, once, and nothing when the connection ends
+            // (`frontend_accept`, `frontend.c`): after the PROXY header and the TLS handshake,
+            // which a connection that fails never gets past. In `mode http` the stream starts,
+            // and the line is written, with each request (`connect_http_backend`).
             #[cfg(debug_assertions)]
             if entry.sess.flags.has(sess_flags::RARE_ARMED) {
                 alcyon_sample::work::note(alcyon_sample::work::Op::RareCheck, 1);
             }
             if entry.sess.flags.has(sess_flags::RARE_ARMED) && entry.connect_log_due && !entry.sess.handshake_pending() && entry.sess.cli_xprt.is_ready() {
                 entry.connect_log_due = false;
-                let fe = &self.proxies[entry.route.proxy_idx];
-                let line = if entry.sess.local.client_addr.is_none() && entry.sess.flags.has(sess_flags::CLI_UNIX) {
-                    format!(
-                        "Connect to unix:{} ({}/{})",
-                        entry.sess.facts.so_id,
-                        fe.name,
-                        if fe.mode == Mode::Http { "HTTP" } else { "TCP" }
-                    )
-                } else {
-                    let unknown = SocketAddr::from(([0, 0, 0, 0], 0));
-                    let (src, dst) = (entry.sess.local.client_addr.unwrap_or(unknown), entry.sess.local.server_addr.unwrap_or(unknown));
-                    format!(
-                        "Connect from {}:{} to {}:{} ({}/{})",
-                        src.ip(),
-                        src.port(),
-                        dst.ip(),
-                        dst.port(),
-                        fe.name,
-                        if fe.mode == Mode::Http { "HTTP" } else { "TCP" }
-                    )
-                };
+                let line = connect_line_text(entry, &self.proxies[entry.route.proxy_idx]);
                 connect_line = Some((entry.route.proxy_idx, line));
             }
 
@@ -17929,6 +18015,7 @@ impl EngineDispatcher<'_> {
                             }
                         }
                         ContentEvalResult::Reject => {
+                            log_refused_stream(entry, self.proxies, self.step_emit);
                             // `HAProxy`'s `tcp_inspect_request` deny ends with `stream_abort`, and the
                             // client side closes with a FIN, not a reset: the client sees an EOF. The
                             // stream is reported intercepted, so the log line says `PR` whether or
@@ -17953,6 +18040,7 @@ impl EngineDispatcher<'_> {
                             entry.sess.flags.set(sess_flags::TCP_INSPECT_DONE);
                         }
                         ContentEvalResult::SilentDrop(ttl) => {
+                            log_refused_stream(entry, self.proxies, self.step_emit);
                             let is_ipv6 = entry.sess.local.client_addr.is_some_and(|a| a.is_ipv6());
                             entry.sess.silent_drop_client(is_ipv6, ttl);
                             entry.sess.strm.log.term.get_or_insert(*b"PR");
@@ -18387,7 +18475,6 @@ impl EngineDispatcher<'_> {
                     srv_served,
                     bs_id,
                     log_line,
-                    log_err,
                     log_level,
                     log_sd,
                     buf_wait,
@@ -18407,7 +18494,7 @@ impl EngineDispatcher<'_> {
         *srv_served = 0;
         *bs_id = 0;
         *log_line = None;
-        (*log_err, *log_level, *log_sd) = (false, LogLevel::Info, 0);
+        (*log_level, *log_sd) = (LogLevel::Info, 0);
         *buf_wait = crate::buf_wait::WaitState::default();
         *parked = true;
     }
@@ -20958,8 +21045,17 @@ impl EngineDispatcher<'_> {
         if resume.is_none() {
             begin_http_stream(entry, proxies, proxy_idx, pid);
             if let Some(emit) = step_emit {
-                if proxies[proxy_idx].step_log_flags & STEP_LOG_REQUEST != 0 {
-                    emit_step_log_entry(entry, proxies, *emit, alcyon_config::ast::logging::LogProfileStepKind::Request);
+                if proxies[proxy_idx].step_log_flags & (STEP_LOG_REQUEST | STEP_LOG_ACCEPT) != 0 {
+                    if proxies[proxy_idx].log_steps.is_some() {
+                        log_stream_start(entry, proxies, *emit);
+                        if proxies[proxy_idx].step_log_flags & STEP_LOG_REQUEST != 0 {
+                            emit_step_log_entry(entry, proxies, *emit, alcyon_config::ast::logging::LogProfileStepKind::Request);
+                        }
+                    } else if proxies[proxy_idx].mode == Mode::Http || !entry.sess.local.is_first_req {
+                        // (The first request of a TCP stream that became HTTP is in the line of
+                        // its connect.)
+                        emit_connect_line(entry, &proxies[proxy_idx], *emit);
+                    }
                 }
             }
         }
@@ -23291,6 +23387,7 @@ impl EngineDispatcher<'_> {
                     || !self.queued_checks.is_empty()
                 {
                     self.queued_checks.push_back(check_idx);
+                    check.fastinter_due = false;
                     self.timer_updates.push((check.task, Tick::ETERNITY));
                     return Outcome::Keep;
                 }
@@ -23298,6 +23395,10 @@ impl EngineDispatcher<'_> {
 
             let prev_in_progress = check.in_progress;
             let step = check::step_check(check, self.fdtab, self.poller, now, self.proxies);
+            if !check.in_progress {
+                // The interval after this check took it into account.
+                check.fastinter_due = false;
+            }
 
             let proxy_idx = check.proxy();
             let server_idx = check.server();
@@ -23398,7 +23499,7 @@ impl EngineDispatcher<'_> {
         let should_log = completed
             && (agent.last_status_code != prev_code
                 || agent.health != prev_health
-                || !matches!(agent.last_status_code, "L7OKD" | "CHECKED" | "INI"));
+                || !matches!(agent.last_status_code, "L7OK" | "CHECKED" | "INI"));
         let log = if should_log {
             self.proxies.get(agent.proxy()).and_then(|proxy| {
                 if !proxy.log_health_checks {
@@ -23479,11 +23580,9 @@ impl EngineDispatcher<'_> {
     }
 
     /// The profile-aware cousin of [`send_stream_log`], for a proxy one of whose targets
-    /// carries a `log-profile`. Each such target sends its profile's format for the line's
-    /// `origin` -- the step the line is the log of -- or nothing when the step is `drop`; a
-    /// step the profile does not name (and that has no `on any`) sends the proxy's own line,
-    /// as `HAProxy` does (`_process_send_log_override`). A target without a profile is sent
-    /// its line, and a profile's `log-tag` overrides the tag of every line it sends.
+    /// carries a `log-profile`: `line` is a [`profiled_line`], or the one line of a connection
+    /// that failed before its session. A profile's `log-tag` overrides the tag of every line it
+    /// sends.
     #[cold]
     #[inline(never)]
     fn send_stream_log_profiled(
@@ -23496,14 +23595,18 @@ impl EngineDispatcher<'_> {
         is_embryonic: bool,
     ) {
         if self.proxies.get(proxy_idx).is_none() { return; }
-        let entry = if mux { self.streams.get(session_idx) } else { self.sessions.get(session_idx) };
-        let origin = if is_embryonic {
-            alcyon_config::ast::logging::LogProfileStepKind::Error
-        } else {
-            entry.map_or(alcyon_config::ast::logging::LogProfileStepKind::Close, |e| stream_log_origin(e, e.route.log_err))
-        };
         let emit = LogEmit { targets: &self.log_targets, tag: &self.log_tag, pid: self.pid, any_connect: false, hostname: &self.log_send_hostname };
-        send_entry_log_profiled(self.proxies, emit, proxy_idx, origin, level, line, sd, entry);
+        if is_embryonic {
+            let entry = if mux { self.streams.get(session_idx) } else { self.sessions.get(session_idx) };
+            send_entry_log_profiled(self.proxies, emit, proxy_idx, alcyon_config::ast::logging::LogProfileStepKind::Error, level, line, sd, entry);
+            return;
+        }
+        let proxy = &self.proxies[proxy_idx];
+        for ((k, target), (sd, msg)) in proxy.log_target_idx.iter().map(|&i| emit.targets.get(i)).enumerate().zip(profiled_parts(line)) {
+            let Some(target) = target.filter(|t| !msg.is_empty() && target_admits(t, level, proxy.log_cursors.get(k))) else { continue };
+            let tag = target.profile().and_then(|p| p.log_tag.as_deref()).or(proxy.log_tag.as_deref()).unwrap_or(emit.tag);
+            let _ = target.send_sd(level, tag, emit.hostname, sd, msg);
+        }
     }
 
     fn step_applet(&mut self, applet_idx: usize) -> Outcome {
@@ -28843,7 +28946,6 @@ mod unpublished_tests {
                 srv_served: 0,
                 bs_id: 0,
                 log_line: None,
-                log_err: false,
                 log_level: LogLevel::Info,
                 log_sd: 0,
                 buf_wait: Default::default(),
