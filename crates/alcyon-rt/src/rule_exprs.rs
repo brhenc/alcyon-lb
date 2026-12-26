@@ -1620,7 +1620,7 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
+            alcyon_sample::Expr::parse_acl(&rule.expr).map_err(|e| {
                 format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
             })?;
         }

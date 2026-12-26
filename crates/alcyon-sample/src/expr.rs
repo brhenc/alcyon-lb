@@ -119,7 +119,7 @@ impl Expr {
     /// # Errors
     /// Returns an error if the expression syntax or matcher compilation fails.
     pub fn parse(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, true, true)
+        Self::parse_with(input, true, true, false)
     }
 
     /// Parses an expression for configuration validation without registering map files into
@@ -129,7 +129,17 @@ impl Expr {
     /// # Errors
     /// As [`Self::parse`].
     pub fn parse_syntax(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, false, false)
+        Self::parse_with(input, false, false, false)
+    }
+
+    /// Parses an ACL expression: as [`Self::parse_syntax`], but an expression whose output
+    /// type has no default ACL matching method (`Any`, `Bin`, `Meth`) is refused
+    /// unless an explicit `-m` is given, as `HAProxy` refuses it (`parse_acl_expr`).
+    ///
+    /// # Errors
+    /// As [`Self::parse`].
+    pub fn parse_acl(input: &str) -> Result<Self, String> {
+        Self::parse_with(input, false, false, true)
     }
 
     /// Parses a predefined ACL: maps resolve, but its inline patterns keep the compiled
@@ -138,11 +148,11 @@ impl Expr {
     /// # Errors
     /// As [`Self::parse`].
     pub(crate) fn parse_shared(input: &str) -> Result<Self, String> {
-        Self::parse_with(input, true, false)
+        Self::parse_with(input, true, false, false)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parse_with(input: &str, resolve_maps: bool, inline_refs: bool) -> Result<Self, String> {
+    fn parse_with(input: &str, resolve_maps: bool, inline_refs: bool, acl: bool) -> Result<Self, String> {
         PARSES.with(|n| n.set(n.get() + 1));
         let mut input = input.trim();
         if input.starts_with('{') && input.ends_with('}') {
@@ -192,9 +202,11 @@ impl Expr {
         // stand for the dotted ones Alcyon registers.
         let kw = fetch_name.clone();
         let mut default_method = "found";
+        let mut is_keyword = false;
         if let Some((fetch, method)) = acl_keyword(&fetch_name) {
             fetch_name = fetch.to_string();
             default_method = method;
+            is_keyword = true;
         } else if let Some(canonical) = fetch_alias(&fetch_name) {
             fetch_name = canonical.to_string();
         }
@@ -278,18 +290,20 @@ impl Expr {
         let inline = &tokens[idx.min(tokens.len())..];
         let has_patterns = !acl_files.is_empty() || !inline.is_empty();
 
-        if has_patterns && match_method == "found" && !forced {
-            // A binary sample has no default method: the payload fetches are ACL keywords
-            // only as `payload` and `payload_lv`.
-            if converters.is_empty() && matches!(fetch_name.as_str(), "req.payload" | "req.payload_lv" | "res.payload" | "res.payload_lv") {
-                return Err(format!(
-                    "matching method must be specified first (using '-m') when using a sample fetch of this type ('{fetch_name}')"
-                ));
+        if acl && !forced && !is_keyword {
+            if let Some(ty) = crate::acl_types::expr_output_type(&fetch_name, &converters) {
+                if ty == crate::acl_types::Ty::Any || ty == crate::acl_types::Ty::Bin || ty == crate::acl_types::Ty::Meth {
+                    return Err(format!(
+                        "matching method must be specified first (using '-m') when using a sample fetch of this type ('{fetch_name}')"
+                    ));
+                }
             }
-            match_method = default_match_method(&fetch_name, &converters);
         }
 
         // A keyword's own match method only applies when there is something to match.
+        if has_patterns && match_method == "found" && !forced {
+            match_method = default_match_method(&fetch_name, &converters);
+        }
         if !has_patterns && !forced {
             match_method = "found";
         }

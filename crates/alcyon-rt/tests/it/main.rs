@@ -64,6 +64,7 @@ mod acl_backslash_expr;
 mod acl_bin_patterns;
 mod acl_conditions;
 mod acl_match_type;
+mod var_acl_condition;
 mod acl_multivalue_converter_failure;
 mod crypto_provider;
 mod return_header_spaces;

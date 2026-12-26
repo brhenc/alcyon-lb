@@ -950,9 +950,12 @@ pub fn check_sample_refs(
             if let Err(e) = alcyon_sample::check_typed_expr(&r.expr, true) {
                 return Err(in_line(format!("error detected while parsing {} : {e}.", condition())));
             }
+            if let Err(e) = alcyon_sample::Expr::parse_acl(&r.expr) {
+                return Err(in_line(format!("error detected while parsing {} : {e}.", condition())));
+            }
         }
         if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
-            if let Err(e) = Expr::parse_syntax(full) {
+            if let Err(e) = alcyon_sample::Expr::parse_acl(full) {
                 return Err(in_line(format!("error detected while parsing {} : {e}.", condition())));
             }
         }
