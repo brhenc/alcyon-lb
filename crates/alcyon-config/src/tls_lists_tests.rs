@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// 430 cipher strings, fixed and random, each with what OpenSSL 4.0.4 makes of it: the letters
+/// 440 cipher strings, fixed and random, each with what OpenSSL 4.0.4 makes of it: the letters
 /// of Alcyon's suites, `a` to `f` as in `TLS12`, in the order `openssl ciphers -s -tls1_2 --` lists
 /// them. None: OpenSSL refuses the string, or none of them is in its list.
 #[test]
@@ -26,6 +26,8 @@ fn what_is_missing_is_named() {
     assert_eq!(c.chosen, [0xc02c, 0xc030, 0xc02b, 0xc02f]);
     assert_eq!(c.missing, ["DHE+AESGCM", "foo", "bar"]);
     assert_eq!(c.warning("ciphers").unwrap(), "'ciphers': Alcyon does not have 'DHE+AESGCM', 'foo', 'bar', the rest of the list is used.");
+    assert_eq!(ciphers("DEFAULTfoo").unwrap().missing, ["foo"]);
+    assert_eq!(ciphers("DEFAULT@SECLEVEL=1").unwrap().missing, [""; 0]);
     assert_eq!(ciphers("HIGH:!aNULL").unwrap().warning("ciphers"), None);
 }
 
@@ -35,7 +37,6 @@ fn a_string_whose_effect_alcyon_cannot_give_is_refused() {
         ("ALL:@SECLEVEL=3", "unable to set SSL cipher list to 'ALL:@SECLEVEL=3' (Alcyon does not enforce '@SECLEVEL=3', only levels 0 to 2, which it always meets)"),
         ("SUITEB128", "unable to set SSL cipher list to 'SUITEB128' (Alcyon does not implement 'SUITEB128')"),
         ("PROFILE=SYSTEM", "unable to set SSL cipher list to 'PROFILE=SYSTEM' (Alcyon does not implement 'PROFILE=SYSTEM')"),
-        ("DEFAULTx", "unable to set SSL cipher list to 'DEFAULTx' ('DEFAULT' must be a word of its own)"),
         ("AES128-SHA", "unable to set SSL cipher list to 'AES128-SHA' (Alcyon has none of these suites)"),
         ("!ALL", "unable to set SSL cipher list to '!ALL'"),
     ] {

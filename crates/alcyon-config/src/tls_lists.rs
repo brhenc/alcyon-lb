@@ -115,12 +115,9 @@ pub fn ciphers(text: &str) -> Result<Choice<u16>, String> {
     let mut missing: Vec<String> = Vec::new();
     let mut left = text;
     if text.get(..7).is_some_and(|t| t.eq_ignore_ascii_case("DEFAULT")) {
-        let rest = &text[7..];
-        if rest.bytes().next().is_some_and(|c| !separates(c)) {
-            return Err(refused("'DEFAULT' must be a word of its own"));
-        }
+        // Whatever follows is the next rule, with or without a separator (`DEFAULT@SECLEVEL=1`).
         rules.apply(b' ', ALL);
-        left = rest;
+        left = &text[7..];
     }
     while let Some(&first) = left.as_bytes().first() {
         if separates(first) {
