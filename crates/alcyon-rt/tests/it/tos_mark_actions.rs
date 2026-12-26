@@ -239,7 +239,9 @@ fn start(frontend: &str, backend: &str, srv: SocketAddr) -> (SocketAddr, CommonC
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn");
-    assert!(common::wait_listening(fe), "never listened on {fe} with:\n{cfg}");
+    // Without connecting: a probe connection the proxy has not closed yet has the same local
+    // address as the client's, and its options would be read instead.
+    assert!(common::wait_bound(&[fe], &[]), "never listened on {fe} with:\n{cfg}");
     (fe, CommonChild { child: child, _cfg: f })
 }
 
@@ -628,7 +630,7 @@ fn bc_tos_retry_to_another_server() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn");
-    assert!(common::wait_listening(fe), "never listened on {fe}");
+    assert!(common::wait_bound(&[fe], &[]), "never listened on {fe}");
     let (c, resp) = request(fe, &[]);
     assert!(resp.starts_with("HTTP/1.1 200"), "retry to the live server: {:?}", &resp[..resp.len().min(40)]);
     assert_eq!(wait_socket_opts(&child, None, Some(live)), 32, "retry target gets bc-tos");
@@ -673,7 +675,7 @@ fn mode_tcp_tcp_request_content_set_bc_tos() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn");
-    assert!(common::wait_listening(fe), "never listened on {fe}");
+    assert!(common::wait_bound(&[fe], &[]), "never listened on {fe}");
     // In mode tcp the proxy relays bytes; send one so the server connection is established. The
     // origin waits for `\r\n\r\n` (which never arrives), so the client read times out quickly;
     // the connection is left open so the proxy keeps the server socket (the generous proxy
