@@ -339,11 +339,57 @@ pub fn connect_opts(
 /// connection, what `%bi` and `%bp` print. `None` for a socket that is not an IP one.
 #[must_use]
 pub fn local_addr(fd: BorrowedFd<'_>) -> Option<SocketAddr> {
-    match net::getsockname(fd).ok()? {
-        SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
-        SocketAddrAny::V6(a) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0))),
-        _ => None,
+    match sock_addr(fd, false).ok()?? {
+        SocketAddr::V4(a) => Some(SocketAddr::V4(a)),
+        SocketAddr::V6(a) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0))),
     }
+}
+
+/// The local (`peer`: the remote) address of an IP socket; `None` for one that is not IP.
+///
+/// # Errors
+/// The `getsockname`/`getpeername` failure.
+#[cfg(target_os = "linux")]
+pub fn sock_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<Option<SocketAddr>> {
+    let any = if peer { net::getpeername(fd)? } else { Some(net::getsockname(fd)?) };
+    Ok(match any {
+        Some(SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
+        Some(SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
+        _ => None,
+    })
+}
+
+/// As on Linux, through `nix`: `rustix` 0.38 panics on a `UNIX` address that FreeBSD gives
+/// back (the path's length without its NUL).
+///
+/// # Errors
+/// The `getsockname`/`getpeername` failure.
+#[cfg(not(target_os = "linux"))]
+pub fn sock_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<Option<SocketAddr>> {
+    let a = nix_addr(fd, peer)?;
+    Ok(match (a.as_sockaddr_in(), a.as_sockaddr_in6()) {
+        (Some(v4), _) => Some(SocketAddr::V4((*v4).into())),
+        (_, Some(v6)) => Some(SocketAddr::V6((*v6).into())),
+        _ => None,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nix_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<nix::sys::socket::SockaddrStorage> {
+    use nix::sys::socket::{getpeername, getsockname};
+    let raw = fd.as_raw_fd();
+    Ok(if peer { getpeername(raw)? } else { getsockname(raw)? })
+}
+
+/// Whether `fd` is a `UNIX` socket.
+///
+/// # Errors
+/// The `getsockname` failure.
+pub fn is_unix(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    return Ok(matches!(net::getsockname(fd)?, SocketAddrAny::Unix(_)));
+    #[cfg(not(target_os = "linux"))]
+    return Ok(nix_addr(fd, false)?.family() == Some(nix::sys::socket::AddressFamily::Unix));
 }
 
 /// Checks the connection status of a non-blocking connecting socket.

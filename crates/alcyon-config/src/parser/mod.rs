@@ -118,6 +118,7 @@ pub(crate) mod http_hardening;
 pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
+pub(crate) mod platform;
 pub(crate) mod tls_versions;
 pub mod crt_list;
 pub mod ticket_keys;

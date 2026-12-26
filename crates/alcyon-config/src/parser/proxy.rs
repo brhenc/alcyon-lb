@@ -1572,6 +1572,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             i = last + 1;
             continue;
         }
+        super::platform::bind_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "ssl" => {
                 bind.ssl = true;

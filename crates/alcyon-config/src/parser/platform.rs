@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
+//! Keywords this system has nothing behind: refused at load, never parsed and dropped.
+
+use crate::parser::Token;
+use crate::ConfigError;
+
+/// A `bind` keyword.
+pub(crate) fn bind_keyword(tok: &Token) -> Result<(), ConfigError> {
+    refuse(tok, linux_only_bind(&tok.text) || (cfg!(target_os = "openbsd") && matches!(tok.text.as_str(), "tfo" | "defer-accept" | "cc")))
+}
+
+/// A `server` or `default-server` keyword.
+pub(crate) fn server_keyword(tok: &Token) -> Result<(), ConfigError> {
+    refuse(tok, linux_only_server(&tok.text) || (cfg!(target_os = "openbsd") && tok.text == "cc"))
+}
+
+/// A `global` keyword.
+pub(crate) fn global_keyword(tok: &Token) -> Result<(), ConfigError> {
+    refuse(tok, !cfg!(target_os = "linux") && tok.text.starts_with("tune.notsent-lowat."))
+}
+
+/// An abstract socket name (`abns@`, `abnsz@`), written as `tok`.
+pub(crate) fn abstract_name(tok: &Token) -> Result<(), ConfigError> {
+    refuse(tok, !cfg!(target_os = "linux"))
+}
+
+fn linux_only_bind(word: &str) -> bool {
+    !cfg!(target_os = "linux") && matches!(word, "tcp-ut" | "tcp-md5sig" | "tcp-ss" | "interface")
+}
+
+fn linux_only_server(word: &str) -> bool {
+    !cfg!(target_os = "linux") && matches!(word, "tcp-ut" | "tcp-md5sig" | "tfo")
+}
+
+fn refuse(tok: &Token, refused: bool) -> Result<(), ConfigError> {
+    if refused {
+        return Err(ConfigError::new(tok.line, tok.col, format!("'{}' is not supported on this system.", tok.text)));
+    }
+    Ok(())
+}

@@ -1769,11 +1769,7 @@ fn attach_server_to(
         if let Some(tos) = bc.tos {
             // The server socket's own family picks the option, not the client's: an IPv6
             // client may be relayed to an IPv4 server.
-            let local = match rustix::net::getsockname(&srv_fd) {
-                Ok(rustix::net::SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
-                Ok(rustix::net::SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
-                _ => None,
-            };
+            let local = raw::sock_addr(std::os::fd::AsFd::as_fd(&srv_fd), false).ok().flatten();
             raw::set_tos(srv_fd.as_raw_fd(), local, tos);
         }
         if let Some(mark) = bc.mark {
@@ -14725,11 +14721,7 @@ fn release_server<S: StreamSlot>(
                     return Some(a);
                 }
                 let direct = socks4_proxy_of(proxies, srv_backend_idx, target_server_idx).is_none();
-                match rustix::net::getpeername(&srv_fd).ok().flatten().filter(|_| direct)? {
-                    rustix::net::SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
-                    rustix::net::SocketAddrAny::V6(a) => Some(SocketAddr::V6(a)),
-                    _ => None,
-                }
+                raw::sock_addr(std::os::fd::AsFd::as_fd(&srv_fd), true).ok().flatten().filter(|_| direct)
             })
             .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
         if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
@@ -28363,7 +28355,7 @@ pub fn bind_unix_listener(
     Ok((listener, path.to_path_buf()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod abstract_bind_tests {
     use super::*;
 

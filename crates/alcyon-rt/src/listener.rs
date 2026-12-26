@@ -282,21 +282,9 @@ impl Listener {
         apply_listen_options(&fd, tuning, backlog);
 
         let bound_addr = if addr.port() == 0 {
-            net::getsockname(&fd)
+            crate::raw::sock_addr(fd.as_fd(), false)
                 .ok()
-                .and_then(|sa| match sa {
-                    rustix::net::SocketAddrAny::V4(v4) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(
-                        *v4.ip(),
-                        v4.port(),
-                    ))),
-                    rustix::net::SocketAddrAny::V6(v6) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-                        *v6.ip(),
-                        v6.port(),
-                        v6.flowinfo(),
-                        v6.scope_id(),
-                    ))),
-                    _ => None,
-                })
+                .flatten()
                 .unwrap_or(addr)
         } else {
             addr
@@ -372,15 +360,8 @@ impl Listener {
         if !listening {
             return Err(bad("not listening"));
         }
-        let local = match net::getsockname(&fd)? {
-            rustix::net::SocketAddrAny::V4(v4) => SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port())),
-            rustix::net::SocketAddrAny::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                *v6.ip(),
-                v6.port(),
-                v6.flowinfo(),
-                v6.scope_id(),
-            )),
-            _ => return Err(bad("not an inet socket")),
+        let Some(local) = crate::raw::sock_addr(fd.as_fd(), false)? else {
+            return Err(bad("not an inet socket"));
         };
         if local != addr {
             return Err(bad(&format!("bound to {local}")));
@@ -529,7 +510,7 @@ impl Listener {
         if !net::sockopt::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
-        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+        if !crate::raw::is_unix(fd.as_fd())? {
             return Err(bad("not a unix socket"));
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
@@ -579,7 +560,7 @@ impl Listener {
         if !net::sockopt::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
-        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+        if !crate::raw::is_unix(fd.as_fd())? {
             return Err(bad("not a unix socket"));
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
@@ -1075,6 +1056,7 @@ mod tests {
     /// The kernel refuses `IPPROTO_TCP` options on a socket that does not speak TCP:
     /// the bind must fail with the error, as `HAProxy` aborts the load when
     /// `setsockopt(TCP_MD5SIG)` fails (`ERR_ALERT | ERR_ABORT`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_key_the_kernel_refuses_fails_the_bind() {
         let udp = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)

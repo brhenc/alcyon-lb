@@ -215,6 +215,7 @@ fn parse_bind_element(s0: &str, token: &Token, whole: bool, prefix: &str, label:
 /// One `abns@`/`abnsz@` element: the name is the whole abstract socket name, no NUL byte,
 /// at most `sizeof(sun_path) - 1` bytes (`str2sa_range` in `HAProxy` `src/tools.c`).
 fn abstract_bind(name: &str, padded: bool, s0: &str, token: &Token) -> Result<ParsedBindAddr, ConfigError> {
+    super::platform::abstract_name(token)?;
     if name.is_empty() {
         return Err(ConfigError::new(
             token.line,

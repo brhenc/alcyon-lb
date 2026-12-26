@@ -3912,11 +3912,7 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
 /// as the destination, `TCP4` or `TCP6` by family, and `UNKNOWN` when the two differ or the
 /// local address cannot be read. Built on the stack, appended to `out`.
 fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
-    let local = match sock.map(rustix::net::getsockname) {
-        Some(Ok(rustix::net::SocketAddrAny::V4(v4))) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port()))),
-        Some(Ok(rustix::net::SocketAddrAny::V6(v6))) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0))),
-        _ => None,
-    };
+    let local = sock.and_then(|s| crate::raw::local_addr(s.as_fd()));
     let hdr = match (local, dst) {
         (Some(SocketAddr::V4(s)), SocketAddr::V4(d)) => {
             alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv4(*s.ip(), *d.ip(), s.port(), d.port())
@@ -3938,7 +3934,7 @@ fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAd
 /// check connection's addresses. Built with the shared v2 encoder, appended to `out`.
 fn write_check_proxy_v2(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
     if pp2_never_send_local() {
-        let src = sock.and_then(|s| rustix::net::getsockname(s).ok().and_then(|any| raw::from_any(&any)));
+        let src = sock.and_then(|s| raw::sock_addr(s.as_fd(), false).ok().flatten());
         out.extend_from_slice(&alcyon_proto::proxy_protocol::encode_proxy_v2(
             alcyon_proto::proxy_protocol::ProxyCommand::Proxy,
             src,
@@ -5230,14 +5226,14 @@ mod tests {
     /// `unreachable)`.
     #[test]
     fn l4_connect_errors_read_like_strerror_not_like_rust() {
-        let unreachable = io::Error::from_raw_os_error(101);
+        let unreachable = io::Error::from_raw_os_error(nix::libc::ENETUNREACH);
         assert_eq!(
             format_l4_connect_error(&unreachable),
             "General socket error (Network is unreachable)"
         );
 
         // ECONNREFUSED keeps its own wording, which HAProxy special-cases too.
-        let refused = io::Error::from_raw_os_error(111);
+        let refused = io::Error::from_raw_os_error(nix::libc::ECONNREFUSED);
         assert_eq!(format_l4_connect_error(&refused), "ECONNREFUSED returned by OS (Connection refused)");
     }
 
@@ -5453,12 +5449,12 @@ mod tests {
     #[test]
     fn tcp_connect_failures_are_worded_as_haproxy_words_them() {
         let steps = vec![connect(false, None, None)];
-        let refused = io::Error::from_raw_os_error(111);
+        let refused = io::Error::from_raw_os_error(nix::libc::ECONNREFUSED);
         assert_eq!(
             tcp_connect_failure_info(&steps, 0, Some(&refused)),
             "ECONNREFUSED returned by OS (Connection refused) at step 1 of tcp-check (connect)"
         );
-        let unreachable = io::Error::from_raw_os_error(101);
+        let unreachable = io::Error::from_raw_os_error(nix::libc::ENETUNREACH);
         assert!(tcp_connect_failure_info(&steps, 0, Some(&unreachable)).starts_with("General socket error (Network is unreachable)"));
         assert!(tcp_connect_failure_info(&steps, 0, None).starts_with("General socket error at step 1"));
     }
