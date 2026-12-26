@@ -834,6 +834,7 @@ fn socket_inodes(table: &str, port: u16) -> Vec<String> {
 /// proxy's: measured on HAProxy 3.5-dev8 (`expose-fd listeners`, then `-x <sock> -sf
 /// <old>`), the sockets on those ports have the same inodes after the reload.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the sockets in /proc/net")]
 fn a_reload_with_x_takes_over_the_log_forward_sockets() {
     let fe = common::reserve_addr();
     let udp = common::reserve_port();

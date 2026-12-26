@@ -3151,7 +3151,7 @@ fn stats_socket_addr(
     }
     match fam {
         Fam::Unix | Fam::Abns(_) => {
-            let max = if fam == Fam::Unix { 97 } else { 107 };
+            let max = if fam == Fam::Unix { super::address::UNIX_BIND_MAX_PATH } else { 107 };
             if rest.len() > max {
                 return Err(err(format!("socket path '{arg}' too long (max {max})")));
             }

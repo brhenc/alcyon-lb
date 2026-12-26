@@ -40,8 +40,8 @@ pub(crate) fn expand_vars(s: &str) -> String {
 }
 
 /// Maximum `AF_UNIX` bind path length after any `unix@` prefix (`str2sa_range` in
-/// `HAProxy` `src/tools.c`: `sizeof(sun_path) - 1 - strlen(".99999.tmp") = 97`).
-pub(crate) const UNIX_BIND_MAX_PATH: usize = 97;
+/// `HAProxy` `src/tools.c`: `sizeof(sun_path) - 1 - strlen(".99999.tmp") = 97`; 93 on a BSD).
+pub(crate) const UNIX_BIND_MAX_PATH: usize = if cfg!(target_os = "linux") { 97 } else { 93 };
 
 /// Parsed address of one `bind` element: either an inet `SocketAddr` (plain TCP or QUIC) or
 /// an `AF_UNIX` stream socket path.

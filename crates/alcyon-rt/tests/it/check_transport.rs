@@ -169,6 +169,7 @@ fn a_failed_tunnel_is_reported() {
 
 /// The checked port and the agent's port take only segments signed with the key.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn checks_are_signed_with_the_servers_md5_key() {
     let (web, ag, plain) = (common::reserve_addr(), common::reserve_addr(), agent(b"up 50%\n"));
     let _keyed = start(&format!(

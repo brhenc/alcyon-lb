@@ -214,6 +214,7 @@ fn r4_master_socket_owned_by_a_known_user_or_group_starts() {
         .name;
     for (kw, name) in [("user", user), ("group", group)] {
         let dir = tmpdir("r4k");
+        crate::common::own_group(dir.path());
         let port = crate::common::reserve_port();
         let sock = dir.path().join("m.sock");
         let path = dir.path().join("cfg.txt");
@@ -252,6 +253,7 @@ fn r4_master_socket_owned_by_a_known_user_or_group_starts() {
 #[test]
 fn r4_master_socket_unknown_user_or_group_is_fatal() {
     let dir = tmpdir("r4");
+    crate::common::own_group(dir.path());
     let port = crate::common::reserve_port();
     let sock = dir.path().join("m.sock");
     for (kw, name) in [("user", "nosuchuserx"), ("group", "nosuchgroupx")] {
@@ -285,6 +287,7 @@ fn r4_master_socket_non_numeric_uid_or_gid_does_not_start() {
         return; // as root HAProxy's uid 0 chown succeeds
     }
     let dir = tmpdir("r4n");
+    crate::common::own_group(dir.path());
     let port = crate::common::reserve_port();
     let sock = dir.path().join("m.sock");
     for kw in ["uid", "gid"] {
@@ -311,6 +314,7 @@ fn path_of_len(dir: &Path, len: usize) -> PathBuf {
 /// `Binding [cfg.txt:2] for frontend GLOBAL: protocol unix_stream: name too long for UNIX
 /// socket (limit usually 97) [<path>].`
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD's paths have 93 bytes at most; bsd.rs has the test")]
 fn r5_a_stats_socket_whose_temporary_name_is_too_long_does_not_start() {
     let dir = tmpdir("r5");
     let port = crate::common::reserve_port();
@@ -337,6 +341,7 @@ fn r5_a_stats_socket_whose_temporary_name_is_too_long_does_not_start() {
 /// `Binding [cfg.txt:7] for proxy l: protocol unix_stream: name too long for UNIX socket
 /// (limit usually 97) [<path>].`
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD's paths have 93 bytes at most; bsd.rs has the test")]
 fn r5_a_unix_bind_whose_temporary_name_is_too_long_does_not_start() {
     let dir = tmpdir("r5b");
     let sock = path_of_len(dir.path(), 97);

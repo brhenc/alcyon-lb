@@ -50,6 +50,9 @@ impl Lab {
     fn command(&self, args: &[&str]) -> Command {
         // Bounded: a proxy that stays in the foreground must fail the test, not hang it.
         let mut c = Command::new("timeout");
+        if cfg!(not(target_os = "linux")) {
+            c.arg("--foreground"); // a BSD's waits for the daemon too without it
+        }
         c.arg("8").arg(bin());
         c.args(args.iter().map(|a| a.replace("DIR", self.dir.to_str().unwrap()))).arg("-f").arg(self.path("c.cfg"));
         c.stdin(Stdio::null());
@@ -184,7 +187,7 @@ fn a_daemon_that_cannot_start_is_reported() {
         let out = lab.run(args);
         let err = text(&out);
         assert_eq!(out.status.code(), Some(1), "{tag}: {err}");
-        assert!(err.contains("Cannot assign requested address"), "{tag}: {err}");
+        assert!(err.contains(if cfg!(target_os = "linux") { "Cannot assign requested address" } else { "Can't assign requested address" }), "{tag}: {err}");
         assert!(err.contains("exited with code 1 (Exit)"), "{tag}: {err}");
         assert_eq!(std::fs::read_to_string(lab.path("pid")).unwrap(), "999999999\n", "{tag}");
     }

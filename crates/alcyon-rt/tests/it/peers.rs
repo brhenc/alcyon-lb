@@ -806,7 +806,7 @@ fn the_address_of_a_section_withstands_strangers() {
     // Out of descriptors for a while, once all threads have theirs: one that starts without
     // ends the process.
     let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
-    let open = || std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero())).expect("fds").count();
+    let open = || common::open_fds(pid.as_raw_nonzero().get().unsigned_abs());
     let mut before = 0;
     assert!(until(|| {
         std::thread::sleep(Duration::from_millis(200));
@@ -1045,8 +1045,8 @@ fn a_reload_through_the_master_keeps_the_tables() {
     a.signal(rustix::process::Signal::Usr2);
     assert!(until(|| UnixStream::connect(a.dir.path().join("user")).is_ok() && pid(&a) != first), "no new worker");
     a.has("k", 2);
-    let old = PathBuf::from(format!("/proc/{}/fd", first.expect("pid")));
-    assert!(until(|| std::fs::read_dir(&old).is_err()), "the worker before is still there");
+    let old: u32 = first.expect("pid").parse().expect("a number");
+    assert!(until(|| !common::alive(old)), "the worker before is still there");
     common::stop(&mut a.process.take().expect("started").0);
 }
 

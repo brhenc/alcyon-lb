@@ -63,6 +63,7 @@ fn haproxy_texts_for_bad_tcp_addresses() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn tcp_and_abstract_forms_haproxy_accepts_are_accepted() {
     for a in [
         "127.0.0.1:19999",
@@ -227,6 +228,7 @@ fn a_tcp_stats_socket_survives_an_sf_reload() {
 
 /// The rest of `str2sa_range`'s branches that a stats socket can reach.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn prefixes_and_host_forms() {
     for (a, ok, text) in [
         ("stream+127.0.0.1:19999", true, ""),
@@ -257,6 +259,7 @@ fn prefixes_and_host_forms() {
 
 /// A TCP or abstract address that cannot be bound stops the start, as a unix path does.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn an_unbindable_tcp_or_abstract_address_stops_the_start() {
     let abns = format!("alcyon-t246-busy-{}", std::process::id());
     for (lines, text) in [

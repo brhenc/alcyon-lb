@@ -351,6 +351,7 @@ fn start(hung: SocketAddr, defaults_extra: &str, maxconn: u32) -> (Proxy, u32, u
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
     let (hung, hung_addr, filler) = full_listener();
     let (proxy, pid, h2, h1) = start(hung_addr, "timeout connect 30s", RELEASE_MAXCONN);
@@ -422,6 +423,7 @@ fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
 /// (`RST_STREAM` 5 and 7, the body not fully received); Alcyon answers them 503. That
 /// difference is not this test's subject.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn streams_whose_connect_fails_give_their_buffers_back() {
     let (_hung, hung_addr, _filler) = full_listener();
     let (proxy, _pid, h2, _) = start(hung_addr, "timeout connect 300ms\n\tretries 0", 60);
@@ -486,6 +488,7 @@ fn a_connect_timeout_retries_and_does_not_free_the_demux() {
 /// `timeout client`, the demux went on and each connection opened ~50 connects). Measured on
 /// HAProxy 3.5-dev8 (`timeout client 3s`, `timeout connect 60s`, 8 s): +24 fds, nothing reset.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_full_request_buffer_waiting_for_the_server_does_not_time_out_at_timeout_client() {
     let (peak, reset, closed) = hold("timeout connect 60s\n\ttimeout client 3s", 8);
     assert!(peak <= CONNS * 16, "+{peak} fds for {CONNS} connections: held streams timed out at timeout client");

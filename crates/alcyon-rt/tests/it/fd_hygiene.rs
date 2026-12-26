@@ -172,6 +172,7 @@ fn closed_by_server(rst: bool, n: usize) -> (Vec<String>, Vec<String>) {
 /// An idle pooled server connection whose server closed it is closed within a poll: by FIN
 /// and by RST.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the sockets of the process through /proc")]
 fn an_idle_server_connection_the_server_closed_is_closed() {
     for rst in [false, true] {
         let (extra, answers) = closed_by_server(rst, 10);
@@ -384,6 +385,7 @@ fn churn_op(kind: usize, fe: SocketAddr, tls: SocketAddr) {
 /// (`show info` `CurrConns`). Measured on HAProxy with the same operations: back to baseline
 /// after the idle period, sockets 4 -> 4 (three listeners and the stats socket).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the sockets of the process through /proc")]
 fn descriptors_are_back_to_baseline_after_a_churn() {
     let be_port = common::reserve_addr().port();
     let fe = common::reserve_addr();

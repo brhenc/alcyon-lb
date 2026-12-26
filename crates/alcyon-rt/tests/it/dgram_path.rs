@@ -12,6 +12,13 @@ struct Packet {
     hex: String,
 }
 
+/// A BSD's loopback delivers a datagram a moment after `send_to` returns.
+fn let_arrive() {
+    if cfg!(not(target_os = "linux")) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn hex_to_bytes(hex: &str) -> Vec<u8> {
     (0..hex.len())
         .step_by(2)
@@ -55,6 +62,7 @@ fn test_dgram_path_c2s_batch() {
         truncated: false,
     }).collect();
 
+    let_arrive();
     let n = socket.recv_batch(&mut dgram_bufs).unwrap();
     assert_eq!(n, 9);
 
@@ -88,11 +96,13 @@ fn test_dgram_path_c2s_batch() {
         truncated: false,
     }];
 
+    let_arrive();
     let n = socket.recv_batch(&mut small_dgrams).unwrap();
     assert_eq!(n, 1);
     assert_eq!(small_dgrams[0].truncated, true);
     
     // Check EAGAIN behavior
+    let_arrive();
     let n = socket.recv_batch(&mut dgram_bufs).unwrap();
     assert_eq!(n, 0);
 }

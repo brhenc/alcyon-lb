@@ -13,8 +13,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// `sizeof(sockaddr_un.sun_path)` on Linux, including the trailing NUL byte.
-const UNIX_SUN_PATH_MAX: usize = 108;
+/// `sizeof(sockaddr_un.sun_path)`, including the trailing NUL byte.
+const UNIX_SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
 
 /// Unlinks a temporary UNIX bind socket on early error, only if `lstat` confirms it is
 /// still a socket (never removes a regular file, symlink, FIFO, or directory).

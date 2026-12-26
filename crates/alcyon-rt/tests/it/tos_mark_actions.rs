@@ -300,7 +300,7 @@ fn load_cell(cfg: &str) -> (bool, String) {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         if let Some(addr) = fe {
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            if crate::common::accepts(addr, Duration::from_millis(100)) {
                 accepted = true;
                 break;
             }

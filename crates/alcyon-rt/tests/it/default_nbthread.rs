@@ -69,6 +69,7 @@ fn tasks(i: &Alcyon) -> usize {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "sets the CPUs with taskset")]
 fn default_follows_affinity_mask() {
     let i = start("0-3", None);
     assert_eq!(nbthread(&i), "4");
@@ -79,12 +80,14 @@ fn default_follows_affinity_mask() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "sets the CPUs with taskset")]
 fn default_single_cpu_is_one() {
     let i = start("0", None);
     assert_eq!(nbthread(&i), "1");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "sets the CPUs with taskset")]
 fn explicit_nbthread_overrides_the_mask() {
     let i = start("0-3", Some(2));
     assert_eq!(nbthread(&i), "2");

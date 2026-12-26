@@ -139,12 +139,18 @@ pub fn wait_listening(addr: SocketAddr) -> bool {
 pub fn wait_listening_for(addr: SocketAddr, limit: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + limit;
     while std::time::Instant::now() < deadline {
-        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
+        if accepts(addr, std::time::Duration::from_millis(200)) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     false
+}
+
+/// Whether something accepts a connection on `addr`. On a BSD `connect_timeout` may answer `Ok`
+/// for a refused one (the error comes while it polls); such a socket has no other end.
+pub fn accepts(addr: SocketAddr, limit: std::time::Duration) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, limit).is_ok_and(|s| cfg!(target_os = "linux") || s.peer_addr().is_ok())
 }
 
 /// Waits up to ten seconds until every address and socket file listed is listening, without
@@ -717,5 +723,43 @@ pub fn accept_until_released(listener: &std::net::TcpListener, released: &std::s
             }
             Err(_) => return None,
         }
+    }
+}
+
+/// The children of `pid`, those of all its threads.
+#[cfg(target_os = "linux")]
+pub fn children(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        for t in tasks.flatten() {
+            let text = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            out.extend(text.split_whitespace().filter_map(|s| s.parse::<u32>().ok()));
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn children(pid: u32) -> Vec<u32> {
+    let out = std::process::Command::new("ps").args(["-ax", "-o", "pid=", "-o", "ppid="]).output().expect("ps");
+    let of = |l: &str| match l.split_whitespace().collect::<Vec<_>>()[..] {
+        [child, parent] if parent == pid.to_string() => child.parse().ok(),
+        _ => None,
+    };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(of).collect()
+}
+
+/// The umask of this process, asked of a shell: a child inherits it, and reading it here
+/// would set it for the other tests too.
+pub fn umask() -> u32 {
+    let out = std::process::Command::new("sh").args(["-c", "umask"]).output().expect("sh");
+    u32::from_str_radix(String::from_utf8_lossy(&out.stdout).trim(), 8).expect("umask")
+}
+
+/// Gives `dir` the group of this process. On a BSD a new file has the group of its directory,
+/// and that of a temporary one is wheel's.
+pub fn own_group(dir: &std::path::Path) {
+    if cfg!(not(target_os = "linux")) {
+        std::os::unix::fs::chown(dir, None, Some(rustix::process::getgid().as_raw())).expect("chgrp");
     }
 }

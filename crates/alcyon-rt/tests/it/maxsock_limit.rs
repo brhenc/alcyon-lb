@@ -293,6 +293,7 @@ fn inherited_run(bin: &str) -> ((String, String), usize, usize, bool) {
 /// descriptor at 2000 inherited, `Maxsock` is still 46, the sockets stay under it and the
 /// streams that cannot connect get a 503 (measured on 3.5-dev8-885761-29, T438).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the descriptors of the process in /proc")]
 fn an_inherited_high_descriptor_does_not_raise_the_ceiling() {
     let ((maxsock, ulimit), open, servers, saw_503) = inherited_run(env!("CARGO_BIN_EXE_alcyon"));
     assert_eq!((maxsock.as_str(), ulimit.as_str()), ("46", "46"), "Maxsock / Ulimit-n");

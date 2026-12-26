@@ -215,3 +215,19 @@ fn keywords_without_a_system_call_behind_them_are_refused() {
         refused(w, check("", "", "", w), openbsd);
     }
 }
+
+/// `sun_path` has 104 bytes on a BSD, 4 less than on Linux: `HAProxy` leaves room for
+/// `.<pid>.tmp` and refuses a path of more than 93 when it reads it.
+#[test]
+fn a_unix_path_has_93_bytes_at_most() {
+    for (len, ok) in [(93, true), (94, false)] {
+        let path = format!("/tmp/{}", "z".repeat(len - 5));
+        let of = |r: (bool, String), what: &str| {
+            assert_eq!(r.0, ok, "{what} of {len} bytes: {}", r.1);
+            assert_eq!(r.1.contains("too long (max 93)"), !ok, "{what} of {len} bytes: {}", r.1);
+        };
+        of(check(&format!("stats socket {path}"), "", "", ""), "stats socket");
+        of(check("", &format!("\n  bind unix@{path}"), "", ""), "bind");
+        of(check("", "", &format!("\n  server u unix@{path}"), ""), "server");
+    }
+}

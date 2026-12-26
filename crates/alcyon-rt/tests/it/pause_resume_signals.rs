@@ -163,16 +163,19 @@ fn pause_and_resume(tag: &str, args: &[&str]) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn sigttou_refuses_tcp_connections_until_sigttin() {
     pause_and_resume("plain", &[]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn sigttou_refuses_tcp_connections_until_sigttin_under_w() {
     pause_and_resume("w", &["-W"]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn pause_and_resume_are_logged_once_per_process() {
     use rustix::process::Signal;
     let run = start("log", 4, &[]);
@@ -253,6 +256,7 @@ fn a_soft_stop_keeps_an_open_cli_session_under_w() {
 /// SIGTTOU and SIGTTIN to it as `HAProxy`'s does (measured: TTOU to the master refuses
 /// connections, TTIN serves them again; the worker logs it).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn the_master_relays_sigttou_and_sigttin_to_the_workers() {
     let master_sock = std::env::temp_dir().join(format!("t456-master-{}.sock", std::process::id()));
     let ms = master_sock.display().to_string();
@@ -301,6 +305,7 @@ fn sigttin_leaves_a_full_listener_to_its_limit(tag: &str, global: &str, frontend
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn sigttin_leaves_a_listener_full_at_global_maxconn_stopped() {
     // The frontend's own limit above the global one: unset, it is the global one, and
     // the listener would be full by its frontend's limit instead.
@@ -308,6 +313,7 @@ fn sigttin_leaves_a_listener_full_at_global_maxconn_stopped() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn sigttin_leaves_a_listener_full_at_frontend_maxconn_stopped() {
     sigttin_leaves_a_full_listener_to_its_limit("fmax", "", "  maxconn 1\n");
 }

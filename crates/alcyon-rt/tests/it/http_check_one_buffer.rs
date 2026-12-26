@@ -102,12 +102,10 @@ fn check_line(check_lines: &str, reply: Vec<u8>) -> (String, u64) {
         if let Ok((n, _)) = syslog.recv_from(&mut buf) {
             let line = String::from_utf8_lossy(&buf[..n]).into_owned();
             if line.contains("Health check for server b/s") {
-                let status = std::fs::read_to_string(format!("/proc/{}/status", alcyon.0.id())).unwrap_or_default();
-                let hwm = status
-                    .lines()
-                    .find_map(|l| l.strip_prefix("VmHWM:"))
-                    .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-                    .unwrap_or(0);
+                #[cfg(target_os = "linux")]
+                let hwm = common::peak_rss_kb(alcyon.0.id());
+                #[cfg(not(target_os = "linux"))]
+                let hwm = common::rss_kb(alcyon.0.id());
                 return (line, hwm);
             }
         }
