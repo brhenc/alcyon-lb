@@ -12,6 +12,11 @@ After installing or upgrading it, **restart** a running Alcyon (`systemctl resta
 process keeps the domain it was started in, and a reload does not change it. Check with
 `ps -eZ | grep alcyon`: every line must say `alcyon_t`.
 
+The package relabels `/run/alcyon.pid`, `/run/alcyon.sock` and `/run/alcyon-master.sock` before
+each start. If the service fails to start with `Permission denied` on another socket directly in
+`/run`, left there by an unconfined Alcyon, run `restorecon -v` on it or remove it. Sockets in
+`/run/alcyon/` do not have this problem.
+
 Only the service is confined. Alcyon started by hand from a root shell, `alcyon -c` included,
 runs in the shell's domain, so a configuration that passes `-c` can still be refused at start.
 

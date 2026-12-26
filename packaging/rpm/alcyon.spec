@@ -82,6 +82,7 @@ sed 's|/usr/local/sbin/alcyon|%{_bindir}/alcyon|' contrib/systemd/alcyon.service
 chmod 0644 %{buildroot}%{_unitdir}/alcyon.service
 install -Dpm 0644 packaging/rpm/alcyon.tmpfiles %{buildroot}%{_tmpfilesdir}/alcyon.conf
 install -d %{buildroot}/run/alcyon
+install -Dpm 0644 packaging/selinux/alcyon-selinux.service.conf %{buildroot}%{_unitdir}/alcyon.service.d/10-selinux.conf
 install -Dpm 0644 packaging/selinux/%{modulename}.pp.bz2 %{buildroot}%{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
 
 %check
@@ -136,4 +137,6 @@ fi
 %files selinux
 %license LICENSE LICENSE.GPL-2.0
 %{_datadir}/selinux/packages/%{selinuxtype}/%{modulename}.pp.bz2
+%dir %{_unitdir}/alcyon.service.d
+%{_unitdir}/alcyon.service.d/10-selinux.conf
 %ghost %verify(not md5 size mode mtime) %{_sharedstatedir}/selinux/%{selinuxtype}/active/modules/200/%{modulename}
