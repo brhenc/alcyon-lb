@@ -195,6 +195,8 @@ quic/h3_unknown_length_req.vtc
 quic/retry.vtc
 quic/retry_wildcard.vtc
 quic/set_ssl_bug_2265.vtc
+quic/ssl_ciphersuites.vtc
+quic/ssl_curves_selection.vtc
 quic/ssl_frontend_samples.vtc
 quic/ssl_server_samples.vtc
 quic/ssl_simple_crt-list.vtc
@@ -244,6 +246,11 @@ ssl/curve2name.vtc
 ssl/del_ssl_crt-list.vtc
 ssl/log_forward_ssl.vtc
 ssl/set_ssl_bug_2265.vtc
+ssl/ssl_ciphersuites.vtc
+ssl/ssl_crt-list_ciphers.vtc
+ssl/ssl_crt-list_ciphersuites.vtc
+ssl/ssl_crt-list_curves.vtc
+ssl/ssl_curves_selection.vtc
 ssl/ssl_frontend_samples.vtc
 ssl/ssl_server_samples.vtc
 ssl/ssl_simple_crt-list.vtc

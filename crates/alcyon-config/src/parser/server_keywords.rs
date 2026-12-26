@@ -99,8 +99,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // `socks4.rs`, `engine.rs` and `check.rs`.
     // src/cfgparse-ssl.c: the rest is implemented in `server.rs` (`parse_server_ssl_keyword`).
     kw!("allow-0rtt", Arg::None, TLS),
-    kw!("ciphers", Arg::Word, TLS),
-    kw!("ciphersuites", Arg::Word, TLS),
     kw!("client-sigalgs", Arg::Word, TLS),
     kw!("ktls", Arg::Word, TLS),
     kw!("no-renegotiate", Arg::None, TLS),

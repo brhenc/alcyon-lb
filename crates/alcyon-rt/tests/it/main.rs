@@ -892,6 +892,7 @@ mod chunked_body_abort_forward;
 mod ssl_bc_curve_key;
 mod ssl_server_curves;
 mod bind_ciphers;
+mod cipher_selection;
 mod ssl_fc_curve_key;
 mod ring_verify_ca;
 mod track_sc_request_scope;

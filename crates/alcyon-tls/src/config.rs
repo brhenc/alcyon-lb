@@ -392,9 +392,13 @@ pub struct BackendTlsOptions {
     /// `tune.ssl.maxrecord` / `tune.ssl.hard-maxrecord` (global), applied to the backend's TLS:
     /// the maximum number of bytes of plaintext in one record, 0 for no limit.
     pub maxrecord: usize,
-    /// `curves` (and the global `ssl-default-server-curves`), as canonical IANA names in the
-    /// order the list gave them. `None` when neither set it: the provider's own list is used.
-    pub curves: Option<Vec<&'static str>>,
+    /// `curves` (and the global `ssl-default-server-curves`), `None` when
+    /// neither set it: the provider's own list is used.
+    pub curves: Option<String>,
+    /// `ciphers` (and `ssl-default-server-ciphers`): the TLS 1.2 suites offered.
+    pub ciphers: Option<String>,
+    /// `ciphersuites` (and `ssl-default-server-ciphersuites`): the TLS 1.3 suites offered.
+    pub ciphersuites: Option<String>,
 }
 
 impl Default for BackendTlsOptions {
@@ -412,6 +416,8 @@ impl Default for BackendTlsOptions {
             no_reuse: false,
             maxrecord: 0,
             curves: None,
+            ciphers: None,
+            ciphersuites: None,
         }
     }
 }
@@ -559,6 +565,8 @@ pub(crate) struct BindPlan {
     /// `ciphersuites`: restrict the TLS 1.3 suites the bind offers, in the given order.
     /// `None` means the provider's default list.
     pub(crate) ciphersuites: Option<String>,
+    /// `curves`, else `ecdhe`: the key-exchange groups the bind takes, in its order.
+    pub(crate) curves: Option<String>,
     /// `prefer-client-ciphers`: the server picks the suite by the client's order.
     pub(crate) prefer_client_ciphers: bool,
 }
@@ -601,6 +609,7 @@ impl BindPlan {
             ticket_keys: None,
             ciphers: None,
             ciphersuites: None,
+            curves: None,
             prefer_client_ciphers: false,
         }
     }
@@ -742,6 +751,7 @@ impl BindPlan {
             ticket_keys: ticket_keys_for(bind)?,
             ciphers: bind.ciphers.clone(),
             ciphersuites: bind.ciphersuites.clone(),
+            curves: bind.curves.clone().or_else(|| bind.ecdhe.clone()),
             prefer_client_ciphers: bind.prefer_client_ciphers,
         })
     }
@@ -971,9 +981,11 @@ pub(crate) fn shared_key(
     );
     let _ = write!(
         k,
-        "|ciphers={:?}|csuites={:?}|pref_cli={}|maxrec={}|keylog={}|issuers={:?}|skip_self={}|extra={:?}|del_ext={}|lists={:?}",
+        "|ciphers={:?}|csuites={:?}|curves={:?}|ecdhe={:?}|pref_cli={}|maxrec={}|keylog={}|issuers={:?}|skip_self={}|extra={:?}|del_ext={}|lists={:?}",
         bind.ciphers,
         bind.ciphersuites,
+        bind.curves,
+        bind.ecdhe,
         bind.prefer_client_ciphers,
         bind.ssl_maxrecord,
         bind.ssl_keylog,
@@ -1834,6 +1846,8 @@ mod ticket_keys_for_tests {
             default_crt_pos: 0,
             ciphers: None,
             ciphersuites: None,
+            curves: None,
+            ecdhe: None,
             prefer_client_ciphers: false,
             nice: 0,
             no_alpn: false,

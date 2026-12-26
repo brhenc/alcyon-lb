@@ -7351,6 +7351,8 @@ fn frontend_binds(frontend: &alcyon_config::FrontendSection) -> Vec<alcyon_confi
                 http_hardening: None,
                 ciphers: None,
                 ciphersuites: None,
+                curves: None,
+                ecdhe: None,
                 prefer_client_ciphers: false,
             });
         }
@@ -8581,6 +8583,9 @@ impl Engine {
     pub fn build_shared_state(config: &Config) -> io::Result<Proxies> {
     // T460: before any TLS configuration (server lines here, binds in `new_worker`) is built.
     crate::crypto_provider::apply(config)?;
+    if let Some(g) = &config.global {
+        crate::srv_tls::set_defaults(&g.ssl_default_server);
+    }
     SSL_SERVER_VERIFY_NONE.store(
         config.global.as_ref().and_then(|g| g.ssl_server_verify) == Some(alcyon_config::SslVerify::None),
         Ordering::Relaxed,
@@ -8942,6 +8947,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     http_hardening: None,
                     ciphers: None,
                     ciphersuites: None,
+                    curves: None,
+                    ecdhe: None,
                     prefer_client_ciphers: false,
                 }]
             } else {

@@ -682,6 +682,10 @@ pub struct BindConfig {
     /// (IANA names, `,`/`:`-separated). `None` when the bind sets none (the provider's
     /// default). The raw string is kept verbatim, as HAProxy does.
     pub ciphersuites: Option<String>,
+    /// `curves <list>`: the key-exchange groups this bind takes, in its order of preference.
+    pub curves: Option<String>,
+    /// `ecdhe <list>`: the same, used where no `curves` is set.
+    pub ecdhe: Option<String>,
     /// `prefer-client-ciphers`: the server chooses the suite by the client's order instead of
     /// its own.
     pub prefer_client_ciphers: bool,

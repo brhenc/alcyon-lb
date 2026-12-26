@@ -22,12 +22,14 @@ pub struct CrtListOptions {
     pub crl_file: Option<String>,
     ciphers: Option<String>,
     ciphersuites: Option<String>,
+    curves: Option<String>,
+    ecdhe: Option<String>,
     versions: TlsRange,
 }
 
 /// The ones `HAProxy` has and Alcyon does not, those of a `crt-store` among them.
-const NOT_SUPPORTED: [&str; 12] =
-    ["client-sigalgs", "curves", "ecdhe", "ktls", "npn", "sigalgs", "ocsp-update", "ocsp", "issuer", "key", "sctl", "alias"];
+const NOT_SUPPORTED: [&str; 10] =
+    ["client-sigalgs", "ktls", "npn", "sigalgs", "ocsp-update", "ocsp", "issuer", "key", "sctl", "alias"];
 
 impl CrtListOptions {
     /// Reads `words`; `ca_base` is what comes before a relative CA or CRL file.
@@ -60,6 +62,8 @@ impl CrtListOptions {
                 "crl-file" => o.crl_file = Some(under(arg()?)),
                 "ciphers" => o.ciphers = Some(arg()?),
                 "ciphersuites" => o.ciphersuites = Some(arg()?),
+                "curves" => o.curves = Some(arg()?),
+                "ecdhe" => o.ecdhe = Some(arg()?),
                 "ssl-min-ver" | "ssl-max-ver" => {
                     let token = |text: &str| Token { text: text.to_string(), line: 0, col: 0 };
                     version_keyword(&mut o.versions, &[token(word), token(&arg()?)], 0, "crt-list").map_err(|e| e.message)?;
@@ -71,6 +75,16 @@ impl CrtListOptions {
             }
         }
         Ok((o != Self::default()).then_some(o))
+    }
+
+    /// What its lists of suites and groups name that Alcyon does not have, as warnings. A list
+    /// that cannot be used is refused where the certificate is built.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        [("ciphers", &self.ciphers), ("ciphersuites", &self.ciphersuites), ("curves", &self.curves), ("ecdhe", &self.ecdhe)]
+            .into_iter()
+            .filter_map(|(keyword, list)| super::list_warning(keyword, list.as_deref()?).ok().flatten())
+            .collect()
     }
 
     /// `bind` with these options over its own.
@@ -95,7 +109,7 @@ impl CrtListOptions {
                 }
             }
         }
-        for (own, line) in [(&self.ciphers, &mut b.ciphers), (&self.ciphersuites, &mut b.ciphersuites)] {
+        for (own, line) in [(&self.ciphers, &mut b.ciphers), (&self.ciphersuites, &mut b.ciphersuites), (&self.curves, &mut b.curves), (&self.ecdhe, &mut b.ecdhe)] {
             if own.is_some() {
                 line.clone_from(own);
             }
@@ -125,6 +139,8 @@ impl fmt::Display for CrtListOptions {
             named("crl-file", &self.crl_file),
             named("ciphers", &self.ciphers),
             named("ciphersuites", &self.ciphersuites),
+            named("curves", &self.curves),
+            named("ecdhe", &self.ecdhe),
             self.versions.min.map(|v| format!("ssl-min-ver {}", version(v))),
             self.versions.max.map(|v| format!("ssl-max-ver {}", version(v))),
         ];
