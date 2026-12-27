@@ -165,6 +165,7 @@ fn wait_accepts(p: &Proxy, ports: &[(u16, bool)]) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn frontend_disable_enable_shutdown() {
     let p = start(2);
 
@@ -225,6 +226,7 @@ fn frontend_disable_enable_shutdown() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn listen_is_a_frontend() {
     let p = start(2);
 
@@ -253,6 +255,7 @@ fn frontend_control_is_admin_only() {
 /// A `shutdown frontend` is permanent: a later `SIGTTOU`/`SIGTTIN` pauses and resumes the engine
 /// but never re-opens the stopped frontend (the other one returns).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn stopped_frontend_survives_signal_pause_and_resume() {
     let p = start(2);
 
@@ -277,6 +280,7 @@ fn stopped_frontend_survives_signal_pause_and_resume() {
 /// `cli_msg(LOG_NOTICE)` (5) for the "already" notices (measured on 3.5-dev11-ce79f339c,
 /// 2026-11-29).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn replies_carry_haproxys_severities() {
     let p = start(1);
     let sev = |cmd: &str| cli(&p, &format!("set severity-output number; {cmd}"));
@@ -296,6 +300,7 @@ fn replies_carry_haproxys_severities() {
 /// paused too: it serves, `show stat` says `OPEN`, and `enable frontend` finds it already
 /// enabled (measured on 3.5-dev11-ce79f339c, 2026-11-29).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn a_signal_resume_reopens_a_disabled_frontend() {
     let p = start(2);
     assert_eq!(cli(&p, "disable frontend f"), "\n");

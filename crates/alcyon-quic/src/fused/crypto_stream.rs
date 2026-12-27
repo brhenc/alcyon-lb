@@ -372,6 +372,11 @@ impl FusedTls {
         }
     }
 
+    /// Whether the handshake resumed a session.
+    pub(super) fn resumed(&self) -> bool {
+        self.outputs().is_some_and(alcyon_tls::conn::is_resumed)
+    }
+
     /// Negotiated ALPN protocol, if any.
     #[must_use]
     pub fn alpn(&self) -> Option<Vec<u8>> {

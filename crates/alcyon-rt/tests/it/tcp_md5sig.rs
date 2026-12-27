@@ -71,6 +71,7 @@ fn status_of(addr: SocketAddr, path: &str) -> Option<String> {
 
 /// The reg-test, as two proxies on loopback.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn reg_test_topology() {
     let fe = common::reserve_addr();
     let md5_be = common::reserve_addr();
@@ -106,6 +107,7 @@ fn reg_test_topology() {
 /// unkeyed, and the keyed listener drops the connection (measured on the
 /// oracle: 503, not 200).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn default_server_key_is_ignored() {
     let fe = common::reserve_addr();
     let md5_be = common::reserve_addr();
@@ -132,6 +134,7 @@ fn default_server_key_is_ignored() {
 /// alert and still exits 0 (the bind is served without the key), on a `bind` and
 /// on a `server` alike. 80 characters itself is accepted.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn key_too_long_is_an_alert_not_an_error() {
     let fe = common::reserve_addr();
     let long = "a".repeat(81);
@@ -178,6 +181,7 @@ fn key_too_long_is_an_alert_not_an_error() {
 /// A key with no argument is refused, and the refusal fails the load (exit 1),
 /// as `HAProxy`'s `ERR_FATAL`.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn missing_key_fails_the_load() {
     let fe = common::reserve_addr();
     let conf_bind = format!("defaults\n mode http\n timeout client 5s\n listen x\n  bind {fe} tcp-md5sig\n");
@@ -207,6 +211,7 @@ fn missing_key_fails_the_load() {
 /// `srv_parse_tcp_md5sig` keeps no key for it (measured on the oracle: accepted
 /// and silently ignored, with no length check even for an 81-character key).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn name_based_server_key_is_ignored() {
     let long = "a".repeat(81);
     let conf = format!(
@@ -222,6 +227,7 @@ fn name_based_server_key_is_ignored() {
 /// Linux, as `HAProxy`'s registered feature does when its probe worked; so does
 /// `feature(HAVE_TCP_MD5SIG)`.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-md5sig is of Linux and refused elsewhere")]
 fn feature_queries_answer_like_haproxy() {
     for expr in ["feature(HAVE_WORKING_TCP_MD5SIG)", "feature(HAVE_TCP_MD5SIG)"] {
         let status = Command::new(&bin()).arg("-cc").arg(expr).output().unwrap().status;

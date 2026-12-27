@@ -777,6 +777,7 @@ fn main() {
         std::env::current_dir().ok(),
     );
     let parsed = alcyon_config::parse_str(&combined_config);
+    alcyon_sample::patref::set_file_paths(alcyon_config::take_named_files());
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
     }
@@ -998,10 +999,13 @@ fn main() {
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
-            for line in name_places(&config_starts, &e.to_string()).lines() {
-                config_alert(line);
+            let text = name_places(&config_starts, &e.to_string());
+            if alcyon_rt::NoCertificate::is(&e) {
+                text.lines().for_each(config_alert_plain);
+            } else {
+                text.lines().for_each(config_alert);
+                config_alert("Fatal errors found in configuration.");
             }
-            config_alert("Fatal errors found in configuration.");
             process::exit(1);
         }
         if warned {
@@ -1297,15 +1301,6 @@ fn main() {
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
-    }, &|path, line| {
-        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
-        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
-        // sees the resolved path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (file, _) = locate(&config_starts, line);
-        config.global.as_ref()
-            .map(|g| g.default_path.resolve(path, &file, &cwd))
-            .unwrap_or_else(|| path.to_string())
     });
 
     // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
@@ -1551,7 +1546,14 @@ fn main() {
             let mut engine = match started {
                 Ok(eng) => eng,
                 Err(err) => {
-                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
+                    if alcyon_rt::NoCertificate::is(&err) {
+                        // Every worker fails on the first such bind: one of them reports them all.
+                        if let (0, Err(all)) = (worker_id, alcyon_rt::validate_tls(&config_clone)) {
+                            name_places(&starts, &all.to_string()).lines().for_each(config_alert_plain);
+                        }
+                    } else {
+                        alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
+                    }
                     let _ = ready_tx.send(Err(()));
                     return;
                 }

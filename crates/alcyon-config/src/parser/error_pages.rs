@@ -357,8 +357,50 @@ pub(crate) fn unknown_reply_keyword(word: &str, action: &str) -> String {
     }
 }
 
+/// The status a reply's arguments give, the last one winning, and whether `status` gave it
+/// and not `deny_status`, which only the first word can be (`deny_first`). Needed before the
+/// arguments are parsed, for `errorfiles <name>`; what is wrong with them is said there, so
+/// this stops at the first word that is no reply keyword.
+pub(crate) fn reply_status(args: &[Token], deny_first: bool) -> Option<(u16, bool)> {
+    let mut found = None;
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let word = word.text.as_str();
+        i += match word {
+            "default-errorfiles" => 1,
+            "hdr" => 3,
+            _ if REPLY_KEYWORDS.contains(&word) || (word == "deny_status" && i == 0 && deny_first) => {
+                if let Some(v) = args.get(i + 1).filter(|_| matches!(word, "status" | "deny_status")) {
+                    found = u16::try_from(super::server_keywords::atol(&v.text)).ok().map(|code| (code, word == "status"));
+                }
+                2
+            }
+            _ => break,
+        };
+    }
+    found
+}
+
+/// [`parse_reply_args`], whose refusals name the rule as `HAProxy`'s do.
 #[allow(clippy::type_complexity)]
 pub(crate) fn parse_error_body_args(
+    tokens: &[Token],
+    start: usize,
+    limit: usize,
+    status_for_errorfiles: u16,
+    owner: Option<(&str, &Token)>,
+) -> Result<(Option<String>, Option<String>, Option<ErrorPageSource>), ConfigError> {
+    parse_reply_args(tokens, start, limit, status_for_errorfiles, owner).map_err(|mut e| {
+        if let Some((list, act)) = owner {
+            let stop = if e.message.ends_with(['.', '?']) { "" } else { "." };
+            e.message = format!("error detected while parsing '{list} {}' rule : {}{stop}", act.text, e.message);
+        }
+        e
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_reply_args(
     tokens: &[Token],
     start: usize,
     limit: usize,
@@ -380,6 +422,7 @@ pub(crate) fn parse_error_body_args(
     // page keywords do not set it: they carry their own body, and `HAProxy` checks the
     // status and the content type only for these four.
     let mut payload: Option<(bool, bool)> = None;
+    let denies = owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit"));
     let mut i = start;
     while i < limit {
         match tokens[i].text.as_str() {
@@ -388,17 +431,11 @@ pub(crate) fn parse_error_body_args(
             // does not know it, so for `return` and `http-error` it falls
             // through to the unknown-keyword arm below.
             // `deny_status` (first word of a deny/tarpit only) and `status` share one check.
-            word @ ("deny_status" | "status") if i + 1 < limit && (word == "status" || (i == start
-                && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")))) => {
-                let code = parse_u16(&tokens[i + 1], "deny_status")?;
-                if !(200..=599).contains(&code) {
-                    return Err(ConfigError::new(
-                        tokens[i + 1].line,
-                        tokens[i + 1].col,
-                        format!("Unexpected status code '{code}'"),
-                    ));
-                }
-                status = code;
+            word @ ("deny_status" | "status") if i + 1 < limit && (word == "status" || (i == start && denies)) => {
+                let code = super::server_keywords::atol(&tokens[i + 1].text);
+                status = u16::try_from(code).ok().filter(|c| (200..=599).contains(c)).ok_or_else(|| {
+                    ConfigError::new(tokens[i + 1].line, tokens[i + 1].col, format!("Unexpected status code '{code}'"))
+                })?;
                 i += 2;
             }
             "content-type" if i + 1 < limit => {
@@ -491,6 +528,7 @@ pub(crate) fn parse_error_body_args(
                 // A reply keyword lands here only when its value is missing:
                 // HAProxy says what it expects (the `expects` arms of
                 // `http_parse_http_reply`).
+                let other = if other == "deny_status" && i == start && denies { "status" } else { other };
                 let expects = match other {
                     "status" => Some("<status_code> as argument"),
                     "content-type" => Some("<ctype> as argument"),

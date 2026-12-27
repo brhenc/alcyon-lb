@@ -272,6 +272,10 @@ pub(crate) fn parse_defaults_directive(
             defaults.send_name_header = Some(super::proxy::parse_send_name_header(tokens, kw)?);
             Ok(())
         }
+        "persist" => {
+            defaults.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "description" => Err(ConfigError::new(kw.line, kw.col, "'description' not allowed in 'defaults' section.")),
         "monitor" => Err(ConfigError::new(kw.line, kw.col, "'monitor' not allowed in 'defaults' section.")),
         // `HAProxy` (`proxy_parse_capture`): a `capture` in `defaults` is refused, naming the

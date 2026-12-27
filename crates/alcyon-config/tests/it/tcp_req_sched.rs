@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! `tcp-request content` scheduling actions: `set-retries`, `set-priority-class`,
 //! `set-priority-offset` (and `set-nice`, already accepted). Measured on HAProxy
 //! `3.6-dev1-c28e778eb` (`haproxy -c`): the three actions parse in a `listen` with

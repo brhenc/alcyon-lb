@@ -25,20 +25,32 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_alcyon");
 
-fn status_field(pid: u32, key: &str) -> Vec<u32> {
+/// The user ids and the group ids of `pid`: real, effective, saved, and Linux's of the file
+/// system.
+#[cfg(target_os = "linux")]
+fn ids_of(pid: u32) -> (Vec<u32>, Vec<u32>) {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-    s.lines()
-        .find(|l| l.starts_with(key))
-        .map(|l| l[key.len()..].split_whitespace().filter_map(|v| v.parse().ok()).collect())
-        .unwrap_or_default()
+    let field = |key: &str| {
+        let line = s.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default();
+        line.split_whitespace().filter_map(|v| v.parse().ok()).collect()
+    };
+    (field("Uid:"), field("Gid:"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ids_of(pid: u32) -> (Vec<u32>, Vec<u32>) {
+    let columns = ["ruid=", "uid=", "svuid=", "rgid=", "gid=", "svgid="].map(|c| ["-o", c]);
+    let out = Command::new("ps").args(columns.concat()).args(["-p", &pid.to_string()]).output().expect("ps");
+    let ids: Vec<u32> = String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(|v| v.parse().ok()).collect();
+    ids.split_at_checked(3).map(|(u, g)| (u.to_vec(), g.to_vec())).unwrap_or_default()
 }
 
 fn my_uid() -> u32 {
-    status_field(std::process::id(), "Uid:")[1]
+    rustix::process::geteuid().as_raw()
 }
 
 fn my_gid() -> u32 {
-    status_field(std::process::id(), "Gid:")[1]
+    rustix::process::getegid().as_raw()
 }
 
 fn name_of(file: &str, id: u32) -> String {
@@ -149,11 +161,12 @@ fn serves_as(args: &[&str], global: &str, uid: u32, gid: u32) -> String {
     let cfg = write_cfg(global, port, "served");
     let mut child = spawn(args, &cfg);
     let ok = served(port, "served");
-    let ids = (status_field(child.id(), "Uid:"), status_field(child.id(), "Gid:"));
+    let ids = ids_of(child.id());
     let err = reap(&mut child, &cfg);
     assert!(ok, "never served ({global}):\n{err}");
     if args.is_empty() {
-        assert_eq!(ids, (vec![uid; 4], vec![gid; 4]), "{err}");
+        let n = if cfg!(target_os = "linux") { 4 } else { 3 };
+        assert_eq!(ids, (vec![uid; n], vec![gid; n]), "{err}");
     }
     err
 }
@@ -169,7 +182,7 @@ fn user_and_group_naming_ourselves_start_and_serve() {
     let err = serves_as(&[], &format!(" user {user}\n group {group}"), uid, gid);
     // `setgroups(0, NULL)` needs CAP_SETGID: HAProxy warns and goes on (setgid to our own
     // gid works).
-    if !root() && status_field(std::process::id(), "Groups:").iter().any(|g| *g != gid) {
+    if !root() && rustix::process::getgroups().expect("groups").iter().any(|g| g.as_raw() != gid) {
         assert!(
             err.contains(
                 ".main()] Failed to drop supplementary groups. Using 'gid'/'group' without 'uid'/'user' is generally useless."

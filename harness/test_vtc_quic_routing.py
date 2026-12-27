@@ -91,8 +91,33 @@ class Routing(unittest.TestCase):
             self.assertIn("VTC_QUIC_CLIENT_BINARY", res.error_message or "")
         self.assertFalse(self.ran(self.alcyon))
 
-    def test_one_block_that_serves_quic_and_needs_the_client_is_out_of_scope(self):
+    def test_one_block_with_both_sides_is_split(self):
+        conf = ("global\n  stats socket /tmp/x\ndefaults\n  mode http\n" + "listen fe\n  bind quic+fd@${fe_quic} ssl crt x.pem\n" + CLIENT_BLOCK
+                + "frontend ask\n  bind fd@${ask}\n  use_backend be if TRUE\n")
+        server, client = vtc_runner.split_quic_block(conf)
+        self.assertEqual(vtc_runner.quic_roles(server), (False, True))
+        self.assertEqual(vtc_runner.quic_roles(client), (True, False))
+        self.assertIn("stats socket", server)
+        self.assertNotIn("stats socket", client)
+        for part in (server, client):
+            self.assertIn("mode http", part)
+        res = run(vtc(conf), self.alcyon.path, self.oracle.path)
+        self.assertEqual(res.status, "PASS", res.error_message)
+        self.assertIn("bind quic4@127.0.0.1:", open(self.alcyon.log + ".cfg").read())
+        self.assertNotIn("bind quic", open(self.oracle.log + ".cfg").read())
+
+    def test_a_frontend_that_sends_to_a_client_backend_goes_with_it(self):
+        server, client = vtc_runner.split_quic_block(
+            "frontend a\n  bind fd@1\n  default_backend b\nbackend b\n  server s quic4@1.2.3.4:5\n"
+            "frontend c\n  bind quic4@:1\n")
+        self.assertIn("frontend a", client)
+        self.assertNotIn("frontend a", server)
+        self.assertIn("frontend c", server)
+
+    def test_one_proxy_that_serves_quic_and_needs_the_client_is_out_of_scope(self):
         res = run(vtc(SERVER_BLOCK + CLIENT_BLOCK), self.alcyon.path, self.oracle.path)
+        self.assertEqual(res.status, "OUT_OF_SCOPE")  # its frontend sends to the client's backend
+        res = run(vtc("listen l\n  bind quic4@fd@1\n  server s quic4@1.2.3.4:5\n"), self.alcyon.path, self.oracle.path)
         self.assertEqual(res.status, "OUT_OF_SCOPE")
         self.assertIn("QUIC client", res.error_message or "")
         self.assertFalse(self.ran(self.alcyon))

@@ -17,14 +17,7 @@ fn lanes(n: usize) -> impl Fn(&Node) {
 
 /// The connections made to one of `addrs`.
 fn connections(addrs: &[SocketAddr]) -> usize {
-    let ports: Vec<String> = addrs.iter().map(|a| format!(":{:04X}", a.port())).collect();
-    let table = std::fs::read_to_string("/proc/net/tcp").expect("tcp");
-    let open = |l: &&str| {
-        let mut words = l.split_whitespace().skip(1);
-        let (local, state) = (words.next().unwrap_or(""), words.nth(1));
-        state == Some("01") && ports.iter().any(|p| local.ends_with(p))
-    };
-    table.lines().filter(open).count()
+    common::established_to(addrs)
 }
 
 /// Two nodes prepared each their way, and how many connections they keep; the tables of both
@@ -52,7 +45,8 @@ fn pair(a: (&std::path::Path, &dyn Fn(&Node)), b: (&std::path::Path, &dyn Fn(&No
         if i > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        connections(&addrs) == wanted
+        // (The kernel's table is not read in one step: a connection can be missed.)
+        (0..3).any(|_| connections(&addrs) == wanted)
     });
     assert!(until(stay), "{} connections, not {wanted}\n{}", connections(&addrs), a.cli("show peers"));
     a.count("a1");
@@ -259,6 +253,8 @@ fn nothing_is_lost_when_a_lane_breaks() {
         for key in 0..60 {
             a.count(&format!("k{key}"));
             if key == 20 + round {
+                // The proxy counts a lane open before the relay's thread has kept it.
+                assert!(until(|| open.lock().expect("open").len() >= 4), "no four connections");
                 let mut open = open.lock().expect("open");
                 // The newest four are the group.
                 let which = open.len() - 1 - round % 4;

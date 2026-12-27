@@ -50,7 +50,9 @@ pub mod errors;
 pub mod fdtab;
 pub(crate) mod hdrs_bin;
 pub mod lb;
+mod abstract_unix;
 pub mod mailbox;
+mod waker;
 pub mod listener;
 pub use alcyon_sample::localtime;
 pub mod logfmt;
@@ -109,7 +111,7 @@ pub use quic_listener::QuicListener;
 pub use applet::{AppletArena, AppletContext, CliApplet};
 pub use buf::Buf;
 pub use check::{CheckEvent, CheckStep, ServerCheckConfig, ServerCheckState, ServerStatus};
-pub use engine::{validate_tls, Engine, Proxy, ProxyStats, SessionArena, SessionEntry};
+pub use engine::{validate_tls, Engine, NoCertificate, Proxy, ProxyStats, SessionArena, SessionEntry};
 pub use fdtab::{FdState, FdTab, Interest};
 pub use alcyon_proto::{
     build_synthetic_response, default_body_for_status, format_log_format_string,

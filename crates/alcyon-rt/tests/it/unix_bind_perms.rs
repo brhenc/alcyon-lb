@@ -39,20 +39,9 @@ fn proxy_bin() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
-/// The uid/gid of the user running the test, read from `/proc/self/status` so it is correct
-/// for whichever user the suite runs under.
+/// The uid/gid of the user running the test.
 fn current_uid_gid() -> (u32, u32) {
-    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-    let mut uid = 0u32;
-    let mut gid = 0u32;
-    for line in status.lines() {
-        if let Some(v) = line.strip_prefix("Uid:") {
-            uid = v.split_whitespace().next().unwrap().parse().unwrap();
-        } else if let Some(v) = line.strip_prefix("Gid:") {
-            gid = v.split_whitespace().next().unwrap().parse().unwrap();
-        }
-    }
-    (uid, gid)
+    (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw())
 }
 
 /// The name of the current user (from `/etc/passwd`).
@@ -94,6 +83,7 @@ impl TempDir {
         let p = PathBuf::from(format!("/tmp/t281-{tag}-{pid}-{n}"));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).expect("create temp dir");
+        crate::common::own_group(&p);
         Self(p)
     }
 

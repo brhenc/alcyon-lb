@@ -130,6 +130,9 @@ fn parse_line(line: &str, at: &str, ca_base: &str) -> Result<Option<Parsed>, Str
     }
     let filters = args.split_off(close.unwrap_or(first));
     let options = CrtListOptions::parse(args.get(first..).unwrap_or_default(), ca_base).map_err(|e| format!("parsing [{at}]: {e}"))?;
+    for w in options.iter().flat_map(CrtListOptions::warnings) {
+        alcyon_config::stderr_line!("[WARNING]  ({}) : parsing [{at}]: {w}", std::process::id());
+    }
     args.truncate(1);
     Ok(args.pop().map(|crt| Parsed { crt, options, filters }))
 }
@@ -379,7 +382,7 @@ mod tests {
             ("a.pem [alpn] x", "ssl args out of '[]' for alpn"),
             ("a.pem [verify none nope] x", "unknown ssl keyword nope"),
             ("a.pem [verify maybe]", "'verify' : unknown verify method 'maybe', only 'none', 'optional', and 'required' are supported"),
-            ("a.pem [curves P-384]", "'curves' is not supported: Alcyon does not implement it, and would serve the certificate without it"),
+            ("a.pem [sigalgs RSA+SHA256]", "'sigalgs' is not supported: Alcyon does not implement it, and would serve the certificate without it"),
         ] {
             assert_eq!(parse_line(line, "f:3", ""), Err(format!("parsing [f:3]: {why}")), "{line}");
         }

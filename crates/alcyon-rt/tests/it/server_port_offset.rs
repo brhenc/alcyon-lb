@@ -157,37 +157,7 @@ fn answer(addr: SocketAddr, seen: &std::sync::Arc<AtomicUsize>) {
 
 /// Wait for `addr` to be LISTEN in /proc/net/tcp[6] -- a connect probe would be forwarded
 /// to the offset server and pollute the listener counts and the syslog lines.
-fn listening(addr: SocketAddr) -> bool {
-    let port = format!("{:04X}", addr.port());
-    let local = match addr {
-        SocketAddr::V4(a) => {
-            let o = a.ip().octets();
-            format!("{:02X}{:02X}{:02X}{:02X}", o[3], o[2], o[1], o[0])
-        }
-        SocketAddr::V6(a) => {
-            let s = a.ip().segments();
-            let words = [
-                (s[0] as u32) << 16 | s[1] as u32,
-                (s[2] as u32) << 16 | s[3] as u32,
-                (s[4] as u32) << 16 | s[5] as u32,
-                (s[6] as u32) << 16 | s[7] as u32,
-            ];
-            words
-                .iter()
-                .map(|w| format!("{:02X}{:02X}{:02X}{:02X}", w & 0xFF, (w >> 8) & 0xFF, (w >> 16) & 0xFF, (w >> 24) & 0xFF))
-                .collect::<String>()
-        }
-    };
-    let file = if addr.is_ipv4() { "/proc/net/tcp" } else { "/proc/net/tcp6" };
-    let Ok(data) = std::fs::read_to_string(file) else {
-        return false;
-    };
-    let needle = format!("{local}:{port}");
-    data.lines().any(|l| {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        f.len() > 4 && f[1] == needle && f[3] == "0A"
-    })
-}
+use common::tcp_listens as listening;
 
 fn cli(sock: &Path, cmd: &str) -> String {
     let mut s = UnixStream::connect(sock).unwrap_or_else(|e| panic!("connect stats socket: {e}"));

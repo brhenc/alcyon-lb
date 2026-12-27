@@ -154,6 +154,9 @@ pub struct Config {
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,
+    /// The first line that reads a map with a converter (`map(<file>)`, `map_beg(<file>)`,
+    /// ...): an ACL's `-u -1` written after it is refused.
+    pub first_map_line: Option<usize>,
     /// The `userlist` sections, in the order written.
     pub userlists: Vec<Userlist>,
     /// The proxy sections in the order they were written, as `(kind, index in its list)`.

@@ -45,6 +45,16 @@ pub fn name() -> String {
         .get()
         .cloned()
         .or_else(keyword)
-        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_owned()))
+        .or_else(hostname)
         .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn hostname() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> Option<String> {
+    alcyon_mmsg::process::hostname()
 }

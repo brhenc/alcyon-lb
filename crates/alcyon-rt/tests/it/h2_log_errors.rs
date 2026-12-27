@@ -25,7 +25,7 @@
 //! name), that head is a stream error.
 //!
 //! A bare connect-and-close to a `proto h2` frontend logs `0 PR--`, so the test waits for
-//! the frontend through `/proc/net/tcp` instead of connecting to it.
+//! the frontend through the system's list of sockets instead of connecting to it.
 //!
 //! Every expected value was measured on `HAProxy` 3.5-dev11. Set
 //! `T281_ORACLE=/path/to/haproxy` to run these tests against `HAProxy`: it passes all.
@@ -119,16 +119,10 @@ fn start(global_extra: Option<&str>) -> (Proxy, UdpSocket) {
 /// Waits up to five seconds for the frontend to listen, without connecting: a bare
 /// connect-and-close to a `proto h2` frontend logs `0 PR--` and would pollute the counts.
 fn wait_listening(addr: &SocketAddr) -> bool {
-    let target = format!("{:04X}", addr.port());
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if let Ok(data) = std::fs::read_to_string("/proc/net/tcp") {
-            for line in data.lines().skip(1) {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() > 3 && parts[1].ends_with(&target) && parts[3] == "0A" {
-                    return true;
-                }
-            }
+        if common::tcp_listens(*addr) {
+            return true;
         }
         thread::sleep(Duration::from_millis(20));
     }

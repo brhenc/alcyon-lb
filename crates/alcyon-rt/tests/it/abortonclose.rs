@@ -333,6 +333,7 @@ fn without_abortonclose_the_server_keeps_the_request() {
 /// Nor does a backend's option do anything: whether the request is at the server, queued or
 /// connecting, or its response on the way.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn the_backend_has_no_say() {
     let no = "  no option abortonclose\n";
     let o = run_with("", "", no, Phase::Server, Leave::HalfClose);
@@ -377,6 +378,7 @@ fn a_queued_request_is_dropped_only_with_abortonclose() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_connecting_request_is_dropped_only_with_abortonclose() {
     let o = run("", "", Phase::Connect, Leave::Close);
     assert_eq!(o.log.as_deref(), Some("/ ts=CC ST=-1"));

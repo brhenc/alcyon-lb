@@ -189,7 +189,8 @@ fn v3_maint_puts_server_into_maintenance() {
     wait_until("status=MAINT", Duration::from_secs(5), || {
         stat_col(&sock, "be1", "status") == "MAINT"
     });
-    assert_eq!(stat_col(&sock, "be1", "agent_status"), "CHECKED");
+    // "* " while the next check runs.
+    assert_eq!(stat_col(&sock, "be1", "agent_status").trim_start_matches("* "), "CHECKED");
 }
 
 #[test]

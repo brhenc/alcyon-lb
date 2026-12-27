@@ -109,7 +109,6 @@ fn print_size_map() {
             field!(Route, srv_served),
             field!(Route, bs_id),
             field!(Route, log_line),
-            field!(Route, log_err),
             field!(Route, log_sd),
             field!(Route, buf_wait),
         ],
@@ -175,8 +174,7 @@ fn print_size_map() {
             field!(StreamLocal, cli_exp),
             field!(StreamLocal, stick_acct_in),
             field!(StreamLocal, stick_out_pending),
-            field!(StreamLocal, passes_ran_out),
-            field!(StreamLocal, is_first_req),
+            field!(StreamLocal, last_io),
             field!(StreamLocal, created_at),
             field!(StreamLocal, inspect_exp),
         ],
@@ -229,6 +227,8 @@ fn print_size_map() {
             field!(alcyon_rt::proxy::StreamCore, res_inspect),
             field!(alcyon_rt::proxy::StreamCore, strm),
             field!(alcyon_rt::proxy::StreamCore, tracked_sc),
+            field!(alcyon_rt::proxy::StreamCore, passes_ran_out),
+            field!(alcyon_rt::proxy::StreamCore, is_first_req),
         ],
     );
 

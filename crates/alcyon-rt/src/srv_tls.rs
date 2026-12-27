@@ -46,6 +46,20 @@ struct Built {
     ws: Option<(&'static str, [Arc<ClientConfig>; 2])>,
 }
 
+/// `ssl-default-server-*`, for the servers of `add server`: the parser gives them to the others.
+static DEFAULTS: std::sync::Mutex<Option<alcyon_config::ast::global::ServerTlsDefaults>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_defaults(d: &alcyon_config::ast::global::ServerTlsDefaults) {
+    *DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(d.clone());
+}
+
+/// Gives a server of `add server` the `ssl-default-server-*` it does not name.
+pub(crate) fn fill_defaults(ssl: &mut ServerSsl) {
+    if let Some(d) = &*DEFAULTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        d.fill(ssl);
+    }
+}
+
 /// What the configurations of the line `ssl` are built from.
 fn options(ssl: &ServerSsl, alpn: &[String]) -> alcyon_tls::BackendTlsOptions {
     alcyon_tls::BackendTlsOptions {
@@ -61,6 +75,8 @@ fn options(ssl: &ServerSsl, alpn: &[String]) -> alcyon_tls::BackendTlsOptions {
         no_reuse: ssl.no_reuse,
         maxrecord: ssl.maxrecord,
         curves: ssl.curves.clone(),
+        ciphers: ssl.ciphers.clone(),
+        ciphersuites: ssl.ciphersuites.clone(),
     }
 }
 

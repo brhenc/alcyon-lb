@@ -95,6 +95,24 @@ fn stop_and_wait(child: &std::process::Child) -> rustix::process::Pid {
     pid
 }
 
+/// Waits until the kernel has handled the reset the client `me` sent to `fe`: on a busy machine
+/// it may still be on its way when `close()` returns, and the proxy would find a live client.
+fn wait_reset(fe: SocketAddr, me: &str) {
+    let me: SocketAddr = me.parse().expect("addr");
+    let ends = [fe, me].map(|a| format!(":{:04X}", a.port()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let there = || {
+        std::fs::read_to_string("/proc/net/tcp").expect("/proc/net/tcp").lines().any(|l| {
+            let mut f = l.split_whitespace().skip(1);
+            ends.iter().all(|e| f.next().is_some_and(|a| a.ends_with(e.as_str())))
+        })
+    };
+    while there() {
+        assert!(std::time::Instant::now() < deadline, "the reset of {me} never arrived");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Runs one stream; returns its log line, `<status> <termination state> <retries>`.
 fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> String {
     let server = TcpListener::bind("127.0.0.1:0").expect("server");
@@ -164,6 +182,7 @@ fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> Strin
             s = None;
         }
         if let Some(pid) = pid {
+            wait_reset(fe, &me);
             rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
         }
         let mut b = [0u8; 1024];
@@ -210,6 +229,7 @@ use Leave::{Close, Early, Fin, Not, Rst, Stream};
 const NO_ABORT: &str = "  no option abortonclose\n";
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn an_http_request_is_dropped_without_a_status() {
     check(&[
         ("http", "", Connecting, GET.to_vec(), &[Fin, Rst], "-1 CC 0"),
@@ -226,6 +246,7 @@ fn an_http_request_is_dropped_without_a_status() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn an_h2_request_is_dropped_without_a_status() {
     check(&[
         ("http", "", Connecting, h2_get(), &[Fin, Close, Stream], "-1 CC 0"),
@@ -250,6 +271,7 @@ fn a_tarpit_ends_when_its_client_leaves() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_tcp_client_is_dropped_only_if_it_sent_nothing() {
     check(&[
         ("tcp", "", Connecting, vec![], &[Fin, Close], "0 CC 0"),
@@ -285,6 +307,7 @@ fn connect_and_reset(addr: SocketAddr) -> String {
 /// routed `frontend` + `default_backend` early reset (`srv_state == Init` on the first read),
 /// and a control client that stays open across its first read and resets afterward (`CD`).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "places the threads through /proc")]
 fn an_early_reset_whose_first_read_runs_in_a_later_pass_is_still_cr() {
     const BURST: usize = 320;
     let server = TcpListener::bind("127.0.0.1:0").expect("server");

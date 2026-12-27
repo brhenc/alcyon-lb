@@ -12,7 +12,7 @@ use std::cell::RefCell;
 
 use super::{ConfigError, Token};
 use crate::ast::global::WarnStyle;
-use crate::ast::AclCondition;
+use crate::ast::{AclCondition, AclOrigin};
 
 const PREDEFINED: &[&str] = &[
     "TRUE", "FALSE", "LOCALHOST", "HTTP", "HTTP_1.0", "HTTP_1.1", "HTTP_2.0", "HTTP_3.0", "METH_CONNECT", "METH_DELETE",
@@ -25,6 +25,8 @@ struct Scope {
     /// False outside `parse_str`: the condition parser is then called on its own (unit
     /// tests) and checks nothing.
     active: bool,
+    /// Which parse this is ([`crate::ast::AclOrigin::load`]).
+    load: u32,
     /// Each with the first keyword of its expressions that [`has_many_forms`].
     acls: Vec<(String, Option<String>)>,
     /// `frontend`, `backend` or `proxy` (a `listen`), and the proxy's name.
@@ -73,7 +75,17 @@ thread_local! {
 
 /// Starts a parse: the scope is active and empty.
 pub(crate) fn begin() {
-    SCOPE.with(|s| *s.borrow_mut() = Scope { active: true, ..Scope::default() });
+    static LOADS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let load = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SCOPE.with(|s| *s.borrow_mut() = Scope { active: true, load, ..Scope::default() });
+}
+
+/// What identifies the ACL expressions written on `line` in the parse going on.
+pub(crate) fn origin(line: usize) -> Option<AclOrigin> {
+    SCOPE.with(|s| {
+        let s = s.borrow();
+        s.active.then_some(AclOrigin { load: s.load, line, nth: 0 })
+    })
 }
 
 /// `expose-experimental-directives` was read: the experimental actions that follow are allowed.

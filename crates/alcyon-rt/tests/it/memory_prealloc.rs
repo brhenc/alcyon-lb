@@ -113,6 +113,7 @@ fn flood() -> SocketAddr {
 /// of buffers, `RLIMIT_DATA` is 150 MB (`prlimit`, so the check against `-m` does not refuse it
 /// first). The process exits 1 and says what it could not allocate.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn a_worker_that_cannot_presize_refuses_to_start() {
     let d = dir("oom");
     let path = d.join("c.cfg");

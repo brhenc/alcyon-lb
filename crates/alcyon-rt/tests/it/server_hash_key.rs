@@ -414,14 +414,20 @@ fn offset_config(suffix: &str, feport: u16) -> String {
 /// `<srv> = <fe>` for no port, and an independent port for a fixed `:<p>`.
 fn offset_setup(row: &str) -> (Backends, u16, u16) {
     for _ in 0..20 {
-        let fe = common::reserve_port();
+        // Ports are handed out upwards: the higher of the two is the one that is still free.
+        let port = common::reserve_port();
+        let fe = if row == "minus" { port + 10 } else { port };
         let srv = match row {
-            "plus" => fe.checked_add(10),
-            "minus" => fe.checked_sub(10),
+            "plus" => port.checked_add(10),
+            "minus" => Some(port),
             "noport" => Some(fe),
             _ => Some(common::reserve_port()),
         };
         let Some(srv) = srv else { continue };
+        // A port worked out from another one is some other test's until it is reserved.
+        if matches!(row, "plus" | "minus") && !common::reserve_this(port + 10) {
+            continue;
+        }
         let srv_addr = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, srv));
         if !common::bindable(srv_addr) { continue; }
         if let Some(backends) = offset_backends(srv) {
@@ -858,24 +864,28 @@ fn static_routing(ip: Ipv4Addr, port: u16, feport: u16, opts: &str) -> String {
 const DNS_FIRST: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const DNS_SECOND: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 5);
 
-/// The static routings of `DNS_FIRST` and `DNS_SECOND` must differ, otherwise N2 proves
-/// nothing.
-fn static_routings_differ(opts: &str, port: u16, fe1: u16, fe2: u16) -> (String, String) {
-    let r1 = static_routing(DNS_FIRST, port, fe1, opts);
-    let r2 = static_routing(DNS_SECOND, port, fe2, opts);
-    assert_ne!(r1, r2, "static routings of {DNS_FIRST} and {DNS_SECOND} are identical");
-    (r1, r2)
+/// The servers on a port with which the static routings of `DNS_FIRST` and `DNS_SECOND`
+/// differ, and these routings: where they are the same, as they are for some ports, a server
+/// that moves proves nothing.
+fn routings_that_differ(opts: &str) -> (u16, Backends, String, String) {
+    for _ in 0..10 {
+        let port = common::reserve_port();
+        let servers = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
+        let r1 = static_routing(DNS_FIRST, port, common::reserve_port(), opts);
+        let r2 = static_routing(DNS_SECOND, port, common::reserve_port(), opts);
+        if r1 != r2 {
+            return (port, servers, r1, r2);
+        }
+    }
+    panic!("static routings of {DNS_FIRST} and {DNS_SECOND} are identical on ten ports");
 }
 
 /// N1: the first 12 answers of the DNS configuration route like the static `127.0.0.2`
 /// configuration.
 #[test]
 fn dns_answer_moves_server_ring_rebuilds_n1() {
-    let port = common::reserve_port();
-    let fe = common::reserve_port();
-    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
-    let (first, _second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, fe, port);
-    let (r1, _r2) = static_routings_differ("hash-key addr", port, common::reserve_port(), common::reserve_port());
+    let (port, _servers, r1, _r2) = routings_that_differ("hash-key addr");
+    let (first, _second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, common::reserve_port(), port);
     assert_eq!(first, r1);
 }
 
@@ -883,22 +893,16 @@ fn dns_answer_moves_server_ring_rebuilds_n1() {
 /// `127.0.0.5` routing.
 #[test]
 fn dns_answer_moves_server_ring_rebuilds_n2() {
-    let port = common::reserve_port();
-    let fe = common::reserve_port();
-    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
-    let (_first, second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, fe, port);
-    let (_r1, r2) = static_routings_differ("hash-key addr", port, common::reserve_port(), common::reserve_port());
+    let (port, _servers, _r1, r2) = routings_that_differ("hash-key addr");
+    let (_first, second) = dns_routing("hash-key addr", DNS_FIRST, DNS_SECOND, common::reserve_port(), port);
     assert_eq!(second, r2);
 }
 
 /// N3: as N2, with `hash-key addr-port` on all three servers.
 #[test]
 fn dns_answer_moves_server_ring_rebuilds_n3() {
-    let port = common::reserve_port();
-    let fe = common::reserve_port();
-    let _b = dns_backends(&["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"], port);
-    let (_first, second) = dns_routing("hash-key addr-port", DNS_FIRST, DNS_SECOND, fe, port);
-    let (_r1, r2) = static_routings_differ("hash-key addr-port", port, common::reserve_port(), common::reserve_port());
+    let (port, _servers, _r1, r2) = routings_that_differ("hash-key addr-port");
+    let (_first, second) = dns_routing("hash-key addr-port", DNS_FIRST, DNS_SECOND, common::reserve_port(), port);
     assert_eq!(second, r2);
 }
 

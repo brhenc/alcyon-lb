@@ -76,6 +76,7 @@ const SHAPES: &[(&str, &str, &str, &str, &str, u64)] = &[
 ];
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the backlog with ss")]
 fn the_listen_backlog_follows_listener_backlog() {
     let mut bad = Vec::new();
     for &(name, global, defaults, fe, bind, expected) in SHAPES {
@@ -93,6 +94,7 @@ fn the_listen_backlog_follows_listener_backlog() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the backlog with ss")]
 fn without_any_setting_the_backlog_is_the_global_maxconn_capped_by_somaxconn() {
     // Measured: 4096 with somaxconn 4096 and the ideal maxconn of a 1M-descriptor limit.
     let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum.unwrap_or(u64::MAX);
@@ -111,6 +113,7 @@ fn without_any_setting_the_backlog_is_the_global_maxconn_capped_by_somaxconn() {
 /// Measured with `haproxy -W` and SIGUSR2: the new worker takes the listening sockets over and
 /// they keep the backlog of the process that bound them, whatever the new configuration says.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the backlog with ss")]
 fn a_socket_taken_over_keeps_its_backlog() {
     let addr = common::reserve_addr();
     let sock = std::path::PathBuf::from(format!("/tmp/alcyon-bl-{}.sock", std::process::id()));

@@ -519,9 +519,9 @@ impl CliLevel {
     #[must_use]
     pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
-        // One entry of a table, and what a ring holds: more than their names and sizes.
-        let word = |n| cmd.split_whitespace().nth(n);
-        if (is("show table") && matches!(word(3), Some("key" | "ptr"))) || (is("show events") && word(2).is_some()) {
+        // What a ring holds: more than its name and size. (One entry of a table needs the same
+        // level, but only after the table and key checks: `show_table_key` asks for it.)
+        if is("show events") && cmd.split_whitespace().nth(2).is_some() {
             return Self::Operator;
         }
         for p in [
@@ -2525,6 +2525,9 @@ impl CliApplet {
                 return;
             }
         };
+        if let Some(ssl) = server.ssl.as_mut() {
+            crate::srv_tls::fill_defaults(ssl);
+        }
         // The h2 mux carries HTTP only (`cli_parse_add_server`).
         if server.proto_h2 && px.mode == alcyon_config::Mode::Tcp {
             self.finish_err("MUX protocol is not usable for server.");
@@ -3539,7 +3542,7 @@ impl CliApplet {
     }
 
     /// The `key <key>` path (`table_process_entry_per_key`): a single entry, or an error. The
-    /// level check happens only for a found entry (`table_process_entry`), matching `HAProxy`.
+    /// level check comes after the table and key checks (`table_process_entry`), as in `HAProxy`.
     fn show_table_key(
         &mut self,
         table: &alcyon_stick_table::table::StickTable,
@@ -3566,9 +3569,15 @@ impl CliApplet {
                 return;
             }
         };
+        // `table_process_entry`: the level is checked after the key type, and before the answer
+        // could tell whether the entry exists.
+        if self.level < CliLevel::Operator {
+            self.finish_err("Permission denied");
+            return;
+        }
         match table.get_entry(&key) {
             Ok(Some(_)) => {
-                // `CliLevel::required_for` has asked for `operator`. One entry: the dump streams it with the `key` filter.
+                // One entry: the dump streams it with the `key` filter.
                 self.table_dump = Some(TableDump::new(Some(table.config().name.to_string()), Vec::new(), Some(key), true));
             }
             Ok(None) | Err(_) => self.finish_msg(""),
@@ -5393,6 +5402,14 @@ impl CliApplet {
             }
             if state == crate::engine::FrontendState::PAUSED {
                 self.finish_notice("All sockets are already disabled.");
+                return;
+            }
+            #[cfg(not(target_os = "linux"))]
+            if ctx.proxies[p_idx].frontend_state.cannot_pause() {
+                let p = &ctx.proxies[p_idx];
+                let kind = if p.has_backend { "proxy" } else { "frontend" };
+                crate::stderr_line!("[WARNING]  ({}) : {kind} {} failed to enter pause mode.", std::process::id(), p.name);
+                self.finish_err("Failed to pause frontend, check logs for precise cause.");
                 return;
             }
             // OPEN

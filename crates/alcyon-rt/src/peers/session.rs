@@ -646,7 +646,7 @@ impl<'a> Peer<'a> {
         let ms = until.map_or(-1, |t| i32::try_from(t.as_micros().div_ceil(1000)).unwrap_or(1));
         let _ = poll(&mut fds, ms);
         if fds.last().is_some_and(|f| !f.revents().is_empty()) {
-            let _ = rustix::io::read(&self.own().wake, &mut [0u8; 8]);
+            self.own().wake.drain();
             // The request that changed an entry goes on to change it: a rule tracks it, then the
             // request is counted. Sent at once it would go out again a moment later, over what
             // the peer counted in between.
@@ -659,7 +659,7 @@ impl<'a> Peer<'a> {
 fn accepts_no_more(peer: &Peer<'_>) {
     while peer.section.accepting.load(Ordering::Acquire) > 0 {
         let _ = poll(&mut [PollFd::new(&peer.own().wake, PollFlags::IN)], 10);
-        let _ = rustix::io::read(&peer.own().wake, &mut [0u8; 8]);
+        peer.own().wake.drain();
     }
 }
 

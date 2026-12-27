@@ -349,6 +349,7 @@ fn test_working_directory_change() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "-dL lists the libraries from /proc/self/maps; HAProxy has no -dL on a BSD")]
 fn test_diagnostic_flags() {
     let dir = tempdir().expect("create tempdir");
     let cfg_path = dir.path().join("test.cfg");

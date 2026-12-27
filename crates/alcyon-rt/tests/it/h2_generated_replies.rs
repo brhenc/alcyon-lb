@@ -87,8 +87,8 @@ fn start_with_client_timeout(client: &str) -> (Alcyon, SocketAddr, SocketAddr) {
          \x20 http-request return status 204 if {{ path /r204 }}\n\
          \x20 use_backend nosrv if {{ path /nosrv }}\n\
          \x20 default_backend be\n\
-         backend be\n  http-request set-var(txn.p) path\n  http-response deny if {{ var(txn.p) /rdeny }}\n\
-         \x20 http-response redirect location /y if {{ var(txn.p) /rred }}\n\
+         backend be\n  http-request set-var(txn.p) path\n  http-response deny if {{ var(txn.p) -m str /rdeny }}\n\
+         \x20 http-response redirect location /y if {{ var(txn.p) -m str /rred }}\n\
          \x20 server s {srv}\n\
          backend nosrv\n",
         pem.display()
