@@ -108,5 +108,6 @@ A provider name the parser knows is refused until its slice is in (rule 5).
 
 1. The seam under rustls (A), knowing that section 2's right-hand column stays out?
 2. AWS-LC in BoringSSL's place, or BoringSSL at a named revision?
+   **Decided by the user, 2026-12-27: both, if possible.** AWS-LC first (it has releases), then BoringSSL at a named revision.
 3. Loading with `dlopen`: a few declarations of our own in the new crate, or the `libloading` crate (a new dependency)? I suggest our own.
 4. ML-KEM for ring users with a pure Rust crate: now, later, or not?
