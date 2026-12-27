@@ -708,10 +708,7 @@ fn request(fe: SocketAddr, extra_headers: &[&str]) -> (TcpStream, String) {
 #[test]
 fn bc_tos_ipv6_client_ipv4_server() {
     let o1 = origin();
-    let v6 = {
-        let l = std::net::TcpListener::bind("[::1]:0").expect("bind [::1]");
-        l.local_addr().expect("addr")
-    };
+    let v6 = common::reserve_addr_v6();
     let (_fe, child) = start(&format!("  bind {v6}\n  http-request set-bc-tos 32"), "", o1);
     let mut s = None;
     for _ in 0..100 {

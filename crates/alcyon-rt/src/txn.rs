@@ -2653,8 +2653,8 @@ pub struct L7Box(Option<Box<L7Snapshot>>);
 
 impl std::ops::Deref for L7Box {
     type Target = L7Snapshot;
+    #[expect(clippy::expect_used, reason = "set until dropped")]
     fn deref(&self) -> &L7Snapshot {
-        // Always set until dropped.
         self.0.as_deref().expect("L7Box holds its snapshot until dropped")
     }
 }

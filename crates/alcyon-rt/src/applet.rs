@@ -2704,6 +2704,7 @@ impl CliApplet {
         let resolved_check = server
             .check
             .then(|| Arc::new(alcyon_config::resolve_check_for_server(px.ids.check_rules.as_deref(), &server)));
+        if !px.srv_set().has_room() { return self.finish_err("Too many servers in this backend."); }
         let mut next_px = px.clone();
         let mode_http = next_px.mode == alcyon_config::Mode::Http;
         let slot = next_px
@@ -3820,12 +3821,8 @@ impl CliApplet {
                 let fields = table.data_fields(&v);
                 let mut keep = true;
                 for (ff, fo, fv) in &dump.filter {
-                    let field_val = fields
-                        .iter()
-                        .find(|(n, _, _)| n == ff)
-                        .map(|(_, _, x)| *x)
-                        .expect("filter field must be stored in the table; validated at parse time");
-                    let ok = match fo.as_str() {
+                    // An entry without the field does not match.
+                    let ok = fields.iter().find(|(n, _, _)| n == ff).is_some_and(|&(_, _, field_val)| match fo.as_str() {
                         "eq" => field_val == *fv,
                         "ne" => field_val != *fv,
                         "le" => field_val <= *fv,
@@ -3833,7 +3830,7 @@ impl CliApplet {
                         "lt" => field_val < *fv,
                         "gt" => field_val > *fv,
                         _ => true,
-                    };
+                    });
                     if !ok {
                         keep = false;
                         break;
@@ -5268,7 +5265,7 @@ impl CliApplet {
     /// implicit ones, `<name>` otherwise), or dumps one profile's rows. The rows come from the
     /// in-memory registry, which `set http-hardening` mutates.
     fn handle_show_http_hardening(&mut self, rest: &str) {
-        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        let registry = crate::http_hardening::registry().unwrap_or_default();
         // HAProxy ignores extra arguments to `show http-hardening` (it shows the profile
         // named by the first token).
         let arg = rest.split_whitespace().next().unwrap_or("");
@@ -5308,7 +5305,7 @@ impl CliApplet {
     /// for every option, every reject check and every delete check. The change is not
     /// persistent (HAProxy re-derives the profiles from the config on reload).
     fn handle_set_http_hardening(&mut self, rest: &str, ctx: &mut AppletContext) {
-        let registry = crate::http_hardening::registry().expect("the engine built the http-hardening registry");
+        let registry = crate::http_hardening::registry().unwrap_or_default();
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.len() != 3 {
             self.finish_err("Usage: set http-hardening <name> <option> {on|off}");
@@ -5360,8 +5357,9 @@ impl CliApplet {
                 if kind == "server" {
                     match Self::find_server(target, ctx) {
                         Ok((p_idx, s_idx)) => {
+                            let Some(srv) = ctx.proxies[p_idx].srv_set().at(s_idx) else { return self.finish_err("No such server.") };
                             px_name = ctx.proxies[p_idx].name.clone();
-                            sv = Some(ctx.proxies[p_idx].srv_set().at(s_idx).expect("server of find_server").name().to_string());
+                            sv = Some(srv.name().to_string());
                         }
                         Err(msg) => {
                             self.finish_err(msg);
@@ -5993,7 +5991,7 @@ impl CliApplet {
         if new.len() >= 64 {
             return Err("Server name too long.");
         }
-        let srv = px.srv_set().at(s_idx).expect("server of find_server");
+        let Some(srv) = px.srv_set().at(s_idx) else { return Err("No such server.") };
         let cur_status = srv.raw_status().unwrap_or(0);
         if ServerStatus::from(cur_status) != ServerStatus::Maint {
             return Err("Server must be in maintenance mode to be renamed (set server <b>/<s> state maint).");

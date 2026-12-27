@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
 use std::ffi::{c_char, c_int, c_uint};
 use std::slice;
 
@@ -144,8 +146,12 @@ pub fn parse_h1<'a>(
     ];
 
     let start = input.as_mut_ptr() as *mut c_char;
+    // SAFETY: one past the end of `input`.
     let stop = unsafe { start.add(input.len()) };
 
+    // SAFETY: the parser reads `[start, stop)`, live and ours (`&mut`) for the call, writes at most
+    // `hdr_num` headers, no more than `hdrs` holds (a `max_headers` cut to 32 bits is smaller), and
+    // `h1m` and `slp` are live and laid out as `h1.h` has them.
     let ret = unsafe {
         h1_headers_to_hdr_list(
             start,
@@ -172,6 +178,9 @@ pub fn parse_h1<'a>(
         if i.ptr.is_null() || i.len == 0 {
             &[]
         } else {
+            // SAFETY: what the parser gives out lies inside `input`, borrowed for `'a`, or in a
+            // string literal (the names of the pseudo-headers), and nothing writes there while
+            // the result lives.
             unsafe { slice::from_raw_parts(i.ptr as *const u8, i.len) }
         }
     };
@@ -185,6 +194,8 @@ pub fn parse_h1<'a>(
             SafeSl::Request(SafeSlRq { m: &[], u: &[], v: &[], meth: 0 })
         }
     } else if is_response {
+        // SAFETY: zeroed at the start, and with `ret > 0` on a response the parser wrote every field
+        // of `st`.
         let st = unsafe { slp.assume_init().st };
         SafeSl::Response(SafeSlSt {
             v: safe_ist(st.v),
@@ -193,6 +204,7 @@ pub fn parse_h1<'a>(
             status: st.status,
         })
     } else {
+        // SAFETY: as above, for a request and `rq`.
         let rq = unsafe { slp.assume_init().rq };
         SafeSl::Request(SafeSlRq {
             m: safe_ist(rq.m),

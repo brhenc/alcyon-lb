@@ -1902,11 +1902,11 @@ pub fn validate_formats(
                     check_expect_fmt("http-check expect", fmt, registry)
                         .map_err(|e| format!("{what} '{name}': {e}"))?;
                 }
-                if pattern.is_none() {
+                let Some(pattern) = pattern.as_ref() else {
                     return Err(format!("{what} '{name}': 'http-check expect' : pattern not found."));
-                }
+                };
                 use alcyon_config::ast::HttpCheckExpectPattern as P;
-                let lfs: Vec<&str> = match pattern.as_ref().unwrap() {
+                let lfs: Vec<&str> = match pattern {
                     P::StringLf(t) => vec![t.as_str()],
                     P::Hdr { name, value, .. } => [Some(name), value.as_ref()]
                         .into_iter()

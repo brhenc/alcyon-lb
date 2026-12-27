@@ -368,7 +368,7 @@ pub(crate) fn emit_stat_row(out: &mut String, fields: &[String], fmt: StatFormat
             tags[0] = b'M';
             tags[1] = b'G';
         }
-        let tags = std::str::from_utf8(&tags).expect("stat tags are ASCII");
+        let tags = std::str::from_utf8(&tags).unwrap_or(tags0);
         // The `-` separator after column 118 is not a field: later ones shift down by one.
         let pos = if i > 119 { i - 1 } else { i };
         if fmt == StatFormat::Typed {

@@ -21,6 +21,8 @@ use alcyon_alloc::CountingAllocator;
 use alcyon_rt::engine::Engine;
 use alcyon_sample::spare;
 
+mod common;
+
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
 
@@ -211,10 +213,7 @@ fn burst(global: &str, n: usize) -> usize {
         let a = l.local_addr().expect("addr");
         (l, a)
     };
-    let fa: SocketAddr = {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        l.local_addr().expect("addr")
-    };
+    let fa: SocketAddr = common::reserve_addr();
     let run = Arc::new(AtomicBool::new(true));
     let be = held_backend(sl, n, Arc::clone(&run));
     let cfg = format!(

@@ -17,6 +17,9 @@
 //! serialises with `set_var` under std's lock, as does `Command::spawn`), and nothing in this
 //! binary calls C code that reads the environment (no `getaddrinfo`, no OpenSSL).
 
+#[path = "../../../alcyon-rt/tests/common/ports.rs"]
+mod ports;
+
 mod acl_condition_syntax;
 mod acl_must_exist;
 mod after_res_sc_actions;
@@ -136,4 +139,5 @@ mod guid_prefix;
 mod cli_max_payload;
 mod spoe_core;
 mod send_spoe_group;
+mod thread_keywords;
 mod reject_privileged_ports;

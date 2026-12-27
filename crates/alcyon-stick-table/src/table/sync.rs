@@ -37,13 +37,16 @@ use super::{
 use crate::entry::KeyBytes;
 use crate::rate::SlidingRate;
 use crate::server_key::KeyId;
+#[cfg(loom)]
+use crate::sync_types::Poison as _;
+use crate::sync_types::{AtomicBool, AtomicU32, AtomicU64, Mutex, MutexGuard};
 use alcyon_peers::data::{DataType, DictRef, Rate, Value, TYPES};
 use alcyon_peers::table::{Key, KeyType as WireKeyType, Stored};
 use alcyon_peers::wire::Malformed;
 use ebtree::Eb32Tree;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The entry changed here since it was last read for a peer.
@@ -631,7 +634,7 @@ impl SharedEntry<'_> {
 /// The counters are 32 bits wide on the wire, but those of bytes.
 #[allow(clippy::cast_possible_truncation)]
 fn load(slot: &StickSlot, fine: Option<&EntryFine>, now: Instant, data: DataType, i: usize) -> Value<'static> {
-    let count = |a: &std::sync::atomic::AtomicU64| Value::Unsigned(a.load(Ordering::Relaxed) as u32);
+    let count = |a: &AtomicU64| Value::Unsigned(a.load(Ordering::Relaxed) as u32);
     let rate = |of: fn(&EntryFine) -> Option<&SlidingRate>| Value::Rate(fine.and_then(of).map_or_else(Rate::default, |r| r.to_wire(now)));
     match data {
         DataType::ServerId => {

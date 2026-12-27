@@ -48,8 +48,8 @@ pub fn is_ip_untrusted(addr: &std::net::SocketAddr) -> bool {
     match addr.ip() {
         std::net::IpAddr::V4(v4) => !ipv4_trusted(v4),
         std::net::IpAddr::V6(v6) => {
-            let hi = u64::from_be_bytes(v6.octets()[0..8].try_into().expect("ipv6 hi"));
-            let lo = u64::from_be_bytes(v6.octets()[8..16].try_into().expect("ipv6 lo"));
+            let bits = v6.to_bits();
+            let (hi, lo) = ((bits >> 64) as u64, bits as u64);
             if hi != 0 {
                 // fc00::/7, fe80::/10, fec0::/10.
                 !((hi >> 57) == 0b111_1110
@@ -128,9 +128,8 @@ pub fn reset_masks() {
     }
 }
 
-/// The registry. The engine builds it before any listener or CLI command exists, so a
-/// caller always has it; a session built by a test that never went through
-/// `build_shared_state` panics here instead of answering with an empty profile.
+/// The registry. The engine builds it before any listener or CLI command exists, so only a
+/// test that never went through `build_shared_state` gets `None`.
 pub fn registry() -> Option<&'static [ProfileEntry]> {
     REGISTRY.get().map(|reg| reg.as_slice())
 }
@@ -141,10 +140,11 @@ pub fn mask_at(idx: u32) -> u32 {
     registry().and_then(|reg| reg.get(idx as usize)).map_or(0, |e| e.mask.load(Ordering::Relaxed))
 }
 
-/// Store a whole mask (the `set ... all on|off` case).
+/// Store a whole mask (the `set ... all on|off` case); nothing when `idx` is out of range.
 pub fn set_mask(idx: u32, mask: u32) {
-    let entry = registry().and_then(|reg| reg.get(idx as usize)).expect("profile index is in range");
-    entry.mask.store(mask, Ordering::Relaxed);
+    if let Some(entry) = registry().and_then(|reg| reg.get(idx as usize)) {
+        entry.mask.store(mask, Ordering::Relaxed);
+    }
 }
 
 /// The mask for the requests of a session of profile `idx` whose source is `src`
@@ -167,7 +167,7 @@ pub fn response_mask(idx: Option<u32>) -> u32 {
 
 /// The options of profile `idx`, as `(number, name, dir, on)` rows in option order.
 pub fn options_at(idx: u32) -> Vec<(u32, &'static str, &'static str, bool)> {
-    let entry = registry().and_then(|reg| reg.get(idx as usize)).expect("profile index is in range");
+    let Some(entry) = registry().and_then(|reg| reg.get(idx as usize)) else { return Vec::new() };
     let mask = entry.mask.load(Ordering::Relaxed);
     let mut rows = Vec::new();
     for opt in alcyon_proto::HTTP_HARDENING_OPTIONS.iter() {

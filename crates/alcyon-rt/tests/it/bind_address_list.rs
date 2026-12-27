@@ -260,9 +260,9 @@ static PAIR_LOCKS: Mutex<Vec<File>> = Mutex::new(Vec::new());
 fn reserve_pair() -> (u16, u16) {
     loop {
         let c = common::reserve_port();
-        // Above the helper's window (20000..=32767) the port is in the kernel's ephemeral
-        // range, where it must not be bound at all.
-        let Some(c2) = u16::try_from(c as u32 + 1).ok().filter(|&c2| c2 <= 32767) else {
+        // Outside the helper's windows the port may be in the kernel's ephemeral range, where
+        // it must not be bound at all.
+        let Some(c2) = c.checked_add(1).filter(|&c2| common::in_window(c2)) else {
             continue;
         };
         let c2_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, c2));

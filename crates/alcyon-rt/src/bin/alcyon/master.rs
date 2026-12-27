@@ -889,8 +889,8 @@ fn resolve_target(shared: &Shared, target: &str) -> Result<Option<u32>, String> 
     } else if let Some(pid) = target.strip_prefix('!') {
         let p = pid.parse::<u32>().ok();
         let st = shared.lock();
-        if p.map(|p| st.workers.iter().any(|w| w.pid == p)).unwrap_or(false) {
-            return Ok(Some(p.unwrap()));
+        if let Some(p) = p.filter(|&p| st.workers.iter().any(|w| w.pid == p)) {
+            return Ok(Some(p));
         }
     }
     Err(format!("Can't find the target PID matching the prefix '@{target}'\n"))

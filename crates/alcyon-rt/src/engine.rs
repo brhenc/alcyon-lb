@@ -5525,7 +5525,7 @@ fn apply_pat_op(op: &crate::rule_compiled::PatOp, render: impl Fn(&crate::rule_c
             }
             crate::rule_compiled::PatOpKind::SetMap => {
                 // `pat_op` compiles the value of every `set-map` rule, so it is always here.
-                let value = op.value.as_ref().expect("set-map compiles with its value");
+                let Some(value) = op.value.as_ref() else { return };
                 crate::reuse::with_string2(|val| {
                     render(value, val);
                     let _ = op.ref_.set_map(k, val);
@@ -6723,9 +6723,7 @@ fn emit_step_log_with(
     data: &crate::logfmt::LogData<'_>,
     sc: &SampleContext<'_>,
 ) {
-    if proxy.log_target_idx.is_empty() || level.is_none() {
-        return;
-    }
+    let Some(level) = level.filter(|_| !proxy.log_target_idx.is_empty()) else { return };
     if !proxy.any_log_profile {
         let Some(fmt) = proxy.log_format.as_deref() else {
             return;
@@ -6733,7 +6731,7 @@ fn emit_step_log_with(
         let (line, sd) = with_sd(proxy.log_format_sd(), fmt, data, sc);
         let (sd_slice, msg_slice) = line.split_at(usize::try_from(sd).unwrap_or(0).min(line.len()));
         if !msg_slice.is_empty() {
-            send_log_targets(proxy, emit, level.unwrap(), sd_slice, msg_slice);
+            send_log_targets(proxy, emit, level, sd_slice, msg_slice);
         }
         crate::logfmt::recycle_line(line);
         return;
@@ -6755,8 +6753,7 @@ fn emit_step_log_with(
     } else {
         (Vec::new(), 0)
     };
-    // `level` is `Some` here: the guard above returned on `None` (a silenced stream).
-    send_stream_log_profiled_ctx(proxy, emit, origin, level.unwrap(), &line, sd, Some((data, sc)));
+    send_stream_log_profiled_ctx(proxy, emit, origin, level, &line, sd, Some((data, sc)));
     if !line.is_empty() {
         crate::logfmt::recycle_line(line);
     }
@@ -7956,6 +7953,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
 
 /// A proxy with no frontend, no backend and no servers: what an unused slot of a
 /// [`crate::table::Table`] holds, so a stale number reads nothing (T637 S2).
+#[expect(clippy::expect_used, reason = "constant input: a default section has no use_backend rule")]
 pub(crate) fn empty_proxy() -> Proxy {
     // A default section has no `use_backend` rule, the only line that can fail.
     init_proxy_from_frontend(0, alcyon_config::ast::ProxyId::default(), &alcyon_config::FrontendSection::default())
@@ -9313,7 +9311,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             };
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
-                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a QUIC bind needs TLS"))?;
                     let hs_timeout = listen.timeouts.client_hs.or(listen.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
@@ -9378,7 +9376,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if config.global.as_ref().and_then(|g| g.quic_listen) == Some(false) {
                         continue;
                     }
-                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a QUIC bind needs TLS"))?;
                     let hs_timeout = frontend.timeouts.client_hs.or(frontend.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
@@ -10626,6 +10624,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     fn wake_buffer_waiters(&mut self) {
         // A waiter's task says which arena its entry is in (E3-5: a session's and a stream's
         // index may be equal; their queue keys are not).
+        let mut woken = 0;
         while let Some((task, _)) = crate::buf_wait::next_offered() {
             let entry = if self.scheduler.is_live(task) {
                 let kind = self.scheduler.tasks.get(task).kind;
@@ -10641,10 +10640,16 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     e.route.buf_wait.dequeued();
                     e.route.buf_wait.set_offered(true);
                     self.scheduler.tasklet_wakeup(task, Class::Urgent, state::WOKEN_IO);
+                    woken += 1;
                 }
                 // Gone or reused: the buffer is the next waiter's.
                 _ => crate::buf_wait::reoffer(),
             }
+        }
+        // More came back than the streams here waited for: the rest goes to the other threads'
+        // waiters, whose `ShelveBuffers` this thread passed over while it had some itself.
+        if crate::buf_wait::only_others_wait() && crate::buf::cached_standard() > woken {
+            let _ = crate::buf::shelve_standard();
         }
     }
 
@@ -16783,7 +16788,8 @@ impl EngineDispatcher<'_> {
                         None => return None,
                     }
                 }
-                None => rc.server.expect("a static use-server rule resolves its server at load"),
+                // Resolved at load; without a server, as for a name that is none.
+                None => rc.server?,
             };
             let st = be.srv_set().status_cell(i).map_or(ServerStatus::Down, |s| ServerStatus::from(s.load(Ordering::Relaxed)));
             if force || !matches!(st, ServerStatus::Down | ServerStatus::Maint) {
@@ -21183,7 +21189,7 @@ impl EngineDispatcher<'_> {
             return "";
         }
         // The allowed set is ASCII, so the kept bytes are valid UTF-8.
-        std::str::from_utf8(bytes).unwrap()
+        std::str::from_utf8(bytes).unwrap_or_default()
     }
 
     /// `stats_send_http_redirect`: the answer to an admin POST, whatever came of it.
@@ -28940,7 +28946,7 @@ mod actconn_tests {
                 });
             }
         });
-        let fe = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+        let fe = crate::test_ports::reserve_addr();
         let config = Config {
             frontends: vec![FrontendSection {
                 name: "fe".into(),
@@ -29030,7 +29036,7 @@ mod idle_poll_tests {
     }
 
     fn engine_with(srv: SocketAddr, http_reuse: Option<alcyon_config::HttpReuse>) -> (Engine, SocketAddr) {
-        let fe = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+        let fe = crate::test_ports::reserve_addr();
         let config = Config {
             frontends: vec![FrontendSection { name: "fe".into(), bind: Some(fe), mode: Mode::Http, default_backend: Some("be".into()), ..Default::default() }],
             backends: vec![BackendSection { name: "be".into(), mode: Mode::Http, servers: vec![Server::new("s1", srv)], http_reuse, ..Default::default() }],
@@ -29347,7 +29353,7 @@ mod inherited_socket_tests {
     #[test]
     fn a_mismatched_inherited_socket_falls_back_to_a_fresh_bind() {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("free port");
+        let addr = crate::test_ports::reserve_addr();
         let fd = rustix::io::dup(&udp).expect("dup");
         crate::handover::distribute(vec![(crate::handover::Kind::Tcp, addr, fd)], 1);
         let got = listeners_for(0, addr, 3, &alcyon_config::ast::SocketTuning::default(), 128).expect("listeners");
@@ -29833,20 +29839,6 @@ mod unpublished_tests {
     }
 }
 
-/// A TCP port on loopback for a test whose engine binds it. Below the kernel's ephemeral
-/// range (and `tests/common`'s 20000..32768): one taken from `bind(:0)` and let go could be
-/// handed to another test's socket before the engine binds it.
-#[cfg(test)]
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = std::process::id().wrapping_mul(97);
-    (0..9_000)
-        .map(|_| 11_000 + (start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 9_000) as u16)
-        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
-        .expect("a free port")
-}
-
 #[cfg(test)]
 mod arena_publish_tests {
     use super::*;
@@ -29856,7 +29848,7 @@ mod arena_publish_tests {
     /// came before it even when the loop has not published them yet.
     #[test]
     fn an_accept_publishes_the_sessions_the_loop_has_not() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
         ))
@@ -29895,7 +29887,7 @@ mod nice_updates_tests {
         // A server that accepts and stays silent keeps the session live while it is checked.
         let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
         let be_addr = be_listener.local_addr().expect("be addr");
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  tcp-request content set-nice 5\n  default_backend be\n\
@@ -29951,7 +29943,7 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"response");
             }
         });
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
@@ -30007,7 +29999,7 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
@@ -30056,7 +30048,7 @@ mod nice_updates_tests {
 
     #[test]
     fn nice_updates_drained_and_does_not_overwrite_reused_task_ref() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n\
@@ -30153,7 +30145,7 @@ mod bind_nice_tests {
     /// `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
     #[test]
     fn accepted_session_task_takes_the_bind_nice() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
              frontend fe\n  bind 127.0.0.1:{port} nice 7\n\
@@ -30209,7 +30201,7 @@ mod step_timer_tests {
     /// runs in that same pass, not one pass late.
     #[test]
     fn timer_due_in_a_busy_pass_runs_in_that_pass() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
         ))
@@ -30341,7 +30333,7 @@ mod soft_stop_idle_tests {
             }
         });
 
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "global\n  hard-stop-after 5s\n\
              defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\

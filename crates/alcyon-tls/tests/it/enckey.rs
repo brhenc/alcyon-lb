@@ -326,9 +326,9 @@ fn errors_do_not_name_the_passphrase() {
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 fn probed<T>(snap: &mut [u8], f: impl Fn() -> T) -> T {
-    alcyon_alloc::stack_probe::paint_below(snap.len(), 0xa5);
+    let painted = alcyon_alloc::stack_probe::paint_below(snap.len(), 0xa5);
     let r = f();
-    alcyon_alloc::stack_probe::copy_below(snap);
+    alcyon_alloc::stack_probe::copy_below(snap, painted);
     r
 }
 

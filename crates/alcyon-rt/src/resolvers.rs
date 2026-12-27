@@ -438,23 +438,22 @@ fn srv_name(name: &str) -> &str {
 
 /// A new resolution of `name` (`resolv_pick_resolution`), from the pool.
 fn new_resolution(name: &str, prefer: u16, at: Instant) -> Box<Resolution> {
-    let mut res = RESOLUTION_POOL
-        .take_counted(|| {
-            Some(Box::new(Resolution {
-                name: Box::from(""),
-                prefer,
-                reqs: Vec::new(),
-                items: Vec::new(),
-                cursor: 0,
-                in_flight: None,
-                next_at: at,
-                last_valid: Some(at),
-                ended_at: None,
-                status: Status::None,
-                srv: None,
-            }))
+    let fresh = || {
+        Box::new(Resolution {
+            name: Box::from(""),
+            prefer,
+            reqs: Vec::new(),
+            items: Vec::new(),
+            cursor: 0,
+            in_flight: None,
+            next_at: at,
+            last_valid: Some(at),
+            ended_at: None,
+            status: Status::None,
+            srv: None,
         })
-        .expect("a resolution");
+    };
+    let mut res = RESOLUTION_POOL.take_counted(|| Some(fresh())).unwrap_or_else(fresh);
     res.name = name.into();
     res.prefer = prefer;
     res.cursor = 0;
@@ -810,7 +809,7 @@ impl Section {
                 // its socket, and resolutions to it time out as they would with
                 // no nameserver answering. A declared section keeps both errors.
                 let built = (|| {
-                    let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { "[::]:0".parse().expect("addr") };
+                    let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
                     let sock = UdpSocket::bind(local)?;
                     sock.connect(ns.addr)?;
                     sock.set_nonblocking(true)?;
@@ -1402,7 +1401,9 @@ fn srv_cleanup(rqs: &mut [SrvRq], p: u32, s: u32, proxies: &crate::table::Table,
         enter_rmaint(&req, Cause::NoEnt, proxies, checks, log);
     }
     px.set_server_srv_fqdn(s as usize, None);
-    srv_of(px, s as usize).set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+    if let Some(me) = px.srv_set().at(s as usize) {
+        me.set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+    }
     if let Some(rq) = rqs.iter_mut().find(|q| q.proxy == p) {
         rq.free.push(s);
     }
@@ -1524,17 +1525,18 @@ fn server_answer(r: &mut Resolution, k: usize, by: &str, holds: &Holds, now: Ins
     }
     let (p, s) = (r.reqs[k].proxy as usize, r.reqs[k].server as usize);
     let Some(px) = proxies.get(p) else { return false };
-    let me = px.srv_set().at(s);
-    let cur = me.and_then(|m| m.addr()).map(|a| a.ip()).filter(|ip| !ip.is_unspecified());
+    // A server deleted since the query was sent takes no answer.
+    let Some(me) = px.srv_set().at(s) else { return false };
+    let cur = me.addr().map(|a| a.ip()).filter(|ip| !ip.is_unspecified());
     match pick(r, k, cur, active_families(now)) {
         Pick::No => false,
         Pick::New(ip) => {
             // `srv_update_addr` (the line where an answer becomes the server's address).
-            let old = me.and_then(|m| m.addr()).unwrap_or_else(|| SocketAddr::new(ip, 0));
-            srv_of(px, s).set_addr(SocketAddr::new(ip, old.port()));
+            let old = me.addr().unwrap_or_else(|| SocketAddr::new(ip, 0));
+            me.set_addr(SocketAddr::new(ip, old.port()));
             crate::track::close_idle(p, s);
             let from = cur.map_or_else(|| "(none)".to_string(), |c| c.to_string());
-            let srv = srv_of(px, s).name();
+            let srv = me.name();
             log(p, LogLevel::Notice, &format!("{}/{srv}: IP changed from '{from}' to '{ip}' by '{by}'.", px.name), true);
             if px.server_rmaint(s) {
                 leave_rmaint(&r.reqs[k], &r.name, proxies, checks, log);
@@ -1727,14 +1729,9 @@ fn set_srv_down(r: &Resolution, k: usize, holds: &Holds, now: Instant, proxies: 
     true
 }
 
-/// Server `s` of `px`, which the caller got from a resolution of that server.
-fn srv_of(px: &Proxy, s: usize) -> crate::srv_set::Srv<'_> {
-    px.srv_set().at(s).expect("server of a resolution")
-}
-
 /// The server's address is gone (`AF_UNSPEC`, `-` in `show servers state`); its port stays.
 fn clear_addr(px: &Proxy, s: usize) {
-    let me = srv_of(px, s);
+    let Some(me) = px.srv_set().at(s) else { return };
     if let Some(a) = me.addr() {
         me.set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), a.port()));
     }
@@ -1760,8 +1757,9 @@ fn enter_rmaint(req: &Req, cause: Cause, proxies: &crate::table::Table, checks: 
     };
     px.set_server_rmaint(s, Some(kept));
     crate::track::set_admin(proxies, checks, p, s, ServerStatus::Maint, crate::srvlog::Cause::Dns);
-    let srv = srv_of(px, s).name();
-    let backup = if srv_of(px, s).backup() { "Backup " } else { "" };
+    let Some(me) = px.srv_set().at(s) else { return };
+    let srv = me.name();
+    let backup = if me.backup() { "Backup " } else { "" };
     let msg = match ServerStatus::from(before) {
         // Already in maintenance: one more reason, no line.
         ServerStatus::Maint => return,
@@ -1769,7 +1767,7 @@ fn enter_rmaint(req: &Req, cause: Cause, proxies: &crate::table::Table, checks: 
         _ if before == DRAIN_DOWN => format!("{backup}Server {}/{srv} was DOWN and now enters maintenance ({}).", px.name, cause.text()),
         _ => {
             let (act, bck) = usable_servers(px);
-            let sess = srv_of(px, s).actconn();
+            let sess = me.actconn();
             let on_backup = if bck > 0 && act == 0 { " Running on backup." } else { "" };
             format!(
                 "{backup}Server {}/{srv} is going DOWN for maintenance ({}). {act} active and {bck} backup servers left.{on_backup} {sess} sessions active, 0 requeued, 0 remaining in queue.",
@@ -1803,8 +1801,9 @@ fn leave_rmaint(req: &Req, fqdn: &str, proxies: &crate::table::Table, checks: &m
     let saved = px.server_rmaint_kept(s);
     px.set_server_rmaint(s, None);
     crate::track::set_admin(proxies, checks, p, s, saved, crate::srvlog::Cause::Dns);
-    let srv = srv_of(px, s).name();
-    let backup = if srv_of(px, s).backup() { "Backup " } else { "" };
+    let Some(me) = px.srv_set().at(s) else { return };
+    let srv = me.name();
+    let backup = if me.backup() { "Backup " } else { "" };
     let after = status_of(px, s);
     let msg = if saved == ServerStatus::Maint {
         format!("{backup}Server {}/{srv} ('{fqdn}') resolves again but remains in maintenance.", px.name)

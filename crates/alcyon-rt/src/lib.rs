@@ -10,6 +10,7 @@
 //! no locks. See `design/002-threading-and-affinity.md`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 /// What `alcyon -v` and `show info` call this build, from git at build time (`build.rs`).
 pub mod version {
@@ -41,6 +42,7 @@ pub mod check_reply;
 pub use alcyon_config::cond;
 pub mod cookie;
 pub mod cpu;
+pub mod cpu_topo;
 pub mod crypto_provider;
 pub mod globalconn;
 pub mod privileged_ports;
@@ -85,6 +87,7 @@ pub mod rule_exprs;
 pub mod rule_compiled;
 pub mod reuse;
 pub mod resolvers;
+mod seq_addr;
 pub mod srv_rt;
 pub mod srv_set;
 pub mod socks4;
@@ -134,3 +137,8 @@ pub use stats::{
     STAT_FIELDS, STAT_FIELD_COUNT,
 };
 pub use stats_html::{parse_admin_action, render_stats_html, render_stats_html_for, render_stats_json, AdminAction};
+
+/// The ports the tests share: a unit test's engine binds none that another test holds (T766).
+#[cfg(test)]
+#[path = "../tests/common/ports.rs"]
+mod test_ports;

@@ -123,7 +123,7 @@ impl CpuMonitor {
     }
 }
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 static GLOBAL_MONITOR: OnceLock<Mutex<CpuMonitor>> = OnceLock::new();
 
@@ -132,7 +132,7 @@ pub fn get_idle_pct() -> u8 {
     let mut monitor = GLOBAL_MONITOR
         .get_or_init(|| Mutex::new(CpuMonitor::new(Duration::from_millis(500))))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     monitor.idle_pct()
 }
 
@@ -141,6 +141,23 @@ pub fn get_usage_pct() -> u8 {
     let mut monitor = GLOBAL_MONITOR
         .get_or_init(|| Mutex::new(CpuMonitor::new(Duration::from_millis(500))))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     monitor.usage_pct()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T725: a panic while the monitor is locked must not make every later `show info` panic.
+    #[test]
+    fn a_poisoned_monitor_still_answers() {
+        let _ = get_idle_pct();
+        let held = std::thread::spawn(|| {
+            let _held = GLOBAL_MONITOR.get().expect("made above").lock();
+            panic!("poison the lock");
+        });
+        assert!(held.join().is_err());
+        assert!(get_idle_pct() <= 100 && get_usage_pct() <= 100);
+    }
 }

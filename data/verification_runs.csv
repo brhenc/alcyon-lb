@@ -138,3 +138,4 @@ start,method,commit,duration_min,new_findings,note
 2026-12-27 01:14,vv-probe,f543c5933,10,VV-67,"T745: blocked and half-closed TCP connections under timeout client, server, tunnel, client-fin and server-fin, Alcyon against HAProxy 3.6-dev1"
 2026-12-27 05:45,vv-probe,a32b3b8b4,45,VV-78;VV-79;VV-80;VV-81;VV-82;VV-83,"eight admin connections changing one backend at the same time beside 12 HTTP clients, debug build; after the fixes 48 runs of 60 s without an assertion"
 2026-12-27 08:00,vv-probe,919978a8b,20,VV-91;VV-92,"server connection reuse against HAProxy 3.6-dev1: connections opened for 42 requests over 2, 3 and 7 servers, and whether a login on a server connection reaches another client"
+2026-12-27 12:40,review,4cc52be78,50,VV-96,T751: loom models of seven cross-thread protocols and ThreadSanitizer over 581 unit and 922 integration tests (no data race); the finding came from reading the buffer wait queue

@@ -3462,29 +3462,23 @@ fn progress_tcp_check(
                     // The formats are compiled once per resolved check and shared through
                     // the thread's last one (the same cache `http-check` uses); a step
                     // that reached this point owns its format: load refuses a script whose
-                    // `send-lf` would not compile.
-                    let fmts = resolved
-                        .as_ref()
-                        .and_then(|cfg| TcpSendFormats::shared_for(Some(cfg)))
-                        .expect("the tcp check ran from its resolved config");
-                    let lf = fmts
-                        .steps
-                        .get(step_idx)
-                        .and_then(Option::as_ref)
-                        .expect("the send-lf format is compiled with the check config; load refuses it otherwise");
-                    let px = proxies
-                        .get(check.proxy())
-                        .expect("the proxy owns its check");
+                    // `send-lf` would not compile. Without one the step fails below, like
+                    // a format that cannot be built.
+                    let fmts = resolved.as_ref().and_then(|cfg| TcpSendFormats::shared_for(Some(cfg)));
+                    let lf = fmts.as_ref().and_then(|f| f.steps.get(step_idx)).and_then(Option::as_ref);
                     // The pooled scratch renders the log-format (`HAProxy` builds it into a
                     // transient buffer); it is taken and restored around the render, so no
                     // String is allocated per check.
                     let mut rendered = std::mem::take(&mut check.run.scratch);
                     rendered.clear();
                     let reg = crate::engine::sample_registry();
-                    with_check_ctx(&*check, px, proxies, &check.run.vars, None, |data, ctx| {
-                        lf.render_value_into(&mut rendered, data, reg, ctx);
+                    let ready = lf.zip(proxies.get(check.proxy())).is_some_and(|(lf, px)| {
+                        with_check_ctx(&*check, px, proxies, &check.run.vars, None, |data, ctx| {
+                            lf.render_value_into(&mut rendered, data, reg, ctx);
+                        });
+                        true
                     });
-                    let built = if *binary {
+                    let built = ready && if *binary {
                         parse_binary_into(&rendered, &mut check.run.tcp_lf_buf)
                     } else {
                         check.run.tcp_lf_buf.extend_from_slice(rendered.as_bytes());
@@ -3769,10 +3763,9 @@ fn progress_tcp_check(
                     | ResolvedTcpStep::SetVarFmt { .. }
                     | ResolvedTcpStep::UnsetVar { .. }
             )
-        })
-        .expect("the parser always holds the implicit connect");
+        });
     let last_code = match last {
-        ResolvedTcpStep::Expect { status_code: Some(e), .. } => tcp_status_code(check, proxies, e),
+        Some(ResolvedTcpStep::Expect { status_code: Some(e), .. }) => tcp_status_code(check, proxies, e),
         _ => None,
     };
     // `tcpcheck_expect_onsuccess_message`, on the rule the check ends on: its `on-success`
@@ -3780,7 +3773,7 @@ fn progress_tcp_check(
     // `info: "(tcp-check)"`. Rendered before the socket cleanup, which returns the run
     // (and its variables) to the pool.
     let mut on_success_info: Option<String> = None;
-    if let ResolvedTcpStep::Expect { .. } = last {
+    if let Some(last @ ResolvedTcpStep::Expect { .. }) = last {
         let idx = steps.iter().position(|s| std::ptr::eq(s, last)).unwrap_or(0);
         if let Some(fmt) = check
             .formats
@@ -3801,10 +3794,10 @@ fn progress_tcp_check(
         }
     }
     cleanup_check_socket(check, fdtab, poller);
-    let (code, desc, http_code, info) = if let ResolvedTcpStep::Connect { implicit, .. } = last {
+    let (code, desc, http_code, info) = if let Some(ResolvedTcpStep::Connect { implicit, .. }) = last {
         // The connect `HAProxy` adds itself carries no `info`.
         ("L4OK", "Layer4 check passed", None, if *implicit { None } else { Some("(tcp-check)".to_string()) })
-    } else if let ResolvedTcpStep::Expect { ok_status, .. } = last {
+    } else if let Some(ResolvedTcpStep::Expect { ok_status, .. }) = last {
         let (code, desc) = if *ok_status != TcpCheckExpectStatus::Unknown {
             named_expect_status(*ok_status)
         } else {
@@ -5243,6 +5236,7 @@ fn progress_spop_check(
         assert_eq!(RUN_POOL.local_count(), 0);
     }
 
+#[cfg(test)]
 mod tests {
     use super::*;
 

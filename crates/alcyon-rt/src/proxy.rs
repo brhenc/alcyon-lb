@@ -5685,7 +5685,7 @@ impl TcpSession {
                 Ok((true, 0))
             }
             Io::Done(n) if n > 0 => {
-                let h2 = self.h2_ctx.as_mut().unwrap();
+                let Some(h2) = self.h2_ctx.as_mut() else { return Err(io::ErrorKind::NotConnected.into()) };
                 // A connection error leaves its GOAWAY queued; it is flushed and the
                 // connection closed below, as HAProxy does, not dropped unsent.
                 let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
@@ -5855,9 +5855,8 @@ impl TcpSession {
         // A NetScaler Client IP header the bind requires, or the rule expects, precedes
         // the request, and a PROXY header, if one is expected too: `HAProxy` reads it in
         // `conn_recv_netscaler_cip` ahead of `conn_recv_proxy`.
-        if self.cip_state().is_some_and(|c| !c.done && c.err.is_none()) {
+        if let Some(magic) = self.cip_state().filter(|c| !c.done && c.err.is_none()).map(|c| c.magic) {
             if !self.req.is_empty() {
-                let magic = self.cip_state().unwrap().magic;
                 match parse_netscaler_cip(magic, self.req.readable()) {
                     Ok((src, dst, consumed)) => {
                         self.apply_cip_header(src, dst);
@@ -6480,7 +6479,7 @@ impl TcpSession {
         let htx = alcyon_proto::htx::HtxSliceRef::new(self.core.htx_buf.raw_slice(), self.core.htx_blocks);
         // The key the proxy made for an HTTP/2 client's websocket stays out of an extended CONNECT.
         let made_key = self.core.req_ws().is_some_and(|w| w.sent_key.is_some());
-        let h2 = self.core.srv_xprt.h2_mut().expect("an h2 layer, checked above");
+        let Some(h2) = self.core.srv_xprt.h2_mut() else { return Ok(None) };
         h2.set_made_key(made_key);
         let r = h2.send_head(sfd, htx, chunked)?;
         if matches!(r, Io::Done(_)) {

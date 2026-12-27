@@ -266,7 +266,7 @@ fn the_process_allocator_applies_the_setting_and_retries_after_emptying_the_quar
         // Too much for any system: refused, also after the quarantine was emptied.
         zof::set_zero_on_free(ZeroOnFree::Soft);
         zof::pass(Instant::now(), false);
-        let huge = Layout::from_size_align(1 << 62, 8).expect("layout");
+        let huge = Layout::from_size_align(1 << (usize::BITS - 2), 8).expect("layout");
         for f in 0..4 {
             zof::set_zero_on_free(ZeroOnFree::Soft);
             free_secret();
@@ -279,7 +279,7 @@ fn the_process_allocator_applies_the_setting_and_retries_after_emptying_the_quar
             let got = match f {
                 0 => a.alloc(huge),
                 1 => a.alloc_zeroed(huge),
-                _ => a.realloc(p, l, 1 << 62),
+                _ => a.realloc(p, l, 1 << (usize::BITS - 2)),
             };
             assert!(got.is_null(), "{f} {got:p}");
             assert!(zeros(&alcyon_alloc::freed_bytes().expect("the refusal emptied the quarantine")), "{f}");
@@ -321,4 +321,50 @@ fn show_pools_counts_the_quarantine_in_its_line_and_in_total() {
     zof::set_zero_on_free(ZeroOnFree::Hard);
     assert_eq!(quarantine_line(&alcyon_alloc::global_pool_registry().show_pools(&[])), None);
     zof::set_zero_on_free(ZeroOnFree::Off);
+}
+
+/// T757: a block is quarantined only when the whole header fits in it, whatever the size of a
+/// pointer (the header's time has 8 bytes everywhere). Under Miri with a 32-bit target, blocks of
+/// 12 to 23 bytes were written past their end.
+#[test]
+fn small_blocks_hold_their_header_or_do_not_wait() {
+    let _t = turn(ZeroOnFree::Soft);
+    std::thread::spawn(|| {
+        zof::pass(Instant::now(), false);
+        for size in 1..=40usize {
+            drop(std::hint::black_box(vec![0x41u8; size]));
+        }
+        let waiting = zof::local_stats().blocks;
+        assert!((17..=29).contains(&waiting), "the blocks of a header's size and above wait: {waiting}");
+        zof::pass(Instant::now(), true);
+        assert_eq!(zof::local_stats().blocks, 0);
+    })
+    .join()
+    .unwrap();
+}
+
+/// Frees the secret when its thread ends, after one more pass.
+struct FreesLate;
+
+impl Drop for FreesLate {
+    fn drop(&mut self) {
+        zof::pass(Instant::now(), false);
+        free_secret();
+    }
+}
+
+/// A thread-local older than the quarantine's own end guard is dropped after it. A block freed
+/// there has nobody left to empty the quarantine: it is wiped and freed at once (T757).
+#[test]
+fn a_block_freed_after_the_threads_quarantine_ended_is_wiped_at_once() {
+    thread_local!(static LATE: FreesLate = const { FreesLate });
+    let _t = turn(ZeroOnFree::Soft);
+    std::thread::spawn(|| {
+        LATE.with(|_| {});
+        zof::pass(Instant::now(), false);
+    })
+    .join()
+    .unwrap();
+    let got = alcyon_alloc::freed_bytes().expect("freed at the thread's end");
+    assert!(zeros(&got), "{got:?}");
 }

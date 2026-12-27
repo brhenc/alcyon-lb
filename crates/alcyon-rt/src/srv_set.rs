@@ -23,7 +23,7 @@
 //! [`ServerCells::more`]'s doubling segments, so configured slots keep their exact fast path.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -52,6 +52,11 @@ fn added_coords(off: usize) -> Option<(usize, usize)> {
     Some((seg, pos))
 }
 
+/// Whether a server can be added to `added` others.
+fn room_after(added: usize) -> bool {
+    added_coords(added).is_some()
+}
+
 /// The hot, shared state of one server: what several threads write (T637 section 3.1's `Cell`,
 /// without the address, the weight and the `maxconn`, which keep their own types for `base`).
 #[derive(Debug, Default)]
@@ -77,7 +82,7 @@ struct ServerKeys {
 struct AddedCell {
     cell: Cell,
     keys: ServerKeys,
-    addr: crate::srv_rt::SeqAddr,
+    addr: crate::seq_addr::SeqAddr,
     weight: AtomicU32,
     maxconn: AtomicU32,
     rmaint: AtomicU8,
@@ -107,7 +112,7 @@ impl Default for AddedCell {
         Self {
             cell: Cell::default(),
             keys: ServerKeys::default(),
-            addr: crate::srv_rt::SeqAddr::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            addr: crate::seq_addr::SeqAddr::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
             weight: AtomicU32::new(crate::srv_rt::ServerWeights::pack(1)),
             maxconn: AtomicU32::new(crate::srv_rt::ServerMaxconns::NONE),
             rmaint: AtomicU8::new(0),
@@ -143,10 +148,11 @@ impl Added {
         self.segments.get(seg)?.get()?.get(pos)
     }
 
+    #[expect(clippy::expect_used, reason = "`add server` checks `ServerSet::has_room` first")]
     fn get_or_init(&self, off: usize) -> &AddedCell {
         let (seg, pos) = added_coords(off).expect("added server slot within segment capacity");
         let slice = self.segments[seg].get_or_init(|| {
-            let len = 1usize << (ADD_SEG_SHIFT + u32::try_from(seg).expect("seg"));
+            let len = (1usize << ADD_SEG_SHIFT) << seg;
             (0..len).map(|_| AddedCell::default()).collect()
         });
         &slice[pos]
@@ -263,7 +269,7 @@ impl ServerCells {
     /// one before, or the slot is not in use yet: whoever makes a key meanwhile ([`ServerSet::make_key`]) sees it, or is seen here.
     #[cold]
     fn forget_key(&self, idx: usize, which: fn(&ServerKeys) -> &KeyCell) {
-        fence(Ordering::SeqCst);
+        KeyCell::before_forget();
         let keys = if idx < self.base.len() {
             self.base_keys.get().map(|k| &k[idx])
         } else {
@@ -281,6 +287,7 @@ impl ServerCells {
     }
 
     #[cold]
+    #[expect(clippy::expect_used, reason = "both callers have tested `idx` against the loaded servers")]
     fn added_or_init(&self, idx: usize) -> &AddedCell {
         let off = idx.checked_sub(self.base.len()).expect("added slot past base");
         self.more.get_or_init(Box::default).get_or_init(off)
@@ -317,7 +324,7 @@ impl ServerCells {
             });
             (&slice[idx].gen, &slice[idx].name)
         } else {
-            let a = self.added(idx).expect("added slot in range");
+            let Some(a) = self.added(idx) else { return };
             (&a.rename_gen, &a.rename)
         };
         if let Some(first) = cell.get() {
@@ -357,7 +364,9 @@ impl SrvQueue {
                 });
             &st.queue[self.idx]
         } else {
-            &self.cells.added(self.idx).expect("queued added server slot").queue_len
+            #[expect(clippy::expect_used, reason = "the handle is made for a server that exists; added cells are never freed")]
+            let cell = self.cells.added(self.idx).expect("queued added server slot");
+            &cell.queue_len
         }
     }
 
@@ -503,7 +512,7 @@ impl ServerSource {
     fn next_port(&self) -> u16 {
         match self.range_count {
             0 => self.port,
-            n => self.range_low + (self.counter.as_ref().unwrap().fetch_add(1, Ordering::Relaxed) as u16 % n),
+            n => self.range_low + (self.counter.as_ref().map_or(0, |c| c.fetch_add(1, Ordering::Relaxed)) as u16 % n),
         }
     }
 }
@@ -767,7 +776,9 @@ impl ServerArrays {
             let mut exprs: Vec<Option<Arc<alcyon_sample::Expr>>> = vec![None; n];
             for &(i, ref expr) in &extras.pool_conn_name {
                 if let Some(slot) = exprs.get_mut(i as usize) {
-                    *slot = Some(Arc::new(alcyon_sample::Expr::parse(expr.as_ref()).expect("pool-conn-name expression validated at load")));
+                    #[expect(clippy::expect_used, reason = "`validate_config` refuses the load on a bad one")]
+                    let expr = alcyon_sample::Expr::parse(expr.as_ref()).expect("pool-conn-name expression validated at load");
+                    *slot = Some(Arc::new(expr));
                 }
             }
             exprs
@@ -1771,14 +1782,14 @@ impl Proxy {
     pub fn set_dynamic_cookie_key(&mut self, key: Option<&str>) {
         let enabled = self.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
         let key = key.map(str::to_owned);
-        *self.dynamic_cookie_key.write().expect("dynamic_cookie_key lock") = key.clone().map(Into::into);
+        *self.dynamic_cookie_key.write().unwrap_or_else(std::sync::PoisonError::into_inner) = key.clone().map(Into::into);
         self.recompute_dynamic_cookies(enabled, key.as_deref());
     }
 
     /// Turns the dynamic cookie on or off, then recomputes every server's value.
     pub fn set_dynamic_cookie_enabled(&mut self, enabled: bool) {
         self.dynamic_cookie_enabled.store(enabled, std::sync::atomic::Ordering::Release);
-        let key = self.dynamic_cookie_key.read().expect("dynamic_cookie_key lock").clone();
+        let key = self.dynamic_cookie_key.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         self.recompute_dynamic_cookies(enabled, key.as_deref());
     }
 
@@ -1875,6 +1886,7 @@ impl<'a> ServerSet<'a> {
     }
 
     #[cold]
+    #[expect(clippy::expect_used, reason = "the caller's index is a server's; added cells are never freed")]
     fn added_addr_at(self, i: usize) -> SocketAddr {
         self.added_cell(i).expect("server index in range").addr.load()
     }
@@ -2289,7 +2301,7 @@ impl<'a> ServerSet<'a> {
         };
         if ok {
             self.forget_addr_key(i);
-            let key = self.0.dynamic_cookie_key.read().expect("dynamic_cookie_key lock");
+            let key = self.0.dynamic_cookie_key.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             let enabled = self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire);
             let val = dyn_cookie_value(key.as_deref(), enabled, a, self.own_cookie_at(i).is_some());
             self.0.srv.server_dyn_cookies.set(i, val.as_deref());
@@ -2324,7 +2336,7 @@ impl<'a> ServerSet<'a> {
 
     #[cold]
     fn make_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
-        fill_key(cell, || match kind {
+        cell.fill(|| match kind {
             ServerKeyType::Name => self.name_at(i).map(str::to_owned),
             ServerKeyType::Addr => self.addr_key(i),
         })
@@ -2674,6 +2686,12 @@ impl<'a> ServerSet<'a> {
             None => (pos < self.len()).then_some(pos),
             Some(v) => v.get(pos).map(|&x| x as usize),
         }
+    }
+
+    /// Whether one more server can be added: a deleted one's slot, or a new one.
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.free_slot().is_some() || room_after(self.len() - self.base_len())
     }
 
     /// Lowest free server slot index, if any deleted slot exists.
@@ -3148,7 +3166,7 @@ impl ServerSetMut<'_> {
             self.0.has_observe = true;
         }
         let check_cfg = build_check_config(s, check_timeout).map(Arc::new);
-        let (dyn_key, dyn_enabled) = (self.0.dynamic_cookie_key.read().unwrap().clone(), self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire));
+        let (dyn_key, dyn_enabled) = (self.0.dynamic_cookie_key.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(), self.0.dynamic_cookie_enabled.load(std::sync::atomic::Ordering::Acquire));
         let (slot, rename_gen) = self.0.srv.insert_at(
             reuse_slot,
             s,
@@ -3297,19 +3315,6 @@ impl ProxyIdInfo {
     }
 }
 
-/// Has `cell` hold what `text` says, unless that changes meanwhile.
-fn fill_key(cell: &KeyCell, mut text: impl FnMut() -> Option<String>) -> Option<KeyId> {
-    let now = text()?;
-    cell.put(ServerKey::intern(&now));
-    fence(Ordering::SeqCst);
-    // One that changes meanwhile is written first and forgotten next: either it is seen here,
-    // or it is forgotten after this.
-    if text().as_ref() != Some(&now) {
-        cell.forget();
-    }
-    cell.load()
-}
-
 /// Books one stream less in a server's count of streams.
 #[inline]
 pub(crate) fn give_back(count: &AtomicU32) {
@@ -3325,9 +3330,9 @@ mod tests {
     fn a_key_that_changes_while_it_is_written_is_not_kept() {
         let cell = KeyCell::default();
         let mut moving = ["10.9.8.1:1", "10.9.8.2:1"].into_iter();
-        assert_eq!(fill_key(&cell, || moving.next().map(str::to_owned)), None);
+        assert_eq!(cell.fill(|| moving.next().map(str::to_owned)), None);
         assert_eq!(cell.load(), None);
-        let id = fill_key(&cell, || Some("10.9.8.2:1".to_owned())).expect("a key");
+        let id = cell.fill(|| Some("10.9.8.2:1".to_owned())).expect("a key");
         assert_eq!((cell.load(), id.text().as_deref()), (Some(id), Some("10.9.8.2:1")));
     }
 
@@ -3339,6 +3344,32 @@ mod tests {
 
     fn backend(proxies: &crate::engine::Proxies) -> &Proxy {
         proxies.iter().find(|p| p.name == "b").expect("b")
+    }
+
+    /// T725: a panic elsewhere while a lock is held must not make every later user panic too.
+    #[test]
+    fn a_poisoned_dynamic_cookie_key_still_works() {
+        let mut all: Vec<Proxy> = proxies().into_vec();
+        let p = all.iter_mut().find(|p| p.name == "b").expect("b");
+        let lock = Arc::clone(&p.dynamic_cookie_key);
+        let held = std::thread::spawn(move || {
+            let _held = lock.write().expect("not poisoned yet");
+            panic!("poison the lock");
+        });
+        assert!(held.join().is_err() && p.dynamic_cookie_key.is_poisoned());
+        p.set_dynamic_cookie_key(Some("k"));
+        p.set_dynamic_cookie_enabled(true);
+        let before = p.srv.server_dyn_cookies.get(0).map(str::to_owned);
+        p.srv_set().set_addr_at(0, "127.0.0.9:1".parse().expect("addr"));
+        assert_ne!(p.srv.server_dyn_cookies.get(0).map(str::to_owned), before);
+    }
+
+    #[test]
+    fn a_backend_has_room_until_the_last_segment_is_full() {
+        let last = (1usize << (ADD_SEG_SHIFT + 16)) - (1 << ADD_SEG_SHIFT) - 1;
+        assert!(room_after(0) && room_after(last));
+        assert!(!room_after(last + 1));
+        assert!(proxies().iter().find(|p| p.name == "b").expect("b").srv_set().has_room());
     }
 
     #[test]

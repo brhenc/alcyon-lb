@@ -486,6 +486,9 @@ pub fn description() -> Option<String> {
 
 pub static NBTHREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// Thread groups (`NbThreadGroups`), set with [`NBTHREAD`].
+pub static NBTGROUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 /// `global maxsslconn <n>`: the cap on concurrent TLS connections (front + back), 0 = unlimited.
 /// Set once at startup from the config; read on the TLS connection path.
 pub static MAX_SSL_CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -937,7 +940,7 @@ fn fill_info_pairs(
     p.put("BlockedTrafficWarnings", format_args!("{}", crate::watchdog::blocked_traffic_warnings()));
     p.put("PatternsAdded", format_args!("{}", "0"));
     p.put("PatternsFreed", format_args!("{}", "0"));
-    p.put("NbThreadGroups", format_args!("{}", "1"));
+    p.put("NbThreadGroups", format_args!("{}", NBTGROUPS.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("Worker_id", format_args!("{}", worker_id()));
     p.put("FipsMode", format_args!("{}", "0"));
 }
@@ -1158,7 +1161,7 @@ pub(crate) fn write_server_row(
 ) {
     let srv = proxy.srv_set().at(s_idx);
     let srv_name = srv.map_or("srv", |s| s.name());
-    let srv_addr = srv.and_then(|s| s.addr()).expect("address of a listed server");
+    let Some(srv_addr) = srv.and_then(|s| s.addr()) else { return };
     // Everything below is written into the row's strings as it is read: a `show stat` row of
     // a scrape allocates nothing (T369).
     struct Word<'a>(Option<&'a crate::check::CheckView<'a>>, &'static str, &'a str);

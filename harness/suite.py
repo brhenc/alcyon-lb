@@ -613,6 +613,11 @@ def confirm_cmd(cmd: list[str], runs: int, cwd: str = REPO, env: dict | None = N
 
 
 def main() -> int:
+    # Before anything runs: a proxy an earlier run left behind would disturb this one (T765).
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import leftovers  # noqa: E402
+    if leftovers.main():
+        return 1
     accept = "--accept" in sys.argv
     doc = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     base = doc.get("known_failures", {})

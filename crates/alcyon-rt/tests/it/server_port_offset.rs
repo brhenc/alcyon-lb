@@ -94,9 +94,9 @@ fn lock_ports(ports: &[u16]) -> Option<Vec<File>> {
 }
 
 /// B such that B, B+1, B+l and B+1+l (mod 65536) are all in-range, bindable and locked.
-/// Scans `11000..15500` first (disjoint from `common::reserve_addr`'s `20000..32768` pool, which
-/// fills up late in a full `it` run; `b - 1000 >= 10000` and `b + 4465 <= 19965`), then falls
-/// back to `20000..32700`.
+/// Scans a window of its own first (ports 3000..9966, which `common::reserve_addr` never
+/// hands out: two whole runs leave no four ports at these distances free in its windows,
+/// T766), then falls back to `20000..32700`. Each port is locked as the helper locks its own.
 fn pick_base(row: &Row) -> (u16, [u16; 4], Vec<File>) {
     let mut state = (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (std::time::SystemTime::now()
@@ -104,7 +104,7 @@ fn pick_base(row: &Row) -> (u16, [u16; 4], Vec<File>) {
             .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(1))
         ^ row.l.unsigned_abs() as u64;
-    for &(lo, span) in &[(11000u16, 4500u16), (20000u16, 12700u16)] {
+    for &(lo, span) in &[(4000u16, 1500u16), (20000u16, 12700u16)] {
         let start = (state % u64::from(span)) as u16;
         for step in 0..span {
             let b = lo + (start + step) % span;
