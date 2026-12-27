@@ -18389,6 +18389,11 @@ impl EngineDispatcher<'_> {
                     entry.sess.bc_err = None;
                 }
                 server_connect_failed(entry, self.proxies, self.fdtab, self.poller, now, true, self.lb_snap, self.step_emit);
+                // Out of retries, nothing is left to wake the stream: as after a connect that
+                // failed at once below, a pass now closes the client of a TCP stream.
+                if entry.sess.srv_state == ScState::Error {
+                    advance_entry(entry, &self.proxies, now);
+                }
             }
 
             // Steps 3.3 to 3.45, the rare checks of the request's start, behind one bit (T599).

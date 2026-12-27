@@ -2642,8 +2642,10 @@ impl StreamCore {
         // refused or timed-out handshake reports `SC`/`sC` and its `CO_ER_SOCKS4_*`.
         if !self.socks4_active() {
             self.bc_err = Some(&BC_CONNECTED);
-            self.strm.log.connect = Some(crate::txnlog::loop_now());
+            // A TLS server is connected once its handshake is done (`%Tc` covers it, and one
+            // that failed is `SC` with `%Tc` -1): `process_srv_io` sets the stamp then.
             if self.srv_xprt.is_ready() {
+                self.strm.log.connect = Some(crate::txnlog::loop_now());
                 self.conn_exp = Tick::ETERNITY;
             }
         }

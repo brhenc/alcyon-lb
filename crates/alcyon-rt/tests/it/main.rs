@@ -172,6 +172,7 @@ mod server_non_stick;
 mod server_name_from_errors;
 mod queue_no_server_left;
 mod server_same_address;
+mod server_tls_handshake_failure;
 mod server_socks4;
 mod socks4_host;
 #[cfg(target_os = "linux")]
