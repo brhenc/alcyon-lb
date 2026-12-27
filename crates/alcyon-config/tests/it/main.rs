@@ -139,4 +139,5 @@ mod guid_prefix;
 mod cli_max_payload;
 mod spoe_core;
 mod send_spoe_group;
+mod thread_keywords;
 mod reject_privileged_ports;

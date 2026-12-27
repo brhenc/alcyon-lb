@@ -68,6 +68,7 @@ struct CliOptions {
     disable_epoll: bool,
     disable_poll: bool,
     dump_libs: bool,
+    dump_cpus: bool,
 }
 
 fn print_help(program: &str) {
@@ -93,6 +94,7 @@ fn print_help(program: &str) {
     println!("        -dp disables poll() usage even when available");
     println!("        -dr ignores server address resolution failures");
     println!("        -dL dumps loaded object files after config checks");
+    println!("        -dc dumps the list of selected and evicted CPUs");
     println!("        -sf/-st [pid ]* finishes/terminates old pids.");
     println!("        -S <bind>[,<bind options>...] master CLI / stats socket");
     println!("        -h, --help show this help message");
@@ -438,6 +440,9 @@ fn parse_cli_args(args: &[String]) -> (String, CliOptions) {
             }
             "-dp" => {
                 opts.disable_poll = true;
+            }
+            "-dc" => {
+                opts.dump_cpus = true;
             }
             "-dL" => {
                 opts.dump_libs = true;
@@ -900,6 +905,37 @@ fn main() {
         warned = true;
     }
 
+    // The threads, their groups and their CPUs (T736).
+    let (boot_cpus, quota) = alcyon_rt::cpu_topo::started_on();
+    let no_threads = alcyon_config::threads::ThreadConf::default();
+    let asked = config.global.as_ref();
+    let threads_plan = alcyon_rt::cpu_topo::plan(&alcyon_rt::cpu_topo::Ask {
+        conf: asked.map_or(&no_threads, |g| &g.threads),
+        nbthread: asked.and_then(|g| g.nbthread).map(|n| n as usize),
+        limit: asked.and_then(|g| g.thread_hard_limit).map(|n| n as usize),
+        bound: boot_cpus,
+        quota,
+        sys: Path::new("/sys/devices/system"),
+    });
+    let notices = threads_plan.as_ref().map_or_else(|(n, _)| n, |p| &p.notices);
+    for text in notices {
+        alcyon_rt::startup_line!(quiet, "[NOTICE]   ({}) : {text}", process::id());
+    }
+    let threads_plan = match threads_plan {
+        Ok(plan) => plan,
+        Err((_, alert)) => {
+            config_alert_plain(&alert);
+            process::exit(1);
+        }
+    };
+    for text in &threads_plan.warnings {
+        alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
+        warned = true;
+    }
+    if opts.dump_cpus {
+        println!("{}", threads_plan.dump);
+    }
+
     // `zero-warning`: any warning at load is fatal. Decided here, after the whole file is
     // parsed, so a warning emitted by a frontend or backend (not the global section) counts.
     // The alert goes through the same startup log, so `quiet` silences it too.
@@ -1142,19 +1178,7 @@ fn main() {
     // 12. Initialize Alcyon soft-realtime engine
     
     let capacity = opts.maxconn.unwrap_or(65536) as usize;
-    // HAProxy: without `nbthread`, one thread per CPU in the affinity mask, capped at
-    // MAX_THREADS_DEFAULT (64); an explicit value is taken as is. `available_parallelism`
-    // reads sched_getaffinity on Linux (also cgroup quotas). `thread-hard-limit` cuts both
-    // (an explicit `nbthread` higher than the limit was already cut at load, with a
-    // warning; the automatic count here).
-    let auto_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64);
-    let nbthread = config
-        .global
-        .as_ref()
-        .and_then(|g| g.nbthread)
-        .map(|n| n as usize)
-        .unwrap_or(auto_threads)
-        .min(config.global.as_ref().and_then(|g| g.thread_hard_limit).map_or(usize::MAX, |l| l as usize));
+    let nbthread = threads_plan.threads.len();
     alcyon_rt::stats::set_identity(
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
@@ -1166,6 +1190,7 @@ fn main() {
         alcyon_rt::stats::set_reported_name(n);
     }
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
+    alcyon_rt::stats::NBTGROUPS.store(threads_plan.groups as u32, std::sync::atomic::Ordering::Relaxed);
     alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
@@ -1511,7 +1536,8 @@ fn main() {
     // What the first worker cost under `-m` (`VmData` growth while it started), the measure of
     // what each later one needs (T557).
     let mut worker_cost: Option<usize> = None;
-    for worker_id in 0..nbthread {
+    for (worker_id, on) in threads_plan.threads.iter().enumerate() {
+        let cpus = on.cpus;
         let config_clone = std::sync::Arc::clone(&config);
         let starts = config_starts.clone();
         let proxies_clone = shared_proxies.clone();
@@ -1540,6 +1566,8 @@ fn main() {
         let spawned = fits.and_then(|()| std::thread::Builder::new().name(format!("alcyon-w{worker_id}")).spawn(move || {
             // Wakes the supervising thread when this worker ends (T659).
             let _exit = lifecycle_clone.exit_guard();
+            // First, so that what this worker allocates is on its own memory node.
+            alcyon_rt::cpu_topo::bind_thread(&cpus, &boot_cpus);
             // Before the ready message, so before the chroot: it opens this thread's
             // /proc/thread-self/schedstat.
             alcyon_rt::watchdog::register(worker_id);

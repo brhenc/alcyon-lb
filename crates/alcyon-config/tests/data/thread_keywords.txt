@@ -1,0 +1,172 @@
+# `global` lines on threads and CPUs, and what HAProxy 3.6-dev1 says to each (`haproxy -c`).
+# Read by tests/it/thread_keywords.rs: "conf <line>;<line>...", then "alert|warning <line number> <text>".
+conf nbthread
+alert 2 'nbthread' passed a missing or unparsable integer value in ''
+conf nbthread 0
+alert 2 'nbthread' value must be between 1 and 1024 (was 0)
+conf nbthread x
+alert 2 'nbthread' passed a missing or unparsable integer value in 'x'
+conf nbthread 1025
+alert 2 'nbthread' value must be between 1 and 1024 (was 1025)
+conf nbthread 2 3
+alert 2 'nbthread' cannot handle unexpected argument '3'.
+conf nbthread -1
+alert 2 'nbthread' value must be between 1 and 1024 (was -1)
+conf nbthread 2x
+alert 2 'nbthread' passed a missing or unparsable integer value in '2x'
+conf thread-groups
+alert 2 'thread-groups' passed a missing or unparsable integer value in ''
+conf thread-groups 0
+alert 2 'thread-groups' value must be between 1 and 32 (was 0)
+conf thread-groups 33
+alert 2 'thread-groups' value must be between 1 and 32 (was 33)
+conf thread-groups x
+alert 2 'thread-groups' passed a missing or unparsable integer value in 'x'
+conf thread-groups 2 3
+alert 2 'thread-groups' cannot handle unexpected argument '3'.
+conf thread-group
+alert 2 'thread-group' passed a missing or unparsable integer value in ''
+conf thread-group 1
+conf thread-group 0 1
+alert 2 'thread-group' thread-group number must be between 1 and 32 (was 0)
+conf thread-group 33 1
+alert 2 'thread-group' thread-group number must be between 1 and 32 (was 33)
+conf thread-group 1 x
+alert 2 'thread-group 1' passed an unparsable or invalid thread number 'x' (valid range is 1 to 1024)
+conf thread-group 1 1-1025
+alert 2 'thread-group 1' passed an unparsable or invalid thread number '1-1025' (valid range is 1 to 1024)
+conf thread-group 1 5-3
+conf thread-group 1 1 3
+alert 2 'thread-group 1' assigned sparse threads, only contiguous supported
+conf thread-group 1 1-2 2-3
+warning 2 'thread-group 1': thread 2 assigned more than once on the same line.
+conf thread-group 1 1-2;thread-group 1 3-4
+warning 3 'thread-group 1' was already defined and will be overridden.
+conf thread-group 1 1-2;thread-group 2 2-3
+warning 3 'thread-group 2': thread 2 was previously assigned to thread group 1 and will be overridden.
+conf max-threads-per-group
+alert 2 'max-threads-per-group' value must be an integer between 1 and 64, got ''
+conf max-threads-per-group 0
+conf max-threads-per-group 65
+alert 2 'max-threads-per-group' value must be an integer between 1 and 64, got '65'
+conf max-threads-per-group x
+alert 2 'max-threads-per-group' value must be an integer between 1 and 64, got 'x'
+conf max-threads-per-group 4 5
+alert 2 'max-threads-per-group' cannot handle unexpected argument '5'.
+conf cpu-map
+alert 2 cpu-map expects a thread group number ('all', 'odd', 'even', a number from 1 to 64 or a range), followed by a list of CPU ranges with numbers from 0 to 63.
+conf cpu-map 1
+alert 2 cpu-map expects a thread group number ('all', 'odd', 'even', a number from 1 to 64 or a range), followed by a list of CPU ranges with numbers from 0 to 63.
+conf cpu-map x 0
+alert 2 cpu-map : 'x' is not a valid number/range.
+conf cpu-map 0 0
+alert 2 cpu-map : '0' is not a valid number/range. It supports numbers from 1 to 64.
+conf cpu-map 65 0
+alert 2 cpu-map : '65' is not a valid number/range. It supports numbers from 1 to 64.
+conf cpu-map 1/65 0
+alert 2 cpu-map : '65' is not a valid number/range. It supports numbers from 1 to 64.
+conf cpu-map 1/x 0
+alert 2 cpu-map : 'x' is not a valid number/range.
+conf cpu-map 1 x
+alert 2 cpu-map : 'x' is not a CPU range.
+conf cpu-map 1 1024
+alert 2 cpu-map : supports CPU numbers from 0 to 1023.
+conf cpu-map auto:1/1-4 0-2
+alert 2 cpu-map : TGROUP/THREAD range and CPU sets must have the same size to be automatically bound
+conf cpu-map auto:1/1-4 0-3
+conf cpu-map odd 0
+conf cpu-map even 0-1
+conf cpu-map 33 0
+conf cpu-map 1/1- 0
+conf cpu-map 3-1 0
+conf cpu-map 1 0,2 5-6
+conf cpu-map 1 0-
+conf cpu-map auto:1-2 0 1
+conf cpu-map 1/ 0
+alert 2 cpu-map : '' is not a valid number/range. It supports numbers from 1 to 64.
+conf cpu-map /1 0
+alert 2 cpu-map : '' is not a valid number/range. It supports numbers from 1 to 64.
+conf cpu-policy
+alert 2 'cpu-policy' passed an unknown CPU policy ''. Supported values are: and 'none' (use all available CPUs), 'performance' (make one thread group per perf. core cluster), 'group-by-ccx' (make one thread group per CCX), 'group-by-2-ccx' (make one thread group per 2 CCX), 'group-by-3-ccx' (make one thread group per 3 CCX), 'group-by-4-ccx' (make one thread group per 4 CCX), 'group-by-cluster' (make one thread group per core cluster), 'group-by-2-clusters' (make one thread group per 2 core clusters), 'group-by-3-clusters' (make one thread group per 3 core clusters), 'group-by-4-clusters' (make one thread group per 4 core clusters), 'efficiency' (make one thread group per eff. core cluster), 'resource' (make one thread group from the smallest cluster), and 'first-usable-node' (use only first usable node if nbthreads not set).
+conf cpu-policy x
+alert 2 'cpu-policy' passed an unknown CPU policy 'x'. Supported values are: and 'none' (use all available CPUs), 'performance' (make one thread group per perf. core cluster), 'group-by-ccx' (make one thread group per CCX), 'group-by-2-ccx' (make one thread group per 2 CCX), 'group-by-3-ccx' (make one thread group per 3 CCX), 'group-by-4-ccx' (make one thread group per 4 CCX), 'group-by-cluster' (make one thread group per core cluster), 'group-by-2-clusters' (make one thread group per 2 core clusters), 'group-by-3-clusters' (make one thread group per 3 core clusters), 'group-by-4-clusters' (make one thread group per 4 core clusters), 'efficiency' (make one thread group per eff. core cluster), 'resource' (make one thread group from the smallest cluster), and 'first-usable-node' (use only first usable node if nbthreads not set).
+conf cpu-policy none x
+alert 2 'cpu-policy' passed an unknown keyword 'x', the only known values are threads-per-core
+conf cpu-policy none threads-per-core
+alert 2 'cpu-policy' passed an unknown value '' to keyword 'threads-per-core', known values are 1 or auto
+conf cpu-policy none threads-per-core 2
+alert 2 'cpu-policy' passed an unknown value '2' to keyword 'threads-per-core', known values are 1 or auto
+conf cpu-policy none threads-per-core auto
+conf cpu-policy none threads-per-core 1 y
+alert 2 'cpu-policy' cannot handle unexpected argument 'y'.
+conf cpu-policy performance threads-per-core 1 y
+alert 2 'cpu-policy' cannot handle unexpected argument 'y'.
+conf cpu-affinity
+alert 2 'cpu-affinity' parsed an unknown directive ''. Known values are : per-core per-group per-thread per-ccx auto
+conf cpu-affinity x
+alert 2 'cpu-affinity' parsed an unknown directive 'x'. Known values are : per-core per-group per-thread per-ccx auto
+conf cpu-affinity per-core x
+alert 2 'per-core' provided with unknown optional argument 'x'.
+conf cpu-affinity per-group x
+alert 2 'per-group' provided with unknown optional argument 'x'. Known values are : loose auto
+conf cpu-affinity per-group auto
+conf cpu-affinity per-group loose x
+alert 2 'cpu-affinity' cannot handle unexpected argument 'x'.
+conf cpu-affinity auto x
+alert 2 'auto' provided with unknown optional argument 'x'.
+conf cpu-set
+alert 2 'cpu-set' requires a directive and an optional value (only 'reset', 'only-cpu', 'drop-cpu', 'only-node', 'drop-node', 'only-cluster', 'drop-cluster', 'only-core', 'drop-core', 'only-thread', 'drop-thread' supported).
+conf cpu-set x
+alert 2 'cpu-set' passed an unknown directive 'x' (only 'reset', 'only-cpu', 'drop-cpu', 'only-node', 'drop-node', 'only-cluster', 'drop-cluster', 'only-core', 'drop-core', 'only-thread', 'drop-thread' supported).
+conf cpu-set reset
+conf cpu-set reset x
+alert 2 'cpu-set' passed an unknown directive 'x' (only 'reset', 'only-cpu', 'drop-cpu', 'only-node', 'drop-node', 'only-cluster', 'drop-cluster', 'only-core', 'drop-core', 'only-thread', 'drop-thread' supported).
+conf cpu-set drop-cpu
+alert 2 'cpu-set drop-cpu': missing CPU set .
+conf cpu-set drop-cpu x
+alert 2 'cpu-set drop-cpu': 'x' is not a CPU range. .
+conf cpu-set drop-cpu 1024
+alert 2 'cpu-set drop-cpu': supports CPU numbers from 0 to 1023. .
+conf cpu-set only-cpu 0 drop-cpu 0
+conf cpu-set only-node 5
+conf cpu-set only-core 0-1 drop-thread 1
+conf cpu-set drop-cpu 0-1023
+conf numa-cpu-mapping
+conf numa-cpu-mapping x
+alert 2 'numa-cpu-mapping' cannot handle unexpected argument 'x'.
+conf no numa-cpu-mapping
+conf no numa-cpu-mapping x
+alert 2 'numa-cpu-mapping' cannot handle unexpected argument 'x'.
+conf no cpu-map 1 0
+alert 2 negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.
+conf no thread-groups 1
+alert 2 negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.
+conf no nbthread 1
+alert 2 negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.
+conf no cpu-policy
+alert 2 negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.
+conf default numa-cpu-mapping
+conf cpu-map 1/1 0;nbthread 2
+conf cpu-map 1/1-2 0;nbthread 2
+conf cpu-map all 0-1;cpu-map 1/2 5;nbthread 3
+conf thread-groups 2;nbthread 4;thread-group 1 1-3;thread-group 2 1
+warning 5 'thread-group 2': thread 1 was previously assigned to thread group 1 and will be overridden.
+conf nbthread 65
+conf nbthread 65;thread-groups 2
+conf nbthread 200;thread-groups 4
+conf cpu-policy none;cpu-map 1 0;nbthread 1
+conf cpu-policy performance;nbthread 1
+conf max-threads-per-group 2;nbthread 6
+conf nbthread 2;nbthread 3
+conf thread-group 1 1-
+alert 2 'thread-group 1' passed an unparsable or invalid thread number '1-' (valid range is 1 to 1024)
+conf cpu-map 1 1,
+conf cpu-map 1/2-2 3
+conf cpu-map 1 99999999999999999999
+alert 2 cpu-map : supports CPU numbers from 0 to 1023.
+conf nbthread 99999999999999999999
+alert 2 'nbthread' value must be between 1 and 1024 (was 9223372036854775807)
+conf nbthread -99999999999999999999
+alert 2 'nbthread' value must be between 1 and 1024 (was -9223372036854775808)
+conf no max-threads-per-group 3
+alert 2 negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.

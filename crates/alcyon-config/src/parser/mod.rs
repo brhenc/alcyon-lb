@@ -122,6 +122,7 @@ pub(crate) mod platform;
 pub(crate) mod tls_versions;
 pub mod crt_list;
 pub mod ticket_keys;
+mod threads;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
@@ -246,10 +247,18 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut current_email_alert: EmailAlert = EmailAlert::default();
     let mut named_email_alerts: std::collections::HashMap<String, EmailAlert> = std::collections::HashMap::new();
 
+    // Whether a section other than `global` has begun (`non_global_section_parsed`).
+    let mut other_section = false;
     for line in &lines {
         let tokens = &line.tokens;
         if tokens.is_empty() {
             continue;
+        }
+        match cur_section {
+            None => {}
+            Some(CurrentSection::Global(_)) if other_section => threads::check_first(tokens)?,
+            Some(CurrentSection::Global(_)) => {}
+            Some(_) => other_section = true,
         }
 
         scope::check(tokens)?;

@@ -908,7 +908,7 @@ fn test_thread_groups_semantics() {
     let ok_tg = "global\n\tthread-groups 1\n";
     assert!(
         parse_config(ok_tg).is_ok(),
-        "thread-groups 1 must be accepted as inert (Alcyon single-group runtime)"
+        "thread-groups 1 must be accepted"
     );
 
     let err_zero = parse_config("global\n\tthread-groups 0\n").unwrap_err();
@@ -918,12 +918,8 @@ fn test_thread_groups_semantics() {
         err_zero.message
     );
 
-    let err_multi = parse_config("global\n\tthread-groups 2\n").unwrap_err();
-    assert!(
-        err_multi.message.contains("thread-groups") && (err_multi.message.contains("> 1 is not supported") || err_multi.message.contains("not supported")),
-        "expected refusal for thread-groups > 1, got: {}",
-        err_multi.message
-    );
+    let two = parse_config("global\n\tthread-groups 2\n").expect("two groups").global.expect("global");
+    assert_eq!(two.threads.groups, Some(2));
 
     let err_missing = parse_config("global\n\tthread-groups\n").unwrap_err();
     assert!(

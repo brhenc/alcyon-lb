@@ -402,6 +402,8 @@ pub struct GlobalSection {
     /// count and an explicit `nbthread` (with a warning) to `<n>`; `None` is no limit, and
     /// the value is capped at `HAProxy`'s `MAX_THREADS` (1024) at parse time.
     pub thread_hard_limit: Option<u32>,
+    /// Thread groups and the CPUs of the threads (T736).
+    pub threads: Box<crate::threads::ThreadConf>,
     /// Runtime admin socket path (for a TCP or abstract socket, [`StatsAddr::name`]).
     pub stats_socket: Option<String>,
     /// What the first `stats socket` listens on; set whenever `stats_socket` is.
@@ -1067,6 +1069,7 @@ impl Default for GlobalSection {
             http_fail_codes: Default::default(),
             nbthread: Default::default(),
             thread_hard_limit: Default::default(),
+            threads: Default::default(),
             stats_socket: Default::default(),
             stats_socket_addr: Default::default(),
             stats_socket_line: Default::default(),
