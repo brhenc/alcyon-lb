@@ -249,6 +249,8 @@ Same as HAProxy (measured, 3.5-dev8-885761-29): `option httplog`, `httpslog`, `t
 Different, and what to do instead:
 
 - `%[status]` in the format of a `log-profile` gives the status; HAProxy 3.6-dev1 gives `-` at the close, when the response is gone. `%ST` is the same on both.
+- `%[status]` in a `log-format` gives the status of an answer the proxy made itself (`return`, `deny`, `tarpit`, `redirect`); HAProxy gives `-`, as the response is gone by then. Kept on purpose. For a server's answer both give the status; `%ST` and `%[txn.status]` give it on both for all of these.
+
 | what | HAProxy | Alcyon |
 |---|---|---|
 | `fc_err` (in `option httpslog`) | the connection error code (48 for a client that reset) | always `0` |
@@ -1775,3 +1777,13 @@ in drain. Both proxies do this; what they do next differs with `option redispatc
 | Alcyon | another server | another server |
 
 HAProxy's documentation of `option redispatch` describes what Alcyon does.
+
+## `http-request early-hint` before a `return` of nearly a buffer
+
+Kept on purpose: the client gets the answer the configuration asks for.
+
+HAProxy builds the final answer in the buffer the `103` still occupies, and answers 500 when it no
+longer fits; Alcyon sends the answer. Measured with a hint of about 200 bytes and the default
+`tune.bufsize`, the same over HTTP/1.1 and HTTP/2: up to 15,700 bytes of body both answer 200; at
+16,000, 16,100 and 16,229 HAProxy answers 500 and Alcyon 200. Without the hint both answer 200 to all
+of them.
