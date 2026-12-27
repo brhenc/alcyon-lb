@@ -30,7 +30,7 @@
 use std::cell::Cell;
 use std::panic;
 
-#[cfg(panic = "abort")]
+#[cfg(all(panic = "abort", not(kani)))]
 compile_error!("Alcyon contains a panic in one stream's run with `catch_unwind` (T447): build with `panic = \"unwind\"`");
 
 thread_local! {
