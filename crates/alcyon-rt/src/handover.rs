@@ -155,6 +155,15 @@ pub fn withdraw_all() {
     }
 }
 
+/// Drops the registered TCP listeners of `addr`: `shutdown frontend` closes the socket where
+/// it cannot be disconnected, and the duplicate held here would keep it listening.
+#[cfg(not(target_os = "linux"))]
+pub fn withdraw(addr: SocketAddr) {
+    if let Ok(mut g) = EXPOSED.lock() {
+        g.retain(|(kind, a, _)| *kind != Kind::Tcp || *a != addr);
+    }
+}
+
 /// Answers `_getsocks` on a CLI stream: sends every registered listener.
 ///
 /// # Errors

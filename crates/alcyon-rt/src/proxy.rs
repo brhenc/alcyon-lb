@@ -2516,7 +2516,8 @@ impl StreamCore {
     #[inline(never)]
     fn rep_window_of(&self, data: &[u8], facts: &ConnFacts) -> usize {
         match &self.strm.txn {
-            Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) => 0,
+            // (A full buffer is not held, as in [`Self::req_window`].)
+            Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) && !self.rep.is_full() => 0,
             Some(t) if facts.mode == Mode::Http => t.client_window(data),
             _ => data.len(),
         }
@@ -3841,6 +3842,21 @@ impl TcpSession {
         true
     }
 
+    /// The end of an HTTP/2 client's side of a tunnel that came in one read with its last data:
+    /// it goes once the data has. `h2_bridge_moves` saw the end while the data was still here,
+    /// and the stream does not always go through it again before it is over (T737).
+    #[cold]
+    pub fn end_h2_tunnel_request(&mut self) {
+        let ended = matches!(self.h2_role.as_deref(), Some(H2Role::Child(ch)) if ch.stream.body.done && !ch.reset);
+        if !ended || !self.core.req.is_empty() || !self.core.srv_state.can_write() || self.core.srv.is_none() {
+            return;
+        }
+        if let Some(t) = self.core.strm.txn.as_mut().filter(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
+            t.close_after = true;
+            self.core.end_tunnel_request();
+        }
+    }
+
     /// A finished tunnel's stream on an h2 server's connection is closed on both sides: the
     /// connection can carry another request.
     #[cold]
@@ -4555,7 +4571,9 @@ impl TcpSession {
             // Not before its rules have run: a server connection kept from the last
             // transaction is ready to take bytes the moment a head is parsed, and the
             // request would reach it unfiltered and unrewritten.
-            Some(t) if self.req_msg(t).holds_trailer(data, self.facts.bufsize) => 0,
+            // A full buffer is not held: nothing more would be read into it. It is one the head
+            // was checked in before it filled, and that was not made larger.
+            Some(t) if self.req_msg(t).holds_trailer(data, self.facts.bufsize) && !self.req.is_full() => 0,
             // A body the rules left without framing goes nowhere: the head alone (T442).
             Some(t) if t.req_rules_done && !t.local && t.error.is_none() && t.req_body_dropped => t.req.head_window(data),
             Some(t) if t.req_rules_done && !t.local && t.error.is_none() => t.req.window(data),
@@ -7814,6 +7832,11 @@ mod tests {
             let (srv, mut server) = UnixStream::pair().expect("pair");
             for s in [&cli, &srv, &client] {
                 s.set_nonblocking(true).expect("nonblocking");
+            }
+            // A UNIX socket's default buffer holds less than the response on a BSD.
+            for s in [&cli, &client, &srv, &server] {
+                rustix::net::sockopt::set_socket_send_buffer_size(s, 200_000).expect("SO_SNDBUF");
+                rustix::net::sockopt::set_socket_recv_buffer_size(s, 200_000).expect("SO_RCVBUF");
             }
             let mut s = super::TcpSession::new_with_mode(super::ClientSide::Fd(cli.into()), super::Mode::Tcp, Vec::new(), Vec::new(), super::Timeouts::default(), 0, now);
             s.attach_server(srv.into(), now);

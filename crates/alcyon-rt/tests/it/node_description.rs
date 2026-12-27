@@ -127,7 +127,7 @@ fn show_info_has_the_configured_node_and_description() {
 #[test]
 fn without_them_the_node_is_the_host_name_and_there_is_no_description() {
     let (alcyon, _) = start("", "");
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("hostname").trim().to_string();
+    let host = common::hostname();
     assert_eq!(lines_with(&cli(&alcyon.sock, "show info"), &["node:", "description:"]), [format!("node: {host}")]);
     assert!(lines_with(&cli(&alcyon.sock, "show info typed"), &[".description."]).is_empty());
     assert!(!cli(&alcyon.sock, "show info json").contains(r#""name":"description""#));

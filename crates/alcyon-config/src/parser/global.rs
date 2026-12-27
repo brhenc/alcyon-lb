@@ -22,6 +22,7 @@ pub(crate) fn parse_global_directive(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    super::platform::global_keyword(kw)?;
     match kw.text.as_str() {
         "nbthread" => {
             if tokens.len() < 2 {
@@ -3145,9 +3146,12 @@ fn stats_socket_addr(
         fam = Fam::Unix;
     }
     let not_acceptable = || err(format!("dgram-type address not acceptable in '{arg}'"));
+    if matches!(fam, Fam::Abns(_)) && !cfg!(target_os = "linux") {
+        return Err(err(format!("'{arg}' is not supported on this system")));
+    }
     match fam {
         Fam::Unix | Fam::Abns(_) => {
-            let max = if fam == Fam::Unix { 97 } else { 107 };
+            let max = if fam == Fam::Unix { super::address::UNIX_BIND_MAX_PATH } else { 107 };
             if rest.len() > max {
                 return Err(err(format!("socket path '{arg}' too long (max {max})")));
             }

@@ -1691,3 +1691,27 @@ count, measured on 3.6-dev1. They differ where Alcyon keeps its connections in a
 - The peak in use is noted when a connection is released, not when it is taken: after one of
   three clients aborts, `need_conn_est` may say 2 where HAProxy says 3. Health checks are not in it.
 - Connections held by sessions are published every 10 ms, so a gauge may be some 20 ms old.
+
+## FreeBSD and OpenBSD (T737)
+
+A keyword the system has nothing behind is refused at load, where HAProxy ignores or refuses it
+(`parser/platform.rs`):
+
+- Both: `abns@`, `abnsz@`, `tcp-ut`, `tcp-md5sig`, `tcp-ss`, `interface`, server `tfo`,
+  `tune.notsent-lowat.*`.
+- OpenBSD also: bind `tfo`, `defer-accept`, `cc`, `v4v6` (no IPv6 socket there takes IPv4
+  connections; HAProxy accepts the word and listens on IPv6 only), server `cc`, and the counts and
+  times of `clitcpka-*` and `srvtcpka-*`.
+
+As HAProxy there: a UNIX socket path has 93 bytes at most (97 on Linux); `silent-drop` lowers the
+TTL; `is_local` is 0; a client that resets its connection before it is accepted leaves no log line.
+
+Alcyon only:
+
+- OpenBSD spreads the TCP connections by one shared listener that every thread polls, as HAProxy
+  does. FreeBSD gives each thread its own socket in an `SO_REUSEPORT_LB` group.
+- OpenBSD does not spread datagrams over sockets: Alcyon hands a QUIC connection to a thread by a
+  keyed hash. The quinn mode of QUIC runs on one worker there.
+- No `MSG_MORE`: `filter bwlim-*` and split heads may leave in more, smaller segments.
+- Under a data limit (`ulimit -d`) too low for the configuration the start aborts; on Linux it is
+  refused with a message.

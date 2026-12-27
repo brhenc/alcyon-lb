@@ -739,6 +739,7 @@ fn http_check_connection_reset_is_a_socket_error() {
 
 /// A connection that fails at once (the broadcast address is unreachable) names its step.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD reports another error for this address, in HAProxy too")]
 fn tcp_check_unreachable_server_fails_at_the_connect() {
     let srv: SocketAddr = "255.255.255.255:9".parse().unwrap();
     let line = check_line("", "tcp", &tcp_body(srv, "  tcp-check connect\n  tcp-check expect string x", "300ms"));

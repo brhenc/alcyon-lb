@@ -77,21 +77,9 @@ impl Drop for Alcyon {
     }
 }
 
-fn children(pid: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-        for t in tasks.flatten() {
-            let text = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
-            out.extend(text.split_whitespace().filter_map(|s| s.parse::<u32>().ok()));
-        }
-    }
-    out
-}
+use common::children;
 
-fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z ")
-}
+use common::alive;
 
 fn sig(pid: u32, s: rustix::process::Signal) {
     if let Some(p) = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw) {
@@ -194,6 +182,7 @@ fn drain(rx: &UdpSocket, within: Duration) -> String {
 /// the sockets, and once the old worker is stopping it no longer takes messages from them,
 /// even while it stays alive to finish a connection.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "finds the threads by name in /proc")]
 fn a_log_forward_section_does_not_stop_a_reload() {
     let dir = tmpdir("lf");
     let sock = dir.join("m.sock");

@@ -346,6 +346,7 @@ pub(crate) fn parse_server(
             i = last + 1;
             continue;
         }
+        super::platform::server_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "check" => check = true,
             "no-check" => check = false,
@@ -1710,6 +1711,7 @@ fn parse_default_server_settings(
             i = last + 1;
             continue;
         }
+        super::platform::server_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "check" => cfg.check = true,
             "no-check" => cfg.check = false,

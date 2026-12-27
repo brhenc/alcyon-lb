@@ -1574,6 +1574,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             i = last + 1;
             continue;
         }
+        super::platform::bind_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "ssl" => {
                 bind.ssl = true;
@@ -2504,6 +2505,7 @@ pub(crate) fn parse_tcpka_cnt(
     needed: TcpkaCap,
     name: &str,
 ) -> Result<(), ConfigError> {
+    super::platform::keepalive_keyword(kw)?;
     let cnt = parse_tcpka_cnt_value(tokens, kw)?;
     tcpka_cap_warning(kw, section, needed, name);
     if let Some(t) = target {
@@ -2523,6 +2525,7 @@ pub(crate) fn parse_tcpka_time(
     needed: TcpkaCap,
     name: &str,
 ) -> Result<(), ConfigError> {
+    super::platform::keepalive_keyword(kw)?;
     let secs = parse_tcpka_time_value(tokens, kw)?;
     tcpka_cap_warning(kw, section, needed, name);
     if let Some(t) = target {

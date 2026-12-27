@@ -114,6 +114,7 @@ fn talk_once(addr: SocketAddr, data: &str) -> (End, bool) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "expects the source 127.0.0.1 towards other loopback addresses, a BSD takes the destination's")]
 fn a_content_condition_is_decided_as_soon_as_no_data_can_change_it() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let server_addr = server.local_addr().unwrap();

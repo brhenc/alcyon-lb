@@ -55,7 +55,7 @@ fn stats_sockets_exist_when_the_frontend_port_first_accepts() {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut accepted = false;
         while Instant::now() < deadline {
-            if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            if crate::common::accepts(addr, Duration::from_millis(200)) {
                 accepted = true;
                 break;
             }
@@ -85,7 +85,7 @@ fn an_unbindable_stats_socket_stops_the_start_before_any_port_listens() {
         if let Some(st) = child.try_wait().expect("wait") {
             break st;
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+        if crate::common::accepts(addr, Duration::from_millis(50)) {
             accepted = true;
         }
         if Instant::now() > deadline {

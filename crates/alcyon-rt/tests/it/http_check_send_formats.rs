@@ -81,7 +81,7 @@ fn capture(status: &'static str) -> (SocketAddr, Seen) {
 }
 
 fn hostname() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/hostname").expect("hostname").trim().to_string()
+    common::hostname()
 }
 
 /// The last request in `seen` containing `marker`.

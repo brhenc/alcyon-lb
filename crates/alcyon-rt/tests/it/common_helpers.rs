@@ -52,6 +52,7 @@ fn a_free_port_is_bindable() {
 /// bind, as `alcyon` and `HAProxy` do, is found by the name it has now.
 /// A connection in the backlog is not taken, nor is one with bytes the other end has not read.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "netstat does not tell a connection in the backlog from an accepted one")]
 fn wait_taken_returns_once_the_connection_is_accepted_and_read() {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
@@ -80,6 +81,7 @@ fn wait_taken_returns_once_the_connection_is_accepted_and_read() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "netstat does not tell a bound UNIX socket from a listening one")]
 fn wait_bound_tells_a_listening_socket_from_a_bound_one() {
     use rustix::net::{AddressFamily, SocketType};
     let dir = tempfile::tempdir().unwrap();

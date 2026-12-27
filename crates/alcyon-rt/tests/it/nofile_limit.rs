@@ -84,14 +84,6 @@ fn spawn_with(tag: &str, nofile: &str, global: &str, fe: SocketAddr, stderr: Std
     Alcyon { child, dir }
 }
 
-/// utime + stime of `pid`, in clock ticks.
-fn cpu_ticks(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
-    let rest = stat.rsplit_once(')').expect("comm").1;
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    f[11].parse::<u64>().expect("utime") + f[12].parse::<u64>().expect("stime")
-}
-
 /// The soft limit on open files of `pid`.
 fn soft_nofile(pid: u32) -> u64 {
     let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).expect("limits");
@@ -130,9 +122,9 @@ fn out_of_fds_on_accept_the_listener_pauses_and_resumes() {
     // More clients than the process has descriptors: it runs out on accept.
     let clients: Vec<TcpStream> = (0..200).map(|_| TcpStream::connect(fe).expect("connect")).collect();
     thread::sleep(Duration::from_millis(500));
-    let before = cpu_ticks(alcyon.pid());
+    let before = common::cpu_ticks(alcyon.pid());
     thread::sleep(Duration::from_secs(2));
-    let used = cpu_ticks(alcyon.pid()) - before;
+    let used = common::cpu_ticks(alcyon.pid()) - before;
     // HAProxy: 0. Spinning on accept is ~200 (a whole CPU at 100 ticks a second).
     assert!(used < 40, "alcyon used {used} clock ticks in 2 s while out of fds: it is spinning on accept");
 

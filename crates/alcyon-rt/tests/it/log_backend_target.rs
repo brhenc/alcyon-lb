@@ -80,7 +80,7 @@ fn send_requests(fe: SocketAddr, paths: &[&str]) {
 fn wait_listening(addr: SocketAddr) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+        if crate::common::accepts(addr, Duration::from_millis(100)) {
             return true;
         }
         thread::sleep(Duration::from_millis(20));

@@ -175,6 +175,7 @@ fn while_unread(s: &Setup, c: &mut impl Write, req: &[u8]) -> (Duration, u64) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn html_page_is_streamed_with_bounded_memory() {
     let s = start("html");
     let mut a = TcpStream::connect(s.st).expect("connect");
@@ -214,6 +215,7 @@ fn html_page_is_streamed_with_bounded_memory() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn http10_page_is_streamed_unframed_and_closed() {
     let s = start("h10");
     let mut a = TcpStream::connect(s.st).expect("connect");
@@ -241,6 +243,7 @@ fn http10_page_is_streamed_unframed_and_closed() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn cli_show_stat_is_streamed_with_bounded_memory() {
     let s = start("cli");
     let mut c = UnixStream::connect(&s.sock).expect("cli");
@@ -523,6 +526,7 @@ fn h2_page_streamed<S: Read + Write>(s: &Setup, h: &mut H2<S>, what: &str) -> Ve
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn h2c_page_is_streamed_with_bounded_memory() {
     let s = start("h2c");
     let c = TcpStream::connect(s.st).expect("connect");
@@ -533,6 +537,7 @@ fn h2c_page_is_streamed_with_bounded_memory() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn h2_tls_page_is_streamed_with_bounded_memory() {
     let s = start_full("h2tls", "", BACKENDS, PER, true, false);
     let mut h = H2::open(tls_h2(&s), None);
@@ -546,6 +551,7 @@ fn h2_tls_page_is_streamed_with_bounded_memory() {
 /// comes: the page waits in no more than a buffer, another stream of the connection is
 /// answered meanwhile, and the dump goes on as the window opens.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn an_h2_page_waits_for_a_closed_window_in_a_buffer() {
     let s = start("h2win");
     let c = TcpStream::connect(s.st).expect("connect");
@@ -707,6 +713,7 @@ fn an_h2_head_gets_the_head_alone() {
 /// QUIC send buffers, not by the page, and the plain request is answered meanwhile. Skipped
 /// where curl has no HTTP/3.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "measures the peak memory of the process in /proc")]
 fn h3_page_is_streamed_with_bounded_memory() {
     let has_h3 = Command::new("curl").arg("-V").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("HTTP3"));
     if !has_h3 {

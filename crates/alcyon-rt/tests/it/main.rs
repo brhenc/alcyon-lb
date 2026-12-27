@@ -18,6 +18,7 @@
 mod common;
 
 mod address_prefixes;
+#[cfg(target_os = "linux")]
 mod bind_abns;
 mod aborted_client_waiting_for_server;
 mod add_server_family;
@@ -56,6 +57,7 @@ mod use_server_log_format;
 mod use_server_unresolved;
 mod table_swap;
 mod tcp_md5sig;
+#[cfg(target_os = "linux")]
 mod tcp_keepalive;
 mod access_log;
 mod access_log_states;
@@ -121,6 +123,7 @@ mod bind_maxconn;
 mod bind_name;
 mod bind_options_per_bind;
 mod bind_nice;
+#[cfg(target_os = "linux")]
 mod bind_socket_options;
 mod bind_all_first;
 mod late_request_end;
@@ -141,6 +144,8 @@ mod stats_page_headers;
 mod stats_page_streaming;
 mod cold_start_timers;
 mod body_after_head_rewrite;
+#[cfg(not(target_os = "linux"))]
+mod bsd;
 mod buffer_wait;
 mod builtin_error_wire;
 mod tls_tx_idle;
@@ -166,6 +171,7 @@ mod server_non_stick;
 mod server_name_from_errors;
 mod server_socks4;
 mod socks4_host;
+#[cfg(target_os = "linux")]
 mod server_cc_tcp_ut;
 mod server_state_log;
 mod stats_file;
@@ -281,6 +287,7 @@ mod config_warnings_text;
 mod conn_counters;
 mod conn_fetches;
 mod fs_id_fetch;
+#[cfg(target_os = "linux")]
 mod connect_retry_fd_release;
 mod connect_target_validation;
 mod connection_tokens;
@@ -756,6 +763,7 @@ mod stream_timeouts;
 mod strftime_specifiers;
 mod struct_sizes;
 mod syslog;
+#[cfg(target_os = "linux")]
 mod systemd_notify;
 mod table_converters;
 mod pause_rule;
@@ -892,6 +900,7 @@ mod server_redir;
 mod server_redir_self_path;
 mod server_port_offset;
 mod server_template_from;
+#[cfg(target_os = "linux")]
 mod tos_mark_actions;
 mod stats_backend_local_reply;
 mod zero_warning_quiet;
@@ -899,6 +908,7 @@ mod global_grace;
 mod tune_renice;
 mod req_hdr_names_restrict;
 mod send_name_header;
+#[cfg(target_os = "linux")]
 mod tune_socket_buffers;
 mod chunked_body_abort_forward;
 mod ssl_bc_curve_key;

@@ -629,9 +629,23 @@ pub fn prewarm_worker_id() {
 
 fn worker_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(not(target_os = "linux"))]
+    return ID.get_or_init(random_uuid);
+    #[cfg(target_os = "linux")]
     ID.get_or_init(|| {
         std::fs::read_to_string("/proc/sys/kernel/random/uuid").map(|u| u.trim().to_string()).unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".to_string())
     })
+}
+
+/// A version 4 UUID from `/dev/urandom`.
+#[cfg(not(target_os = "linux"))]
+fn random_uuid() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    let v = (u128::from_be_bytes(b) & !(0xf << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62);
+    let h = format!("{v:032x}");
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 /// The `show info` fields in HAProxy's order. Fields HAProxy leaves out when unset

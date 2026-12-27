@@ -394,6 +394,12 @@ thread_local! {
 /// T326: the host name, read once (`HAProxy` reads it at startup), for `hostname`.
 static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// Gives the `hostname` fetch its value where there is no `/proc` to read it from.
+#[cfg(not(target_os = "linux"))]
+pub fn set_hostname(name: String) {
+    let _ = HOSTNAME.set(Some(name));
+}
+
 /// The stream state `when()` conditions read (`sample_conv_when`, src/sample.c).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamFacts {
