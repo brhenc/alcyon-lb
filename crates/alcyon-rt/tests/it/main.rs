@@ -35,6 +35,7 @@ mod hash_balance_factor;
 mod hash_preserve_affinity_maxqueue;
 mod queue_of_a_server;
 mod authenticated_conn;
+mod server_conn_each;
 mod proxy_header_redispatch;
 mod host_name;
 mod http_check_disable_on_404;
