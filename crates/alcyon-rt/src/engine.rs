@@ -25,7 +25,7 @@ use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
 use crate::txn::{ClientMethod, MsgState};
-use crate::proxy::{sess_flags, ClientProto, FIN_SRV, NOLINGER_SRV, RESET_SRV, TcpSession, Timeouts};
+use crate::proxy::{sess_flags, ClientProto, FIN_SRV, NOLINGER_SRV, PRIVATE_SRV, RESET_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
 use alcyon_proto::endpoint::ScState;
@@ -3237,8 +3237,6 @@ pub(crate) trait StreamSlot {
     fn set_stats_done(&mut self, v: bool);
     /// Whether the session speaks HTTP/2 to its client (owner or child).
     fn is_h2(&self) -> bool;
-    /// Whether the last server was preferred after a 401.
-    fn prefer_last_401(&self) -> bool;
     /// Whether the stream is a child of an HTTP/2/3 connection.
     fn is_h2_child(&self) -> bool;
     /// Whether the stream's server connection is kept (not counted).
@@ -3361,10 +3359,6 @@ impl StreamSlot for SessionEntry {
     #[inline(always)]
     fn is_h2(&self) -> bool {
         self.sess.is_h2()
-    }
-    #[inline(always)]
-    fn prefer_last_401(&self) -> bool {
-        self.sess.prefer_last_401()
     }
     #[inline(always)]
     fn is_h2_child(&self) -> bool {
@@ -15143,8 +15137,10 @@ fn release_server<S: StreamSlot>(
             && matches!(s.core().srv_state, ScState::Ready | ScState::Established)
             // A tunnel whose SOCKS4 handshake has not finished cannot be pooled.
             && !s.core().socks4_active()
-            // A connection that opened with a PROXY header speaks for this client only.
+            // A connection that opened with a PROXY header speaks for this client only, and so
+            // does one the server authenticated.
             && !s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
+            && s.core().bc_flags & PRIVATE_SRV == 0
             // A TLS session goes to the pool with its socket, once it is established.
             && s.core().srv_xprt.is_ready()
             // An h2 connection with no stream open and no GOAWAY (T540).
@@ -15239,7 +15235,7 @@ fn release_server<S: StreamSlot>(
     s.route_mut().target_server_idx = None;
     s.core_mut().target_addr = None;
     s.core_mut().bc_src = None;
-    s.core_mut().bc_flags &= !(FIN_SRV | RESET_SRV);
+    s.core_mut().bc_flags &= !(FIN_SRV | RESET_SRV | PRIVATE_SRV);
     s.core_mut().bc_err = None;
     s.route_mut().srv_served = 0;
     s.core_mut().srv_state = ScState::Init;
@@ -15276,6 +15272,13 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
     t.srv_exp = std::mem::replace(&mut f.srv_exp, Tick::ETERNITY);
     t.conn_exp = std::mem::replace(&mut f.conn_exp, Tick::ETERNITY);
     t.srv_cant_recv = f.srv_cant_recv;
+    // Whose connection it is goes with it; that the session prefers its last server
+    // (`SESS_FL_PREFER_LAST`) stays the session's.
+    t.bc_flags = t.bc_flags & !PRIVATE_SRV | f.bc_flags & PRIVATE_SRV;
+    f.bc_flags &= !PRIVATE_SRV;
+    if f.prefer_last_401() {
+        t.set_prefer_last_401(true);
+    }
     t.flags.set_to(sess_flags::SEND_PROXY_PREPENDED, f.flags.take(sess_flags::SEND_PROXY_PREPENDED));
     t.send_proxy_header = std::mem::take(&mut f.send_proxy_header);
     t.target_addr = f.target_addr.take();
@@ -17777,7 +17780,7 @@ impl EngineDispatcher<'_> {
         // `backend.c`: measured, 26 server connections for 26 client sessions, T533).
         let be = proxies.get(s.route().srv_backend_idx);
         let private = s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
-            || s.prefer_last_401()
+            || s.core().bc_flags & PRIVATE_SRV != 0
             || be.is_some_and(|p| {
                 p.http_reuse == alcyon_config::HttpReuse::Never || (p.http_reuse == alcyon_config::HttpReuse::Safe && s.core().srv_xprt.is_h2())
             });
@@ -19463,6 +19466,7 @@ impl EngineDispatcher<'_> {
             let name: &[u8] = if status == 401 { b"www-authenticate" } else { b"proxy-authenticate" };
             if Self::authenticate_is_ntlm(&entry.sess.rep.readable()[..total_hdr_len], name) {
                 entry.sess.set_prefer_last_401(true);
+                entry.sess.bc_flags |= PRIVATE_SRV;
             }
         }
         // The head counts what its HTX holds (T265): the data, 40 bytes and 8 per block, not the
@@ -23348,6 +23352,7 @@ impl EngineDispatcher<'_> {
             // all (`pool-max-conn`, `pool-purge-delay`), that is this one, and the round trip is skipped.
             // An h2 connection under `safe` is the session's own, as under `never` (T540).
             let alone = proxies[be_idx].http_reuse == alcyon_config::HttpReuse::Never
+                || entry.sess.bc_flags & PRIVATE_SRV != 0
                 || (proxies[be_idx].http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2())
                 || (idle_pool.is_empty()
                     && cookie_server
