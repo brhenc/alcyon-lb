@@ -9,16 +9,19 @@ use crate::rate::SlidingRate;
 use crate::server_key::{KeyCell, ServerKeyType};
 use ebtree::{Eb32Tree, EbMbTree};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+#[cfg(loom)]
+use crate::sync_types::Poison as _;
+use crate::sync_types::{now, AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 mod sync;
 pub use sync::{Change, LearnError, SharedEntry};
 
-const SHARDS: usize = 32;
+const SHARDS: usize = if cfg!(loom) { 2 } else { 32 };
 /// Slots are allocated by chunks of 256, when the first entry of a chunk is created.
-const CHUNK_SHIFT: usize = 8;
+const CHUNK_SHIFT: usize = if cfg!(loom) { 1 } else { 8 };
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 /// From this many slots on a shard takes them by the chunk: what the shards then hold unused is a
 /// small part of the table.
@@ -522,6 +525,7 @@ impl StickSlot {
 }
 
 // Three cache lines: a table of millions of entries is mostly this.
+#[cfg(not(loom))]
 const _: () = assert!(std::mem::size_of::<StickSlot>() <= 192);
 
 #[repr(C, align(64))]
@@ -591,7 +595,7 @@ impl SlotSlab {
     fn init_chunk(c: usize, cap: usize, cfg: &StickTableConfig, needs_fine: bool) -> Box<[StickSlot]> {
         let start = c * CHUNK_SIZE;
         let len = CHUNK_SIZE.min(cap - start);
-        let now = Instant::now();
+        let now = now();
         let mut slots = Vec::with_capacity(len);
         for _ in 0..len {
             slots.push(StickSlot::new_free(cfg, needs_fine, now));
@@ -939,7 +943,7 @@ impl StickTable {
         Self {
             config,
             key_len: usize::MAX,
-            epoch: Instant::now(),
+            epoch: now(),
             shards: shards.into_boxed_slice(),
             slab,
             evict_cursor: AtomicUsize::new(0),
@@ -990,7 +994,7 @@ impl StickTable {
 
     #[inline]
     fn now_pair(&self) -> (Instant, u64) {
-        self.pair_at(Instant::now())
+        self.pair_at(now())
     }
 
     /// `now` with its distance in ns to the table's epoch, by which the entries are dated.
@@ -1096,7 +1100,7 @@ impl StickTable {
         key: &K,
         handle: &mut Option<EntryHandle>,
     ) -> Result<(EntryPin<'_>, Instant, u64), StickTableError> {
-        self.pin_handle_or_key_at(key, handle, Instant::now())
+        self.pin_handle_or_key_at(key, handle, now())
     }
 
     #[inline]
@@ -1773,7 +1777,7 @@ impl StickTable {
             return Ok(None);
         };
         let slot = pin.slot();
-        let now = Instant::now();
+        let now = now();
         let touch_ns = slot.last_touch_ns.load(Ordering::Acquire);
         if self.is_expired_ns(now, touch_ns) {
             return Ok(None);
@@ -1890,7 +1894,7 @@ impl StickTable {
     ///
     /// Returns [`StickTableError::LockPoisoned`] if lock acquisition fails.
     pub fn dump_entries(&self) -> Result<Vec<(StickKey, StickEntryData)>, StickTableError> {
-        let now = Instant::now();
+        let now = now();
         let mut result = Vec::new();
         for shard in &self.shards {
             let guard = shard.lock.read().map_err(map_lock_err)?;
@@ -1914,7 +1918,7 @@ impl StickTable {
     /// created or removed between two calls may be missed, none is given twice.
     #[must_use]
     pub fn dump_from(&self, from: usize, max: usize) -> (Vec<(StickKey, StickEntryData)>, Option<usize>) {
-        let now = Instant::now();
+        let now = now();
         let high = self.slab.high_water();
         let mut out = Vec::new();
         let mut i = from;
