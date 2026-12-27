@@ -59,13 +59,18 @@ fn origin() -> SocketAddr {
 
 /// `fe`: lines of the frontend and of the `listen`; `be`: of the backend and of the `listen`.
 fn start(name: &str, mode: &str, fe: &str, be: &str) -> Proxy {
+    start_with(name, "", mode, fe, be)
+}
+
+/// The same with a line in `global`.
+fn start_with(name: &str, global: &str, mode: &str, fe: &str, be: &str) -> Proxy {
     let dir = std::env::temp_dir().join(format!("stot-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("directory");
     let at = [common::reserve_addr(), common::reserve_addr()];
     let sock = dir.join("cli.sock");
     let cfg = format!(
-        "global\n  nbthread 1\n  stats socket {} level admin\ndefaults\n  mode {mode}\n  timeout connect 200ms\n  timeout client 9s\n  \
+        "global\n  nbthread 1\n  stats socket {} level admin\n{global}defaults\n  mode {mode}\n  timeout connect 200ms\n  timeout client 9s\n  \
          timeout server 9s\n  timeout tunnel 9s\nfrontend f\n  bind {}\n{fe}  default_backend b\nbackend b\n{be}listen l\n  bind {}\n{fe}{be}",
         sock.display(),
         at[0],
@@ -243,13 +248,17 @@ fn what_a_listen_answers_itself_is_no_session() {
     }
 }
 
-/// A server with `redir` answers without a connection: a session of it all the same.
+/// A server with `redir` answers without a connection: a session of it all the same, also where
+/// each thread has its own counters (Alcyon's setting).
 #[test]
 fn a_server_redirect_counts() {
-    let p = start("redir", "http", "", &format!("  server s {} redir http://x\n", origin()));
-    for (i, px) in NAMES.into_iter().enumerate() {
-        let mut c = p.client(i, &get("/"));
-        assert!(c.read(&mut [0; 4096]).expect("answer") > 0);
-        p.sees("redir", px, Some((1, true)), (1, true));
+    let own = if std::env::var_os("T281_ORACLE").is_none() { "  tune.alcyon.counters per-thread\n" } else { "" };
+    for (name, global) in [("redir", ""), ("redir-own", own)] {
+        let p = start_with(name, global, "http", "", &format!("  server s {} redir http://x\n", origin()));
+        for (i, px) in NAMES.into_iter().enumerate() {
+            let mut c = p.client(i, &get("/"));
+            assert!(c.read(&mut [0; 4096]).expect("answer") > 0);
+            p.sees(name, px, Some((1, true)), (1, true));
+        }
     }
 }
