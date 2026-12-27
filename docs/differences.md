@@ -1699,11 +1699,9 @@ count, measured on 3.6-dev1. They differ where Alcyon keeps its connections in a
 ## Server connections that belong to one client (T763, T764)
 
 Under `http-reuse never`, and once a server has answered 401 or 407 with an NTLM or Negotiate
-challenge, a server connection serves its client only, as in HAProxy. HAProxy's session keeps one
-or more such connections for every server it has used (`max-session-srv-conns`, which Alcyon does not
-know); Alcyon's keeps the last one. So a client whose requests go to several servers in turn
-opens a connection per request under `never`, and logs in again when it comes back to a server.
-An HTTP/3 client's session keeps none: NTLM through HTTP/3 does not complete.
+challenge, a server connection serves its client only, as in HAProxy: the client's session keeps one
+or more for every server it has used, `max-session-srv-conns` idle ones at most (default 5), and they
+end with it. HTTP/2 and HTTP/3 clients too.
 
 ## FreeBSD and OpenBSD (T737)
 

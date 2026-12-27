@@ -1350,6 +1350,7 @@ fn srv_fill(it: &SrvItem, p: u32, s: u32, opts: &ResolveOpts, proxies: &crate::t
         let port_change = old.port() != it.port || old.port() == 0;
         if ip_change || port_change {
             me.set_addr(SocketAddr::new(ip, it.port));
+            crate::track::close_idle(pi, si);
             let mut msg = format!("{}/{srv}: ", px.name);
             if ip_change {
                 let from = if old.ip().is_unspecified() { "(none)".to_string() } else { old.ip().to_string() };
@@ -1368,6 +1369,7 @@ fn srv_fill(it: &SrvItem, p: u32, s: u32, opts: &ResolveOpts, proxies: &crate::t
         }
     } else if old.port() != it.port {
         me.set_addr(SocketAddr::new(old.ip(), it.port));
+        crate::track::close_idle(pi, si);
     }
     if px.server_srv_fqdn(si).is_none() {
         if it.target.is_empty() || it.target.len() > 255 || it.target.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')) {
@@ -1530,6 +1532,7 @@ fn server_answer(r: &mut Resolution, k: usize, by: &str, holds: &Holds, now: Ins
             // `srv_update_addr` (the line where an answer becomes the server's address).
             let old = me.and_then(|m| m.addr()).unwrap_or_else(|| SocketAddr::new(ip, 0));
             srv_of(px, s).set_addr(SocketAddr::new(ip, old.port()));
+            crate::track::close_idle(p, s);
             let from = cur.map_or_else(|| "(none)".to_string(), |c| c.to_string());
             let srv = srv_of(px, s).name();
             log(p, LogLevel::Notice, &format!("{}/{srv}: IP changed from '{from}' to '{ip}' by '{by}'.", px.name), true);

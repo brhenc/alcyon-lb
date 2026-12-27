@@ -35,6 +35,7 @@ mod hash_balance_factor;
 mod hash_preserve_affinity_maxqueue;
 mod queue_of_a_server;
 mod authenticated_conn;
+mod own_conns;
 mod server_conn_each;
 mod session_totals;
 mod proxy_header_redispatch;

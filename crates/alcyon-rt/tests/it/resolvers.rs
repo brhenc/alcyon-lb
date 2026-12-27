@@ -67,7 +67,7 @@ fn start(ns: impl std::fmt::Display, extra: &str, servers: &str, global: &str) -
     );
     let mut f = NamedTempFile::new().expect("tmp");
     f.write_all(text.as_bytes()).expect("write cfg");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    let mut child = Command::new(std::env::var_os("T281_ORACLE").unwrap_or_else(|| env!("CARGO_BIN_EXE_alcyon").into()))
         .arg("-f")
         .arg(f.path())
         .stdout(Stdio::piped())
@@ -346,6 +346,40 @@ fn an_answer_reaches_every_worker() {
         c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         assert_eq!(get(&mut c), "127.0.0.2");
     }
+}
+
+/// `srv_cleanup_connections` (T764): the idle connections to a server end when an answer
+/// moves it, without another request, and also when its SRV record is gone.
+#[test]
+fn idle_connections_end_when_the_server_moves() {
+    let ends = |alcyon: &Alcyon, port: u16, change: &dyn Fn()| {
+        let mut c = TcpStream::connect(alcyon.fe).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        assert_eq!(get(&mut c), "127.0.0.1");
+        let there = || common::established_to(&[SocketAddr::from(([127, 0, 0, 1], port))]);
+        assert_eq!(there(), 1, "the server connection is kept");
+        change();
+        let end = Instant::now() + Duration::from_secs(4);
+        while there() != 0 {
+            assert!(Instant::now() < end, "still there");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let keep = "  timeout resolve 200ms\n  hold obsolete 200ms\n";
+    for reuse in ["safe", "never"] {
+        let (port, _, _) = two_backends();
+        let dns = FakeDns::start();
+        dns.set("a1.test", Zone::A(vec![Ipv4Addr::LOCALHOST]));
+        let alcyon = start(dns.addr, keep, &format!("  http-reuse {reuse}\n  server s1 a1.test:{port} resolvers r\n"), "");
+        alcyon.wait_state("s1", "127.0.0.1 2 0", 3);
+        ends(&alcyon, port, &|| dns.set("a1.test", Zone::A(vec![Ipv4Addr::new(127, 0, 0, 2)])));
+    }
+    let (port, _, _) = two_backends();
+    let dns = FakeDns::start();
+    dns.set(SRV, srv_zone(&[(512, port, "t1.test", Some([127, 0, 0, 1]))]));
+    let alcyon = start(dns.addr, keep, &srv_template(1, ""), "");
+    alcyon.wait_srv("srv1", &format!("127.0.0.1 2 64 2 1 t1.test {port} {SRV}"), 3);
+    ends(&alcyon, port, &|| dns.set(SRV, srv_zone(&[(512, 1, "t2.test", Some([127, 0, 0, 2]))])));
 }
 
 /// Item 3 of the task: a health check follows the resolved address (it read the address

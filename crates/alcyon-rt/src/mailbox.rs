@@ -38,6 +38,9 @@ pub enum Msg {
     /// `be` and reply how many of its streams and queued requests it still has. T637 S6a,
     /// `del backend`: `srv` is `None`, and the count is the backend's (`beconn` and its queue).
     Retire { be: usize, srv: Option<usize>, gather: Arc<Gather<u64>> },
+    /// Server `srv` of backend `be` went into maintenance or has a new address: close this
+    /// worker's idle connections to it (`srv_cleanup_connections`, T764).
+    CloseIdle { be: usize, srv: usize },
     /// To worker 0: a `do-resolve` question its sections answer (T489).
     DoResolve(alcyon_alloc::PoolBox<Box<crate::resolvers::DrMsg>>),
     /// Back to the worker that asked: the answer, for its cache and the waiting stream.
@@ -63,7 +66,7 @@ impl Msg {
             Msg::ResumeFrontend(_, g) => g.reply(wid, ()),
             Msg::StopFrontend(_, g) => g.reply(wid, ()),
             // The stream that asked gives up at its deadline.
-            Msg::Wake(_) | Msg::DoResolve(_) | Msg::DoResolved(_) => {}
+            Msg::Wake(_) | Msg::CloseIdle { .. } | Msg::DoResolve(_) | Msg::DoResolved(_) => {}
         }
     }
 }
