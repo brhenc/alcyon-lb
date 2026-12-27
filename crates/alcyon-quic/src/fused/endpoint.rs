@@ -594,16 +594,16 @@ impl FusedEndpoint {
     #[cold]
     fn send_version_negotiation(&mut self, remote: SocketAddr, local_ip: Option<IpAddr>, dcid: &[u8], scid: &[u8]) {
         let mut first = [0u8; 1];
-        if provider::fill_random(provider::active(), &mut first).is_err() {
-            return;
-        }
+        let random = provider::fill_random(provider::active(), &mut first);
         let mut data = vec![first[0] | 0x80, 0, 0, 0, 0];
         for cid in [scid, dcid] {
             data.push(u8::try_from(cid.len()).unwrap_or(0));
             data.extend_from_slice(cid);
         }
         data.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
-        self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
+        if random.is_ok() {
+            self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
+        }
     }
 
     /// What became of a datagram whose connection was closed a moment ago, if it was.
@@ -639,12 +639,11 @@ impl FusedEndpoint {
         let size = if len <= 43 { len - 1 } else { MIN_RESET_LEN };
         let mut data = vec![0u8; size];
         let random = size - 16;
-        if provider::fill_random(provider::active(), &mut data[..random]).is_err() {
-            return;
+        if provider::fill_random(provider::active(), &mut data[..random]).is_ok() {
+            data[0] = (data[0] & 0x3f) | 0x40;
+            data[random..].copy_from_slice(&self.reset_key.reset_token(&dcid));
+            self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
         }
-        data[0] = (data[0] & 0x3f) | 0x40;
-        data[random..].copy_from_slice(&self.reset_key.reset_token(&dcid));
-        self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
     }
 
     fn send_retry(

@@ -89,3 +89,34 @@ fn packets_of_no_connection_are_answered_as_haproxy_does() {
     assert!(up, "the proxy did not start");
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// `tune.quic.sec.stateless-reset-rate`: no more resets than that in a second.
+#[test]
+fn no_more_resets_than_the_configured_rate() {
+    let (fe, tcp) = (common::reserve_addr(), common::reserve_addr());
+    let crt = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/certs/localhost.pem");
+    let cfg = format!(
+        "global\n nbthread 1\n tune.quic.sec.stateless-reset-rate 2\n\
+         defaults\n mode http\n timeout connect 2s\n timeout client 2s\n timeout server 2s\n\
+         frontend f\n bind {tcp}\n bind quic4@{fe} ssl crt {crt} alpn h3\n http-request return status 200\n"
+    );
+    let dir = tempfile::tempdir().expect("a directory");
+    let path = dir.path().join("c.cfg");
+    std::fs::write(&path, &cfg).expect("write the configuration");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_owned());
+    let mut p = Command::new(bin).arg("-db").arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("start the proxy");
+    let up = common::wait_config(&cfg);
+    let s = UdpSocket::bind("127.0.0.1:0").expect("a client");
+    s.connect(fe).expect("connect");
+    s.set_read_timeout(Some(Duration::from_millis(500))).expect("set a timeout");
+    let mut pkt = [5u8; 100];
+    pkt[0] = 0x40;
+    let start = std::time::Instant::now();
+    (0..40).for_each(|_| drop(s.send(&pkt)));
+    let got = std::iter::from_fn(|| s.recv(&mut [0u8; 1500]).ok()).count();
+    let seconds = usize::try_from(start.elapsed().as_secs()).expect("small") + 2;
+    common::stop(&mut p);
+    assert!(up, "the proxy does not listen");
+    // The packets may fall in two periods of a second, or more on a slow machine.
+    assert!((2..=2 * seconds).contains(&got), "{got} resets to 40 packets");
+}

@@ -2379,18 +2379,18 @@ pub struct QuicConnection {
 /// (a firewall rule, no route, port 0) is lost alone, as on a network: `sendmmsg` stops at it, and
 /// those behind it are other clients'.
 fn send_all(socket: &DgramSocket, msgs: &[DgramOut]) -> (usize, bool) {
-    let (mut at, mut sent) = (0, 0);
-    while at < msgs.len() {
+    let (mut at, mut sent, mut full) = (0, 0, false);
+    while at < msgs.len() && !full {
         match socket.send_batch(&msgs[at..]) {
-            Ok(0) => return (sent, true),
             Ok(n) => {
                 at += n;
                 sent += n;
+                full = n == 0;
             }
             Err(_) => at += 1,
         }
     }
-    (sent, false)
+    (sent, full)
 }
 
 #[cfg(test)]
