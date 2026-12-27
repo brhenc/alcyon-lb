@@ -1717,6 +1717,8 @@ What is different, on purpose:
   the threads of a group on the group's first CPU.
 - **`cpu-policy first-usable-node`** respects `cpu-affinity`. HAProxy 3.6-dev1 ignores it, loses a CPU
   with `per-thread` and stops with `per-ccx`.
+- **Threads that may use every online CPU** are left as the system started them. HAProxy 3.6-dev1 lists
+  the online CPUs for them, so its threads stay off a CPU that is switched on later.
 - **`threads-per-core 1` with `cpu-affinity per-ccx`** spreads a group's threads over all its caches.
   HAProxy 3.6-dev1 puts them all on the first one.
 - **CPUs without an L3 next to CPUs with one** are left out of the groups made per cache. HAProxy
