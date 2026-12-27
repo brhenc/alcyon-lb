@@ -99,8 +99,6 @@ pub(crate) const UNIMPLEMENTED_SERVER_KEYWORDS: &[ServerKeyword] = &[
     // `socks4.rs`, `engine.rs` and `check.rs`.
     // src/cfgparse-ssl.c: the rest is implemented in `server.rs` (`parse_server_ssl_keyword`).
     kw!("allow-0rtt", Arg::None, TLS),
-    kw!("ciphers", Arg::Word, TLS),
-    kw!("ciphersuites", Arg::Word, TLS),
     kw!("client-sigalgs", Arg::Word, TLS),
     kw!("ktls", Arg::Word, TLS),
     kw!("no-renegotiate", Arg::None, TLS),
@@ -117,9 +115,9 @@ fn find(word: &str) -> Option<&'static ServerKeyword> {
     UNIMPLEMENTED_SERVER_KEYWORDS.iter().find(|k| k.name == word)
 }
 
-/// `'server s1' : ` or, on a `default-server` line, nothing, as `HAProxy` prefixes it.
+/// `'<server>' : ` (`server b/s1`, `server-template b/s`) or, on a `default-server` line, nothing, as `HAProxy` prefixes it.
 pub(crate) fn server_prefix(server: Option<&str>) -> String {
-    server.map_or_else(String::new, |s| format!("'server {s}' : "))
+    server.map_or_else(String::new, |s| format!("'{s}' : "))
 }
 
 /// `log-proto <legacy|octet-count>` (`srv_parse_log_proto`): whether it is `octet-count`.
@@ -173,7 +171,7 @@ pub(crate) fn unimplemented_server_keyword(tokens: &[Token], i: usize, server: O
         Arg::None => i,
         Arg::Word => server_kw_arg(tokens, i, server, "expects an argument.").map(|_| i + 1)?,
         Arg::Delay => {
-            let arg = server_kw_arg(tokens, i, server, "expects a delay as argument.")?;
+            let arg = server_kw_arg(tokens, i, server, "expects a delay as argument..")?;
             parse_server_delay(arg, k.name, server)?;
             i + 1
         }
@@ -194,13 +192,21 @@ pub(crate) fn unimplemented_server_keyword(tokens: &[Token], i: usize, server: O
 /// A server keyword's delay, refused over 2^31-1 ms with `HAProxy`'s text for it
 /// (`srv_parse_*`, src/server.c, src/check.c; measured on 3.5-dev8).
 pub(crate) fn parse_server_delay(arg: &Token, kw: &str, server: Option<&str>) -> Result<Duration, ConfigError> {
+    let prefix = server_prefix(server);
+    if let Some(c) = arg.text.chars().next().filter(|c| !c.is_ascii_digit()) {
+        // `HAProxy` names `agent-inter` for all four.
+        let named = if kw == "inter" { "agent-inter" } else { kw };
+        let name = server.map_or("(null)", |s| s.rsplit('/').next().unwrap_or(s));
+        if matches!(kw, "inter" | "agent-inter" | "fastinter" | "downinter") {
+            return Err(ConfigError::new(arg.line, arg.col, format!("{prefix}unexpected character '{c}' in 'agent-inter' argument of server {name}..")));
+        }
+    }
     parse_timer(arg, kw, |a| {
-        let prefix = server_prefix(server);
         if kw == "tcp-ut" {
             return format!("{prefix}timer overflow in argument '{a}' to 'tcp-ut' {TIMER_LIMIT}.");
         }
         let what = if kw == "slowstart" { "overflow" } else { "timer overflow" };
-        let name = server.unwrap_or("(null)");
+        let name = server.map_or("(null)", |s| s.rsplit('/').next().unwrap_or(s));
         format!("{prefix}{what} in argument <{a}> to <{kw}> of server {name}, maximum value is 2147483647 ms (~24.8 days)..")
     })
 }
@@ -212,7 +218,7 @@ pub(crate) fn parse_server_delay(arg: &Token, kw: &str, server: Option<&str>) ->
 /// `default-server` line, whose name HAProxy words `(null)`.
 pub(crate) fn parse_slowstart(arg: &Token, server: Option<&str>) -> Result<u32, ConfigError> {
     let prefix = server_prefix(server);
-    let name = server.unwrap_or("(null)");
+    let name = server.map_or("(null)", |s| s.rsplit('/').next().unwrap_or(s));
     let text = &arg.text;
     let digits = text.bytes().take_while(u8::is_ascii_digit).count();
     let bad_char = |c: char| {

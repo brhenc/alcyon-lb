@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::sync::OnceLock;
 
@@ -38,7 +37,7 @@ fn get_notify_addr() -> Option<SocketAddr> {
         .get_or_init(|| {
             let sock_str = notify_env()?;
             if let Some(name) = sock_str.strip_prefix('@') {
-                SocketAddr::from_abstract_name(name.as_bytes()).ok()
+                crate::abstract_unix::addr(name.as_bytes()).ok()
             } else if sock_str.starts_with('/') {
                 SocketAddr::from_pathname(&sock_str).ok()
             } else {

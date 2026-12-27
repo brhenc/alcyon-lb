@@ -76,6 +76,7 @@ pub(crate) fn parse_defaults_directive(
             defaults.fullconn = Some(fc);
             Ok(())
         }
+        "max-session-srv-conns" => super::parse_max_session_srv_conns(&mut defaults.max_session_srv_conns, tokens, kw),
         "backlog" => {
             let mut b = defaults.backlog.unwrap_or(0);
             super::parse_backlog(&mut b, tokens, kw)?;
@@ -224,6 +225,7 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "hash-preserve-affinity" => {
+            // Checked, and not handed to the backends: `HAProxy` does not either (3.6-dev1).
             let mut a = defaults.hash_preserve_affinity.unwrap_or_default();
             parse_hash_preserve_affinity(&mut a, tokens, kw)?;
             defaults.hash_preserve_affinity = Some(a);

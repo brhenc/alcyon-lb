@@ -73,6 +73,9 @@ fn a_table_swapped_under_serving_workers_is_the_one_every_later_request_reads() 
     let table_a = Engine::build_shared_state(&cfg_a).expect("shared state A");
     let table_b = Engine::build_shared_state(&cfg_b).expect("shared state B");
     let slot = table_a.slot_by_name("b").expect("backend b");
+    // The commands that publish a table share the servers' counts between the old and the new
+    // one; these two share none, and a stream begun on A gives its place back on B.
+    table_b[slot].srv_set().actconn_cell(0).expect("s1").store(1000, Ordering::Relaxed);
     let new = Arc::new(table_a.table().replace(slot, table_b[slot].clone()));
     assert_eq!(new.epoch(), 2);
 

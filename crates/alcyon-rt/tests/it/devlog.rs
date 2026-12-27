@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! `debug dev log [msg] ...`: the message goes to the GLOBAL log targets (`src/debug.c`
 //! `debug_parse_cli_log`, `src/log.c` `send_log(NULL, LOG_INFO, ...)`), not to a proxy's.
 //!

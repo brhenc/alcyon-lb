@@ -492,8 +492,8 @@ fn t685_options_alcyon_does_not_have_are_refused() {
     if on_haproxy() {
         return;
     }
-    let (ok, text) = check("", "{d}/a.pem [curves P-384]\n");
-    assert!(!ok && text.contains("'crt-list' : parsing [{d}/l:1]: 'curves' is not supported"), "{text}");
+    let (ok, text) = check("", "{d}/a.pem [sigalgs RSA+SHA256]\n");
+    assert!(!ok && text.contains("'crt-list' : parsing [{d}/l:1]: 'sigalgs' is not supported"), "{text}");
     let (ok, text) = check("", "{d}/a.pem [ssl-min-ver TLSv1.0]\n");
     assert!(!ok && text.contains("TLSv1.0' is not supported"), "{text}");
     let (ok, text) = check("  tune.ssl.cachesize 0\n", "{d}/a.pem [allow-0rtt]\n");

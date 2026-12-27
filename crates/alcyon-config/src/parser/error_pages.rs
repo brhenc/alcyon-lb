@@ -32,44 +32,45 @@ fn bufsize() -> usize {
 }
 
 /// The body of a `file`/`lf-file` argument of `return`/`deny`/`http-error`
-/// (`http_load_file`/`http_parse_http_reply`): it must open, and fit the buffer. `rule` is
-/// whether a rule is being parsed, whose messages end with a dot.
-fn load_reply_file(tok: &Token, rule: bool) -> Result<String, ConfigError> {
-    let dot = if rule { "." } else { "" };
+/// (`http_load_file`/`http_parse_http_reply`): it must open, and fit the buffer.
+fn load_reply_file(tok: &Token) -> Result<String, ConfigError> {
     let path = &tok.text;
     // Resolve the path against the current `default-path` base; the errors keep the path as
     // given in the configuration.
     let resolved = crate::default_path::resolve_path(path, tok.line);
     let bytes = std::fs::read(&resolved)
-        .map_err(|_| ConfigError::new(tok.line, tok.col, format!("error opening file '{path}'{dot}")))?;
+        .map_err(|_| ConfigError::new(tok.line, tok.col, format!("error opening file '{path}'")))?;
     if bytes.len() > bufsize() {
         return Err(ConfigError::new(
             tok.line,
             tok.col,
-            format!("file '{path}' exceeds the buffer size ({} > {}){dot}", bytes.len(), bufsize()),
+            format!("file '{path}' exceeds the buffer size ({} > {})", bytes.len(), bufsize()),
         ));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// A file's bytes, or which step failed, as `HAProxy`'s messages tell the two apart: a
+/// directory opens and cannot be read.
+fn read_file(path: impl AsRef<std::path::Path>) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    let mut file = std::fs::File::open(path).map_err(|_| "opening")?;
+    std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|_| "reading")?;
+    Ok(bytes)
+}
+
 /// Reads the full contents of an `errorfile <code> <file>`-style file argument, exactly as
 /// `HAProxy` does: the file must exist and be readable at config time (files are read before
 /// any chroot), and its bytes are kept verbatim -- an empty file (`/dev/null` is the
-/// documented idiom) is a valid, deliberately empty response.
+/// documented idiom) is a valid, deliberately empty response. The messages are bare: the
+/// directive puts its name in front, a rule its place.
 pub(crate) fn load_errorfile_bytes(path_tok: &Token) -> Result<Vec<u8>, ConfigError> {
     // Resolve the path against the current `default-path` base; the errors keep the path as
     // given in the configuration.
     let resolved = crate::default_path::resolve_path(&path_tok.text, path_tok.line);
-    let bytes = std::fs::read(&resolved).map_err(|e| {
-        ConfigError::new(
-            path_tok.line,
-            path_tok.col,
-            format!("unable to load errorfile '{}': {e}", path_tok.text),
-        )
-    })?;
-    check_errorfile(&bytes).map_err(|msg| {
-        ConfigError::new(path_tok.line, path_tok.col, format!("errorfile : '{}': {msg}", path_tok.text))
-    })?;
+    let err = |msg| ConfigError::new(path_tok.line, path_tok.col, msg);
+    let bytes = read_file(&resolved).map_err(|what| err(format!("error {what} file '{}'.", path_tok.text)))?;
+    check_errorfile(&bytes).map_err(|msg| err(format!("'{}': {msg}", path_tok.text)))?;
     Ok(bytes)
 }
 
@@ -132,8 +133,9 @@ pub(crate) fn parse_errorfile_directive(
             "<errorfile> expects <code> and <file>",
         ));
     }
-    let code = parse_u16(&tokens[1], "errorfile code")?;
-    let bytes = load_errorfile_bytes(&tokens[2])?;
+    let status = super::server_keywords::atol(&tokens[1].text);
+    let code = page_code(status).ok_or_else(|| ConfigError::new(tokens[1].line, tokens[1].col, format!("errorfile : status code '{status}' not handled.")))?;
+    let bytes = load_errorfile_bytes(&tokens[2]).map_err(|e| e.prefixed("errorfile : "))?;
     files.insert(code, bytes);
     Ok(())
 }
@@ -209,8 +211,13 @@ pub(crate) fn parse_errorfiles_directive(
 }
 
 /// The codes `HAProxy` has a built-in page for (`http_err_codes`, `src/http.c`).
-const DEFAULT_PAGE_CODES: [u16; 21] =
-    [200, 400, 401, 403, 404, 405, 407, 408, 410, 413, 414, 421, 422, 425, 429, 431, 500, 501, 502, 503, 504];
+const DEFAULT_PAGE_CODES: [u16; 22] =
+    [200, 400, 401, 403, 404, 405, 407, 408, 410, 411, 413, 414, 421, 422, 425, 429, 431, 500, 501, 502, 503, 504];
+
+/// `status` as one an error page can be set for (`http_get_status_idx`): one of the above.
+fn page_code(status: i64) -> Option<u16> {
+    u16::try_from(status).ok().filter(|c| DEFAULT_PAGE_CODES.contains(c))
+}
 
 /// `default-errorfiles` -- written, or implied by a `deny` with no body -- or `errorfiles
 /// <name>`, for a status with no built-in page. `HAProxy` (`http_parse_http_reply`) refuses
@@ -223,7 +230,7 @@ pub(crate) fn check_default_errorfiles(status: u16, at: &Token, keyword: &str) -
         Err(ConfigError::new(
             at.line,
             at.col,
-            format!("status code '{status}' not handled by default with '{keyword}' argument"),
+            format!("status code '{status}' not handled by default with '{keyword}' argument."),
         ))
     }
 }
@@ -281,8 +288,15 @@ fn parse_http_error_directive(
             "<http-error> expects 'status <code>' as argument",
         ));
     }
-    let code = parse_u16(&tokens[2], "http-error status")?;
-    let (content_type, lf_string, error_page) = parse_error_body_args(tokens, 3, tokens.len(), code, None)?;
+    let status = super::server_keywords::atol(&tokens[2].text);
+    let code = u16::try_from(status)
+        .ok()
+        .filter(|c| (200..=599).contains(c))
+        .ok_or_else(|| ConfigError::new(tokens[2].line, tokens[2].col, format!("http-error : Unexpected status code '{status}'")))?;
+    let (content_type, lf_string, error_page) = parse_error_body_args(tokens, 3, tokens.len(), code, None).map_err(|e| e.prefixed("http-error : "))?;
+    if page_code(status).is_none() {
+        return Err(ConfigError::new(tokens[2].line, tokens[2].col, format!("http-error: status code '{status}' not handled.")));
+    }
     match error_page {
         Some(ErrorPageSource::DefaultErrorfiles) => {
             replies.remove(&code);
@@ -357,8 +371,51 @@ pub(crate) fn unknown_reply_keyword(word: &str, action: &str) -> String {
     }
 }
 
+/// The status a reply's arguments give, the last one winning, and whether `status` gave it
+/// and not `deny_status`, which only the first word can be (`deny_first`). Needed before the
+/// arguments are parsed, for `errorfiles <name>`; what is wrong with them is said there, so
+/// this stops at the first word that is no reply keyword.
+pub(crate) fn reply_status(args: &[Token], deny_first: bool) -> Option<(u16, bool)> {
+    let mut found = None;
+    let mut i = 0;
+    while let Some(word) = args.get(i) {
+        let word = word.text.as_str();
+        i += match word {
+            "default-errorfiles" => 1,
+            "hdr" => 3,
+            _ if REPLY_KEYWORDS.contains(&word) || (word == "deny_status" && i == 0 && deny_first) => {
+                if let Some(v) = args.get(i + 1).filter(|_| matches!(word, "status" | "deny_status")) {
+                    found = u16::try_from(super::server_keywords::atol(&v.text)).ok().map(|code| (code, word == "status"));
+                }
+                2
+            }
+            _ => break,
+        };
+    }
+    found
+}
+
+/// [`parse_reply_args`], whose refusals name the rule as `HAProxy`'s do.
 #[allow(clippy::type_complexity)]
 pub(crate) fn parse_error_body_args(
+    tokens: &[Token],
+    start: usize,
+    limit: usize,
+    status_for_errorfiles: u16,
+    owner: Option<(&str, &Token)>,
+) -> Result<(Option<String>, Option<String>, Option<ErrorPageSource>), ConfigError> {
+    parse_reply_args(tokens, start, limit, status_for_errorfiles, owner).map_err(|mut e| {
+        if let Some((list, act)) = owner {
+            // The dot comes after a message's own as well; the unknown word's ends its line.
+            let stop = if e.message.starts_with("unknown keyword ") { "" } else { "." };
+            e.message = format!("error detected while parsing '{list} {}' rule : {}{stop}", act.text, e.message);
+        }
+        e
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_reply_args(
     tokens: &[Token],
     start: usize,
     limit: usize,
@@ -380,6 +437,7 @@ pub(crate) fn parse_error_body_args(
     // page keywords do not set it: they carry their own body, and `HAProxy` checks the
     // status and the content type only for these four.
     let mut payload: Option<(bool, bool)> = None;
+    let denies = owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit"));
     let mut i = start;
     while i < limit {
         match tokens[i].text.as_str() {
@@ -388,17 +446,11 @@ pub(crate) fn parse_error_body_args(
             // does not know it, so for `return` and `http-error` it falls
             // through to the unknown-keyword arm below.
             // `deny_status` (first word of a deny/tarpit only) and `status` share one check.
-            word @ ("deny_status" | "status") if i + 1 < limit && (word == "status" || (i == start
-                && owner.is_some_and(|(_, act)| matches!(act.text.as_str(), "deny" | "tarpit")))) => {
-                let code = parse_u16(&tokens[i + 1], "deny_status")?;
-                if !(200..=599).contains(&code) {
-                    return Err(ConfigError::new(
-                        tokens[i + 1].line,
-                        tokens[i + 1].col,
-                        format!("Unexpected status code '{code}'"),
-                    ));
-                }
-                status = code;
+            word @ ("deny_status" | "status") if i + 1 < limit && (word == "status" || (i == start && denies)) => {
+                let code = super::server_keywords::atol(&tokens[i + 1].text);
+                status = u16::try_from(code).ok().filter(|c| (200..=599).contains(c)).ok_or_else(|| {
+                    ConfigError::new(tokens[i + 1].line, tokens[i + 1].col, format!("Unexpected status code '{code}'"))
+                })?;
                 i += 2;
             }
             "content-type" if i + 1 < limit => {
@@ -422,12 +474,12 @@ pub(crate) fn parse_error_body_args(
             "lf-file" if i + 1 < limit => {
                 first_body(&mut body_kw, &tokens[i])?;
                 payload = Some((true, true));
-                lf_string = Some(load_reply_file(&tokens[i + 1], owner.is_some())?);
+                lf_string = Some(load_reply_file(&tokens[i + 1])?);
                 i += 2;
             }
             "file" if i + 1 < limit => {
                 first_body(&mut body_kw, &tokens[i])?;
-                let text = load_reply_file(&tokens[i + 1], owner.is_some())?;
+                let text = load_reply_file(&tokens[i + 1])?;
                 payload = Some((false, !text.is_empty()));
                 lf_string = Some(text.replace('%', "%%"));
                 i += 2;
@@ -491,6 +543,7 @@ pub(crate) fn parse_error_body_args(
                 // A reply keyword lands here only when its value is missing:
                 // HAProxy says what it expects (the `expects` arms of
                 // `http_parse_http_reply`).
+                let other = if other == "deny_status" && i == start && denies { "status" } else { other };
                 let expects = match other {
                     "status" => Some("<status_code> as argument"),
                     "content-type" => Some("<ctype> as argument"),
@@ -505,11 +558,7 @@ pub(crate) fn parse_error_body_args(
                     Some(e) => format!("'{other}' expects {e}"),
                     None => unknown_reply_keyword(other, action),
                 };
-                let msg = match owner {
-                    Some(_) => text,
-                    None => format!("http-error : {text}"),
-                };
-                return Err(ConfigError::new(tokens[i].line, tokens[i].col, msg));
+                return Err(ConfigError::new(tokens[i].line, tokens[i].col, text));
             }
         }
     }

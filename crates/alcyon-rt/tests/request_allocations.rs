@@ -415,6 +415,7 @@ fn a_request_with_acl_and_log_format_allocates_no_more_than_n_times() {
         clitimeout: Some(Duration::from_secs(5)),
         acls: vec![
             AclRule {
+                origin: None,
                 name: "is_api".into(),
                 expr: "path_beg /api".into(),
             },
@@ -424,6 +425,7 @@ fn a_request_with_acl_and_log_format_allocates_no_more_than_n_times() {
     fe.tcp_req_content_rules.push(Located::new(std::num::NonZeroU32::MIN, TcpReqContentRule {
         action: TcpReqContentAction::Accept,
         cond: Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,

@@ -90,6 +90,17 @@ fn expr_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Whether `word` holds a map converter (`map(<file>)`, `map_beg(<file>)`, ...). The actions
+/// `set-map(<file>)` and `del-map(<file>)` are none: they load no file.
+pub(crate) fn reads_map(word: &str) -> bool {
+    word.match_indices("map").any(|(at, _)| {
+        let starts_a_word = !word[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let rest = &word[at + 3..];
+        let suffix = rest.split('(').next().unwrap_or(rest);
+        starts_a_word && suffix.len() < rest.len() && (suffix.is_empty() || suffix.starts_with('_')) && suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// Appends the sample expressions on the directive `tokens`, written in `section`, to `out`.
 pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<SampleRef>) {
     let Some((kind, proxy)) = section_of(section) else { return };
@@ -148,7 +159,7 @@ pub(crate) fn collect(section: &CurrentSection, tokens: &[Token], out: &mut Vec<
             && matches!(tokens[i - 1].text.as_str(), "on-success" | "on-error")
     };
     for (i, t) in tokens.iter().enumerate() {
-        if t.text == "{" {
+        if t.text.trim_start_matches('!') == "{" {
             if let Some(next) = tokens.get(i + 1).filter(|n| n.text != "}") {
                 let end = tokens[i + 1..].iter().position(|w| w.text == "}").map_or(tokens.len(), |e| i + 1 + e);
                 let full = tokens[i + 1..end].iter().map(|w| super::acl::expr_word(&w.text)).collect::<Vec<_>>().join(" ");

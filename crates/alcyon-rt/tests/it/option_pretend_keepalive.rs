@@ -49,18 +49,9 @@ impl Proxy {
     }
 }
 
-/// Whether something is `LISTEN`ing on `addr`'s port, from `/proc/net/tcp`.
+/// Whether something is `LISTEN`ing on `addr`'s port, as the system lists it.
 fn wait_listened(fe: SocketAddr) -> bool {
-    let want = format!(":{:04x}", fe.port());
-    if let Ok(s) = std::fs::read_to_string("/proc/net/tcp") {
-        for line in s.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() > 3 && f[1].to_ascii_lowercase().ends_with(&want) && f[3] == "0A" {
-                return true;
-            }
-        }
-    }
-    false
+    common::tcp_listens(fe)
 }
 
 /// Spawn the binary with `cfg`; returns the proxy and its captured stderr.

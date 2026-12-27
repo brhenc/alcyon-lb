@@ -50,6 +50,9 @@ impl Lab {
     fn command(&self, args: &[&str]) -> Command {
         // Bounded: a proxy that stays in the foreground must fail the test, not hang it.
         let mut c = Command::new("timeout");
+        if cfg!(not(target_os = "linux")) {
+            c.arg("--foreground"); // a BSD's waits for the daemon too without it
+        }
         c.arg("8").arg(bin());
         c.args(args.iter().map(|a| a.replace("DIR", self.dir.to_str().unwrap()))).arg("-f").arg(self.path("c.cfg"));
         c.stdin(Stdio::null());
@@ -76,8 +79,8 @@ impl Drop for Lab {
         for f in ["pid", "other"] {
             let Some(pid) = self.pid(f) else { continue };
             // Only a process started on this directory's configuration.
-            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            if String::from_utf8_lossy(&args).contains(&mine) {
+            let args = common::args_of(u32::try_from(pid).unwrap());
+            if args.iter().any(|a| a.contains(&mine)) {
                 let _ = rustix::process::kill_process(rustix::process::Pid::from_raw(pid).unwrap(), rustix::process::Signal::Term);
             }
         }
@@ -89,6 +92,18 @@ fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
+/// `getsid` of a process of another session is refused on OpenBSD, and its `ps` marks no
+/// session leader: a group of its own and no terminal say the same.
+#[cfg(not(target_os = "linux"))]
+fn is_background(pid: i32) {
+    let out = Command::new("ps").args(["-o", "pgid=", "-o", "tpgid=", "-p", &pid.to_string()]).output().unwrap().stdout;
+    let out = String::from_utf8(out).unwrap();
+    let ids: Vec<i32> = out.split_whitespace().map(|n| n.parse().unwrap()).collect();
+    // No terminal is -1 on OpenBSD, 0 on FreeBSD.
+    assert!(ids[0] == pid && ids[1] <= 0, "not in a session of its own: {out}");
+}
+
+#[cfg(target_os = "linux")]
 fn is_background(pid: i32) {
     let p = rustix::process::Pid::from_raw(pid);
     assert_eq!(rustix::process::getsid(p).ok(), p, "not in a session of its own");
@@ -176,7 +191,7 @@ fn a_daemon_that_cannot_start_is_reported() {
         let out = lab.run(args);
         let err = text(&out);
         assert_eq!(out.status.code(), Some(1), "{tag}: {err}");
-        assert!(err.contains("Cannot assign requested address"), "{tag}: {err}");
+        assert!(err.contains(if cfg!(target_os = "linux") { "Cannot assign requested address" } else { "Can't assign requested address" }), "{tag}: {err}");
         assert!(err.contains("exited with code 1 (Exit)"), "{tag}: {err}");
         assert_eq!(std::fs::read_to_string(lab.path("pid")).unwrap(), "999999999\n", "{tag}");
     }

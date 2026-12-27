@@ -74,8 +74,8 @@ fn every_failing_server_has_its_alert_then_one_summary() {
 #[test]
 fn a_name_that_is_not_a_dns_name_is_refused_while_parsing() {
     // `srv_prepare_for_resolution`: an empty label.
-    assert_eq!(refused(&backend("  server s1 a..b:80")), "'server s1' : Can't create DNS resolution for server 's1'");
-    assert_eq!(refused(&backend("  server s1 .a:80 init-addr none")), "'server s1' : Can't create DNS resolution for server 's1'");
+    assert_eq!(refused(&backend("  server s1 a..b:80")), "'server l/s1' : Can't create DNS resolution for server 's1'");
+    assert_eq!(refused(&backend("  server s1 .a:80 init-addr none")), "'server l/s1' : Can't create DNS resolution for server 's1'");
 }
 
 // --- init-addr: the order of the methods (A.t1b-t1e) ---
@@ -100,15 +100,15 @@ fn init_addr_ip_is_the_fallback() {
 fn init_addr_refusals_are_haproxys() {
     assert_eq!(
         refused(&backend("  server s1 nosuch.invalid:80 init-addr libc,foo")),
-        "'server s1' : 'init-addr' : unknown init-addr method 'foo', supported methods are 'libc', 'last', 'none'.."
+        "'server l/s1' : 'init-addr' : unknown init-addr method 'foo', supported methods are 'libc', 'last', 'none'.."
     );
     assert_eq!(
         refused(&backend("  server s1 nosuch.invalid:80 init-addr 1.1.1.1,2.2.2.2")),
-        "'server s1' : 'init-addr' : initial address already specified, cannot add '2.2.2.2'.."
+        "'server l/s1' : 'init-addr' : initial address already specified, cannot add '2.2.2.2'.."
     );
     assert_eq!(
         refused(&backend("  server s1 nosuch.invalid:80 init-addr libc,libc,libc,libc,libc,libc,libc,libc,libc,libc,libc")),
-        "'server s1' : 'init-addr' : too many init-addr methods when trying to add 'libc'."
+        "'server l/s1' : 'init-addr' : too many init-addr methods when trying to add 'libc'."
     );
 }
 
@@ -179,14 +179,14 @@ fn srv_record_names_need_a_resolvers_section() {
 #[test]
 fn resolve_keywords_check_their_arguments() {
     let s = |kw: &str| refused(&backend(&format!("  server s1 127.0.0.1:80 {kw}")));
-    assert_eq!(s("resolve-prefer ipv5"), "'server s1' : 'resolve-prefer' expects either ipv4 or ipv6 as argument..");
-    assert_eq!(s("resolve-prefer"), "'server s1' : 'resolve-prefer' expects either ipv4 or ipv6 as argument..");
-    assert_eq!(s("resolve-net 10.0.0.0/8,foo"), "'server s1' : 'resolve-net' invalid network 'foo'..");
-    assert_eq!(s("resolve-net"), "'server s1' : 'resolve-net' expects a list of networks..");
-    assert_eq!(s("resolve-net 1.0.0.0/8,2.0.0.0/8,3.0.0.0/8,4.0.0.0/8,5.0.0.0/8,6.0.0.0/8"), "'server s1' : 'resolve-net' exceed 5 networks..");
+    assert_eq!(s("resolve-prefer ipv5"), "'server l/s1' : 'resolve-prefer' expects either ipv4 or ipv6 as argument..");
+    assert_eq!(s("resolve-prefer"), "'server l/s1' : 'resolve-prefer' expects either ipv4 or ipv6 as argument..");
+    assert_eq!(s("resolve-net 10.0.0.0/8,foo"), "'server l/s1' : 'resolve-net' invalid network 'foo'..");
+    assert_eq!(s("resolve-net"), "'server l/s1' : 'resolve-net' expects a list of networks..");
+    assert_eq!(s("resolve-net 1.0.0.0/8,2.0.0.0/8,3.0.0.0/8,4.0.0.0/8,5.0.0.0/8,6.0.0.0/8"), "'server l/s1' : 'resolve-net' exceed 5 networks..");
     assert_eq!(
         s("resolve-opts allow-dup-ip,bar"),
-        "'server s1' : 'resolve-opts' : unknown resolve-opts option 'bar', supported methods are 'allow-dup-ip', 'ignore-weight', and 'prevent-dup-ip'.."
+        "'server l/s1' : 'resolve-opts' : unknown resolve-opts option 'bar', supported methods are 'allow-dup-ip', 'ignore-weight', and 'prevent-dup-ip'.."
     );
     // Accepted alone, as HAProxy does (they only act with `resolvers`, T484).
     for kw in ["resolve-prefer ipv4", "resolve-prefer ipv6", "resolve-net 10.0.0.0/8,2001:db8::/32,10.1.2.3,2001:db8::1", "resolve-opts", "resolve-opts allow-dup-ip,prevent-dup-ip,ignore-weight"] {
@@ -220,10 +220,10 @@ fn a_servers_resolvers_and_resolve_options_are_kept() {
     assert_eq!(ex.resolvers_refs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
     let e = parse_str(&with_resolvers("").replace("server s1 127.0.0.1:80", "server s1 127.0.0.1:80 resolvers nosuch")).expect_err("refused");
     assert_eq!(e.message, "backend 'l', server 's1': unable to find required resolvers 'nosuch'");
-    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolvers")), "'server s1' : 'resolvers' expects <resolvers_id> as argument.");
+    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolvers")), "'server l/s1' : 'resolvers' expects <resolvers_id> as argument.");
     assert_eq!(refused(&backend("  default-server resolvers")), "'resolvers' expects <resolvers_id> as argument.");
-    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolve-net 10.0.0.0/33")), "'server s1' : 'resolve-net' invalid network '10.0.0.0/33'..");
-    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolve-net ::/129")), "'server s1' : 'resolve-net' invalid network '::/129'..");
+    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolve-net 10.0.0.0/33")), "'server l/s1' : 'resolve-net' invalid network '10.0.0.0/33'..");
+    assert_eq!(refused(&backend("  server s1 127.0.0.1:80 resolve-net ::/129")), "'server l/s1' : 'resolve-net' invalid network '::/129'..");
 }
 
 // --- the resolvers section (A.t15d and the t483 rows) ---

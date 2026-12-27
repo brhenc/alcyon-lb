@@ -48,9 +48,7 @@ compression (moved to M5, decided 2026-10-18), cache, FastCGI, DNS-resolved serv
 beyond what already works, OpenSSL-specific engines/keywords. Each refusal names the
 keyword and says it is unsupported (AGENTS.md §5); listed in `docs/differences.md`.
 
-HTTP/3 and QUIC are **not** in M1 and not refused either: Alcyon has an experimental QUIC
-listener with tests (`alcyon-quic`). They are the next milestone, **M2**, planned for the
-weekend of 2026-10-10 (user, 2026-10-05).
+HTTP/3 and QUIC are **not** in M1 and not refused either: they are milestone **M2**, below.
 
 ### Practical testing (the point of the milestone)
 
@@ -137,13 +135,37 @@ and as a script under `tools/measure/`.
 - **Failure behaviour**: a backend down is detected within `inter × fall`, traffic moves
   away, comes back after `rise`; all servers down gives HAProxy's 503 page.
 
-## M2 — HTTP/3 and QUIC (next; M3 peers follows, see below)
+## M2 — HTTP/3 and QUIC
 
-Planned for the weekend of 2026-10-10. Scope to be written then: QUIC listener parity with
-HAProxy built with QUIC (`quic4@`/`quic6@`, `alpn h3`, `proto quic`), HTTP/3 to clients,
-the QUIC part of T162 (reg-tests hidden by feature flags), and the practical topologies
-over h3 (curl `--http3`, browsers). The reference binary here is built without QUIC, so the
-oracle for M2 needs a QUIC-enabled HAProxy build first.
+Scope, refused keywords and the first gap table: `docs/design/m2-scope-2026-10-25.md` (section 3 had
+the first version of these criteria). Changed since: **0-RTT and connection migration are in**
+(user, 2026-12-24; T686, T687). The oracle is a QUIC build of HAProxy, `~/reference/haproxy-quic`.
+
+### M2 exit criteria (state 2026-12-26)
+
+M2 is met when every row says "met" on one release candidate. "Not measured" means no figure for the
+present code, not that it is expected to fail.
+
+| # | Criterion | State |
+|---|---|---|
+| 1 | **Requests.** GET, POST, chunked, 1xx/304/4xx/5xx, 10 and 100 MB bodies over h3 give the same status, body, headers and log line as HAProxy, with TCP and QUIC on one ip:port | Met on 2026-10-25 (26 of 26); to repeat as the script of row 2 |
+| 2 | **Practical topologies.** `tools/practical/07-h3` (curl), `01-node` over h3, and `06-browsers` with the upgrade by `alt-svc` in Firefox and Chromium: same table as HAProxy, 3 runs | **Not met**: `07-h3` does not exist, the other two run h1/h2 only |
+| 3 | **Reg-tests.** Each of HAProxy's 38 `reg-tests/quic` passes, or is listed as a known difference with its reason | **Not met**: 7 pass, 24 are certificate handling (T732; two of them OCSP, T679), 7 to be classified |
+| 4 | **Counters and limits.** `scur`, `stot`, `req_tot`, `hrsp_*`, `CurrConns`, `CumReq` and the SSL ones equal HAProxy's after the same traffic; frontend and global `maxconn` hold QUIC connections | Limits met (tests in `tests/it`); the counter comparison to repeat |
+| 5 | **Many at once.** 200 simultaneous handshakes: 200 of 200, 3 runs, `nbthread` 1 and 16 | Met with T523; to repeat on the candidate |
+| 6 | **Reload and stop.** 100 reloads under constant h3 traffic with one long download: no failed request, memory and descriptors flat. SIGUSR1 ends within `hard-stop-after` | Sockets are handed over and drained (T558, T567, `h3_reload.rs`); the run of 100 **not measured** |
+| 7 | **No request lost at a connection's end.** Every way to end a connection (`stream.max-total`, soft stop, idle timeout) announces it (GOAWAY) before the last response | Met with VV-53 (2026-12-26), once merged |
+| 8 | **0-RTT and migration.** Early data only where the configuration allows it, replay rules as HAProxy's; a client that changes its address keeps its connection, and an attacker can't redirect one | Built and tested (T686, T687); no red-team round on either yet |
+| 9 | **CPU per request**, h3 keep-alive: at most 1.5 times HAProxy's (project aim: at or below it) | Met: about 58,100 instructions against 63,900 |
+| 10 | **Other resources**: memory per idle connection and per active 1 MB request at most 2 times HAProxy's; handshakes/s at least 0.7 times; throughput of 10 MB downloads on 1 and 50 connections at least 0.8 times; no allocation per request in steady state | Allocations met; the rest **not measured** on the present code |
+| 11 | **Hostile clients over QUIC**: handshake flood with and without Retry, slow and stalled streams, stream and reset floods, bad frames, address spoofing: bounded memory and CPU, everyone else served | Round of 2026-10-25 closed (T492, T493); **to run** on the candidate, with 0-RTT and migration |
+| 12 | **Soak**: 24 h of mixed h1, h2 and h3 beside HAProxy; no restart, memory flat | **Not met**: 7.9 h on 2026-11-01. Starts only on the user's word |
+| 13 | **Documentation**: every QUIC keyword accepted, refused or different is in `docs/differences.md`, and it stops calling HTTP/3 experimental | Open, last |
+
+Not part of M2: QUIC to servers beyond what works, QMux, WebSocket over h3, datagrams, server push,
+QPACK's dynamic table.
+
+Order: 3 (running), 2, then 4 to 6 and 10 from one script on a quiet machine, 11, 12, 13.
 
 ## R1 — robustness (orthogonal)
 

@@ -346,7 +346,7 @@ fn an_h2_server_response_is_not_parsed_again() {
         let cfg = format!(
             "defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\n\
              frontend fe\n  bind {fe}\n  http-request set-header X-Edited %[rand] if {{ path /edited }}\n  default_backend be\n\
-             backend be\n  http-request set-var(txn.p) path\n  http-response set-header X-Rsp 1 if {{ var(txn.p) /rules }}\n  server s1 {} proto h2\n",
+             backend be\n  http-request set-var(txn.p) path\n  http-response set-header X-Rsp 1 if {{ var(txn.p) -m str /rules }}\n  server s1 {} proto h2\n",
             srv.addr
         );
         let engine = Engine::new(&alcyon_config::parse_str(&cfg).expect("parse"), 64).expect("Engine::new");

@@ -551,6 +551,7 @@ fn rate_pause_with_global_maxconn() {
 /// `tcp_suspend_receiver` behaviour), and the `SIGTTIN` resume leaves the stop to the rate,
 /// which re-checks on the next accept.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn signal_resume_settles_a_rate_paused_listener() {
     let (app, fe) = start("  maxconnrate 2\n");
     // `wait_listening` probed the frontend: let its admission fall out of the rate window

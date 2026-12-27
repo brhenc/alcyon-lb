@@ -258,6 +258,7 @@ backend be
     assert_eq!(
         fe_rules[13].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -271,6 +272,7 @@ backend be
     assert_eq!(
         fe_rules[14].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -284,6 +286,7 @@ backend be
     assert_eq!(
         fe_rules[15].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![
                 AclTerm {
@@ -311,6 +314,7 @@ backend be
     assert_eq!(
         be_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -434,6 +438,7 @@ listen li
     assert_eq!(
         fe_rules[8].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -446,6 +451,7 @@ listen li
     assert_eq!(
         fe_rules[9].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -458,6 +464,7 @@ listen li
     assert_eq!(
         fe_rules[10].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -479,6 +486,7 @@ listen li
     assert_eq!(
         li_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -569,6 +577,7 @@ listen li
     assert_eq!(
         fe_rules[5].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -581,6 +590,7 @@ listen li
     assert_eq!(
         fe_rules[6].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -593,6 +603,7 @@ listen li
     assert_eq!(
         fe_rules[7].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -614,6 +625,7 @@ listen li
     assert_eq!(
         li_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,

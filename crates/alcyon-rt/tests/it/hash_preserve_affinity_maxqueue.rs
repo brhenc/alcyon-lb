@@ -27,10 +27,6 @@ fn bin() -> String {
     std::env::var("CHECK_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
-fn cfg_is_oracle() -> bool {
-    std::env::var("CHECK_BIN").map(|v| v.contains("haproxy")).unwrap_or(false)
-}
-
 fn cfg_check(cfg: &str) -> (bool, String) {
     let dir = tempfile::TempDir::new().expect("tmp");
     let path = dir.path().join("p.cfg");
@@ -276,7 +272,7 @@ fn m5_maxconn_spills_immediately() {
 }
 
 #[test]
-fn m6_defaults_inherited_by_backend() {
+fn m6_a_backend_does_not_inherit_it_from_defaults() {
     let gate = Arc::new(AtomicU64::new(0));
     let be1 = held_backend("s1", Arc::clone(&gate));
     let be2 = held_backend("s2", Arc::clone(&gate));
@@ -288,36 +284,18 @@ fn m6_defaults_inherited_by_backend() {
     let _p = spawn_proxy(&cfg);
     assert!(common::wait_listening(fe), "never listened:\n{cfg}");
 
-    let mut hs = Vec::new();
+    // `HAProxy` takes the line in `defaults` and does not hand it to the backend (3.5 and
+    // 3.6-dev1), which keeps `always`: of three requests for one key, one is on its server, one
+    // in that server's queue, and the third is refused, whatever the order they came in.
+    let (tx, rx) = std::sync::mpsc::channel();
     for _ in 0..3 {
-        hs.push(thread::spawn(move || client_response(fe)));
+        let tx = tx.clone();
+        thread::spawn(move || tx.send(body_of(&client_response(fe)).to_string()));
     }
-    // The oracle does not inherit hash-preserve-affinity from defaults, so the 1st
-    // request is refused (503) and only the other two hit backends; Alcyon inherits
-    // the option, so all three requests reach a backend.
-    let want = if cfg_is_oracle() { 1 } else { 2 };
-    wait_for(|| be1.accepted.load(Ordering::SeqCst) + be2.accepted.load(Ordering::SeqCst) >= want,
-             Duration::from_secs(5), "backend(s) hit");
-    assert_eq!(be1.responses.load(Ordering::SeqCst) + be2.responses.load(Ordering::SeqCst), 0,
-               "no response may be released before the gate opens");
-
+    let limit = Duration::from_secs(10);
+    let first = rx.recv_timeout(limit).expect("one is refused while the others wait");
+    assert!(first.contains("503"), "{first:?}");
     gate.store(1, Ordering::SeqCst);
-    let mut bodies = Vec::new();
-    for h in hs { bodies.push(body_of(&h.join().expect("client")).to_string()); }
-    let s1 = bodies.iter().filter(|b| b.as_str() == "s1").count();
-    let s2 = bodies.iter().filter(|b| b.as_str() == "s2").count();
-    let refused = bodies.iter().filter(|b| b.contains("503")).count();
-    // The oracle does not inherit hash-preserve-affinity from defaults: the backend
-    // keeps the default (always) mode, so the 1st request is refused (503) and the
-    // other two land on the primary. Alcyon inherits the option from defaults, so
-    // the 1st request queues and all three are answered by the primary/secondary.
-    if cfg_is_oracle() {
-        assert_eq!(s1.max(s2), 2, "expected 2 responses from the primary: {bodies:?}");
-        assert_eq!(s1 + s2, 2, "expected 2 responses from the primary: {bodies:?}");
-        assert_eq!(refused, 1, "expected 1 refusal: {bodies:?}");
-    } else {
-        assert_eq!(s1.max(s2), 2, "expected 2 responses from the primary and 1 from the secondary: {bodies:?}");
-        assert_eq!(s1 + s2, 3, "expected all three requests answered by a backend: {bodies:?}");
-        assert_eq!(refused, 0, "expected no refusals: {bodies:?}");
-    }
+    let rest = [rx.recv_timeout(limit).expect("second"), rx.recv_timeout(limit).expect("third")];
+    assert!(rest[0] == rest[1] && (rest[0] == "s1" || rest[0] == "s2"), "both from the key's server: {rest:?}");
 }

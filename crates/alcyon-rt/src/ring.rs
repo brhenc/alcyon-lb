@@ -243,6 +243,7 @@ pub(crate) fn poisoned() -> bool {
 fn builtin(name: &str) -> Option<&'static Arc<Ring>> {
     static B: OnceLock<[Arc<Ring>; 2]> = OnceLock::new();
     let rings = B.get_or_init(|| {
+        #[expect(clippy::expect_used, reason = "constant input: only a backing file can fail, and there is none")]
         let make = |name: &str, description: &str| {
             Arc::new(Ring::new(&RingSection {
                 name: name.to_string(),

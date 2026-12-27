@@ -82,7 +82,7 @@ fn tls12_backend() -> (Proc, SocketAddr) {
     drop(listener);
     let child = Command::new("openssl")
         .args([
-            "s_server", "-accept", &port.to_string(),
+            "s_server", "-accept", &format!("127.0.0.1:{port}"),
             "-cert", &cert.path().display().to_string(),
             "-key", &key.path().display().to_string(),
             "-tls1_2",

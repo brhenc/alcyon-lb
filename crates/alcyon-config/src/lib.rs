@@ -14,6 +14,7 @@
 pub mod ast;
 pub mod cond;
 pub mod curve;
+pub mod tls_lists;
 pub mod default_path;
 pub mod env;
 pub mod error;
@@ -52,7 +53,7 @@ macro_rules! stderr_line {
 
 pub use ast::{
     Peer, PeerTemplate, PeersSection,
-    AclCondition, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
+    AclCondition, AclOrigin, AclRule, AclTerm, BackendSection, BalanceAlgorithm, Config, CookieConfig, DefaultsSection,
     Located, PersistRule,
     ErrorPageSource, Forwarded, ForwardedValue, FrontendSection, GlobalSection, GlobalSetVar, SeverityOutput, StatsAddr, StatsSocket,
     HashFunction, HashMethod, HashPreserveAffinity, HashType, UriHash,
@@ -66,7 +67,7 @@ pub use ast::{
     SpoeAgent, SpoeEvent, SpoeFilter, SpoeGroup, SpoeMessage, SpoeMessageArg,
 };
 pub use error::ConfigError;
-pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx};
+pub use default_path::{DefaultPath, DefaultPathMode, PathCtx, reset_path_ctx, resolve_path, set_path_ctx, take_named_files};
 pub use parser::parse_str;
 pub use parser::checks::resolve_check_for_server;
 pub use parser::server::{parse_dynamic_server, DefaultServers, DYNAMIC_SERVER_HELP_KEYWORDS};

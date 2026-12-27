@@ -611,17 +611,16 @@ fn a_keep_alive_a_rule_wrote_keeps_the_connection_an_option_would_close() {
     }
 }
 
-/// T442: a request whose rules gave it a length longer than the body it has. `HAProxy` sends
-/// it and closes the server connection after (measured on 3.5-dev8, `/tmp/t442/p442c.py`
-/// cases `m7`, `m7b`): used again, the next request would be read by the server as the rest
-/// of the body. (`HAProxy` then answers that next request 500 after sending part of its
-/// head; Alcyon sends it whole on a new connection.)
+/// T442, T720: a request whose rules gave it a length longer than the body it has. The server
+/// gets the head alone and its connection is closed, the client gets a 500 and its connection
+/// goes on (3.6-dev1; 3.5 sent the body and waited). Used again, the server would read the next
+/// request as the rest of the body. `h1_clen_short_payload.rs` has the other cases.
 #[test]
 fn a_request_length_a_rule_made_longer_than_its_body_closes_the_server_connection() {
     let parts: &[&[u8]] = &[b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", b"GET /y HTTP/1.1\r\nHost: a\r\n\r\n"];
     let (srv, cli, closed, conns) = run_counted("http-request set-header content-length 7", parts, OK);
     assert_eq!(srv, ["POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 7", "GET /y HTTP/1.1\r\nhost: a"], "the server read the next request as the body");
     assert_eq!(conns, 2, "server connections");
-    assert!(cli.starts_with(CLI_OK), "client got {:?}", String::from_utf8_lossy(&cli));
+    assert!(cli.starts_with(b"HTTP/1.1 500 "), "client got {:?}", String::from_utf8_lossy(&cli));
     assert!(!closed, "the client connection closed");
 }

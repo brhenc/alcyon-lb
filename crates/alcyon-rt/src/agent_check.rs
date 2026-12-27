@@ -29,7 +29,9 @@ const MAX_AGENT_REPLY: usize = 4096;
 #[derive(Debug)]
 pub enum AgentSubState {
     Idle,
-    Connecting { sock: OwnedFd, start_tick: Tick },
+    Connecting { sock: OwnedFd, start_tick: Tick, tunnel: Option<Box<crate::socks4::CheckState>> },
+    /// The SOCKS4 request and its answer (`check-via-socks4`).
+    Tunnel { sock: OwnedFd, start_tick: Tick, tunnel: Box<crate::socks4::CheckState> },
     Sending { sock: OwnedFd, start_tick: Tick, offset: usize },
     Reading { sock: OwnedFd, start_tick: Tick, buf: Vec<u8> },
 }
@@ -161,7 +163,7 @@ impl AgentCheckState {
     /// Formats the agent-check log line as `HAProxy` does under `option log-health-checks`.
     #[must_use]
     pub fn log_line(&self, backend: &str, server: &str) -> String {
-        let verb = if matches!(self.last_status_code, "L7OKD" | "CHECKED") {
+        let verb = if matches!(self.last_status_code, "L7OK" | "CHECKED") {
             "succeeded"
         } else {
             "failed"
@@ -211,17 +213,20 @@ fn start_agent_check(
     fdtab: &mut FdTab,
     poller: &mut Poller,
     now: Tick,
+    proxies: &crate::table::Table,
 ) -> Tick {
     let inter_ms = agent.inter_ms();
     let target = agent.target();
-    match raw::connect(target) {
+    let at = (agent.proxy(), agent.server());
+    let tunnel = crate::check::socks4_for_check(proxies, at.0, at.1, target).map(Box::new);
+    match crate::check::open_check_socket(proxies, at, target, tunnel.as_ref().map(|t| t.proxy_addr), false) {
         Ok((sock, _immediate)) => {
             let raw_fd = sock.as_raw_fd();
             agent.exp = now.add(inter_ms);
             agent.in_progress = true;
             fdtab.insert(raw_fd, FdState::Conn { task: agent.task, conn: 0 }, Interest::WRITE);
             let _ = poller.add(sock.as_fd(), u64::try_from(raw_fd).unwrap_or(0), false, true);
-            agent.sub_state = AgentSubState::Connecting { sock, start_tick: now };
+            agent.sub_state = AgentSubState::Connecting { sock, start_tick: now, tunnel };
             agent.exp
         }
         Err(e) => {
@@ -242,7 +247,7 @@ fn start_agent_check(
 pub fn retire_agent_check(agent: &mut AgentCheckState, fdtab: &mut FdTab, poller: &mut Poller) {
     match std::mem::replace(&mut agent.sub_state, AgentSubState::Idle) {
         AgentSubState::Idle => {}
-        AgentSubState::Connecting { sock, .. } | AgentSubState::Sending { sock, .. } | AgentSubState::Reading { sock, .. } => {
+        AgentSubState::Connecting { sock, .. } | AgentSubState::Tunnel { sock, .. } | AgentSubState::Sending { sock, .. } | AgentSubState::Reading { sock, .. } => {
             let _ = poller.delete(sock.as_fd());
             fdtab.remove(sock.as_raw_fd());
         }
@@ -265,39 +270,79 @@ pub fn step_agent_check(
         return next;
     }
     match std::mem::replace(&mut agent.sub_state, AgentSubState::Idle) {
-        AgentSubState::Idle => start_agent_check(agent, fdtab, poller, now),
-        AgentSubState::Connecting { sock, start_tick } if now.0 >= agent.exp.0 => {
+        AgentSubState::Idle => start_agent_check(agent, fdtab, poller, now, proxies),
+        AgentSubState::Connecting { sock, start_tick, .. } if now.0 >= agent.exp.0 => {
             agent.finish_sock(sock, fdtab, poller, now, start_tick, "L4TOUT", "Layer4 timeout", None);
             agent.next_check
         }
-        AgentSubState::Sending { sock, start_tick, .. }
+        AgentSubState::Tunnel { sock, start_tick, .. }
+        | AgentSubState::Sending { sock, start_tick, .. }
         | AgentSubState::Reading { sock, start_tick, .. }
             if now.0 >= agent.exp.0 =>
         {
             agent.finish_sock(sock, fdtab, poller, now, start_tick, "L7TOUT", "Layer7 timeout", None);
             agent.next_check
         }
-        AgentSubState::Connecting { sock, start_tick } => {
+        AgentSubState::Connecting { sock, start_tick, tunnel } => {
             let raw_fd = sock.as_raw_fd();
             let ready = fdtab.ready(raw_fd);
             if !ready.writable && !ready.readable {
-                agent.sub_state = AgentSubState::Connecting { sock, start_tick };
+                agent.sub_state = AgentSubState::Connecting { sock, start_tick, tunnel };
                 return agent.exp;
             }
             fdtab.clear_ready(raw_fd, true, true);
             match raw::check_connect_error(sock.as_fd()) {
-                Ok(None) => on_connected(agent, sock, fdtab, poller, now, start_tick, proxies, checks),
+                Ok(None) => match tunnel {
+                    Some(t) => drive_tunnel(agent, sock, start_tick, t, fdtab, poller, now, proxies, checks),
+                    None => on_connected(agent, sock, fdtab, poller, now, start_tick, proxies, checks),
+                },
                 Ok(Some(e)) | Err(e) => {
                     agent.finish_sock(sock, fdtab, poller, now, start_tick, "L4CON", "Layer4 connection problem", Some(e.to_string()));
                     agent.next_check
                 }
             }
         }
+        AgentSubState::Tunnel { sock, start_tick, tunnel } => {
+            drive_tunnel(agent, sock, start_tick, tunnel, fdtab, poller, now, proxies, checks)
+        }
         AgentSubState::Sending { sock, start_tick, offset } => {
             drive_sending(agent, sock, start_tick, offset, fdtab, poller, now, proxies, checks)
         }
         AgentSubState::Reading { sock, start_tick, buf } => {
             drive_reading(agent, sock, start_tick, buf, fdtab, poller, now, proxies, checks)
+        }
+    }
+}
+
+/// The `check-via-socks4` handshake of an agent check, before anything is said to the agent.
+#[allow(clippy::too_many_arguments)]
+fn drive_tunnel(
+    agent: &mut AgentCheckState,
+    sock: OwnedFd,
+    start_tick: Tick,
+    mut tunnel: Box<crate::socks4::CheckState>,
+    fdtab: &mut FdTab,
+    poller: &mut Poller,
+    now: Tick,
+    proxies: &crate::table::Table,
+    checks: &mut [ServerCheckState],
+) -> Tick {
+    let raw_fd = sock.as_raw_fd();
+    match crate::socks4::step(sock.as_fd(), tunnel.target, &mut tunnel.hs) {
+        crate::socks4::Step::Done => on_connected(agent, sock, fdtab, poller, now, start_tick, proxies, checks),
+        crate::socks4::Step::Pending => {
+            let sending = tunnel.hs.sending();
+            fdtab.clear_ready(raw_fd, !sending, sending);
+            let interest = if sending { Interest::WRITE } else { Interest::READ };
+            fdtab.set_interest(raw_fd, interest);
+            let _ = poller.modify(sock.as_fd(), u64::try_from(raw_fd).unwrap_or(0), interest.readable, interest.writable);
+            agent.sub_state = AgentSubState::Tunnel { sock, start_tick, tunnel };
+            agent.exp
+        }
+        crate::socks4::Step::Failed(f) => {
+            let (code, desc) = f.check_status();
+            agent.finish_sock(sock, fdtab, poller, now, start_tick, code, desc, Some(f.text().to_string()));
+            agent.next_check
         }
     }
 }
@@ -371,6 +416,7 @@ fn drive_reading(
     while buf.len() < MAX_AGENT_REPLY {
         match raw::recv(sock.as_fd(), &mut tmp) {
             Ok(Io::Done(0) | Io::Eof) => {
+                raw::close_with_fin(sock.as_fd());
                 last_read = true;
                 break;
             }
@@ -449,7 +495,7 @@ fn apply_agent_reply(
 
         if word.eq_ignore_ascii_case("up") {
             agent.health = 1;
-            health_status = ("L7OKD", "Layer7 check passed");
+            health_status = ("L7OK", "Layer7 check passed");
             hs = Some(word);
         } else if word.eq_ignore_ascii_case("down")
             || word.eq_ignore_ascii_case("stopped")
@@ -521,7 +567,7 @@ fn apply_agent_reply(
 
     // 4. Health status
     if let Some(hs_w) = hs {
-        if health_status.0 == "L7OKD" {
+        if health_status.0 == "L7OK" {
             let regular_down = checks
                 .iter()
                 .find(|c| c.proxy() == p && c.server() == s && c.last_status_code != "RETIRED")
@@ -534,7 +580,7 @@ fn apply_agent_reply(
         }
 
         let mut msg = desc_tail;
-        if msg.is_empty() || health_status.0 == "L7OKD" {
+        if msg.is_empty() || health_status.0 == "L7OK" {
             if let Some(e) = err.filter(|s| !s.is_empty()) {
                 msg = e;
             } else if let Some(w) = wrn.filter(|s| !s.is_empty()) {
@@ -626,12 +672,12 @@ mod tests {
 
         // Up with bogus token -> via agent : up (bogus)
         let (code, _, info) = apply_agent_reply(&mut agent, b"up bogus\n", true, &proxies, &mut checks);
-        assert_eq!(code, "L7OKD");
+        assert_eq!(code, "L7OK");
         assert_eq!(info.as_deref(), Some("via agent : up (bogus)"));
 
         // Up with warning (invalid maxconn) -> via agent : up (Invalid maxconn value)
         let (code, _, info) = apply_agent_reply(&mut agent, b"up maxconn:abc\n", true, &proxies, &mut checks);
-        assert_eq!(code, "L7OKD");
+        assert_eq!(code, "L7OK");
         assert_eq!(info.as_deref(), Some("via agent : up (Invalid maxconn value)"));
 
         // Out-of-range proxy index still returns cleanly without panicking
@@ -667,7 +713,7 @@ mod tests {
         fdtab.insert(raw_fd, FdState::Conn { task: TaskRef::NONE, conn: 0 }, Interest::WRITE);
         agent.in_progress = true;
         agent.exp = Tick(100);
-        agent.sub_state = AgentSubState::Connecting { sock: OwnedFd::from(s1), start_tick: Tick(50) };
+        agent.sub_state = AgentSubState::Connecting { sock: OwnedFd::from(s1), start_tick: Tick(50), tunnel: None };
         let next = step_agent_check(&mut agent, &mut fdtab, &mut poller, Tick(60), &proxies, &mut checks);
         assert_eq!(next, Tick(100));
         assert!(matches!(agent.sub_state, AgentSubState::Connecting { .. }));

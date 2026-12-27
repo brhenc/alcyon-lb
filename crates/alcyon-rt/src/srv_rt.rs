@@ -505,6 +505,7 @@ impl ServerNames {
 
 impl std::ops::Index<usize> for ServerNames {
     type Output = str;
+    #[expect(clippy::expect_used, reason = "`Index` panics out of range, as a slice does")]
     fn index(&self, i: usize) -> &str {
         self.get(i).expect("server index in range")
     }
@@ -602,6 +603,7 @@ impl ServerDynCookies {
 
 impl std::ops::Index<usize> for ServerDynCookies {
     type Output = str;
+    #[expect(clippy::expect_used, reason = "`Index` panics out of range, as a slice does")]
     fn index(&self, i: usize) -> &str {
         self.get(i).expect("server index in range")
     }

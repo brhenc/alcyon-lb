@@ -438,23 +438,22 @@ fn srv_name(name: &str) -> &str {
 
 /// A new resolution of `name` (`resolv_pick_resolution`), from the pool.
 fn new_resolution(name: &str, prefer: u16, at: Instant) -> Box<Resolution> {
-    let mut res = RESOLUTION_POOL
-        .take_counted(|| {
-            Some(Box::new(Resolution {
-                name: Box::from(""),
-                prefer,
-                reqs: Vec::new(),
-                items: Vec::new(),
-                cursor: 0,
-                in_flight: None,
-                next_at: at,
-                last_valid: Some(at),
-                ended_at: None,
-                status: Status::None,
-                srv: None,
-            }))
+    let fresh = || {
+        Box::new(Resolution {
+            name: Box::from(""),
+            prefer,
+            reqs: Vec::new(),
+            items: Vec::new(),
+            cursor: 0,
+            in_flight: None,
+            next_at: at,
+            last_valid: Some(at),
+            ended_at: None,
+            status: Status::None,
+            srv: None,
         })
-        .expect("a resolution");
+    };
+    let mut res = RESOLUTION_POOL.take_counted(|| Some(fresh())).unwrap_or_else(fresh);
     res.name = name.into();
     res.prefer = prefer;
     res.cursor = 0;
@@ -810,7 +809,7 @@ impl Section {
                 // its socket, and resolutions to it time out as they would with
                 // no nameserver answering. A declared section keeps both errors.
                 let built = (|| {
-                    let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { "[::]:0".parse().expect("addr") };
+                    let local: SocketAddr = if ns.addr.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
                     let sock = UdpSocket::bind(local)?;
                     sock.connect(ns.addr)?;
                     sock.set_nonblocking(true)?;
@@ -1073,33 +1072,35 @@ impl Section {
                     }
                 }
             }
+            // One buffer of replies a pass, cut up before more is read: a nameserver that never
+            // stops sending costs neither memory nor the thread (the poller comes back).
             while !broken {
                 match c.stream.read(&mut self.buf) {
                     Ok(0) => broken = true,
                     Ok(n) => c.inb.extend_from_slice(&self.buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => broken = true,
                 }
+                break;
             }
             // Whole replies (2-byte length, then the message) in the bytes read.
-            while c.inb.len() >= 2 {
-                let len = usize::from(u16::from_be_bytes([c.inb[0], c.inb[1]]));
-                if c.inb.len() < 2 + len {
-                    break;
-                }
-                let mut frame = c.inb[2..2 + len].to_vec();
-                c.inb.drain(..2 + len);
+            let mut at = 0;
+            while let Some(len) = c.inb.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))) {
+                let Some(frame) = c.inb.get(at + 2..at + 2 + len) else { break };
+                at += 2 + len;
                 c.last_use = now;
                 // The reply carries the connection's id: back to the resolution's. A frame
                 // with no id of ours (or no room for one) is dropped, counted nowhere
                 // (`dns_session_io_handler`, `dns.c:794`).
                 let wire = frame.first_chunk::<2>().map(|b| u16::from_be_bytes(*b));
                 let Some(k) = wire.and_then(|w| c.ids.iter().position(|&(id, _)| id == w)) else { continue };
+                let mut frame = frame.to_vec();
                 frame[..2].copy_from_slice(&c.ids.swap_remove(k).1.to_be_bytes());
                 frames.push(frame);
                 c.pending = c.pending.saturating_sub(1);
             }
+            c.inb.drain(..at);
         }
         let more = !ns.queue.is_empty() && !broken;
         for f in &frames {
@@ -1348,6 +1349,7 @@ fn srv_fill(it: &SrvItem, p: u32, s: u32, opts: &ResolveOpts, proxies: &crate::t
         let port_change = old.port() != it.port || old.port() == 0;
         if ip_change || port_change {
             me.set_addr(SocketAddr::new(ip, it.port));
+            crate::track::close_idle(pi, si);
             let mut msg = format!("{}/{srv}: ", px.name);
             if ip_change {
                 let from = if old.ip().is_unspecified() { "(none)".to_string() } else { old.ip().to_string() };
@@ -1366,6 +1368,7 @@ fn srv_fill(it: &SrvItem, p: u32, s: u32, opts: &ResolveOpts, proxies: &crate::t
         }
     } else if old.port() != it.port {
         me.set_addr(SocketAddr::new(old.ip(), it.port));
+        crate::track::close_idle(pi, si);
     }
     if px.server_srv_fqdn(si).is_none() {
         if it.target.is_empty() || it.target.len() > 255 || it.target.bytes().any(|b| !(b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_')) {
@@ -1398,7 +1401,9 @@ fn srv_cleanup(rqs: &mut [SrvRq], p: u32, s: u32, proxies: &crate::table::Table,
         enter_rmaint(&req, Cause::NoEnt, proxies, checks, log);
     }
     px.set_server_srv_fqdn(s as usize, None);
-    srv_of(px, s as usize).set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+    if let Some(me) = px.srv_set().at(s as usize) {
+        me.set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0));
+    }
     if let Some(rq) = rqs.iter_mut().find(|q| q.proxy == p) {
         rq.free.push(s);
     }
@@ -1520,16 +1525,18 @@ fn server_answer(r: &mut Resolution, k: usize, by: &str, holds: &Holds, now: Ins
     }
     let (p, s) = (r.reqs[k].proxy as usize, r.reqs[k].server as usize);
     let Some(px) = proxies.get(p) else { return false };
-    let me = px.srv_set().at(s);
-    let cur = me.and_then(|m| m.addr()).map(|a| a.ip()).filter(|ip| !ip.is_unspecified());
+    // A server deleted since the query was sent takes no answer.
+    let Some(me) = px.srv_set().at(s) else { return false };
+    let cur = me.addr().map(|a| a.ip()).filter(|ip| !ip.is_unspecified());
     match pick(r, k, cur, active_families(now)) {
         Pick::No => false,
         Pick::New(ip) => {
             // `srv_update_addr` (the line where an answer becomes the server's address).
-            let old = me.and_then(|m| m.addr()).unwrap_or_else(|| SocketAddr::new(ip, 0));
-            srv_of(px, s).set_addr(SocketAddr::new(ip, old.port()));
+            let old = me.addr().unwrap_or_else(|| SocketAddr::new(ip, 0));
+            me.set_addr(SocketAddr::new(ip, old.port()));
+            crate::track::close_idle(p, s);
             let from = cur.map_or_else(|| "(none)".to_string(), |c| c.to_string());
-            let srv = srv_of(px, s).name();
+            let srv = me.name();
             log(p, LogLevel::Notice, &format!("{}/{srv}: IP changed from '{from}' to '{ip}' by '{by}'.", px.name), true);
             if px.server_rmaint(s) {
                 leave_rmaint(&r.reqs[k], &r.name, proxies, checks, log);
@@ -1722,14 +1729,9 @@ fn set_srv_down(r: &Resolution, k: usize, holds: &Holds, now: Instant, proxies: 
     true
 }
 
-/// Server `s` of `px`, which the caller got from a resolution of that server.
-fn srv_of(px: &Proxy, s: usize) -> crate::srv_set::Srv<'_> {
-    px.srv_set().at(s).expect("server of a resolution")
-}
-
 /// The server's address is gone (`AF_UNSPEC`, `-` in `show servers state`); its port stays.
 fn clear_addr(px: &Proxy, s: usize) {
-    let me = srv_of(px, s);
+    let Some(me) = px.srv_set().at(s) else { return };
     if let Some(a) = me.addr() {
         me.set_addr(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), a.port()));
     }
@@ -1755,8 +1757,9 @@ fn enter_rmaint(req: &Req, cause: Cause, proxies: &crate::table::Table, checks: 
     };
     px.set_server_rmaint(s, Some(kept));
     crate::track::set_admin(proxies, checks, p, s, ServerStatus::Maint, crate::srvlog::Cause::Dns);
-    let srv = srv_of(px, s).name();
-    let backup = if srv_of(px, s).backup() { "Backup " } else { "" };
+    let Some(me) = px.srv_set().at(s) else { return };
+    let srv = me.name();
+    let backup = if me.backup() { "Backup " } else { "" };
     let msg = match ServerStatus::from(before) {
         // Already in maintenance: one more reason, no line.
         ServerStatus::Maint => return,
@@ -1764,7 +1767,7 @@ fn enter_rmaint(req: &Req, cause: Cause, proxies: &crate::table::Table, checks: 
         _ if before == DRAIN_DOWN => format!("{backup}Server {}/{srv} was DOWN and now enters maintenance ({}).", px.name, cause.text()),
         _ => {
             let (act, bck) = usable_servers(px);
-            let sess = srv_of(px, s).actconn();
+            let sess = me.actconn();
             let on_backup = if bck > 0 && act == 0 { " Running on backup." } else { "" };
             format!(
                 "{backup}Server {}/{srv} is going DOWN for maintenance ({}). {act} active and {bck} backup servers left.{on_backup} {sess} sessions active, 0 requeued, 0 remaining in queue.",
@@ -1798,8 +1801,9 @@ fn leave_rmaint(req: &Req, fqdn: &str, proxies: &crate::table::Table, checks: &m
     let saved = px.server_rmaint_kept(s);
     px.set_server_rmaint(s, None);
     crate::track::set_admin(proxies, checks, p, s, saved, crate::srvlog::Cause::Dns);
-    let srv = srv_of(px, s).name();
-    let backup = if srv_of(px, s).backup() { "Backup " } else { "" };
+    let Some(me) = px.srv_set().at(s) else { return };
+    let srv = me.name();
+    let backup = if me.backup() { "Backup " } else { "" };
     let after = status_of(px, s);
     let msg = if saved == ServerStatus::Maint {
         format!("{backup}Server {}/{srv} ('{fqdn}') resolves again but remains in maintenance.", px.name)

@@ -49,7 +49,8 @@ fn start() -> Alcyon {
     );
     std::fs::write(&cfg, text).expect("write cfg");
     let child = Command::new(bin()).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn");
-    assert!(common::wait_listening(fe), "proxy never listened");
+    // No probe connection: the tests read the frontend's connection counters.
+    assert!(common::wait_bound(&[fe], &[&sock]), "proxy never listened");
     Alcyon { child, sock, cfg }
 }
 
@@ -70,7 +71,7 @@ fn assert_contains(line: &str, needle: &str) {
 
 #[test]
 fn v1_set_maxconn_frontend_then_show_stat() {
-    assert_contains("set maxconn frontend fe 12; show stat", "\nfe,FRONTEND,,,0,1,12,");
+    assert_contains("set maxconn frontend fe 12; show stat", "\nfe,FRONTEND,,,0,0,12,");
 }
 
 #[test]
@@ -91,6 +92,7 @@ fn v4_set_server_state_drain_then_show_stat() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn v5_disable_frontend_then_show_stat() {
     let out = run_line("disable frontend fe; show stat");
     let line = out.lines().find(|l| l.starts_with("fe,FRONTEND,")).unwrap_or_else(|| panic!("no fe,FRONTEND line in {out:?}"));

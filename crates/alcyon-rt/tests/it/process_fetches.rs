@@ -130,9 +130,7 @@ fn process_fetches() {
     let (alcyon, sock) = start("t326", &cfg, &[a]);
 
     let expected_pid = alcyon.0.id() as i64;
-    let expected_host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
+    let expected_host = common::hostname();
 
     let resp = body(a, GET);
     assert_eq!(

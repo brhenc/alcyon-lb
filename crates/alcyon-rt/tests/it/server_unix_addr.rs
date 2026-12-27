@@ -156,7 +156,7 @@ fn start_proxy(cfg: &str, dir: &TempDir) -> Proxy {
 fn wait_tcp(addr: std::net::SocketAddr) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        if crate::common::accepts(addr, Duration::from_millis(200)) {
             return true;
         }
         thread::sleep(Duration::from_millis(10));

@@ -821,8 +821,8 @@ fn ten_requests_of_one_client_take_one_tls_h2_connection_under_safe() {
 }
 
 /// One request per client connection, five clients one after the other: `HAProxy` (A.3 rows
-/// 6, 7) opens one server connection for each under `safe`, where an h2 connection is
-/// private to its session, and one for all under `aggressive` and `always`.
+/// 6, 7) opens one server connection for each under `safe`, where the first request of
+/// a client takes no idle connection, and one for all under `aggressive` and `always`.
 #[test]
 fn sequential_clients_share_an_h2_connection_as_the_reuse_mode_says() {
     for (mode, want) in [("safe", 5), ("aggressive", 1), ("always", 1)] {

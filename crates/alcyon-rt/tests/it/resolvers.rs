@@ -67,7 +67,7 @@ fn start(ns: impl std::fmt::Display, extra: &str, servers: &str, global: &str) -
     );
     let mut f = NamedTempFile::new().expect("tmp");
     f.write_all(text.as_bytes()).expect("write cfg");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    let mut child = Command::new(std::env::var_os("T281_ORACLE").unwrap_or_else(|| env!("CARGO_BIN_EXE_alcyon").into()))
         .arg("-f")
         .arg(f.path())
         .stdout(Stdio::piped())
@@ -346,6 +346,40 @@ fn an_answer_reaches_every_worker() {
         c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         assert_eq!(get(&mut c), "127.0.0.2");
     }
+}
+
+/// `srv_cleanup_connections` (T764): the idle connections to a server end when an answer
+/// moves it, without another request, and also when its SRV record is gone.
+#[test]
+fn idle_connections_end_when_the_server_moves() {
+    let ends = |alcyon: &Alcyon, port: u16, change: &dyn Fn()| {
+        let mut c = TcpStream::connect(alcyon.fe).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+        assert_eq!(get(&mut c), "127.0.0.1");
+        let there = || common::established_to(&[SocketAddr::from(([127, 0, 0, 1], port))]);
+        assert_eq!(there(), 1, "the server connection is kept");
+        change();
+        let end = Instant::now() + Duration::from_secs(4);
+        while there() != 0 {
+            assert!(Instant::now() < end, "still there");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let keep = "  timeout resolve 200ms\n  hold obsolete 200ms\n";
+    for reuse in ["safe", "never"] {
+        let (port, _, _) = two_backends();
+        let dns = FakeDns::start();
+        dns.set("a1.test", Zone::A(vec![Ipv4Addr::LOCALHOST]));
+        let alcyon = start(dns.addr, keep, &format!("  http-reuse {reuse}\n  server s1 a1.test:{port} resolvers r\n"), "");
+        alcyon.wait_state("s1", "127.0.0.1 2 0", 3);
+        ends(&alcyon, port, &|| dns.set("a1.test", Zone::A(vec![Ipv4Addr::new(127, 0, 0, 2)])));
+    }
+    let (port, _, _) = two_backends();
+    let dns = FakeDns::start();
+    dns.set(SRV, srv_zone(&[(512, port, "t1.test", Some([127, 0, 0, 1]))]));
+    let alcyon = start(dns.addr, keep, &srv_template(1, ""), "");
+    alcyon.wait_srv("srv1", &format!("127.0.0.1 2 64 2 1 t1.test {port} {SRV}"), 3);
+    ends(&alcyon, port, &|| dns.set(SRV, srv_zone(&[(512, 1, "t2.test", Some([127, 0, 0, 2]))])));
 }
 
 /// Item 3 of the task: a health check follows the resolved address (it read the address
@@ -2236,4 +2270,79 @@ fn set_server_fqdn_on_a_section_no_name_uses_yet() {
     let alcyon = start(dns.addr, "  timeout resolve 300ms\n", "  server s3 10.0.0.9:80 resolvers r\n", "");
     assert!(alcyon.cli("set server l/s3 fqdn a1.test").starts_with("l/s3 changed its FQDN from (null) to a1.test"));
     alcyon.wait_state("s3", "10.0.0.1 2 64", 3);
+}
+
+/// A field of `/proc/<pid>/status`, in KB.
+fn memory_kb(alcyon: &Alcyon, field: &str) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{}/status", alcyon.child.id())).expect("status");
+    let l = s.lines().find(|l| l.starts_with(field)).expect("the field");
+    l.split_whitespace().nth(1).and_then(|v| v.parse().ok()).expect("a number")
+}
+
+/// VV-65 (T357): a reply of a few bytes that announces 65,535 authority or additional records is
+/// refused before memory is taken for them. Only the answer count was looked at.
+#[test]
+fn a_reply_announcing_records_it_does_not_carry_takes_no_memory() {
+    for section in [8, 10] {
+        let ns = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let addr = ns.local_addr().expect("addr");
+        let (go, gone) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (go2, gone2) = (go.clone(), gone.clone());
+        thread::spawn(move || {
+            let mut b = [0u8; 1500];
+            while let Ok((n, from)) = ns.recv_from(&mut b) {
+                if !go2.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // The question alone, as a reply, without the query's own OPT record.
+                let end = 12 + b[12..n].iter().position(|c| *c == 0).expect("a name") + 5;
+                b[2..4].copy_from_slice(&[0x81, 0x80]);
+                b[6..12].fill(0);
+                b[section..section + 2].fill(0xff);
+                let _ = ns.send_to(&b[..end], from);
+                gone2.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let alcyon = start(addr, FAST, "  server s1 a1.test:80 resolvers r\n", "");
+        wait_counter(&alcyon, "sent", 3, |v| v >= 1);
+        let before = memory_kb(&alcyon, "VmPeak:");
+        go.store(true, Ordering::Relaxed);
+        let t = Instant::now();
+        while gone.load(Ordering::Relaxed) < 3 && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        wait_counter(&alcyon, "invalid", 3, |v| v >= 1);
+        let grown = memory_kb(&alcyon, "VmPeak:") - before;
+        assert!(grown < 4096, "count at byte {section}: {grown} KB more address space");
+    }
+}
+
+/// VV-66 (T357): replies nobody asked for, sent over TCP faster than they are read, are dropped
+/// as they come. All that was received was kept until the socket had no more.
+#[test]
+fn a_tcp_nameserver_that_never_stops_sending_takes_no_memory() {
+    let ns = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = ns.local_addr().expect("addr");
+    let sent = Arc::new(AtomicUsize::new(0));
+    let sent2 = sent.clone();
+    thread::spawn(move || {
+        // Frames of 1,000 bytes with an id no query has; 1.5 GB at most.
+        let mut frame = vec![0xffu8; 1002];
+        frame[..2].copy_from_slice(&1000u16.to_be_bytes());
+        let many = frame.repeat(1000);
+        let (mut c, _) = ns.accept().expect("accept");
+        while sent2.load(Ordering::Relaxed) < 1500 && c.write_all(&many).is_ok() {
+            sent2.fetch_add(1, Ordering::Relaxed);
+        }
+        thread::sleep(Duration::from_secs(30));
+    });
+    let alcyon = start(format!("tcp@{addr}"), FAST, "  server s1 a1.test:80 resolvers r\n", "");
+    let t = Instant::now();
+    while sent.load(Ordering::Relaxed) < 1500 && t.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(sent.load(Ordering::Relaxed) >= 300, "the flood was read: {} MB", sent.load(Ordering::Relaxed));
+    assert!(alcyon.cli("show info").contains("Uptime"), "the CLI answers");
+    let peak = memory_kb(&alcyon, "VmHWM:");
+    assert!(peak < 200_000, "{peak} KB at the peak");
 }

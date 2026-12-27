@@ -59,7 +59,7 @@ fn desc_alone_and_neither() {
 
 #[test]
 fn node_without_a_name_is_the_host_name() {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let host = common::hostname();
     let h = page("  stats show-node\n");
     assert!(h.contains(&format!(" on {}</h2>", host.trim())));
 }

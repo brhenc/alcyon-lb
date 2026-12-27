@@ -11,6 +11,9 @@ HAProxy and its documentation disagree, Alcyon follows the binary, and most of t
 is checked by running the same configuration and traffic through both. The known divergences are
 listed in [docs/differences.md](docs/differences.md).
 
+Alcyon is a personal project. It is not a product of HAProxy Technologies or the HAProxy project,
+and neither endorses it. HAProxy is a registered trademark of its owner.
+
 This is a research project. It is not a drop-in replacement for HAProxy and should not be used
 where HAProxy's maturity matters.
 
@@ -174,6 +177,10 @@ models (Gemini 3.1 Pro among them). It wrote the first versions of much of the t
 TLS, HTTP/1 and HTTP/2, HPACK, stats, health-check and stick-table code, and many of the `agy/T*`
 tasks merged in that period. That code came in mixed with the maintainers' review fixes, so it is
 credited here rather than itemised in the ledger.
+
+## Security
+
+Please report a vulnerability privately: see [SECURITY.md](SECURITY.md).
 
 ## Licence
 

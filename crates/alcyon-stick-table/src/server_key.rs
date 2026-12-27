@@ -50,6 +50,12 @@ fn write() -> RwLockWriteGuard<'static, Dict> {
     DICT.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a panic unwound through a change of the names: the two maps may disagree (T622).
+#[must_use]
+pub fn poisoned() -> bool {
+    DICT.is_poisoned()
+}
+
 impl Dict {
     fn retain(&self, id: u32) -> Option<ServerKey> {
         self.known.get(&id)?.uses.fetch_add(1, Ordering::Relaxed);
@@ -221,6 +227,21 @@ mod tests {
         assert_eq!(number_after(7, |id| id < 10), 10);
         assert_eq!(number_after(u32::MAX, |_| false), 1);
         assert_eq!(number_after(u32::MAX - 1, |id| id == u32::MAX || id < 3), 3);
+    }
+
+    /// A panic while the names change may leave one map without what the other has: the
+    /// process must not go on with them (T622).
+    #[test]
+    fn a_panic_inside_a_change_of_the_names_is_seen() {
+        assert!(!poisoned());
+        let r = std::panic::catch_unwind(|| {
+            let _dict = write();
+            panic!("half-updated");
+        });
+        assert!(r.is_err());
+        let seen = poisoned();
+        DICT.clear_poison();
+        assert!(seen);
     }
 
     /// Two threads that both did not find it.

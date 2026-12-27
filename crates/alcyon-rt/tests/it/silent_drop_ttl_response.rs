@@ -115,6 +115,7 @@ fn trace(rule: &str, mode: &str, v6: bool) -> Trace {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the calls with strace")]
 fn response_silent_drop_ttl_is_set_on_the_socket_before_the_reset() {
     for (rule, mode, want) in [
         ("http-response silent-drop rst-ttl 7", "http", "7"),
@@ -149,6 +150,7 @@ fn response_silent_drop_ttl_is_set_on_the_socket_before_the_reset() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the calls with strace")]
 fn response_silent_drop_ttl_on_an_ipv6_listener_sets_the_hop_limit() {
     let t = trace("http-response silent-drop rst-ttl 9", "http", true);
     assert_eq!(t.ttls.last().map(String::as_str), Some("9"), "{:?}", t.ttls);

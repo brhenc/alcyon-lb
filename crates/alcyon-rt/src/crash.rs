@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! What a panic does: it takes the whole process down (T238).
+//! What a panic does: in the run of a stream it ends that stream (T447, [`contain`]); anywhere
+//! else it takes the whole process down (T238).
 //!
 //! A panic is a bug, the equivalent of `HAProxy`'s `BUG_ON()`, which aborts the process
 //! (SIGABRT, a core where core dumps are enabled). Left to Rust's default, a panic unwinds
@@ -29,7 +30,7 @@
 use std::cell::Cell;
 use std::panic;
 
-#[cfg(panic = "abort")]
+#[cfg(all(panic = "abort", not(kani)))]
 compile_error!("Alcyon contains a panic in one stream's run with `catch_unwind` (T447): build with `panic = \"unwind\"`");
 
 thread_local! {
@@ -109,5 +110,8 @@ pub(crate) fn fault_point(at_response: bool, uri: Option<&str>) {
         .map(|f| f.under_lock);
     let Some(under_lock) = fault else { return };
     let _held = under_lock.then(|| FAULT.write().unwrap_or_else(std::sync::PoisonError::into_inner));
-    panic!("alcyon.debug.panic: deliberate panic in the stream of {uri}");
+    #[expect(clippy::panic, reason = "the panic a debug build is asked for, to test its containment")]
+    {
+        panic!("alcyon.debug.panic: deliberate panic in the stream of {uri}");
+    }
 }
