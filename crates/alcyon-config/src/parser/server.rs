@@ -198,17 +198,18 @@ pub(crate) fn parse_server(
     kw: &Token,
 ) -> Result<(), ConfigError> {
     let label = format!("server {proxy}/{}", tokens.get(1).map_or("", |t| t.text.as_str()));
-    parse_server_line(servers, extras, default_server, from, &label, mode, tokens, kw).map_err(ConfigError::placed)
+    parse_server_line(servers, extras, default_server, from, (&label, true), mode, tokens, kw).map_err(ConfigError::placed)
 }
 
-/// `label` is `server <proxy>/<name>`, or `server-template <proxy>/<prefix>`.
+/// `label` is `server <proxy>/<name>`, or `server-template <proxy>/<prefix>`; `first` is false for
+/// the servers of a template after its first, which do not take its `id`.
 #[allow(clippy::too_many_lines)]
 fn parse_server_line(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
     default_server: Option<&DefaultServerConfig>,
     from: &ServerFrom,
-    label: &str,
+    (label, first): (&str, bool),
     mode: Mode,
     tokens: &[Token],
     kw: &Token,
@@ -587,15 +588,17 @@ fn parse_server_line(
                         format!("{}'id' : custom id has to be between 1 and 4294967295..", server_keywords::server_prefix(who)),
                     ));
                 };
-                if let Some(other) = extras.puid.iter().find(|e| e.1 == id).and_then(|e| servers.get(e.0 as usize)) {
+                i += 1;
+                if let Some(other) = extras.puid.iter().find(|e| first && e.1 == id).and_then(|e| servers.get(e.0 as usize)) {
                     return Err(ConfigError::new(
                         arg.line,
                         arg.col,
                         format!("{}'id' : custom id {id} already used at {{at:{}}} ('server {}').", server_keywords::server_prefix(who), extras.name_lines.get(other.id.as_str()).copied().unwrap_or_default(), other.id),
                     ));
                 }
-                puid = id;
-                i += 1;
+                if first {
+                    puid = id;
+                }
             }
             "guid" => {
                 let arg = server_kw_arg(tokens, i, who, ": expects an argument.")?;
@@ -1158,7 +1161,7 @@ fn parse_template_line(
         // The template stripped its own `from` (see above) and already resolved it, so the
         // per-server line starts at the usual keyword position.
         let server_from = from.as_ref().unwrap_or(&ServerFrom::UnnamedDefault);
-        parse_server_line(servers, extras, default_server, server_from, &label, mode, &line, kw)?;
+        parse_server_line(servers, extras, default_server, server_from, (&label, n == low), mode, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());

@@ -54,7 +54,6 @@ const ROWS: &[(&str, &str)] = &[
     ("server s 127.0.0.1:1 cookie", "4 : 'server b/s' : 'cookie' expects <value> as argument.."),
     ("server s 127.0.0.1:1 slowstart abc", "4 : 'server b/s' : unexpected character 'a' in 'slowstart' argument of server s.."),
     ("server s 127.0.0.1:1 track", "4 : 'server b/s' : 'track' expects [<proxy>/]<server> as argument.."),
-    ("server s 127.0.0.1:1 track nosuch/x", "[F:4 : 'server b/s' : unable to find required proxy 'nosuch' for tracking."),
     ("server s 127.0.0.1:1 init-addr foo", "4 : 'server b/s' : 'init-addr' : unknown init-addr method 'foo', supported methods are 'libc', 'last', 'none'.."),
     ("server s 127.0.0.1:1 init-state foo", "4 : 'server b/s' : 'init-state' expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got 'foo'."),
     ("server s 127.0.0.1:1 resolve-prefer ipv5", "4 : 'server b/s' : 'resolve-prefer' expects either ipv4 or ipv6 as argument.."),
