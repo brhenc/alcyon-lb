@@ -3,6 +3,7 @@
 // `cast_possible_truncation` is allowed because counts are bounded by `BATCH_MAX` (64), `AF_INET` fits in `sa_family_t`, and `size_of_val` returns small constants.
 #![allow(clippy::cast_possible_truncation)]
 #![allow(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};

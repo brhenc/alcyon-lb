@@ -12,11 +12,16 @@ ebtree.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 
+# Only in a build with `--cfg loom` (tests/loom.rs, tools/loom.sh): never part of Alcyon.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.3"
+
 [dev-dependencies]
 proptest.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -26,3 +31,8 @@ pedantic = { level = "warn", priority = -1 }
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
+
+# A build of its own (`--cfg loom`), see its header.
+[[test]]
+name = "loom"
+path = "tests/loom.rs"

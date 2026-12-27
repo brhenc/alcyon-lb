@@ -41,9 +41,9 @@ impl alcyon_tls::tcp::rustls24::KeyLog for Secrets {
 /// One call into the server at a fixed depth: paints the window below, calls, copies it out.
 #[inline(never)]
 fn feed(server: &mut QuicEndpoint, now: Instant, addr: SocketAddr, data: &[u8], snap: &mut [u8]) {
-    stack_probe::paint_below(snap.len(), PAINT);
+    let painted = stack_probe::paint_below(snap.len(), PAINT);
     server.handle_datagram(now, addr, None, data).expect("server datagram");
-    stack_probe::copy_below(snap);
+    stack_probe::copy_below(snap, painted);
 }
 
 /// The client's side of [`feed`] (T534): the datagram goes through the client endpoint into
@@ -57,12 +57,12 @@ fn feed_client(
     data: &[u8],
     snap: &mut [u8],
 ) {
-    stack_probe::paint_below(snap.len(), PAINT);
+    let painted = stack_probe::paint_below(snap.len(), PAINT);
     let mut resp = Vec::new();
     if let Some(quinn_proto::DatagramEvent::ConnectionEvent(_, ev)) = client.handle(now, from, None, None, bytes::BytesMut::from(data), &mut resp) {
         conn.handle_event(ev);
     }
-    stack_probe::copy_below(snap);
+    stack_probe::copy_below(snap, painted);
 }
 
 /// The secrets logged, and the (label, step) found in the copies of the server's stack and in

@@ -10624,6 +10624,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     fn wake_buffer_waiters(&mut self) {
         // A waiter's task says which arena its entry is in (E3-5: a session's and a stream's
         // index may be equal; their queue keys are not).
+        let mut woken = 0;
         while let Some((task, _)) = crate::buf_wait::next_offered() {
             let entry = if self.scheduler.is_live(task) {
                 let kind = self.scheduler.tasks.get(task).kind;
@@ -10639,10 +10640,16 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     e.route.buf_wait.dequeued();
                     e.route.buf_wait.set_offered(true);
                     self.scheduler.tasklet_wakeup(task, Class::Urgent, state::WOKEN_IO);
+                    woken += 1;
                 }
                 // Gone or reused: the buffer is the next waiter's.
                 _ => crate::buf_wait::reoffer(),
             }
+        }
+        // More came back than the streams here waited for: the rest goes to the other threads'
+        // waiters, whose `ShelveBuffers` this thread passed over while it had some itself.
+        if crate::buf_wait::only_others_wait() && crate::buf::cached_standard() > woken {
+            let _ = crate::buf::shelve_standard();
         }
     }
 

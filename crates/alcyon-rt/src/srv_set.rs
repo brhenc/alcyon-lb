@@ -23,7 +23,7 @@
 //! [`ServerCells::more`]'s doubling segments, so configured slots keep their exact fast path.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -82,7 +82,7 @@ struct ServerKeys {
 struct AddedCell {
     cell: Cell,
     keys: ServerKeys,
-    addr: crate::srv_rt::SeqAddr,
+    addr: crate::seq_addr::SeqAddr,
     weight: AtomicU32,
     maxconn: AtomicU32,
     rmaint: AtomicU8,
@@ -112,7 +112,7 @@ impl Default for AddedCell {
         Self {
             cell: Cell::default(),
             keys: ServerKeys::default(),
-            addr: crate::srv_rt::SeqAddr::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
+            addr: crate::seq_addr::SeqAddr::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)),
             weight: AtomicU32::new(crate::srv_rt::ServerWeights::pack(1)),
             maxconn: AtomicU32::new(crate::srv_rt::ServerMaxconns::NONE),
             rmaint: AtomicU8::new(0),
@@ -269,7 +269,7 @@ impl ServerCells {
     /// one before, or the slot is not in use yet: whoever makes a key meanwhile ([`ServerSet::make_key`]) sees it, or is seen here.
     #[cold]
     fn forget_key(&self, idx: usize, which: fn(&ServerKeys) -> &KeyCell) {
-        fence(Ordering::SeqCst);
+        KeyCell::before_forget();
         let keys = if idx < self.base.len() {
             self.base_keys.get().map(|k| &k[idx])
         } else {
@@ -2336,7 +2336,7 @@ impl<'a> ServerSet<'a> {
 
     #[cold]
     fn make_key(&self, i: usize, kind: ServerKeyType, cell: &KeyCell) -> Option<KeyId> {
-        fill_key(cell, || match kind {
+        cell.fill(|| match kind {
             ServerKeyType::Name => self.name_at(i).map(str::to_owned),
             ServerKeyType::Addr => self.addr_key(i),
         })
@@ -3315,19 +3315,6 @@ impl ProxyIdInfo {
     }
 }
 
-/// Has `cell` hold what `text` says, unless that changes meanwhile.
-fn fill_key(cell: &KeyCell, mut text: impl FnMut() -> Option<String>) -> Option<KeyId> {
-    let now = text()?;
-    cell.put(ServerKey::intern(&now));
-    fence(Ordering::SeqCst);
-    // One that changes meanwhile is written first and forgotten next: either it is seen here,
-    // or it is forgotten after this.
-    if text().as_ref() != Some(&now) {
-        cell.forget();
-    }
-    cell.load()
-}
-
 /// Books one stream less in a server's count of streams.
 #[inline]
 pub(crate) fn give_back(count: &AtomicU32) {
@@ -3343,9 +3330,9 @@ mod tests {
     fn a_key_that_changes_while_it_is_written_is_not_kept() {
         let cell = KeyCell::default();
         let mut moving = ["10.9.8.1:1", "10.9.8.2:1"].into_iter();
-        assert_eq!(fill_key(&cell, || moving.next().map(str::to_owned)), None);
+        assert_eq!(cell.fill(|| moving.next().map(str::to_owned)), None);
         assert_eq!(cell.load(), None);
-        let id = fill_key(&cell, || Some("10.9.8.2:1".to_owned())).expect("a key");
+        let id = cell.fill(|| Some("10.9.8.2:1".to_owned())).expect("a key");
         assert_eq!((cell.load(), id.text().as_deref()), (Some(id), Some("10.9.8.2:1")));
     }
 

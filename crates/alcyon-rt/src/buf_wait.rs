@@ -321,6 +321,12 @@ pub fn has_waiters() -> bool {
     MAP.get() != 0
 }
 
+/// Whether streams wait for a buffer on other threads and none does on this one.
+#[must_use]
+pub fn only_others_wait() -> bool {
+    MAP.get() == 0 && ANY_WAITING.load(Ordering::SeqCst) != 0
+}
+
 /// Another thread put buffers on the shelf: as many of this thread's waiters are offered one
 /// (each takes it from the shelf on its miss), up to how many wait.
 pub fn offer_shelved() {
