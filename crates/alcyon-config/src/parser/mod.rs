@@ -2588,6 +2588,18 @@ pub(crate) fn parse_maxconn(maxconn: &mut u32, tokens: &[Token], kw: &Token) -> 
     Ok(())
 }
 
+/// `max-session-srv-conns <nb>`: C `atoi`; at 0 or less a session keeps no idle connection.
+pub(crate) fn parse_max_session_srv_conns(max: &mut Option<u32>, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    if let Some(extra) = tokens.get(2).filter(|t| !t.text.is_empty()) {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+    }
+    let Some(n) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects an integer argument.", kw.text)));
+    };
+    *max = Some(u32::try_from(atol(&n.text) as i32).unwrap_or(0));
+    Ok(())
+}
+
 /// `fullconn <n>` in a backend (and inherited from `defaults`): the backend's dynamic
 /// connection limit (`srv_dynamic_maxconn`). In a frontend it is ignored with a warning
 /// (handled in `parse_frontend_directive`). C `atol`: a non-numeric argument is 0, so the

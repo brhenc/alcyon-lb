@@ -61,6 +61,7 @@ pub mod loghdr;
 pub mod logfwd;
 pub mod ring;
 pub mod syslog;
+pub mod own_conns;
 pub mod peers;
 pub mod poller;
 pub mod proxy;

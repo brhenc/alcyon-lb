@@ -228,6 +228,14 @@ fn propagate(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usi
     }
 }
 
+/// `srv_cleanup_connections`: server `s` of proxy `p` went into maintenance or has a new
+/// address, and every worker closes the idle connections it has to it. Not waited for.
+pub fn close_idle(p: usize, s: usize) {
+    if let Some(boxes) = marked_mailboxes() {
+        boxes.broadcast(|| mailbox::Msg::CloseIdle { be: p, srv: s });
+    }
+}
+
 fn record_state_change(
     proxies: &(impl crate::table::ProxyList + ?Sized),
     p: usize,
@@ -239,6 +247,9 @@ fn record_state_change(
 ) {
     if before == after {
         return;
+    }
+    if ServerStatus::from(after) == ServerStatus::Maint {
+        close_idle(p, s);
     }
     let px = &proxies[p];
     let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;

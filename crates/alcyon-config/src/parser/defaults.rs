@@ -76,6 +76,7 @@ pub(crate) fn parse_defaults_directive(
             defaults.fullconn = Some(fc);
             Ok(())
         }
+        "max-session-srv-conns" => super::parse_max_session_srv_conns(&mut defaults.max_session_srv_conns, tokens, kw),
         "backlog" => {
             let mut b = defaults.backlog.unwrap_or(0);
             super::parse_backlog(&mut b, tokens, kw)?;

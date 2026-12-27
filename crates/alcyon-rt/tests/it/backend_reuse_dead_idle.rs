@@ -51,7 +51,9 @@ fn backend(events: mpsc::Sender<Event>) -> SocketAddr {
                 let mut chunk = [0u8; 4096];
                 loop {
                     let n = match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => {
+                        r @ (Ok(0) | Err(_)) => {
+                            // Shown when the test fails.
+                            eprintln!("backend connection {id} ended: {r:?}");
                             let _ = events.send(Event::PeerClosed(id));
                             return;
                         }

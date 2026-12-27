@@ -5923,6 +5923,7 @@ impl CliApplet {
                 msg.push_str(" by 'stats socket command'");
                 // the server's address is where every connection to this server takes its address.
                 ctx.proxies[p_idx].srv_set().set_addr_at(s_idx, new);
+                crate::track::close_idle(p_idx, s_idx);
                 if let Some(check) = ctx.checks.iter_mut().find(|c| c.proxy() == p_idx && c.server() == s_idx) {
                     check.addr = new;
                 }
