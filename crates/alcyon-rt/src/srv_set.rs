@@ -2568,10 +2568,10 @@ impl<'a> ServerSet<'a> {
         self.0.srv.server_check_configs.iter().flatten().count()
     }
 
-    /// Whether the server at `addr` has `tfo`.
+    /// Whether server `i` has `tfo`.
     #[must_use]
-    pub fn tfo_of(&self, addr: SocketAddr) -> bool {
-        self.slot_of_addr(addr).and_then(|i| self.0.srv.server_tfo.get(i).copied()).unwrap_or(false)
+    pub fn tfo_at(&self, i: usize) -> bool {
+        self.0.srv.server_tfo.get(i).copied().unwrap_or(false)
     }
 
     /// Slot `i`'s server's `tcp-md5sig` key, set on the outgoing socket before `connect`;
@@ -3502,7 +3502,7 @@ mod tests {
         assert!(!p.srv_set().at(1).expect("s2").name_refd());
         assert!(p.srv_set().at(2).expect("s3").name_refd());
         assert_eq!(p.srv_set().checked_count(), 0);
-        assert!(!p.srv_set().tfo_of(a2));
+        assert!(!p.srv_set().tfo_at(1));
         let s0 = p.srv_set().at(0).expect("s1");
         s0.store_status(crate::check::RETIRING);
         assert!(!s0.store_status_unless_retiring(crate::check::ServerStatus::Up as u8));

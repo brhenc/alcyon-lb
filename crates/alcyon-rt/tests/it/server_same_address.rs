@@ -120,3 +120,94 @@ fn a_request_counts_for_the_server_it_was_given_to() {
 fn a_private_connection_is_one_servers() {
     requests_alternate("never", "  http-reuse never\n", "maxconn 2", None);
 }
+
+/// Four clients, one after the other, over `s1` and `s2 {second}` at one address. What each
+/// server connection began with (`-` a request, `P` a PROXY header, `T` a TLS hello, which is
+/// closed on), and `econ`, `wretr`, `wredis` of both servers. `refuse`: nothing listens.
+fn what_servers_see(name: &str, mode: &str, backend: &str, second: &str, refuse: bool) -> (String, [String; 2]) {
+    let fe = common::reserve_addr();
+    let to = common::reserve_addr();
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    if !refuse {
+        let origin = std::net::TcpListener::bind(to).expect("origin");
+        let seen = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for c in origin.incoming() {
+                let Ok(mut c) = c else { break };
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let kind = match buf.first() {
+                    Some(0x16) => 'T',
+                    Some(b'P') if buf.starts_with(b"PROXY ") => 'P',
+                    _ => '-',
+                };
+                seen.lock().expect("seen").push(kind);
+                if n > 0 && kind != 'T' {
+                    let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+    }
+    let dir = std::env::temp_dir().join(format!("same-addr-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("directory");
+    let sock = dir.join("cli.sock");
+    // `listen` connects as the session is made, a frontend with a backend later.
+    let cfg = format!(
+        "global\n  nbthread 1\n  stats socket {} mode 600 level admin\ndefaults\n  mode {mode}\n  retries 1\n  timeout connect 100ms\n  \
+         timeout client 5s\n  timeout server 5s\nlisten b\n  bind {fe}\n  balance roundrobin\n{backend}  server s1 {to}\n  server s2 {to} {second}\n",
+        sock.display()
+    );
+    let path = dir.join("c.cfg");
+    std::fs::write(&path, cfg).expect("configuration");
+    let bin = std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let child = Command::new(bin).args(["-db", "-f"]).arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("start");
+    let _p = Proc(child, dir);
+    assert!(common::wait_bound(&[fe], &[&sock]), "never listened");
+    for _ in 0..4 {
+        let mut c = TcpStream::connect(fe).expect("connect");
+        c.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        c.write_all(b"GET / HTTP/1.0\r\n\r\n").expect("request");
+        let _ = c.read_to_end(&mut Vec::new());
+    }
+    let mut stat = String::new();
+    let mut s = UnixStream::connect(&sock).expect("admin socket");
+    s.write_all(b"show stat b 4 -1\n").expect("command");
+    s.read_to_string(&mut stat).expect("answer");
+    let row = |srv: &str| {
+        let f: Vec<&str> = stat.lines().find(|l| l.starts_with(&format!("b,{srv},"))).expect("row").split(',').collect();
+        format!("{} {} {}", f[13], f[15], f[16])
+    };
+    let seen = seen.lock().expect("seen").clone();
+    (seen, [row("s1"), row("s2")])
+}
+
+/// The PROXY header is the one of the server picked.
+#[test]
+fn a_proxy_header_is_the_picked_servers() {
+    for mode in ["tcp", "http"] {
+        let (seen, _) = what_servers_see(&format!("pp-{mode}"), mode, "", "send-proxy", false);
+        assert_eq!(seen, "-P-P", "{mode}");
+    }
+}
+
+/// A retry goes to the same server: over TLS again, never in clear text to the other one.
+#[test]
+fn a_retry_keeps_its_servers_tls() {
+    for mode in ["tcp", "http"] {
+        let (seen, rows) = what_servers_see(&format!("tls-{mode}"), mode, "", "ssl verify none", false);
+        assert_eq!(seen, "-TT-TT", "{mode}");
+        assert_eq!(rows, ["0 0 0", "2 2 0"], "{mode}: econ wretr wredis");
+    }
+}
+
+/// Refused connections, retries and redispatches count for the server they were made on.
+#[test]
+fn failures_count_for_the_server_that_had_them() {
+    for mode in ["tcp", "http"] {
+        let (_, rows) = what_servers_see(&format!("ref-{mode}"), mode, "", "", true);
+        assert_eq!(rows, ["2 2 0", "2 2 0"], "{mode}: econ wretr wredis");
+        let (_, rows) = what_servers_see(&format!("red-{mode}"), mode, "  option redispatch\n", "", true);
+        assert_eq!(rows, ["0 0 4", "4 0 0"], "{mode}, option redispatch: econ wretr wredis");
+    }
+}
