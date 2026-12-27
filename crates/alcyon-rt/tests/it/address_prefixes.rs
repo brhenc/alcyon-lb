@@ -305,7 +305,7 @@ fn runtime_rows() {
     loop {
         let up = probes
             .iter()
-            .all(|(h, p)| TcpStream::connect_timeout(&addr(h, *p), Duration::from_secs(1)).is_ok());
+            .all(|(h, p)| crate::common::accepts(addr(h, *p), Duration::from_secs(1)));
         if up || Instant::now() >= deadline {
             break;
         }
@@ -314,7 +314,7 @@ fn runtime_rows() {
     assert!(
         probes
             .iter()
-            .all(|(h, p)| TcpStream::connect_timeout(&addr(h, *p), Duration::from_secs(1)).is_ok()),
+            .all(|(h, p)| crate::common::accepts(addr(h, *p), Duration::from_secs(1))),
         "proxy did not listen on all binds"
     );
 
@@ -365,6 +365,7 @@ fn runtime_rows() {
 /// `resolve-prefer ipv6` applies. Measured on the oracle 12-05 with `localhost` naming both
 /// `127.0.0.1` and `::1` in `/etc/hosts`: `127.0.0.1`, `::1`, `::1`.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "depends on the order of the addresses of localhost")]
 fn host_name_keeps_prefix_family() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("stats.sock");

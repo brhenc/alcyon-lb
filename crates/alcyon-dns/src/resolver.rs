@@ -32,6 +32,8 @@ const MAX_NAME: usize = 255;
 const MAX_LABEL: usize = 63;
 const HEADER: usize = 12;
 const MIN_RECORD: usize = 6;
+/// The shortest record on the wire: the root name, type, class, TTL and an empty RDATA.
+const WIRE_RECORD: usize = 11;
 const MAX_MSG: usize = 65_535;
 
 const TYPE_A: u16 = 1;
@@ -555,6 +557,11 @@ fn validate(buf: &[u8], f: &InFlight, max_payload: usize, allow_truncated_srv: b
     // One question; no more answers announced than the payload can carry (before decoding,
     // so a lying count drives no allocation).
     if word(4) != 1 || usize::from(word(6)) > max_payload.saturating_sub(HEADER) / MIN_RECORD {
+        return (Verdict::Invalid, f.query_type);
+    }
+    // The decoder reserves room for every count in the header before it reads a record: more
+    // records than the bytes received can hold would fail there anyway.
+    if [6, 8, 10].iter().map(|&at| usize::from(word(at))).sum::<usize>() > (buf.len() - HEADER) / WIRE_RECORD {
         return (Verdict::Invalid, f.query_type);
     }
     let Ok(msg) = Message::from_vec(buf) else {

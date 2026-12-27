@@ -219,6 +219,7 @@ pub(crate) fn finish_stats_auth(
             cond: Some(AclCondition {
                 is_if: false,
                 terms: vec![AclTerm { negated: false, name: format!("{{ http_auth({list}) }}") }],
+                origin: None,
             }),
         }));
     }

@@ -1,0 +1,2 @@
+# Where a configuration puts its UNIX sockets (`stats socket`, `bind unix@...`).
+d /run/alcyon 0755 root alcyon -

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! `stats scope <proxy>` limits the stats page to the named proxies.
 //!
 //! Measured on HAProxy 3.5-dev11 (the task's configuration, `GET /s;csv` and `GET /s` with

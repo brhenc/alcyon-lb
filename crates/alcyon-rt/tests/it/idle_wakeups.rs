@@ -102,16 +102,19 @@ fn check(tag: &str, nbthread: usize, server: &str) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "counts the context switches of each thread in /proc")]
 fn an_idle_process_with_no_checks_does_not_wake() {
     check("a", 1, "server s1 127.0.0.1:9");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "counts the context switches of each thread in /proc")]
 fn an_idle_process_on_four_threads_does_not_wake() {
     check("d4", 4, "server s1 127.0.0.1:9");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "counts the context switches of each thread in /proc")]
 fn an_idle_process_with_a_two_second_check_wakes_only_for_the_check() {
     check("c", 1, "server s1 127.0.0.1:9 check inter 2s");
 }

@@ -149,8 +149,6 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
     refuse!("client-sigalgs", 1),
-    refuse!("curves", 1),
-    refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
     // `no-strict-sni` is accepted (it clears the flag); the last of `strict-sni` /

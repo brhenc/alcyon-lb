@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! What a panic does: it takes the whole process down (T238).
+//! What a panic does: in the run of a stream it ends that stream (T447, [`contain`]); anywhere
+//! else it takes the whole process down (T238).
 //!
 //! A panic is a bug, the equivalent of `HAProxy`'s `BUG_ON()`, which aborts the process
 //! (SIGABRT, a core where core dumps are enabled). Left to Rust's default, a panic unwinds

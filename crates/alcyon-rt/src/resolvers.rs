@@ -1073,33 +1073,35 @@ impl Section {
                     }
                 }
             }
+            // One buffer of replies a pass, cut up before more is read: a nameserver that never
+            // stops sending costs neither memory nor the thread (the poller comes back).
             while !broken {
                 match c.stream.read(&mut self.buf) {
                     Ok(0) => broken = true,
                     Ok(n) => c.inb.extend_from_slice(&self.buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => broken = true,
                 }
+                break;
             }
             // Whole replies (2-byte length, then the message) in the bytes read.
-            while c.inb.len() >= 2 {
-                let len = usize::from(u16::from_be_bytes([c.inb[0], c.inb[1]]));
-                if c.inb.len() < 2 + len {
-                    break;
-                }
-                let mut frame = c.inb[2..2 + len].to_vec();
-                c.inb.drain(..2 + len);
+            let mut at = 0;
+            while let Some(len) = c.inb.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))) {
+                let Some(frame) = c.inb.get(at + 2..at + 2 + len) else { break };
+                at += 2 + len;
                 c.last_use = now;
                 // The reply carries the connection's id: back to the resolution's. A frame
                 // with no id of ours (or no room for one) is dropped, counted nowhere
                 // (`dns_session_io_handler`, `dns.c:794`).
                 let wire = frame.first_chunk::<2>().map(|b| u16::from_be_bytes(*b));
                 let Some(k) = wire.and_then(|w| c.ids.iter().position(|&(id, _)| id == w)) else { continue };
+                let mut frame = frame.to_vec();
                 frame[..2].copy_from_slice(&c.ids.swap_remove(k).1.to_be_bytes());
                 frames.push(frame);
                 c.pending = c.pending.saturating_sub(1);
             }
+            c.inb.drain(..at);
         }
         let more = !ns.queue.is_empty() && !broken;
         for f in &frames {

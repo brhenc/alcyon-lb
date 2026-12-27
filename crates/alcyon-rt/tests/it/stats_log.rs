@@ -365,6 +365,7 @@ fn client_abort_mid_large_stats_page_logs_partial_bytes() {
     let cfg = format!(
         "global\n\
          \tnbthread 1\n\
+         \ttune.sndbuf.client 16384\n\
          defaults\n\
          \tmode http\n\
          \ttimeout connect 2s\n\
@@ -393,7 +394,7 @@ fn client_abort_mid_large_stats_page_logs_partial_bytes() {
     // Now open a connection, read only the first 100 bytes, and close with TCP RST.
     let mut c = TcpStream::connect(addr).expect("connect abort");
     c.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
-    // Shrink client receive buffer so the proxy cannot push the entire page into the kernel queue at once.
+    // Shrink the client's receive buffer (and the send buffer of the proxy, in its config) so the proxy cannot push the entire page into the kernel queue at once.
     let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&c, 4096);
     c.write_all(b"GET /stats HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("write");
     let mut head = [0u8; 100];

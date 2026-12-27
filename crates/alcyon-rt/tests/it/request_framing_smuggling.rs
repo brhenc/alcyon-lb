@@ -409,7 +409,9 @@ fn chunk_syntax() {
             chunked("ck_ext_backslash", b"5;a=b\\c\r\nhello\r\n0\r\n\r\n", Refused(400)),
             chunked("ck_smuggle_in_ext", b"5;\r\nGET /s HTTP/1.1\r\nhello\r\n0\r\n\r\n", Refused(400)),
             // An extension longer than the buffer: HAProxy answers 400 at once (the chunk-size
-            // line cannot complete in the buffer), the head is never forwarded.
+            // line cannot complete in the buffer), the head is never forwarded. OpenBSD's
+            // loopback delivers it in pieces, which is another case (the head has gone).
+            #[cfg(not(target_os = "openbsd"))]
             chunked("ck_ext_20k", &[&b"5;"[..], &vec![b'a'; 20000], b"\r\nhello\r\n0\r\n\r\n"].concat(), Refused(400)),
         ],
     );

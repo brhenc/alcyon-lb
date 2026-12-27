@@ -372,6 +372,10 @@ fn full_records_read_in_small_pieces_and_written_in_large_ones() {
                 off += n;
             }
         }
+        // A full socket leaves the end of an accepted write in the transport: an empty one sends it.
+        if off == body.len() && xprt.wants_write() {
+            let _ = xprt.send(fd, &[]).expect("server send");
+        }
         pump_client(&mut client, &mut cli_sock);
         let mut b = [0u8; 65536];
         while let Ok(n) = client.reader().read(&mut b) {

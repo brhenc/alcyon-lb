@@ -150,10 +150,10 @@ pub fn set_mask(idx: u32, mask: u32) {
 /// The mask for the requests of a session of profile `idx` whose source is `src`
 /// ([`resolve_auto`] when the bind names no profile). 0 with [`NO_PROFILE`].
 #[inline]
-pub fn request_mask(idx: u32, src: Option<std::net::SocketAddr>) -> u32 {
+pub fn request_mask(idx: u32, src: Option<&std::net::SocketAddr>) -> u32 {
     match idx {
         NO_PROFILE => 0,
-        AUTO_PROFILE => mask_at(resolve_auto(src)),
+        AUTO_PROFILE => mask_at(resolve_auto(src.copied())),
         idx => mask_at(idx),
     }
 }

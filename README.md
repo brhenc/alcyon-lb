@@ -11,6 +11,9 @@ HAProxy and its documentation disagree, Alcyon follows the binary, and most of t
 is checked by running the same configuration and traffic through both. The known divergences are
 listed in [docs/differences.md](docs/differences.md).
 
+Alcyon is a personal project. It is not a product of HAProxy Technologies or the HAProxy project,
+and neither endorses it. HAProxy is a registered trademark of its owner.
+
 This is a research project. It is not a drop-in replacement for HAProxy and should not be used
 where HAProxy's maturity matters.
 

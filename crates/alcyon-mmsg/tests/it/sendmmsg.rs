@@ -117,6 +117,8 @@ fn test_empty_slices() {
     let mut recvs = [RecvMsg::new(&mut empty_buf, &mut empty_cmsg)];
     
     client.send_to(b"hello", server.local_addr().unwrap()).unwrap();
+    // The BSDs' loopback delivers after the send returns: wait until it is there.
+    server.peek_from(&mut [0u8; 8]).unwrap();
     
     let n = recvmmsg(server.as_fd(), &mut recvs).unwrap();
     assert_eq!(n, 1);

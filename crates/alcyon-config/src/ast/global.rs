@@ -468,6 +468,14 @@ pub struct GlobalSection {
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,
+    /// `tune.quic.sec.stateless-reset-rate`: stateless resets a second, all threads together;
+    /// `None` is the default, 1000.
+    pub quic_reset_rate: Option<u32>,
+    /// `harden.reject-privileged-ports.tcp`: whether a TCP client whose source port is 1 to
+    /// 1023 is refused; `None` is the default, no.
+    pub reject_privileged_tcp: Option<bool>,
+    /// `harden.reject-privileged-ports.quic`: the same for QUIC; `None` is the default, yes.
+    pub reject_privileged_quic: Option<bool>,
     /// `tune.quic.fe.max-idle-timeout`: milliseconds, the transport parameter sent to a QUIC
     /// client and the idle time after which the connection closes; `None` is 30 s. `0`
     /// sends none (no transport idle timeout). T525.
@@ -757,12 +765,8 @@ pub struct GlobalSection {
     pub alcyon_ja4_compat_configured: bool,
     /// The version bounds `ssl-default-bind-options` sets: what a `bind` that names none gets.
     pub ssl_default_bind_versions: TlsRange,
-    /// The version bounds `ssl-default-server-options` sets, for `server` lines.
-    pub ssl_default_server_versions: TlsRange,
-    /// `ssl-default-server-curves`: the curves a `server` line that names none gets, as
-    /// canonical IANA names, in the order the list gave them. `None` when the global section
-    /// did not set it.
-    pub ssl_default_server_curves: Option<Vec<&'static str>>,
+    /// What `ssl-default-server-*` give the `server` lines, those of `add server` included.
+    pub ssl_default_server: ServerTlsDefaults,
     /// The words of `ssl-default-bind-options` that are not versions.
     pub ssl_default_bind_flags: BindFlags,
     /// `tune.ssl.maxrecord` (`global_ssl.max_record`): the maximum number of bytes of plaintext
@@ -1022,6 +1026,33 @@ fn enabled(names: &[&str], list: &str) -> Result<u32, String> {
     Ok(mask)
 }
 
+/// What a `server` line that names none of its own gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerTlsDefaults {
+    /// `ssl-default-server-options`: its version bounds.
+    pub versions: TlsRange,
+    /// `ssl-default-server-ciphers`.
+    pub ciphers: Option<String>,
+    /// `ssl-default-server-ciphersuites`.
+    pub ciphersuites: Option<String>,
+    /// `ssl-default-server-curves`.
+    pub curves: Option<String>,
+}
+
+impl ServerTlsDefaults {
+    /// Gives `ssl` what it does not name.
+    pub fn fill(&self, ssl: &mut crate::ast::ServerSsl) {
+        let range = TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(self.versions);
+        ssl.min_ver = range.min;
+        ssl.max_ver = range.max;
+        for (own, default) in [(&mut ssl.ciphers, &self.ciphers), (&mut ssl.ciphersuites, &self.ciphersuites), (&mut ssl.curves, &self.curves)] {
+            if own.is_none() {
+                own.clone_from(default);
+            }
+        }
+    }
+}
+
 impl Default for GlobalSection {
     fn default() -> Self {
         Self {
@@ -1061,6 +1092,9 @@ impl Default for GlobalSection {
             cookielen: Default::default(),
             max_http_hdr: Default::default(),
             quic_retry_threshold: Default::default(),
+            quic_reset_rate: Default::default(),
+            reject_privileged_tcp: Default::default(),
+            reject_privileged_quic: Default::default(),
             quic_max_idle_timeout: Default::default(),
             quic_stream_max_concurrent: Default::default(),
             quic_stream_max_total: Default::default(),
@@ -1162,8 +1196,7 @@ impl Default for GlobalSection {
             alcyon_ja4_compat_spec: Default::default(),
             alcyon_ja4_compat_configured: Default::default(),
             ssl_default_bind_versions: Default::default(),
-            ssl_default_server_versions: Default::default(),
-            ssl_default_server_curves: Default::default(),
+            ssl_default_server: Default::default(),
             ssl_default_bind_flags: Default::default(),
             tune_ssl_maxrecord: Default::default(),
             tune_ssl_hard_maxrecord: Default::default(),

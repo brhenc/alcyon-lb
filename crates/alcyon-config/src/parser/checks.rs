@@ -785,6 +785,7 @@ pub(crate) fn parse_http_check_directive(
             let mut addr = None;
             let mut port = None;
             let mut send_proxy = false;
+            let mut linger = false;
 
             let mut i = 2;
             while i < tokens.len() {
@@ -811,6 +812,7 @@ pub(crate) fn parse_http_check_directive(
                         port = Some(parse_u16(t, "port")?);
                     }
                     "send-proxy" => send_proxy = true,
+                    "linger" => linger = true,
                     "comment" => {
                         i += 1;
                         if tokens.get(i).is_none() {
@@ -832,6 +834,7 @@ pub(crate) fn parse_http_check_directive(
                 addr,
                 port,
                 send_proxy,
+                linger,
             });
             Ok(())
         }
@@ -913,6 +916,7 @@ pub(crate) fn parse_tcp_check_directive(
         "connect" => {
             let mut port = None;
             let mut send_proxy = false;
+            let mut linger = false;
             let mut comment = None;
 
             let mut i = 2;
@@ -926,6 +930,7 @@ pub(crate) fn parse_tcp_check_directive(
                         port = Some(parse_u16(t, "port")?);
                     }
                     "send-proxy" => send_proxy = true,
+                    "linger" => linger = true,
                     "comment" => {
                         i += 1;
                         let Some(t) = tokens.get(i) else {
@@ -943,7 +948,7 @@ pub(crate) fn parse_tcp_check_directive(
                 i += 1;
             }
 
-            rules.push(TcpCheckAction::Connect { port, send_proxy, comment });
+            rules.push(TcpCheckAction::Connect { port, send_proxy, linger, comment });
             Ok(())
         }
         // `send-lf` and `send-binary-lf` render their log-format string at check time;
@@ -1360,6 +1365,7 @@ pub(crate) fn build_resolved_http_check(
             port: server.check_port,
             // The server's `check-send-proxy` applies only to the default (implicit)
             // connect; an explicit `http-check connect` has its own `send-proxy`.
+            linger: false,
             send_proxy: check_connect_send_proxy(server),
         });
     }
@@ -1470,10 +1476,11 @@ pub(crate) fn build_resolved_http_check(
                     fmt: fmt.clone(),
                 });
             }
-            HttpCheckAction::Connect { addr, port, send_proxy: sp } => {
+            HttpCheckAction::Connect { addr, port, send_proxy: sp, linger } => {
                 steps.push(ResolvedHttpStep::Connect {
                     addr: *addr,
                     port: port.or(server.check_port),
+                    linger: *linger,
                     send_proxy: if *sp || server_send_proxy {
                         CheckSendProxy::version(server.send_proxy_v2)
                     } else {
@@ -1564,6 +1571,7 @@ pub(crate) fn build_resolved_tcp_steps(
             port: server.check_port,
             // The server's `check-send-proxy` applies only to the default (implicit)
             // connect; an explicit `tcp-check connect` has its own `send-proxy`.
+            linger: false,
             send_proxy: check_connect_send_proxy(server),
             implicit: true,
             rule_port: None,
@@ -1573,9 +1581,10 @@ pub(crate) fn build_resolved_tcp_steps(
 
     for act in tcp_checks {
         match act {
-            TcpCheckAction::Connect { port, send_proxy, comment } => {
+            TcpCheckAction::Connect { port, send_proxy, linger, comment } => {
                 steps.push(ResolvedTcpStep::Connect {
                     port: port.or(server.check_port),
+                    linger: *linger,
                     send_proxy: if *send_proxy || server.send_proxy || server.send_proxy_v2 {
                         CheckSendProxy::version(server.send_proxy_v2)
                     } else {
@@ -1839,7 +1848,7 @@ mod tests {
         };
         let last_rule_is_connect = build_resolved_http_check(
             None,
-            &[expect(Some("L6OK")), HttpCheckAction::Connect { addr: None, port: None, send_proxy: false }],
+            &[expect(Some("L6OK")), HttpCheckAction::Connect { addr: None, port: None, send_proxy: false, linger: false }],
             &server,
         );
         assert_eq!(last_rule_is_connect.ok_status, None);

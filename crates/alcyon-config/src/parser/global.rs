@@ -22,6 +22,7 @@ pub(crate) fn parse_global_directive(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    super::platform::global_keyword(kw)?;
     match kw.text.as_str() {
         "nbthread" => {
             if tokens.len() < 2 {
@@ -651,7 +652,7 @@ pub(crate) fn parse_global_directive(
         // `cfg_parse_quic_tune_setting` (src/cfgparse-quic.c, QUIC oracle 3.5-dev7): one
         // argument, `atoi` into an `unsigned int`, at least 1. So `-1` is 4294967295 and
         // `abc` is refused. Reaches `QuicEndpoint`'s Retry policy through `QuicConfig`.
-        "tune.quic.fe.sec.retry-threshold" => {
+        "tune.quic.fe.sec.retry-threshold" | "tune.quic.sec.stateless-reset-rate" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
             }
@@ -660,7 +661,27 @@ pub(crate) fn parse_global_directive(
             if n < 1 {
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive integer.", kw.text)));
             }
-            global.quic_retry_threshold = Some(u64::from(n));
+            if kw.text == "tune.quic.sec.stateless-reset-rate" {
+                global.quic_reset_rate = Some(n);
+            } else {
+                global.quic_retry_threshold = Some(u64::from(n));
+            }
+            Ok(())
+        }
+        // `cfg_parse_reject_privileged_ports` (src/cfgparse-global.c): what follows the value is
+        // ignored. Reaches `Listener::accept` and `QuicListener::recv_batch` through
+        // `privileged_ports`.
+        "harden.reject-privileged-ports.tcp" | "harden.reject-privileged-ports.quic" => {
+            let on = match tokens.get(1).map(|t| t.text.as_str()) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects either 'on' or 'off'.", kw.text))),
+            };
+            if kw.text.ends_with(".tcp") {
+                global.reject_privileged_tcp = Some(on);
+            } else {
+                global.reject_privileged_quic = Some(on);
+            }
             Ok(())
         }
         // `cfg_parse_quic_tune_setting`, as above (T525). Reach `QuicConfig` (the transport
@@ -720,7 +741,6 @@ pub(crate) fn parse_global_directive(
         // connection, buffers, the backend side). Alcyon has nothing for them to tune: refused,
         // not parsed and dropped (AGENTS.md section 5). Listed in docs/differences.md.
         "tune.quic.mem.tx-max"
-        | "tune.quic.sec.stateless-reset-rate"
         | "tune.quic.zero-copy-fwd-send"
         | "tune.quic.fe.cc.cubic-min-losses"
         | "tune.quic.fe.cc.hystart"
@@ -2544,33 +2564,36 @@ pub(crate) fn parse_global_directive(
             global.alcyon_ja4_compat_configured = true;
             Ok(())
         }
-        // Refused at load, naming the keyword: Alcyon offers a fixed suite set (tradeoff 6.38).
-        "ssl-default-bind-ciphers"
-        | "ssl-default-server-ciphers"
-        | "ssl-default-bind-ciphersuites"
-        | "ssl-default-server-ciphersuites"
-        | "ssl-default-bind-curves" => Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            format!(
-                "'{}' is not supported: Alcyon offers a fixed set of TLS cipher suites and groups, and would ignore the setting.",
-                kw.text
-            ),
-        )),
-        // `ssl_parse_global_curves` (`src/cfgparse-ssl.c`): the list is validated here (a
-        // bogus name is refused where the global is parsed, as HAProxy refuses it via its
-        // internal httpclient server); the list is stored for `apply_ssl_default_curves`.
-        "ssl-default-server-curves" => {
+        // `ssl_parse_global_ciphers`, `_ciphersuites`, `_curves` (`src/cfgparse-ssl.c`): the last
+        // one counts; `apply_ssl_default_lists` gives them to the lines that name none. HAProxy
+        // finds a bad server list here too, on its own `httpclient` servers.
+        "ssl-default-bind-ciphers" | "ssl-default-bind-ciphersuites" | "ssl-default-bind-curves" | "ssl-default-server-ciphers"
+        | "ssl-default-server-ciphersuites" | "ssl-default-server-curves" => {
             let name = kw.text.as_str();
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(extra.line, extra.col, format!("'{name}' cannot handle unexpected argument '{}'.", extra.text)));
             }
-            let Some(arg) = tokens.get(1) else {
-                return Err(ConfigError::new(kw.line, kw.col, "global statement 'ssl-default-server-curves' expects a curves suite as an arguments."));
+            let Some(arg) = tokens.get(1).filter(|a| !a.text.is_empty()) else {
+                let what = if name.ends_with("curves") { "curves" } else { "cipher" };
+                return Err(ConfigError::new(kw.line, kw.col, format!("global statement '{name}' expects a {what} suite as an arguments.")));
             };
-            let text = arg.text.as_str();
-            let list = crate::curve::parse_curves_list(text).map_err(|e| ConfigError::new(arg.line, arg.col, e))?;
-            global.ssl_default_server_curves = Some(list);
+            let text = arg.text.clone();
+            let backend = name.starts_with("ssl-default-server-");
+            let keyword = name.rsplit('-').next().unwrap_or(name);
+            let checked = super::list_warning(keyword, &text);
+            super::set_default_list(backend, keyword, &text);
+            if backend {
+                // For `add server`.
+                let d = &mut global.ssl_default_server;
+                *match keyword {
+                    "ciphers" => &mut d.ciphers,
+                    "ciphersuites" => &mut d.ciphersuites,
+                    _ => &mut d.curves,
+                } = Some(text);
+            }
+            if let Some(text) = checked.map_err(|e| ConfigError::new(arg.line, arg.col, e))? {
+                global.load_warnings.push(LoadWarning { line: kw.line, alert: false, text, style: crate::ast::global::WarnStyle::Spaced });
+            }
             Ok(())
         }
         // The version words reach `apply_ssl_default_versions` (`mod.rs`) and from there every bind / server.
@@ -2578,7 +2601,7 @@ pub(crate) fn parse_global_directive(
             super::tls_versions::default_options(tokens, &mut global.ssl_default_bind_versions, Some(&mut global.ssl_default_bind_flags))
         }
         "ssl-default-server-options" => {
-            super::tls_versions::default_options(tokens, &mut global.ssl_default_server_versions, None)
+            super::tls_versions::default_options(tokens, &mut global.ssl_default_server.versions, None)
         }
         // Options that switch a poller or a kernel feature off. Alcyon always polls with epoll and
         // does not splice, so they change nothing it does; what they change is the answer of
@@ -3142,9 +3165,13 @@ fn stats_socket_addr(
         fam = Fam::Unix;
     }
     let not_acceptable = || err(format!("dgram-type address not acceptable in '{arg}'"));
+    #[cfg(not(target_os = "linux"))]
+    if matches!(fam, Fam::Abns(_)) {
+        return Err(err(format!("'{arg}' is not supported on this system")));
+    }
     match fam {
         Fam::Unix | Fam::Abns(_) => {
-            let max = if fam == Fam::Unix { 97 } else { 107 };
+            let max = if fam == Fam::Unix { super::address::UNIX_BIND_MAX_PATH } else { 107 };
             if rest.len() > max {
                 return Err(err(format!("socket path '{arg}' too long (max {max})")));
             }

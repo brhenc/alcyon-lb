@@ -291,6 +291,28 @@ impl StatRow {
         }
     }
 
+    /// Appends field `f` as `HAProxy` writes a string in CSV (`csv_enc_append`): in quotes when it
+    /// holds a comma, a quote or a line end, quotes doubled, on one line.
+    fn push_csv(out: &mut String, f: &str) {
+        // The quotes are decided on before the spaces at the end are taken off.
+        let quote = f.contains([',', '"', '\n', '\r']);
+        let f = f.trim_end_matches([' ', '\n', '\r']);
+        if !quote {
+            out.push_str(f);
+            return;
+        }
+        out.push('"');
+        for c in f.chars() {
+            match c {
+                '\n' => out.push(' '),
+                '\r' => {}
+                '"' => out.push_str("\"\""),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
     /// Sets `name` to `value` unless the row already has one.
     fn default_to(&mut self, name: &str, value: &str) {
         let field = FIELD_INDEX.get(name).and_then(|&i| self.fields.get_mut(i));
@@ -357,7 +379,7 @@ impl StatRow {
             StatFormat::Csv => {
                 // `HAProxy` ends every row with a comma after the last column.
                 for f in &self.fields {
-                    out.push_str(f);
+                    Self::push_csv(out, f);
                     out.push(',');
                 }
                 out.push('\n');
@@ -368,7 +390,13 @@ impl StatRow {
 
     #[must_use]
     pub fn finish(&self) -> String {
-        let mut s = self.fields.join(",");
+        let mut s = String::new();
+        for (i, f) in self.fields.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            Self::push_csv(&mut s, f);
+        }
         s.push('\n');
         s
     }
@@ -481,6 +509,12 @@ pub static SSL_CUM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub static SSL_MAX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// T320: connections accepted on `ssl` binds over the last second (`SslRate`).
 pub static SSL_RATE: std::sync::Mutex<crate::engine::RateCtr> = std::sync::Mutex::new(crate::engine::RateCtr::new());
+
+/// `SslFrontendSessionReuse_pct`: the share of this second's client connections that made no
+/// new keys, 0 when the handshakes outnumber them (`stats_fill_info`).
+fn session_reuse_pct(keys: u64, conns: u64) -> u64 {
+    if keys < conns { 100 - (100 * keys).div_ceil(conns) } else { 0 }
+}
 
 /// T320: a connection was accepted on an `ssl` bind: counts it in the rate, raising the
 /// maximum (`listener_accept`).
@@ -595,9 +629,23 @@ pub fn prewarm_worker_id() {
 
 fn worker_id() -> &'static str {
     static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    #[cfg(not(target_os = "linux"))]
+    return ID.get_or_init(random_uuid);
+    #[cfg(target_os = "linux")]
     ID.get_or_init(|| {
         std::fs::read_to_string("/proc/sys/kernel/random/uuid").map(|u| u.trim().to_string()).unwrap_or_else(|_| "00000000-0000-4000-8000-000000000000".to_string())
     })
+}
+
+/// A version 4 UUID from `/dev/urandom`.
+#[cfg(not(target_os = "linux"))]
+fn random_uuid() -> String {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    let v = (u128::from_be_bytes(b) & !(0xf << 76) & !(0x3 << 62)) | (0x4 << 76) | (0x2 << 62);
+    let h = format!("{v:032x}");
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
 }
 
 /// The `show info` fields in HAProxy's order. Fields HAProxy leaves out when unset
@@ -837,14 +885,17 @@ fn fill_info_pairs(
     p.put("SessRate", format_args!("{}", crate::engine::global_sess_rate()));
     p.put("SessRateLimit", format_args!("{}", crate::ratelimit::sess() as u32 as u64));
     p.put("MaxSessRate", format_args!("{}", crate::engine::max_sess_rate()));
-    p.put("SslRate", format_args!("{}", SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate()));
+    let ssl_rate = SSL_RATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rate();
+    p.put("SslRate", format_args!("{ssl_rate}"));
     p.put("SslRateLimit", format_args!("{}", crate::ratelimit::ssl() as u32 as u64));
     p.put("MaxSslRate", format_args!("{}", SSL_MAX.load(std::sync::atomic::Ordering::Relaxed)));
-    p.put("SslFrontendKeyRate", format_args!("{}", "0"));
-    p.put("SslFrontendMaxKeyRate", format_args!("{}", "0"));
-    p.put("SslFrontendSessionReuse_pct", format_args!("{}", "0"));
-    p.put("SslBackendKeyRate", format_args!("{}", "0"));
-    p.put("SslBackendMaxKeyRate", format_args!("{}", "0"));
+    let (fe_keys, fe_keys_max) = crate::engine::ssl_key_rate(false);
+    let (be_keys, be_keys_max) = crate::engine::ssl_key_rate(true);
+    p.put("SslFrontendKeyRate", format_args!("{fe_keys}"));
+    p.put("SslFrontendMaxKeyRate", format_args!("{fe_keys_max}"));
+    p.put("SslFrontendSessionReuse_pct", format_args!("{}", session_reuse_pct(fe_keys, ssl_rate)));
+    p.put("SslBackendKeyRate", format_args!("{be_keys}"));
+    p.put("SslBackendMaxKeyRate", format_args!("{be_keys_max}"));
     p.put("SslCacheLookups", format_args!("{}", "0"));
     p.put("SslCacheMisses", format_args!("{}", "0"));
     p.put("CompressBpsIn", format_args!("{}", "0"));
@@ -1260,6 +1311,10 @@ pub(crate) fn write_server_row(
         r.set("agent_status", Star(a.in_progress, a.last_status_code));
         if a.last_status_code != "INI" {
             r.set("agent_duration", a.duration_ms);
+        }
+        // From `HCHK_STATUS_L57DATA` on; an agent sets no code.
+        if matches!(a.last_status_code, "L7OK" | "L7OKC" | "L7STS") {
+            r.set("agent_code", 0);
         }
         r.set("last_agt", a.last_status_info.as_deref().unwrap_or(""));
         r.set("agent_desc", a.last_status_desc);
@@ -1742,6 +1797,16 @@ impl StatCursor {
 
 mod tests {
     use super::*;
+
+    /// `csv_enc_append(.., 0, 2, ..)` (src/tools.c): quotes only where needed, one line.
+    #[test]
+    fn csv_strings_are_quoted_like_haproxys() {
+        for (field, want) in [("a b", "a b"), ("end ", "end"), ("end \r\n", "\"end\""), ("a,b", "\"a,b\""), ("say \"x\"", "\"say \"\"x\"\"\""), ("a\r\nb", "\"a b\"")] {
+            let mut out = String::new();
+            StatRow::push_csv(&mut out, field);
+            assert_eq!(out, want, "{field:?}");
+        }
+    }
 
     /// `SslConnCount::default()` counts a TLS connection as `new()` does. No oracle value:
     /// the type is a private RAII guard; the observable counters (`CurrSslConns`,

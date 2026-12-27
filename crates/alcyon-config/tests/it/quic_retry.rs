@@ -36,6 +36,21 @@ fn retry_threshold_refuses_zero_and_what_is_not_a_number() {
     assert!(e.contains("'tune.quic.fe.sec.retry-threshold' cannot handle unexpected argument '8'."), "{e}");
 }
 
+/// `tune.quic.sec.stateless-reset-rate` reads the same way (3.5-dev11).
+#[test]
+fn the_stateless_reset_rate_reads_as_the_threshold_does() {
+    let rate = |v: &str| {
+        parse_str(&format!("global\n  tune.quic.sec.stateless-reset-rate {v}\n")).map(|c| c.global.and_then(|g| g.quic_reset_rate)).map_err(|e| e.to_string())
+    };
+    assert_eq!(rate("7"), Ok(Some(7)));
+    assert_eq!(rate("-1"), Ok(Some(u32::MAX)));
+    for v in ["", "0", "abc"] {
+        let e = rate(v).unwrap_err();
+        assert!(e.contains("'tune.quic.sec.stateless-reset-rate' expects a positive integer."), "{v:?}: {e}");
+    }
+    assert!(rate("7 8").unwrap_err().contains("cannot handle unexpected argument '8'."));
+}
+
 #[test]
 fn retry_threshold_is_unset_by_default() {
     let c = parse_str("global\n  maxconn 10\ndefaults\n  mode http\n").expect("parse");

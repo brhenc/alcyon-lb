@@ -98,7 +98,6 @@ fn the_knobs_are_unset_by_default() {
 fn the_other_tune_quic_keywords_are_refused_by_name() {
     let kws = [
         "tune.quic.mem.tx-max 1m",
-        "tune.quic.sec.stateless-reset-rate 5",
         "tune.quic.zero-copy-fwd-send on",
         "tune.quic.fe.cc.cubic-min-losses 2",
         "tune.quic.fe.cc.hystart on",

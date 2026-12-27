@@ -51,6 +51,7 @@ fn a_path_without_a_leading_slash_is_host_port_and_needs_a_port() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn a_path_over_97_bytes_is_refused_and_97_is_accepted() {
     for pre in ["", "unix@"] {
         let ok = format!("{pre}/{}", "a".repeat(96));

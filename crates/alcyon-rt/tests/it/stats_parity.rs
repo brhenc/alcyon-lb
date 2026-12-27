@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! `show stat` after the same traffic as the reference `HAProxy` (3.5-dev8-885761-29), T165.
+//! `show stat` after the same traffic as the reference `HAProxy` (3.5-dev8-885761-29), T165, T281.
 //!
 //! The traffic, one request at a time against `frontend fe` (a `use_backend dead` for
 //! `/dead`, a redirect for `/red`, a deny for `/deny`, otherwise `backend be` with one
@@ -157,7 +157,7 @@ fn counters_after_the_reference_traffic() {
     );
     let path = std::env::temp_dir().join(format!("alcyon_t165_stat_{}.cfg", std::process::id()));
     std::fs::write(&path, cfg).expect("write config");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    let child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string()))
         .arg("-f")
         .arg(&path)
         .stdout(Stdio::null())
@@ -298,7 +298,7 @@ fn daemon(tag: &str, cfg_for: impl FnOnce(u16, u16, &std::path::Path) -> String)
     let sock = std::env::temp_dir().join(format!("alcyon_t165_{tag}_{}.sock", std::process::id()));
     let path = std::env::temp_dir().join(format!("alcyon_t165_{tag}_{}.cfg", std::process::id()));
     std::fs::write(&path, cfg_for(origin, port, &sock)).expect("write config");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+    let child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     let d = Daemon(child, path);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
@@ -324,7 +324,7 @@ fn cli(sock: &std::path::Path, cmd: &str) {
 /// /close    1 2 0 0 0     closed with no response (SH, 502): two failed responses
 /// /cut      1 1 1 1 1     closed in the body (SD)
 /// /stall    1 0 1 1 1     stopped in the body until timeout server (sD)
-/// /garbage  1 2 0 0 0     not HTTP (PH, 502)
+/// /garbage  1 1 0 0 0     not HTTP (PH, 502; two before 3.6)
 /// ```
 #[test]
 fn server_failures_are_counted_as_haproxy_counts_them() {
@@ -344,7 +344,7 @@ fn server_failures_are_counted_as_haproxy_counts_them() {
         cols.map(|c| row[c].parse::<u64>().unwrap_or(0))
     };
     let mut before = read();
-    for (path, want) in [("/ok", [1, 0, 0, 1, 1]), ("/close", [1, 2, 0, 0, 0]), ("/cut", [1, 1, 1, 1, 1]), ("/stall", [1, 0, 1, 1, 1]), ("/garbage", [1, 2, 0, 0, 0])] {
+    for (path, want) in [("/ok", [1, 0, 0, 1, 1]), ("/close", [1, 2, 0, 0, 0]), ("/cut", [1, 1, 1, 1, 1]), ("/stall", [1, 0, 1, 1, 1]), ("/garbage", [1, 1, 0, 0, 0])] {
         exchange(port, &get(path));
         thread::sleep(Duration::from_millis(300));
         let after = read();
@@ -352,6 +352,84 @@ fn server_failures_are_counted_as_haproxy_counts_them() {
         assert_eq!(delta, want, "{path}: {cols:?}");
         before = after;
     }
+}
+
+/// One response each of a server that fails or whose response the rules replace: status to
+/// the client, state and status in the log, then `eresp srv_abrt hrsp_2xx hrsp_4xx hrsp_5xx
+/// dresp` of the server and of the backend. The server's row has what the server answered,
+/// the backend's what the client got; two failed responses are a head that never came whole.
+/// Run on `HAProxy` with `T281_ORACLE`: 3.4.7 and 3.6-dev1 agree.
+#[test]
+fn a_replaced_or_broken_response_is_counted_as_haproxy_counts_it() {
+    const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+    const CHUNKED: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const LONG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\nabc";
+    let large = [b"HTTP/1.1 200 OK\r\nX: ".as_slice(), &[b'a'; 40000], b"\r\n\r\n"].concat();
+    // An h2 server: its SETTINGS, then a response head with no `:status`.
+    let h2_bad = [0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 5, 1, 5, 0, 0, 0, 1, 0, 1, b'x', 1, b'y'];
+    // Name, server option, rule, what the server sends, what it sends 150 ms later.
+    type Row<'a> = (&'a str, &'a str, &'a str, &'a [u8], &'a [u8], &'a str);
+    let rows: [Row; 14] = [
+        ("ok", "", "", OK, b"", "200 --200 0,0,1,0,0,0 0,0,1,0,0,0"),
+        ("reset", "", "", b"", b"", "502 SH502 2,0,0,0,0,0 2,0,0,0,1,0"),
+        ("part", "", "", b"HTTP/1.1 200 OK\r\nX: ", b"", "502 PH502 2,0,0,0,0,0 2,0,0,0,1,0"),
+        ("large", "", "", &large, b"", "502 PH502 1,0,0,0,0,0 1,0,0,0,1,0"),
+        ("chunk", "", "", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", b"", "502 PH502 1,0,0,0,0,0 1,0,0,0,1,0"),
+        ("late", "", "", CHUNKED, b"zz\r\n", "200 PD200 1,0,1,0,0,0 1,0,1,0,0,0"),
+        ("held", "", "http-response wait-for-body time 1s", CHUNKED, b"zz\r\n", "502 PH502 1,0,1,0,0,0 1,0,0,0,1,0"),
+        ("slow", "", "http-response wait-for-body time 50ms", LONG, b"d", "504 sH504 0,0,1,0,0,0 0,0,0,0,1,0"),
+        ("deny", "", "http-response deny", OK, b"", "502 PH502 0,0,1,0,0,1 0,0,0,0,1,1"),
+        ("deny_long", "", "http-response deny", LONG, b"d", "502 PH502 0,0,1,0,0,1 0,0,0,0,1,1"),
+        ("return", "", "http-response return status 418", OK, b"", "418 LH418 0,0,1,0,0,0 0,0,0,1,0,0"),
+        ("set", "", "http-response set-status 503", OK, b"", "503 --503 0,0,1,0,0,0 0,0,0,0,1,0"),
+        ("h2_close", "proto h2", "", b"", b"", "502 SH502 2,0,0,0,0,0 2,0,0,0,1,0"),
+        ("h2_bad", "proto h2", "", &h2_bad, b"", "502 PH502 2,0,0,0,0,0 2,0,0,0,1,0"),
+    ];
+    let log = std::net::UdpSocket::bind("127.0.0.1:0").expect("log");
+    log.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let (_d, port, sock) = daemon("replaced", |_, port, sock| {
+        let mut cfg = format!(
+            "global\n  stats socket {} level admin\ndefaults\n  mode http\n  retries 0\n  log {} local0\n  log-format \"end %b %ts%ST\"\n  \
+             timeout connect 2s\n  timeout client 5s\n  timeout server 2s\nfrontend fe\n  bind 127.0.0.1:{port}\n  use_backend %[path,field(2,/)]\n",
+            sock.display(),
+            log.local_addr().expect("addr")
+        );
+        for (name, opt, rule, first, second, _) in &rows {
+            let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+            cfg.push_str(&format!("backend {name}\n  {rule}\n  server s {} {opt}\n", l.local_addr().expect("addr")));
+            let (first, second) = (first.to_vec(), second.to_vec());
+            thread::spawn(move || {
+                for mut c in l.incoming().flatten() {
+                    let _ = c.read(&mut [0u8; 4096]);
+                    let _ = c.write_all(&first);
+                    thread::sleep(Duration::from_millis(150));
+                    let _ = c.write_all(&second);
+                    thread::sleep(Duration::from_millis(if second.is_empty() { 0 } else { 100 }));
+                }
+            });
+        }
+        cfg
+    });
+    let cols = ["eresp", "srv_abrt", "hrsp_2xx", "hrsp_4xx", "hrsp_5xx", "dresp"];
+    let mut wrong = Vec::new();
+    for (name, _, _, _, _, want) in &rows {
+        let got = exchange(port, format!("GET /{name} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes());
+        let ended = loop {
+            let mut b = [0u8; 2048];
+            let n = log.recv(&mut b).expect("a log line");
+            let line = String::from_utf8_lossy(&b[..n]).into_owned();
+            if let Some((_, state)) = line.trim_end().split_once(&format!("end {name} ")) {
+                break state.to_string();
+            }
+        };
+        let all = stat(&sock);
+        let row = |sv: &str| cols.map(|c| all[&((*name).to_string(), sv.to_string())][c].clone()).join(",");
+        let got = format!("{} {ended} {} {}", got.get(9..12).unwrap_or("none"), row("s"), row("BACKEND"));
+        if got != *want {
+            wrong.push(format!("{name}: {got}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// `disable server` on the only server, as measured: the server is `MAINT` with `lastchg`

@@ -121,6 +121,7 @@ fn get_hello(window: u32) -> Vec<u8> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the peak memory of the process in /proc")]
 fn a_client_that_reads_nothing_does_not_make_the_proxy_hold_the_response() {
     let (p, fe) = start(big_backend());
     let idle = p.hwm_kb();

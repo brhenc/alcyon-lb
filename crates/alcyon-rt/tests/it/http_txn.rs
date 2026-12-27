@@ -1067,15 +1067,6 @@ fn a_kept_server_connection_closing_on_the_next_request_closes_the_client() {
     assert!(c.buf.is_empty(), "{:?}", String::from_utf8_lossy(&c.buf));
 }
 
-/// CPU time, in clock ticks, the process has used (`utime` + `stime`).
-fn cpu_ticks(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("/proc/<pid>/stat");
-    // Fields after the parenthesised command name; utime and stime are the 14th and 15th.
-    let rest = &stat[stat.rfind(')').expect("comm") + 2..];
-    let f: Vec<&str> = rest.split(' ').collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
 /// After a 502 the client connection is kept, and the server side is gone: its timer must
 /// not keep the session awake. Alcyon left `timeout server` armed and expired, and spun --
 /// a zero-timeout poll and a read of the client, over and over -- until `timeout client`.
@@ -1096,9 +1087,9 @@ fn a_kept_client_connection_after_a_502_is_idle() {
     assert_eq!(c.get("/x").map(|r| r.status), Some(502));
     // Past the server timer, well inside `timeout client` (5s).
     thread::sleep(Duration::from_millis(500));
-    let before = cpu_ticks(p.child.id());
+    let before = common::cpu_ticks(p.child.id());
     thread::sleep(Duration::from_secs(1));
-    let used = cpu_ticks(p.child.id()) - before;
+    let used = common::cpu_ticks(p.child.id()) - before;
     assert!(used < 20, "{used} ticks of CPU in one idle second");
 }
 

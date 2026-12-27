@@ -278,7 +278,9 @@ fn a_burst_moves_the_connection_and_pool_numbers() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn");
-    assert!(common::wait_listening(fe), "the proxy listens");
+    // Without connecting: a probe connection still open would be in the first count and gone
+    // from the second.
+    assert!(common::wait_bound(&[fe], &[]), "the proxy listens");
     let get = |target: &str| -> String {
         let mut s = TcpStream::connect(fe).expect("connect");
         s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");

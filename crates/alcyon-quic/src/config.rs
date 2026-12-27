@@ -59,6 +59,9 @@ pub struct QuicConfig {
     /// Initial without a token is answered by a Retry. The count is per endpoint, that is
     /// per worker, as `HAProxy`'s is per thread.
     pub retry_threshold: u64,
+    /// `tune.quic.sec.stateless-reset-rate`, this thread's share: stateless resets a second (0:
+    /// no limit). Fused transport.
+    pub reset_rate: u32,
     /// `tune.alcyon.quic-ack-frequency on` (Q0): ask a peer that advertises `min_ack_delay` to
     /// acknowledge only every `threshold + 1` ack-eliciting packets, or after `max_delay`
     /// (default off: HAProxy sends no ACK_FREQUENCY, so the A/B stays fair).
@@ -95,6 +98,7 @@ impl Default for QuicConfig {
             alpn_protocols: vec![ALPN_H3.to_vec()],
             require_retry: false,
             retry_threshold: 100,
+            reset_rate: 1000,
             ack_frequency: None,
             migration: true,
             anti_amplification_factor: 3,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //! `req.bytes_out` (HAProxy `smp_fetch_bytes`, `src/sample.c`) must be `0` for a request that
 //! never reached a server: its server-side stream connector wrote nothing
 //! (`s->scb->bytes_out`, `src/stream.c`), while the proxy had only queued or connected-to-a-dead

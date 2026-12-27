@@ -365,6 +365,7 @@ fn parse_server_line(
             i = last + 1;
             continue;
         }
+        super::platform::server_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "check" => check = true,
             "no-check" => check = false,
@@ -741,6 +742,10 @@ fn parse_server_line(
             kw.col,
             format!("server {} does not have agent port. Agent check has been disabled.", tokens[1].text),
         ));
+    }
+    // A line without TLS keeps no TLS settings (`ssl: None` below).
+    if ssl != ServerSsl::default() {
+        super::default_server_lists(&mut ssl);
     }
     if validate_server_ssl(&ssl, check_port, kw, who)? {
         // Whether this is an error waits for the global `ssl-server-verify` (`apply_ssl_server_verify`).
@@ -1288,6 +1293,14 @@ fn parse_server_ssl_keyword(
     let prefix = server_prefix(who);
     let arg = |what: &str| server_kw_arg(tokens, i, who, what);
     let list = |t: &Token| t.text.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    // A list of suites or groups: refused, or a warning for what Alcyon does not have of it.
+    let checked = |keyword: &str, t: &Token| match super::list_warning(keyword, &t.text) {
+        Ok(warning) => {
+            warning.map(|w| super::warn::push(kw.line, crate::ast::global::WarnStyle::Spaced, &w));
+            Ok(Some(t.text.clone()))
+        }
+        Err(e) => Err(ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{}'.", who.unwrap_or("")))),
+    };
     let rustls_only = |what: &str| {
         Err(ConfigError::new(
             kw.line,
@@ -1425,12 +1438,15 @@ fn parse_server_ssl_keyword(
         // rustls never offers these: what the keyword asks for is already the case.
         "no-sslv3" | "no-tlsv10" | "no-tlsv11" => i,
         "curves" => {
-            let v = arg(": missing the curves list.")?;
-            let list = crate::curve::parse_curves_list(&v.text).map_err(|e| {
-                let server = who.unwrap_or("");
-                ConfigError::new(kw.line, kw.col, format!("{prefix}{e} for server '{server}'."))
-            })?;
-            ssl.curves = Some(list);
+            ssl.curves = checked("curves", arg(": missing the curves list.")?)?;
+            i + 1
+        }
+        "ciphers" => {
+            ssl.ciphers = checked("ciphers", arg(": missing the cipher list.")?)?;
+            i + 1
+        }
+        "ciphersuites" => {
+            ssl.ciphersuites = checked("ciphersuites", arg(": missing the cipher suite list.")?)?;
             i + 1
         }
         "ssl-reuse" => {
@@ -1735,6 +1751,7 @@ fn parse_default_server_settings(
             i = last + 1;
             continue;
         }
+        super::platform::server_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "check" => cfg.check = true,
             "no-check" => cfg.check = false,
@@ -2954,10 +2971,7 @@ pub fn parse_dynamic_server(
                 | "check-reuse-pool"
                 | "healthcheck"
                 | "allow-0rtt"
-                | "ciphers"
-                | "ciphersuites"
                 | "client-sigalgs"
-                | "curves"
                 | "force-sslv3"
                 | "force-tlsv10"
                 | "force-tlsv11"
@@ -3023,6 +3037,11 @@ pub fn parse_dynamic_server(
         }
 
         if let Some(last) = parse_server_ssl_keyword(&mut ssl, &tokens, i, None).map_err(|e| e.message)? {
+            // The command has no place for a warning: a list with something Alcyon does not have
+            // is refused.
+            if let Some(w) = super::warn::take().into_iter().find(|w| !w.alert) {
+                return Err(w.text);
+            }
             i = last + 1;
             continue;
         }
