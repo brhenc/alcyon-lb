@@ -138,3 +138,44 @@ fn e4_existing_errorfile_accepted() {
     let (rc, err) = run(&cfg);
     assert_eq!(rc, 0, "rc: {rc}; err: {err}");
 }
+
+/// The message has the place in front that `HAProxy` puts there: the directive's name for
+/// `errorfile` and `http-error`, the rule for a rule (which ends every message with a dot
+/// of its own). A directory opens, and cannot be read.
+#[test]
+fn each_place_has_its_own_prefix() {
+    let rule = "error detected in frontend 'f' while parsing 'http-request return' rule : ";
+    let deny = "error detected in frontend 'f' while parsing 'http-request deny' rule : ";
+    for (line, message) in [
+        ("errorfile 503 /tmp", "errorfile : error reading file '/tmp'.\n".to_string()),
+        ("http-error status 503 errorfile /nonexistent/x", "http-error : error opening file '/nonexistent/x'.\n".to_string()),
+        ("http-error status 503 errorfile /tmp", "http-error : error reading file '/tmp'.\n".to_string()),
+        ("http-error status 503 content-type a/b file /nonexistent/x", "http-error : error opening file '/nonexistent/x'\n".to_string()),
+        ("http-request return status 503 errorfile /nonexistent/x", format!("{rule}error opening file '/nonexistent/x'..\n")),
+        ("http-request deny deny_status 503 errorfile /nonexistent/x", format!("{deny}error opening file '/nonexistent/x'..\n")),
+        ("http-request return status 503 errorfile /tmp", format!("{rule}error reading file '/tmp'..\n")),
+        // A status an error page cannot have.
+        ("http-error status 99 string x", "http-error : Unexpected status code '99'\n".to_string()),
+        ("http-error status 600 string x", "http-error : Unexpected status code '600'\n".to_string()),
+        ("http-error status 599 content-type a/b string x", "http-error: status code '599' not handled.\n".to_string()),
+        ("http-error status 411 content-type a/b string x", String::new()),
+        ("errorfile 599 /dev/null", "errorfile : status code '599' not handled.\n".to_string()),
+        ("errorfile abc /dev/null", "errorfile : status code '0' not handled.\n".to_string()),
+        ("errorfile 411 /dev/null", String::new()),
+        ("errorloc 411 /x", String::new()),
+        ("http-request deny deny_status 411", String::new()),
+        ("http-error status 299 default-errorfiles", "http-error : status code '299' not handled by default with 'default-errorfiles' argument.\n".to_string()),
+        ("http-request return status 299 default-errorfiles", format!("{rule}status code '299' not handled by default with 'default-errorfiles' argument..\n")),
+        // (`HAProxy` adds the offset of the error.)
+        ("http-request return status 503 errorfile /dev/null", String::new()),
+        ("http-request return status 503 errorfile /etc/passwd", format!("{rule}'/etc/passwd': unable to parse headers")),
+        ("http-error status 503 errorfile /etc/passwd", "http-error : '/etc/passwd': unable to parse headers".to_string()),
+    ] {
+        let (rc, err) = run(&format!(
+            "defaults\n  mode http\n  timeout connect 1s\n  timeout client 1s\n  timeout server 1s\nfrontend f\n  bind 127.0.0.1:18018\n  {line}\n"
+        ));
+        assert_eq!(rc, i32::from(!message.is_empty()), "{line}: {err}");
+        let expected = if message.is_empty() { String::new() } else { format!(":8] : {message}") };
+        assert!(err.contains(&expected), "{line}: {err}");
+    }
+}

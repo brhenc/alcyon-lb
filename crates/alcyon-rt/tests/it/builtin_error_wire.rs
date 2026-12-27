@@ -82,7 +82,8 @@ fn exchange(fe: SocketAddr, send: &[u8], quiet: Duration) -> Vec<u8> {
                 got.extend_from_slice(&b[..n]);
                 idle_since = None;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => match idle_since {
+            // (Linux reports a read timeout as `WouldBlock`.)
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => match idle_since {
                 // Nothing yet: the `timeout client` has not run out (bounded, so a proxy
                 // that sends nothing at all fails with an empty `got`, not a hang).
                 None if got.is_empty() && started.elapsed() < Duration::from_secs(10) => continue,
