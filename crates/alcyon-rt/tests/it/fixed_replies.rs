@@ -191,6 +191,7 @@ fn run(bin: &Path) -> String {
 const KNOWN: &[(&str, &str)] = &[
     ("conn-close ", "`hdr Connection close` stands where the rule has it, not last in the head"),
     ("deny-page log", "a `deny` with an `errorfile` logs the file's status, not the rule's"),
+    ("in-backend-page log", "the same, the frontend's `errorfile` for a backend's `deny`"),
     ("tarpit-format ", "`HAProxy` has dropped the request by then: its `lf-string` finds no path"),
     ("stat too-big ", "a `return` too big for the buffer, a 500, is not an intercepted request"),
     ("stat tarpit", "a `tarpit` counts in `dreq`"),
