@@ -125,6 +125,21 @@ const SYSTEM: &str = if cfg!(target_os = "macos") {
     "Linux"
 };
 
+/// The end of the build target's name.
+const VENDOR: &str = if cfg!(target_os = "macos") {
+    "apple-darwin"
+} else if cfg!(target_os = "freebsd") {
+    "unknown-freebsd"
+} else if cfg!(target_os = "openbsd") {
+    "unknown-openbsd"
+} else {
+    "unknown-linux-gnu"
+};
+
+/// Whether threads can be bound to CPUs (`USE_CPU_AFFINITY`). Without it `HAProxy` does not
+/// compare the threads with the CPUs.
+const CPU_AFFINITY: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+
 /// Whether the poller is `kqueue` (`src/poller.rs`), not `epoll`.
 const KQUEUE: bool = !cfg!(target_os = "linux");
 
@@ -151,13 +166,7 @@ fn print_extended_version() {
     print_running_on();
     println!();
     println!("Build options :");
-    let vendor = match SYSTEM {
-        "Linux" => "unknown-linux-gnu",
-        "macOS" => "apple-darwin",
-        "FreeBSD" => "unknown-freebsd",
-        _ => "unknown-openbsd",
-    };
-    println!("  TARGET  = {}-{vendor}", std::env::consts::ARCH);
+    println!("  TARGET  = {}-{VENDOR}", std::env::consts::ARCH);
     println!("  CC      = rustc (cargo)");
     println!("  OPTIONS = STRICT_FORBID_UNSAFE=1 {} USE_POLL=1 USE_RUSTLS=1 USE_HTX=1", if KQUEUE { "USE_KQUEUE=1" } else { "USE_EPOLL=1" });
     println!();
@@ -953,7 +962,7 @@ fn main() {
             process::exit(1);
         }
     };
-    for text in &threads_plan.warnings {
+    for text in threads_plan.warnings.iter().filter(|_| CPU_AFFINITY) {
         alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
     }

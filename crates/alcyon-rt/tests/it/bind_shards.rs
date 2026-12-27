@@ -8,8 +8,6 @@
 //! `T281_ORACLE=/path/to/haproxy` runs them against HAProxy (3.6-dev1: all pass; without QUIC
 //! support the QUIC row is skipped).
 
-#![cfg(target_os = "linux")]
-
 use crate::common;
 
 use std::collections::BTreeSet;
@@ -105,11 +103,28 @@ fn threads(addr: SocketAddr, n: usize) -> BTreeSet<usize> {
     open.into_iter().map(|s| ask(s).expect("an answer")).collect()
 }
 
+/// Whether the system spreads the connections of a port over the sockets bound to it. Where it
+/// does not, a line has one socket, which all its threads poll.
+const SPREADS: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+
+/// The sockets of a line that asks for `n`.
+fn sockets_of(n: usize) -> usize {
+    if SPREADS { n } else { 1 }
+}
+
 /// The listening sockets on `addr`: a line each in `/proc/net/tcp`, however many threads poll it.
+#[cfg(target_os = "linux")]
 fn sockets(addr: SocketAddr) -> usize {
     let want = format!(":{:04X}", addr.port());
     let table = std::fs::read_to_string("/proc/net/tcp").expect("/proc/net/tcp");
     table.lines().filter(|l| l.split_whitespace().nth(1).is_some_and(|a| a.ends_with(&want)) && l.split_whitespace().nth(3) == Some("0A")).count()
+}
+#[cfg(not(target_os = "linux"))]
+fn sockets(addr: SocketAddr) -> usize {
+    let out = Command::new("netstat").args(["-an", "-f", "inet"]).output().expect("netstat");
+    let want = format!("{}.{}", addr.ip(), addr.port());
+    let table = String::from_utf8_lossy(&out.stdout);
+    table.lines().filter(|l| l.trim_end().ends_with("LISTEN") && l.split_whitespace().nth(3) == Some(&want)).count()
 }
 
 fn until(mut done: impl FnMut() -> bool) -> bool {
@@ -121,6 +136,12 @@ fn until(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(5));
     }
     false
+}
+
+/// Waits until `addr` has the sockets of a line that asks for `n`: the start opens them one after
+/// the other, and the proxy answers from the first on.
+fn has_sockets_of(addr: SocketAddr, n: usize) {
+    assert!(until(|| sockets(addr) == sockets_of(n)), "{addr}: {} sockets, not {}", sockets(addr), sockets_of(n));
 }
 
 fn set(of: &[usize]) -> BTreeSet<usize> {
@@ -144,10 +165,10 @@ fn only_the_threads_of_a_line_answer_on_its_sockets() {
     let sections: String = rows.iter().zip(&addrs).enumerate().map(|(i, ((w, ..), a))| format!("frontend f{i}\n bind {a} {w}\n{THREAD}")).collect();
     let _p = start(dir.path(), "a", "", &sections, &[]);
     for ((words, count, on), addr) in rows.iter().zip(&addrs) {
-        assert_eq!(sockets(*addr), *count, "{words}");
+        has_sockets_of(*addr, *count);
         let got = threads(*addr, 100);
         assert!(got.is_subset(&set(on)), "{words}: {got:?}");
-        if *count == on.len() {
+        if SPREADS && *count == on.len() {
             // The kernel spreads connections over sockets.
             assert_eq!(got, set(on), "{words}");
         }
@@ -155,12 +176,13 @@ fn only_the_threads_of_a_line_answer_on_its_sockets() {
 }
 
 #[test]
+#[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), ignore = "one socket takes every connection of the address there")]
 fn two_lines_of_one_address_have_their_own_threads() {
     let dir = tempfile::tempdir().expect("dir");
     let a = common::reserve_addr();
     let sections = format!("frontend f\n bind {a} thread 2 shards 1 name two\n bind {a} thread 7 shards 1 name seven\n http-request return status 200 content-type text/plain lf-string %[thread] if {{ so_name two }} {{ thread 1 }} or {{ so_name seven }} {{ thread 6 }}\n http-request deny\n");
     let _p = start(dir.path(), "a", "", &sections, &[]);
-    assert_eq!(sockets(a), 2);
+    has_sockets_of(a, 2);
     assert_eq!(threads(a, 60), set(&[2, 7]));
 }
 
@@ -171,7 +193,8 @@ fn the_default_of_every_line_can_be_set() {
         let (a, b) = (common::reserve_addr(), common::reserve_addr());
         let sections = format!("frontend f\n bind {a}\n bind {b} shards 5\n{THREAD}");
         let p = start(dir.path(), how, &format!(" tune.listener.default-shards {how}\n"), &sections, &[]);
-        assert_eq!((sockets(a), sockets(b)), (count, 5), "{how}");
+        has_sockets_of(a, count);
+        has_sockets_of(b, 5);
         threads(a, 20);
         drop(p);
     }
@@ -181,16 +204,21 @@ fn the_default_of_every_line_can_be_set() {
 fn a_unix_socket_is_polled_by_the_threads_of_its_line() {
     let dir = tempfile::tempdir().expect("dir");
     let (path, abns, tcp) = (dir.path().join("f.sock"), format!("alcyon-t736-{}", std::process::id()), common::reserve_addr());
-    let sections = format!("frontend u\n bind unix@{} thread 2/2-3\n{THREAD}frontend x\n bind abns@{abns} thread 4 shards 2\n{THREAD}frontend f\n bind {tcp}\n{THREAD}", path.display());
+    // Abstract names are Linux's.
+    let x = if cfg!(target_os = "linux") { format!("frontend x\n bind abns@{abns} thread 4 shards 2\n{THREAD}") } else { String::new() };
+    let sections = format!("frontend u\n bind unix@{} thread 2/2-3\n{THREAD}{x}frontend f\n bind {tcp}\n{THREAD}", path.display());
     let _p = start(dir.path(), "a", "", &sections, &[]);
     let by_path = |_| ask(UnixStream::connect(&path).expect("connect")).expect("an answer");
     let got: BTreeSet<usize> = (0..60).map(by_path).collect();
     assert!(got.is_subset(&set(&[6, 7])), "{got:?}");
-    use std::os::linux::net::SocketAddrExt;
-    // `abns@` names fill the whole address.
-    let name = std::os::unix::net::SocketAddr::from_abstract_name(format!("{abns:\0<107}").as_bytes()).expect("name");
-    let got: BTreeSet<usize> = (0..20).map(|_| ask(UnixStream::connect_addr(&name).expect("connect")).expect("an answer")).collect();
-    assert_eq!(got, set(&[4]));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::linux::net::SocketAddrExt;
+        // `abns@` names fill the whole address.
+        let name = std::os::unix::net::SocketAddr::from_abstract_name(format!("{abns:\0<107}").as_bytes()).expect("name");
+        let got: BTreeSet<usize> = (0..20).map(|_| ask(UnixStream::connect_addr(&name).expect("connect")).expect("an answer")).collect();
+        assert_eq!(got, set(&[4]));
+    }
 }
 
 #[test]
@@ -199,7 +227,8 @@ fn a_reload_keeps_every_socket_whoever_listens_now() {
     let (a, b) = (common::reserve_addr(), common::reserve_addr());
     let sections = |wa: &str, wb: &str| format!("frontend f\n bind {a} {wa}\n{THREAD}frontend g\n bind {b} {wb}\n{THREAD}");
     let old = start(dir.path(), "old", "", &sections("shards by-thread", "thread 1-4 shards 2"), &[]);
-    assert_eq!((sockets(a), sockets(b)), (8, 2));
+    has_sockets_of(a, 8);
+    has_sockets_of(b, 2);
     // Connections the old process has not taken yet are in the sockets' queues.
     old.signal(rustix::process::Signal::Stop);
     let waiting: Vec<TcpStream> = (0..80).map(|_| dial(a).expect("connect")).collect();
@@ -214,7 +243,7 @@ fn a_reload_keeps_every_socket_whoever_listens_now() {
     assert!(until(|| old.child.try_wait().expect("wait").is_some()), "the old process left");
     if !oracle() {
         // HAProxy takes one for each shard and closes the others.
-        assert_eq!((sockets(a), sockets(b)), (8, 2));
+        assert_eq!((sockets(a), sockets(b)), (sockets_of(8), sockets_of(2)));
     }
     let got = threads(a, 100);
     assert!(got.is_subset(&set(&[5, 6])), "{got:?}");
@@ -222,6 +251,7 @@ fn a_reload_keeps_every_socket_whoever_listens_now() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only Linux stops a socket from listening and starts it again")]
 fn a_shared_socket_pauses_and_resumes_for_all_its_threads() {
     let dir = tempfile::tempdir().expect("dir");
     let a = common::reserve_addr();
@@ -244,6 +274,7 @@ fn a_shared_socket_pauses_and_resumes_for_all_its_threads() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only Linux stops a socket from listening and starts it again")]
 fn a_disabled_frontend_does_not_slow_the_others_after_a_limit() {
     let dir = tempfile::tempdir().expect("dir");
     let (a, b) = (common::reserve_addr(), common::reserve_addr());

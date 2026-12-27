@@ -2398,6 +2398,12 @@ mod fused_backend_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
+    /// Linux has put a loopback datagram into the socket when `sendto` returns; others do it later.
+    fn delivered() {
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     /// T672: the first read of a pass asks for `FIRST_READ` datagrams and goes on with
     /// `BATCH_SIZE` when that many came, so a burst still arrives whole, in order, in one pass;
     /// the pass after a burst asks for `BATCH_SIZE` at once, the one after a short read does not.
@@ -2413,6 +2419,7 @@ mod fused_backend_tests {
             for i in 0..count {
                 client.send_to(&[u8::try_from(i).expect("small"); 5], to).expect("send");
             }
+            delivered();
             assert_eq!(ql.fill_ring().expect("read"), count);
             assert_eq!((ql.rx_len, ql.rx_burst), (count, burst_after), "{count} datagrams");
             for i in 0..count {
@@ -2434,12 +2441,10 @@ mod fused_backend_tests {
         let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
         client.set_nonblocking(true).expect("nonblocking");
         let good = client.local_addr().expect("addr");
-        // macOS sends to port 0; it refuses a broadcast the socket did not ask for.
-        let bad = SocketAddr::V4(if cfg!(target_os = "macos") {
-            SocketAddrV4::new(Ipv4Addr::BROADCAST, 9)
-        } else {
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
-        });
+        // Linux and OpenBSD refuse port 0; the others a broadcast the socket did not ask for.
+        const TO_PORT_0: bool = cfg!(any(target_os = "macos", target_os = "freebsd"));
+        const REFUSED: (Ipv4Addr, u16) = if TO_PORT_0 { (Ipv4Addr::BROADCAST, 9) } else { (Ipv4Addr::LOCALHOST, 0) };
+        let bad = SocketAddr::V4(SocketAddrV4::new(REFUSED.0, REFUSED.1));
         // A packet of an unknown version is answered at once, by a Version Negotiation.
         let mut hello = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
         hello.extend([7; 8]);
@@ -2456,6 +2461,7 @@ mod fused_backend_tests {
                 }
                 let want = round.matches('o').count();
                 assert_eq!(ql.send_batch(now).expect("the socket is fine"), want, "{round}: sent");
+                delivered();
                 let got = std::iter::from_fn(|| client.recv(&mut [0u8; 1500]).ok()).count();
                 assert_eq!(got, want, "{round}: received");
             }

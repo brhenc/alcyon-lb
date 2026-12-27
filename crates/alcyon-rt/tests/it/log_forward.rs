@@ -661,7 +661,8 @@ fn a_tcp_line_or_frame_longer_than_the_buffer_closes_the_connection() {
     let tcp = start_on("t", |p| format!("log-forward fwd_cap\n  bind 127.0.0.1:{}\n  log 127.0.0.1:{cp} local0\n", p[0]))[0];
     // Closed means the read ends at once with 0 bytes or a reset, not by our timeout.
     let closed = |c: &mut TcpStream| {
-        c.set_read_timeout(Some(Duration::from_secs(15))).expect("timeout");
+        // Refused on macOS when the proxy has closed already: the read then ends at once.
+        let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
         let mut b = [0u8; 16];
         match c.read(&mut b) {
             Ok(n) => n == 0,

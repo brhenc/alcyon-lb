@@ -32,7 +32,7 @@ fn test_frontend_accept_proxy_v1_http() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -127,7 +127,7 @@ fn test_frontend_accept_proxy_v2_tcp() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -328,7 +328,7 @@ fn test_backend_send_proxy_v1() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -420,7 +420,7 @@ fn test_backend_send_proxy_v2() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -521,7 +521,7 @@ fn test_chained_proxy_protocol_e2e() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -639,7 +639,7 @@ fn test_source_ip_hash_uses_real_client_ip_from_proxy_header() {
         while r1.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut buf = [0u8; 64];
                 let _ = stream.read(&mut buf);
                 stream.write_all(b"HIT_SRV1").expect("write srv1");
@@ -655,7 +655,7 @@ fn test_source_ip_hash_uses_real_client_ip_from_proxy_header() {
         while r2.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut buf = [0u8; 64];
                 let _ = stream.read(&mut buf);
                 stream.write_all(b"HIT_SRV2").expect("write srv2");
@@ -738,7 +738,7 @@ fn test_frontend_accept_proxy_partial_header_is_refused() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {
@@ -815,7 +815,7 @@ fn test_backend_send_proxy_v2_does_not_forward_client_tlvs() {
         while r_clone.load(Ordering::Relaxed) {
             if let Ok((mut stream, _)) = listener.accept() {
                 // On BSD and macOS the connection is non-blocking as its listener is.
-                stream.set_nonblocking(false).expect(\"blocking\");
+                stream.set_nonblocking(false).expect("blocking");
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = stream.read(&mut buf) {

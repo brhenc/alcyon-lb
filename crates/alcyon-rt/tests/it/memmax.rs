@@ -19,7 +19,12 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 
-const DIR: &str = "/tmp/mem-show-info";
+/// Per user: another one may have run the tests before.
+fn dir() -> String {
+    let d = std::env::temp_dir().join(format!("mem-show-info-{}", rustix::process::getuid().as_raw()));
+    std::fs::create_dir_all(&d).unwrap();
+    d.display().to_string()
+}
 
 struct Run {
     child: Child,
@@ -34,8 +39,8 @@ impl Drop for Run {
 }
 
 fn pem() -> String {
-    std::fs::create_dir_all(DIR).unwrap();
-    let path = format!("{DIR}/memmax-{}.pem", std::process::id());
+    let dir = dir();
+    let path = format!("{dir}/memmax-{}.pem", std::process::id());
     let key = rcgen::KeyPair::generate().unwrap();
     let c = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap().self_signed(&key).unwrap();
     std::fs::write(&path, format!("{}{}", c.pem(), key.serialize_pem())).unwrap();
@@ -47,10 +52,10 @@ fn config(name: &str, port: u16, tls: bool, global_extra: &str) -> (String, Stri
 }
 
 fn config_threads(name: &str, port: u16, tls: bool, global_extra: &str, nbthread: usize) -> (String, String) {
-    std::fs::create_dir_all(DIR).unwrap();
-    let sock = format!("{DIR}/{name}-{}.sock", std::process::id());
+    let dir = dir();
+    let sock = format!("{dir}/{name}-{}.sock", std::process::id());
     let ssl = if tls { format!(" ssl crt {}", pem()) } else { String::new() };
-    let cfg = format!("{DIR}/{name}-{}.cfg", std::process::id());
+    let cfg = format!("{dir}/{name}-{}.cfg", std::process::id());
     std::fs::write(
         &cfg,
         format!(
@@ -130,6 +135,7 @@ fn m8_tls() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a process gets fewer than 200,000 descriptors, and the start is refused")]
 fn explicit_maxconn_cleartext_is_kept() {
     let port = common::reserve_port();
     let (cfg, sock) = config("m64mc", port, false, "  maxconn 100000\n");
@@ -252,7 +258,8 @@ fn a_tiny_m_serves_or_refuses_cleanly() {
     for megs in 1..=8 {
         let port = common::reserve_port();
         let (cfg, sock) = config(&format!("tiny{megs}"), port, false, "");
-        let errfile = format!("{DIR}/tiny{megs}-{}.err", std::process::id());
+        let dir = dir();
+        let errfile = format!("{dir}/tiny{megs}-{}.err", std::process::id());
         // The plain binary below 16 MB, as `spawn` does: under the gate's coverage build the
         // counters alone outgrow `-m 1` (12-05: an abort on "memory allocation of 8208 bytes").
         let child = Command::new(binary_for(&megs.to_string()))
@@ -297,7 +304,8 @@ fn many_threads_under_m_serve_or_refuse_cleanly() {
                 let port = common::reserve_port();
                 let name = format!("thr{nbthread}m{megs}r{round}");
                 let (cfg, sock) = config_threads(&name, port, false, "", nbthread);
-                let errfile = format!("{DIR}/{name}-{}.err", std::process::id());
+                let dir = dir();
+                let errfile = format!("{dir}/{name}-{}.err", std::process::id());
                 let child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
                     .args(["-m", &megs.to_string(), "-f", &cfg])
                     .stdout(Stdio::null())

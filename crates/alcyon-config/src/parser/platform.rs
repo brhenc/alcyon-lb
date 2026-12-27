@@ -39,10 +39,14 @@ pub(crate) fn abstract_name(tok: &Token) -> Result<(), ConfigError> {
 
 /// `set-fc-mark`, `set-bc-mark` and `set-mark`: macOS has no mark to give a socket. The words are
 /// `HAProxy`'s.
+#[cfg(target_os = "macos")]
 pub(crate) fn mark_action(tok: &Token) -> Result<(), ConfigError> {
-    if cfg!(target_os = "macos") {
-        return Err(ConfigError::new(tok.line, tok.col, "not supported on this platform (SO_MARK|SO_USER_COOKIE|SO_RTABLE undefined)"));
-    }
+    Err(ConfigError::new(tok.line, tok.col, "not supported on this platform (SO_MARK|SO_USER_COOKIE|SO_RTABLE undefined)"))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[expect(clippy::unnecessary_wraps, reason = "refuses the action where there is no mark")]
+pub(crate) fn mark_action(_: &Token) -> Result<(), ConfigError> {
     Ok(())
 }
 

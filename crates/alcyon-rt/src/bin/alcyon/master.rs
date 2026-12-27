@@ -420,6 +420,8 @@ pub fn run(
         }
         let initial_level = sock.map(|s| s.level).unwrap_or(Level::Admin);
         while let Some(Ok((stream, _))) = listener.as_ref().map(UnixListener::accept) {
+            // A session waits for its commands; on macOS the connection has the mode of its listener.
+            let Ok(()) = stream.set_nonblocking(false) else { continue };
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || session(&shared, stream, initial_level));
         }

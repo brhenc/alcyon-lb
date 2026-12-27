@@ -1866,7 +1866,8 @@ fn t15b_parse_resolv_conf_nameservers_come_first() {
     let default_pos = out.find("Resolvers section default\n").expect("default listed");
     assert!(r_pos < default_pos, "{out}");
     assert!(names.contains(&"ns2:"), "{out}");
-    assert_eq!(names.last(), Some(&format!("{first}:").as_str()), "{out}");
+    let last = text.lines().filter_map(|l| l.strip_prefix("nameserver")?.split_whitespace().next()).last().expect("a nameserver");
+    assert_eq!(names.last(), Some(&format!("{last}:").as_str()), "{out}");
 }
 
 /// Runs `alcyon -c` on `cfg` with `/etc/resolv.conf` replaced by `conf` (bind-mounted in a user

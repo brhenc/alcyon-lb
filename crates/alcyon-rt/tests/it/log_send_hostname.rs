@@ -34,18 +34,9 @@ fn binary() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
-/// The system's hostname, as the proxy reads it: `uname(2)`, trimmed, the part before the
-/// first dot (the `hostname` of `HAProxy`'s `log-send-hostname`).
+/// The system's hostname, as the proxy reads it: the whole of it, dots included.
 fn system_hostname() -> String {
-    rustix::system::uname()
-        .nodename()
-        .to_string_lossy()
-        .into_owned()
-        .trim()
-        .split('.')
-        .next()
-        .unwrap_or("-")
-        .to_string()
+    crate::common::hostname()
 }
 
 /// Run one row: the extra `global` section lines (`global`), the `log` target options

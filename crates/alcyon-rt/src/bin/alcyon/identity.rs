@@ -107,10 +107,8 @@ use alcyon_mmsg::process::drop_supplementary_groups;
 #[cfg(not(target_os = "macos"))]
 fn drop_supplementary_groups() -> nix::Result<()> {
     use nix::unistd::{getgroups, setgroups};
-    if getgroups().is_ok_and(|g| !g.is_empty()) {
-        return setgroups(&[]);
-    }
-    Ok(())
+    let some = getgroups().is_ok_and(|g| !g.is_empty());
+    some.then(|| setgroups(&[])).unwrap_or(Ok(()))
 }
 
 /// `set_identity`. Exits 1 when the gid or the uid cannot be taken.
