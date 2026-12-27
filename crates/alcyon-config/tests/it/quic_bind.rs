@@ -80,7 +80,7 @@ fn spawn_echo_backend(stop: Arc<AtomicBool>) -> u16 {
 }
 
 fn create_cert(dir: &std::path::Path) -> PathBuf {
-    let path = dir.join("test.pem");
+    let path = dir.join(format!("alcyon-quic-bind-{}.pem", std::process::id()));
     let out = Command::new("openssl")
         .args([
             "req", "-newkey", "rsa:2048", "-new", "-nodes", "-x509",
@@ -175,6 +175,7 @@ backend default
         stdout.contains("hello-from-alcyon-h3"),
         "the response body must reach the client.\nstdout: {stdout}"
     );
+    let _ = std::fs::remove_file(&cert);
 }
 
 #[test]

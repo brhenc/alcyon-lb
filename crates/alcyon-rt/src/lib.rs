@@ -135,3 +135,8 @@ pub use stats::{
     STAT_FIELDS, STAT_FIELD_COUNT,
 };
 pub use stats_html::{parse_admin_action, render_stats_html, render_stats_html_for, render_stats_json, AdminAction};
+
+/// The ports the tests share: a unit test's engine binds none that another test holds (T766).
+#[cfg(test)]
+#[path = "../tests/common/ports.rs"]
+mod test_ports;

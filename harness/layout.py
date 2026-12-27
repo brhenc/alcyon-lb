@@ -244,10 +244,11 @@ def freed_ports(text: str) -> list[int]:
 
 
 def freed_port_sites() -> list[str]:
-    """`file:line` for every [`freed_ports`] site in the test sources of every crate."""
+    """`file:line` for every [`freed_ports`] site in the tests of every crate, unit tests too."""
     sites = []
     for c in crates():
-        for f in sorted(glob.glob(os.path.join(c, "tests", "**", "*.rs"), recursive=True)):
+        for f in sorted(glob.glob(os.path.join(c, "tests", "**", "*.rs"), recursive=True)
+                        + glob.glob(os.path.join(c, "src", "**", "*.rs"), recursive=True)):
             with open(f) as fh:
                 sites += [f"{os.path.relpath(f, REPO)}:{n}" for n in freed_ports(fh.read())]
     return sites

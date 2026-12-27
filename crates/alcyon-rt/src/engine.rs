@@ -28939,7 +28939,7 @@ mod actconn_tests {
                 });
             }
         });
-        let fe = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+        let fe = crate::test_ports::reserve_addr();
         let config = Config {
             frontends: vec![FrontendSection {
                 name: "fe".into(),
@@ -29029,7 +29029,7 @@ mod idle_poll_tests {
     }
 
     fn engine_with(srv: SocketAddr, http_reuse: Option<alcyon_config::HttpReuse>) -> (Engine, SocketAddr) {
-        let fe = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+        let fe = crate::test_ports::reserve_addr();
         let config = Config {
             frontends: vec![FrontendSection { name: "fe".into(), bind: Some(fe), mode: Mode::Http, default_backend: Some("be".into()), ..Default::default() }],
             backends: vec![BackendSection { name: "be".into(), mode: Mode::Http, servers: vec![Server::new("s1", srv)], http_reuse, ..Default::default() }],
@@ -29346,7 +29346,7 @@ mod inherited_socket_tests {
     #[test]
     fn a_mismatched_inherited_socket_falls_back_to_a_fresh_bind() {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
-        let addr = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).expect("free port");
+        let addr = crate::test_ports::reserve_addr();
         let fd = rustix::io::dup(&udp).expect("dup");
         crate::handover::distribute(vec![(crate::handover::Kind::Tcp, addr, fd)], 1);
         let got = listeners_for(0, addr, 3, &alcyon_config::ast::SocketTuning::default(), 128).expect("listeners");
@@ -29832,20 +29832,6 @@ mod unpublished_tests {
     }
 }
 
-/// A TCP port on loopback for a test whose engine binds it. Below the kernel's ephemeral
-/// range (and `tests/common`'s 20000..32768): one taken from `bind(:0)` and let go could be
-/// handed to another test's socket before the engine binds it.
-#[cfg(test)]
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = std::process::id().wrapping_mul(97);
-    (0..9_000)
-        .map(|_| 11_000 + (start.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % 9_000) as u16)
-        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
-        .expect("a free port")
-}
-
 #[cfg(test)]
 mod arena_publish_tests {
     use super::*;
@@ -29855,7 +29841,7 @@ mod arena_publish_tests {
     /// came before it even when the loop has not published them yet.
     #[test]
     fn an_accept_publishes_the_sessions_the_loop_has_not() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
         ))
@@ -29894,7 +29880,7 @@ mod nice_updates_tests {
         // A server that accepts and stays silent keeps the session live while it is checked.
         let be_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind backend");
         let be_addr = be_listener.local_addr().expect("be addr");
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  tcp-request content set-nice 5\n  default_backend be\n\
@@ -29950,7 +29936,7 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"response");
             }
         });
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode tcp\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
@@ -30006,7 +29992,7 @@ mod nice_updates_tests {
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
             }
         });
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n  timeout connect 5s\n  timeout server 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n  default_backend be\n\
@@ -30055,7 +30041,7 @@ mod nice_updates_tests {
 
     #[test]
     fn nice_updates_drained_and_does_not_overwrite_reused_task_ref() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
              frontend fe\n  bind 127.0.0.1:{port}\n\
@@ -30152,7 +30138,7 @@ mod bind_nice_tests {
     /// `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
     #[test]
     fn accepted_session_task_takes_the_bind_nice() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\n\
              frontend fe\n  bind 127.0.0.1:{port} nice 7\n\
@@ -30208,7 +30194,7 @@ mod step_timer_tests {
     /// runs in that same pass, not one pass late.
     #[test]
     fn timer_due_in_a_busy_pass_runs_in_that_pass() {
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "defaults\n  mode http\n  timeout client 5s\nfrontend fe\n  bind 127.0.0.1:{port}\n  http-request return status 200\n",
         ))
@@ -30340,7 +30326,7 @@ mod soft_stop_idle_tests {
             }
         });
 
-        let port = free_port();
+        let port = crate::test_ports::reserve_port();
         let cfg = alcyon_config::parse_str(&format!(
             "global\n  hard-stop-after 5s\n\
              defaults\n  mode http\n  timeout connect 2s\n  timeout client 10s\n  timeout server 10s\n\
