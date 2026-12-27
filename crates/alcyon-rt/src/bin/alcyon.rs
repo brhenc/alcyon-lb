@@ -932,6 +932,27 @@ fn main() {
         alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
     }
+    // Which of them listen on each `bind` line (`thread`, `shards`).
+    let mut sizes = vec![0; threads_plan.groups];
+    for t in &threads_plan.threads {
+        sizes[t.group] += 1;
+    }
+    match alcyon_config::threads::place_binds(&mut config, &sizes, !cfg!(target_os = "openbsd")) {
+        Ok(warnings) => {
+            for w in warnings {
+                let (file, line) = locate(&config_starts, w.line);
+                alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : [{file}:{line}]: {}", process::id(), w.text);
+                warned = true;
+            }
+        }
+        Err(alerts) => {
+            for a in alerts {
+                let (file, line) = locate(&config_starts, a.line);
+                config_alert_plain(&format!("{}[{file}:{line}].", a.text));
+            }
+            process::exit(1);
+        }
+    }
     if opts.dump_cpus {
         println!("{}", threads_plan.dump);
     }
@@ -1300,7 +1321,7 @@ fn main() {
                             old.display()
                         );
                     }
-                    alcyon_rt::handover::distribute_fetched(socks, nbthread);
+                    alcyon_rt::handover::distribute_fetched(socks, nbthread, &alcyon_rt::engine::workers_by_address(&config));
                 }
                 Err(e) => {
                     // HAProxy's behaviour exactly (src/haproxy.c:2069): refuse to start. The

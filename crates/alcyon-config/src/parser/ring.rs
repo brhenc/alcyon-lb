@@ -293,6 +293,13 @@ pub(crate) fn parse_log_forward_directive(
                     if bind.quic {
                         return Err(err(addr, "QUIC is not supported in a log-forward section"));
                     }
+                    if bind.sock.as_ref().is_some_and(|s| s.threads.is_some()) {
+                        // The section has a thread of its own, with one socket.
+                        return Err(err(addr, format!(
+                            "'bind {}' : 'thread' and 'shards' are not implemented in Alcyon in a 'log-forward' section.",
+                            addr.text
+                        )));
+                    }
                     if bind.unix.is_some() {
                         // UNIX address lists are not implemented in Alcyon here.
                         return Err(err(addr, format!(

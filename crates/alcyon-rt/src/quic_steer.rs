@@ -47,6 +47,9 @@ pub struct Steering {
     /// Picks the worker of a new connection by its client's address ([`Self::first_worker`]).
     #[cfg(any(target_os = "openbsd", test))]
     by_src: std::hash::RandomState,
+    /// The workers that joined, whom new connections are spread over.
+    #[cfg(any(target_os = "openbsd", test))]
+    joined: RwLock<Vec<u16>>,
     lanes: RwLock<Vec<Lane>>,
 }
 
@@ -67,6 +70,8 @@ impl Steering {
                 key: Arc::new(new_key()?),
                 #[cfg(any(target_os = "openbsd", test))]
                 by_src: std::hash::RandomState::new(),
+                #[cfg(any(target_os = "openbsd", test))]
+                joined: RwLock::default(),
                 lanes: RwLock::default(),
             });
             all.push((addr, Arc::clone(&s)));
@@ -77,6 +82,13 @@ impl Steering {
             lanes.resize_with(worker + 1, Lane::default);
         }
         drop(lanes);
+        #[cfg(any(target_os = "openbsd", test))]
+        if let Ok(w) = u16::try_from(worker) {
+            let mut joined = s.joined.write().unwrap_or_else(PoisonError::into_inner);
+            if !joined.contains(&w) {
+                joined.push(w);
+            }
+        }
         Ok(s)
     }
 
@@ -101,8 +113,9 @@ impl Steering {
         if ours.is_some() {
             return None;
         }
-        let workers = self.lanes.read().unwrap_or_else(PoisonError::into_inner).len() as u64;
-        u16::try_from(self.by_src.hash_one(src).checked_rem(workers)?).ok()
+        let joined = self.joined.read().unwrap_or_else(PoisonError::into_inner);
+        let nth = self.by_src.hash_one(src).checked_rem(joined.len() as u64)?;
+        joined.get(usize::try_from(nth).ok()?).copied()
     }
 
     /// Leaves a datagram for `worker`; whether it is to be told, its lane having been empty.
@@ -157,18 +170,23 @@ mod tests {
     #[test]
     fn a_new_client_has_one_worker_and_clients_are_spread() {
         let addr: SocketAddr = "192.0.2.2:4433".parse().expect("address");
-        let s = Steering::join(addr, 3, FusedEndpoint::new_cid_key).expect("joins");
+        // Worker 1 does not listen there (`bind ... thread`).
+        let mut s = Steering::join(addr, 0, FusedEndpoint::new_cid_key).expect("joins");
+        for worker in [2, 3, 3, 4] {
+            s = Steering::join(addr, worker, FusedEndpoint::new_cid_key).expect("joins");
+        }
         let client = |port: u16| SocketAddr::from(([198, 51, 100, 7], port));
         // A long header: flags, version, then an ID of the client's making.
         let initial = |cid: &[u8]| [&[0xc0, 0, 0, 0, 1, u8::try_from(cid.len()).expect("short")][..], cid, &[0; 20]].concat();
         let first = initial(&[7; 18]);
-        let mut per_worker = [0; 4];
+        let mut per_worker = [0; 5];
         for port in 1000..1400 {
             let w = s.first_worker(client(port), &first).expect("a worker");
             assert_eq!(s.first_worker(client(port), &first), Some(w), "a repeat goes to the same one");
             per_worker[usize::from(w)] += 1;
         }
-        assert!(per_worker.iter().all(|n| *n > 50), "{per_worker:?}");
+        assert_eq!(per_worker[1], 0);
+        assert!([0, 2, 3, 4].iter().all(|w| per_worker[*w] > 50), "{per_worker:?}");
         // The rest of a handshake names its worker by our ID, wherever it comes from.
         let ours = s.key().seal(2, 5).to_be_bytes();
         assert_eq!(s.first_worker(client(1), &initial(&ours)), None);

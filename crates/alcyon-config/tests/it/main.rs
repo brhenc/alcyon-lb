@@ -30,6 +30,7 @@ mod address_prefixes;
 mod balance_options;
 mod be_unpublished;
 mod bind_keywords;
+mod bind_threads;
 mod check_pool_conn_name;
 mod check_rules_parse;
 mod spop_check;

@@ -111,6 +111,8 @@ pub struct Listener {
     /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
     /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
     pub stopped: bool,
+    /// Paused by `disable frontend`: only `enable frontend` and `SIGTTIN` re-arm it.
+    pub paused: bool,
     /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
     /// default) leaves the accepted task's nice alone.
     pub nice: i16,
@@ -328,6 +330,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: tuning.transparent,
             #[cfg(target_os = "freebsd")]
@@ -336,12 +339,10 @@ impl Listener {
         }
     }
 
-    /// Another listener on the same socket, for the next worker: `OpenBSD` gives every
-    /// connection of a port to one of its `SO_REUSEPORT` sockets, so its workers share one.
+    /// Another listener on the same socket, for the next worker that polls it (`shards`).
     ///
     /// # Errors
     /// Propagates a failure to duplicate the descriptor.
-    #[cfg(target_os = "openbsd")]
     pub fn share(&self, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
         Ok(Self::inet(self.fd.try_clone()?, self.addr, self.backlog, self.proxy, tuning, self.fresh))
     }
@@ -438,6 +439,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
             #[cfg(target_os = "freebsd")]
@@ -493,6 +495,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
             #[cfg(target_os = "freebsd")]
@@ -545,6 +548,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
             #[cfg(target_os = "freebsd")]
@@ -596,6 +600,7 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
             #[cfg(target_os = "freebsd")]
@@ -1194,6 +1199,7 @@ mod tests {
             backlog: 16,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
             #[cfg(target_os = "freebsd")]
