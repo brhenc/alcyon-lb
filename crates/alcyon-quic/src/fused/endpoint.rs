@@ -48,6 +48,7 @@ use crate::fused::retry::build_retry_packet;
 use crate::fused::streams::StreamTable;
 use crate::transport::{DatagramOutcome, QuicTransport, TransportEvent, Transmit};
 
+mod closed;
 #[path = "early.rs"]
 mod early;
 mod migrate;
@@ -305,6 +306,8 @@ pub struct FusedEndpoint {
     active_handles: Vec<u32>,
     /// Immediate outbound datagrams (e.g. Retry).
     pending_transmits: VecDeque<PendingDatagram>,
+    /// Connections closed a moment ago.
+    closed: closed::ClosedConns,
     /// Stateless resets sent since the instant: at most `QuicConfig::reset_rate` a second.
     resets: (Instant, u32),
     /// Queued transport events for `QuicListener`.
@@ -369,6 +372,7 @@ impl FusedEndpoint {
             initial_dcids: HashMap::new(),
             active_handles: Vec::new(),
             pending_transmits: VecDeque::new(),
+            closed: closed::ClosedConns::default(),
             resets: (Instant::now(), 0),
             event_queue: VecDeque::new(),
             half_open,
@@ -600,6 +604,16 @@ impl FusedEndpoint {
         }
         data.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
         self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
+    }
+
+    /// What became of a datagram whose connection was closed a moment ago, if it was.
+    #[cold]
+    fn late(&mut self, now: Instant, dcid: &[u8], len: usize) -> Option<DatagramOutcome> {
+        match self.on_late_packet(now, dcid, len) {
+            closed::Late::Unknown => None,
+            closed::Late::Quiet => Some(DatagramOutcome::Ignored),
+            closed::Late::Told => Some(DatagramOutcome::StatelessResponse),
+        }
     }
 
     /// Tells the sender of a 1-RTT packet of `len` bytes that its connection is no more
@@ -877,6 +891,7 @@ impl FusedEndpoint {
         }
 
         if let Some((code, reason)) = peer_closed {
+            self.remember_closed(now, handle, &[]);
             self.remove_connection(handle, code, reason);
             return true;
         }
@@ -1126,6 +1141,7 @@ impl FusedEndpoint {
                     segment_size: None,
                     ecn: None,
                 };
+                self.remember_closed(now, handle, &buf[..n]);
                 self.remove_connection(handle, close.error_code, close.reason);
                 return Some(tx);
             }
@@ -1955,6 +1971,8 @@ impl QuicTransport for FusedEndpoint {
                             } else if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
                                 // The rest of a handshake whose client a NAT gave another address.
                                 return Ok(DatagramOutcome::Elsewhere(w));
+                            } else if let Some(done) = self.late(now, dcid.as_bytes(), total_dgram_len) {
+                                return Ok(done);
                             } else {
                                 if total_dgram_len < MIN_INITIAL_DGRAM_LEN {
                                     offset = pkt_end;
@@ -2057,6 +2075,9 @@ impl QuicTransport for FusedEndpoint {
                                 if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
                                     return Ok(DatagramOutcome::Elsewhere(w));
                                 }
+                                if let Some(done) = self.late(now, dcid.as_bytes(), total_dgram_len) {
+                                    return Ok(done);
+                                }
                                 offset = pkt_end;
                                 continue;
                             };
@@ -2141,6 +2162,9 @@ impl QuicTransport for FusedEndpoint {
                         let mut dcid = [0u8; SCID_LEN];
                         if sh.dcid.len() == SCID_LEN {
                             dcid.copy_from_slice(sh.dcid);
+                            if let Some(done) = self.late(now, &dcid, total_dgram_len) {
+                                return Ok(done);
+                            }
                             self.send_stateless_reset(now, remote, local_ip, dcid, pkt_end - offset);
                             return Ok(DatagramOutcome::StatelessResponse);
                         }
