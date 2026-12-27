@@ -116,57 +116,31 @@ fn parse_filter(filters: &mut Vec<BwlimFilter>, proxy_name: &str, tokens: &[Toke
     Ok(())
 }
 
+/// The `defaults` section a proxy's line inherits from: the one it names, or the last one.
+/// `Names::proxy` has judged the line, so a section named here is there.
+fn inherited<'a>(
+    tokens: &[Token],
+    named: &'a HashMap<String, DefaultsSection>,
+    current: Option<&'a DefaultsSection>,
+    current_alert: &EmailAlert,
+    named_alerts: &HashMap<String, EmailAlert>,
+) -> (Option<&'a DefaultsSection>, EmailAlert) {
+    match names::parent(tokens) {
+        Some(parent) => (named.get(parent), named_alerts.get(parent).cloned().unwrap_or_default()),
+        None => (current, current_alert.clone()),
+    }
+}
+
 pub(crate) fn parse_listen_header(
     tokens: &[Token],
-    kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
     current_email_alert: &EmailAlert,
     named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<ListenSection, ConfigError> {
-    if tokens.len() < 2 || tokens[1].text.is_empty() {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "<listen> expects <id> as argument.",
-        ));
-    }
-
     let id = tokens[1].text.clone();
-    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
-        if tokens.len() < 4 || tokens[3].text.is_empty() {
-            return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
-        }
-        let def_name = &tokens[3].text;
-        let def = named_defaults.get(def_name).ok_or_else(|| {
-            ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for listen '{id}'."))
-        })?;
-        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
-    } else {
-        (current_defaults, current_email_alert.clone(), 2)
-    };
-
-    if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
-        return Err(ConfigError::new(
-            tokens[rest_idx].line,
-            tokens[rest_idx].col,
-            "please use the 'bind' keyword for listening addresses",
-        ));
-    }
+    let (defaults, email_alert) = inherited(tokens, named_defaults, current_defaults, current_email_alert, named_email_alerts);
     let addr = SocketAddr::from(([0, 0, 0, 0], 0));
-    let mut accept_proxy = false;
-    let mut accept_proxy_v2 = false;
-
-    if let Some(extra_tokens) = tokens.get(rest_idx + 1..) {
-        for tok in extra_tokens {
-            if tok.text == "accept-proxy" {
-                accept_proxy = true;
-            } else if tok.text == "accept-proxy-v2" {
-                accept_proxy = true;
-                accept_proxy_v2 = true;
-            }
-        }
-    }
 
     let mode = defaults.and_then(|d| d.mode).unwrap_or(Mode::Tcp);
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
@@ -278,8 +252,8 @@ pub(crate) fn parse_listen_header(
         http_req_rules: defaults.map_or_else(Vec::new, |d| d.http_req_rules.clone()),
         http_res_rules: defaults.map_or_else(Vec::new, |d| d.http_res_rules.clone()),
         http_after_res_rules: defaults.map_or_else(Vec::new, |d| d.http_after_res_rules.clone()),
-        accept_proxy,
-        accept_proxy_v2,
+        accept_proxy: false,
+        accept_proxy_v2: false,
         http_reuse: defaults.and_then(|d| d.http_reuse),
         hash_type: defaults.and_then(|d| d.hash_type),
         hash_preserve_affinity: None,
@@ -298,37 +272,13 @@ pub(crate) fn parse_listen_header(
 
 pub(crate) fn parse_frontend_header(
     tokens: &[Token],
-    kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
     current_email_alert: &EmailAlert,
     named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<FrontendSection, ConfigError> {
-    if tokens.len() < 2 || tokens[1].text.is_empty() {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "<frontend> expects <id> as argument.",
-        ));
-    }
-
     let id = tokens[1].text.clone();
-    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
-        if tokens.len() < 4 || tokens[3].text.is_empty() {
-            return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
-        }
-        let def_name = &tokens[3].text;
-        let def = named_defaults.get(def_name).ok_or_else(|| {
-            ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for frontend '{id}'."))
-        })?;
-        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
-    } else {
-        (current_defaults, current_email_alert.clone(), 2)
-    };
-
-    if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
-        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "please use the 'bind' keyword for listening addresses".to_string()));
-    }
+    let (defaults, email_alert) = inherited(tokens, named_defaults, current_defaults, current_email_alert, named_email_alerts);
 
     let mode = defaults.and_then(|d| d.mode).unwrap_or(Mode::Tcp);
     let timeouts = defaults.map_or_else(TimeoutConfig::default, |d| d.timeouts);
@@ -415,37 +365,13 @@ pub(crate) fn parse_frontend_header(
 
 pub(crate) fn parse_backend_header(
     tokens: &[Token],
-    kw: &Token,
     named_defaults: &HashMap<String, DefaultsSection>,
     current_defaults: Option<&DefaultsSection>,
     current_email_alert: &EmailAlert,
     named_email_alerts: &HashMap<String, EmailAlert>,
 ) -> Result<BackendSection, ConfigError> {
-    if tokens.len() < 2 || tokens[1].text.is_empty() {
-        return Err(ConfigError::new(
-            kw.line,
-            kw.col,
-            "<backend> expects <id> as argument.",
-        ));
-    }
-
     let id = tokens[1].text.clone();
-    let (defaults, email_alert, rest_idx) = if tokens.len() >= 3 && tokens[2].text == "from" {
-        if tokens.len() < 4 || tokens[3].text.is_empty() {
-            return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
-        }
-        let def_name = &tokens[3].text;
-        let def = named_defaults.get(def_name).ok_or_else(|| {
-            ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{def_name}' not found for backend '{id}'."))
-        })?;
-        (Some(def), named_email_alerts.get(def_name).cloned().unwrap_or_default(), 4)
-    } else {
-        (current_defaults, current_email_alert.clone(), 2)
-    };
-
-    if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
-        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "unexpected extra argument in backend header".to_string()));
-    }
+    let (defaults, email_alert) = inherited(tokens, named_defaults, current_defaults, current_email_alert, named_email_alerts);
     let mut backend = backend_from_parts(id, defaults, None, None);
     backend.email_alert = email_alert;
     Ok(backend)
