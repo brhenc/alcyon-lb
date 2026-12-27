@@ -130,7 +130,7 @@ fn a_first_websocket_asks_for_http_1_1_where_alpn_has_it() {
 
 #[test]
 fn a_wrong_value_is_refused_as_haproxy_refuses_it() {
-    for (line, who) in [("server s 127.0.0.1:1 ws", "'server s' : "), ("server s 127.0.0.1:1 ws H1", "'server s' : "), ("default-server ws h3", "")] {
+    for (line, who) in [("server s 127.0.0.1:1 ws", "'server l/s' : "), ("server s 127.0.0.1:1 ws H1", "'server l/s' : "), ("default-server ws h3", "")] {
         let e = alcyon_config::parse_str(&format!("{DEFAULTS}listen l\n  bind 127.0.0.1:1\n  {line}\n")).expect_err(line).to_string();
         assert!(e.contains(&format!("{who}'ws' has to be 'auto', 'h1' or 'h2'.")), "{line}: {e}");
     }

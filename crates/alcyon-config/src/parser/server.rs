@@ -82,7 +82,6 @@ pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &To
     // `'server <proxy>/<name>' : ` (HAProxy's `_srv_parse_init`); a `default-server` line uses
     // no prefix.
     let prefix = format!("'server {}/{}' : ", scope.name, tokens[1].text);
-// no change needed here yet but keep as-is
     let Some(value) = tokens.get(4).map(|t| t.text.as_str()) else {
         return Err(ConfigError::new(
             kw.line,
@@ -187,7 +186,7 @@ fn parse_hash_key(tokens: &[Token], i: usize, server: Option<&str>) -> Result<cr
     Ok(hash_key)
 }
 
-#[allow(clippy::too_many_lines)]
+/// A `server` line. Its errors name the place and `'server <proxy>/<name>'`, as `HAProxy`'s do.
 pub(crate) fn parse_server(
     servers: &mut Vec<Server>,
     extras: &mut ServerExtras,
@@ -198,27 +197,45 @@ pub(crate) fn parse_server(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    let label = format!("server {proxy}/{}", tokens.get(1).map_or("", |t| t.text.as_str()));
+    parse_server_line(servers, extras, default_server, from, &label, mode, tokens, kw).map_err(ConfigError::placed)
+}
+
+/// `label` is `server <proxy>/<name>`, or `server-template <proxy>/<prefix>`.
+#[allow(clippy::too_many_lines)]
+fn parse_server_line(
+    servers: &mut Vec<Server>,
+    extras: &mut ServerExtras,
+    default_server: Option<&DefaultServerConfig>,
+    from: &ServerFrom,
+    label: &str,
+    mode: Mode,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
     if tokens.len() < 3 || tokens[1].text.is_empty() || tokens[2].text.is_empty() {
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            "<server> expects <name> and <addr:port> as arguments.",
+            "'server' expects <name> and <addr>[:<port>] as arguments.",
         ));
     }
-    let label = format!("{proxy}/{}", tokens[1].text);
-    let who = Some(label.as_str());
+    if let Some(c) = tokens[1].text.chars().find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '_' | '-'))) {
+        return Err(ConfigError::new(kw.line, kw.col, format!("character '{c}' is not permitted in server name '{}'.", tokens[1].text)));
+    }
+    let who = Some(label);
     if let Some(first) = extras.name_lines.get(tokens[1].text.as_str()) {
         let id = &tokens[1].text;
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("{}another server named '{id}' was already defined at line {first}, please use a distinct name", server_keywords::server_prefix(who)),
+            format!("{}another server named '{id}' was already defined at line {first}, please use a distinct name.", server_keywords::server_prefix(who)),
         ));
     }
     // No port is port 0: the server connects to the stream's destination port
     // (`SRV_F_MAPPORTS`; see `connect_addr` in alcyon-rt). A `+`/`-` port is the same
     // thing with an offset, which `parse_server_addr` returns fourth.
-    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0), false)?;
+    let (addr, is_quic, fqdn, port_ofst, family, is_udp, unix_path) = parse_server_addr(&tokens[2], Some(0), false).map_err(|e| server_addr_error(e, &tokens[2].text, who))?;
     if is_quic {
         return Err(ConfigError::new(kw.line, kw.col, "QUIC not supported for backend servers".to_string()));
     }
@@ -352,23 +369,23 @@ pub(crate) fn parse_server(
             "check" => check = true,
             "no-check" => check = false,
             "inter" => {
-                inter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument.")?, "inter", who)?);
+                inter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument..")?, "inter", who)?);
                 i += 1;
             }
             "fastinter" => {
-                fastinter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument.")?, "fastinter", who)?);
+                fastinter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument..")?, "fastinter", who)?);
                 i += 1;
             }
             "downinter" => {
-                downinter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument.")?, "downinter", who)?);
+                downinter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument..")?, "downinter", who)?);
                 i += 1;
             }
             "fall" => {
-                fall = Some(parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "fall")?);
+                fall = Some(parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument..")?, "fall", who)?);
                 i += 1;
             }
             "rise" => {
-                let value = parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument.")?, "rise")?;
+                let value = parse_check_count(server_kw_arg(tokens, i, who, "expects an integer argument..")?, "rise", who)?;
                 rise = Some(value);
                 // `srv_parse_check_rise`: only a counter that has started.
                 if health != 0 {
@@ -417,12 +434,12 @@ pub(crate) fn parse_server(
             "weight" => {
                 i += 1;
                 if i < tokens.len() {
-                    weight = Some(parse_u32(&tokens[i], "weight")?);
+                    weight = Some(parse_weight(&tokens[i], &tokens[1].text, who)?);
                 }
             }
             "slowstart" => {
                 slowstart = Some(server_keywords::parse_slowstart(
-                    server_kw_arg(tokens, i, who, "expects a delay as argument.")?,
+                    server_kw_arg(tokens, i, who, "expects a delay as argument..")?,
                     who,
                 )?);
                 i += 1;
@@ -470,7 +487,7 @@ pub(crate) fn parse_server(
             }
             "addr" => {
                 let (ip, port) =
-                    parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument.")?, who)?;
+                    parse_check_addr(server_kw_arg(tokens, i, who, "expects <ipv4|ipv6> as argument..")?, who)?;
                 check_addr = Some(std::net::SocketAddr::new(ip, port));
                 // `srv_parse_addr` (`src/check.c`): `if (!(srv->flags & SRV_F_AGENTADDR))
                 // srv->agent.addr = *sk;` — while `agent-addr` was never written the agent
@@ -481,7 +498,7 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "observe" => {
-                observe = parse_observe(server_kw_arg(tokens, i, who, "expects <mode> as argument.")?, who)?;
+                observe = parse_observe(server_kw_arg(tokens, i, who, "expects <mode> as argument..")?, who)?;
                 i += 1;
             }
             "error-limit" => {
@@ -497,7 +514,7 @@ pub(crate) fn parse_server(
             }
             "on-marked-down" => {
                 on_marked_down_shutdown = parse_on_marked(
-                    server_kw_arg(tokens, i, who, "expects 'shutdown-sessions' but got ''")?,
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-sessions' but got ''.")?,
                     "on-marked-down",
                     "shutdown-sessions",
                     who,
@@ -506,7 +523,7 @@ pub(crate) fn parse_server(
             }
             "on-marked-up" => {
                 on_marked_up_shutdown_backup = parse_on_marked(
-                    server_kw_arg(tokens, i, who, "expects 'shutdown-backup-sessions' but got ''")?,
+                    server_kw_arg(tokens, i, who, "expects 'shutdown-backup-sessions' but got ''.")?,
                     "on-marked-up",
                     "shutdown-backup-sessions",
                     who,
@@ -526,17 +543,17 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "cookie" => {
-                cookie = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                cookie = Some(server_kw_arg(tokens, i, who, "expects <value> as argument..")?.text.clone());
                 i += 1;
             }
             "redir" => {
-                redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument.")?.text.clone());
+                redir = Some(server_kw_arg(tokens, i, who, "expects <prefix> as argument..")?.text.clone());
                 i += 1;
             }
             "pool-conn-name" => {
                 // `srv_parse_pool_conn_name`: the sample expression is stored as text and
                 // validated + compiled at load (an unknown fetch fails then, as in HAProxy).
-                pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument.")?.text.clone());
+                pool_conn_name = Some(server_kw_arg(tokens, i, who, "expects <value> as argument..")?.text.clone());
                 i += 1;
             }
             "log-proto" => {
@@ -555,32 +572,32 @@ pub(crate) fn parse_server(
             }
             "proxy-v2-options" => {
                 i += 1;
-                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw)?;
+                proxy_v2_options |= parse_proxy_v2_options(tokens.get(i), kw).map_err(|e| e.prefixed(&server_keywords::server_prefix(who)))?;
             }
             "id" => {
                 // `srv_parse_id`: `atol`, then 1 to `u32::MAX`; a name is 0.
-                let arg = server_kw_arg(tokens, i, who, "expects an integer argument")?;
+                let arg = server_kw_arg(tokens, i, who, ": expects an integer argument.")?;
                 let digits: String = arg.text.chars().take_while(char::is_ascii_digit).collect();
                 let value = digits.parse::<u64>().unwrap_or(0);
                 let Some(id) = u32::try_from(value).ok().filter(|&v| v >= 1) else {
                     return Err(ConfigError::new(
                         arg.line,
                         arg.col,
-                        format!("{}'id' : custom id has to be between 1 and 4294967295.", server_keywords::server_prefix(who)),
+                        format!("{}'id' : custom id has to be between 1 and 4294967295..", server_keywords::server_prefix(who)),
                     ));
                 };
                 if let Some(other) = extras.puid.iter().find(|e| e.1 == id).and_then(|e| servers.get(e.0 as usize)) {
                     return Err(ConfigError::new(
                         arg.line,
                         arg.col,
-                        format!("{}'id' : custom id {id} already used by 'server {}'", server_keywords::server_prefix(who), other.id),
+                        format!("{}'id' : custom id {id} already used at {{at:{}}} ('server {}').", server_keywords::server_prefix(who), extras.name_lines.get(other.id.as_str()).copied().unwrap_or_default(), other.id),
                     ));
                 }
                 puid = id;
                 i += 1;
             }
             "guid" => {
-                let arg = server_kw_arg(tokens, i, who, "expects an argument")?;
+                let arg = server_kw_arg(tokens, i, who, ": expects an argument.")?;
                 super::proxy::validate_guid_fmt(&arg.text)
                     .map_err(|e| ConfigError::new(arg.line, arg.col, format!("'guid': {e}")))?;
                 extras.guid.retain(|(idx, _)| *idx != index);
@@ -649,7 +666,7 @@ pub(crate) fn parse_server(
                 health = rise.unwrap_or(2);
             }
             "track" => {
-                track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
+                track = Some(server_kw_arg(tokens, i, who, "expects [<proxy>/]<server> as argument..")?.text.as_str().into());
                 i += 1;
             }
             "healthcheck" => {
@@ -900,7 +917,7 @@ fn parse_init_state(tokens: &[Token], i: usize, who: Option<&str>) -> Result<cra
         tokens,
         i,
         who,
-        "expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got ''",
+        "expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got ''.",
     )?;
     match arg.text.as_str() {
         "none" => Ok(crate::InitState::None),
@@ -912,7 +929,7 @@ fn parse_init_state(tokens: &[Token], i: usize, who: Option<&str>) -> Result<cra
             arg.line,
             arg.col,
             format!(
-                "{}'init-state' expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got '{}'",
+                "{}'init-state' expects one of 'none', 'fully-up', 'up', 'down', or 'fully-down' but got '{}'.",
                 server_prefix(who),
                 arg.text,
             ),
@@ -981,7 +998,7 @@ fn parse_observe(tok: &Token, who: Option<&str>) -> Result<ObserveMode, ConfigEr
             Err(ConfigError::new(
                 tok.line,
                 tok.col,
-                format!("{prefix}'observe' expects one of 'none', 'layer4', 'layer7' but got '{other}'"),
+                format!("{prefix}'observe' expects one of 'none', 'layer4', 'layer7' but got '{other}'."),
             ))
         }
     }
@@ -994,7 +1011,7 @@ fn parse_error_limit(tok: &Token, who: Option<&str>) -> Result<u32, ConfigError>
         return Err(ConfigError::new(
             tok.line,
             tok.col,
-            format!("{prefix}'error-limit' has to be > 0."),
+            format!("{prefix}error-limit has to be > 0.."),
         ));
     }
     Ok(u32::try_from(n).unwrap_or(10))
@@ -1011,7 +1028,7 @@ fn parse_on_error(tok: &Token, who: Option<&str>) -> Result<OnErrorMode, ConfigE
             Err(ConfigError::new(
                 tok.line,
                 tok.col,
-                format!("{prefix}'on-error' expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' but got '{other}'"),
+                format!("{prefix}'on-error' expects one of 'fastinter', 'fail-check', 'sudden-death' or 'mark-down' but got '{other}'."),
             ))
         }
     }
@@ -1027,7 +1044,7 @@ fn parse_on_marked(tok: &Token, kw: &str, want: &str, who: Option<&str>) -> Resu
             Err(ConfigError::new(
                 tok.line,
                 tok.col,
-                format!("{prefix}'{kw}' expects '{want}' but got '{other}'"),
+                format!("{prefix}'{kw}' expects '{want}' but got '{other}'."),
             ))
         }
     }
@@ -1059,6 +1076,22 @@ pub(crate) fn parse_server_template(
     tokens: &[Token],
     kw: &Token,
 ) -> Result<(), ConfigError> {
+    parse_template_line(servers, extras, default_server, named, backends, listens, proxy, mode, tokens, kw).map_err(ConfigError::placed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_template_line(
+    servers: &mut Vec<Server>,
+    extras: &mut ServerExtras,
+    default_server: Option<&DefaultServerConfig>,
+    named: &std::collections::HashMap<String, DefaultServerConfig>,
+    backends: &[BackendSection],
+    listens: &[ListenSection],
+    proxy: &str,
+    mode: Mode,
+    tokens: &[Token],
+    kw: &Token,
+) -> Result<(), ConfigError> {
     if tokens.len() < 4 || tokens[3].text.is_empty() {
         return Err(ConfigError::new(kw.line, kw.col, "'server-template' expects <prefix> <nb | range> <addr>[:<port>] as arguments."));
     }
@@ -1073,7 +1106,8 @@ pub(crate) fn parse_server_template(
     if low < 0 || high < low {
         return Err(ConfigError::new(range.line, range.col, format!("Wrong server-template number or range arg '{}'.", range.text)));
     }
-    let who = format!("'server-template {proxy}/{prefix}' : ");
+    let label = format!("server-template {proxy}/{prefix}");
+    let who = server_keywords::server_prefix(Some(&label));
     let mut rest = 4;
     let mut from: Option<ServerFrom> = None;
     if tokens.get(4).is_some_and(|t| t.text == "from") {
@@ -1119,7 +1153,7 @@ pub(crate) fn parse_server_template(
         // The template stripped its own `from` (see above) and already resolved it, so the
         // per-server line starts at the usual keyword position.
         let server_from = from.as_ref().unwrap_or(&ServerFrom::UnnamedDefault);
-        parse_server(servers, extras, default_server, server_from, proxy, mode, &line, kw)?;
+        parse_server_line(servers, extras, default_server, server_from, &label, mode, &line, kw)?;
         if n == low && extras.names.last().is_some_and(|e| e.index as usize == before) {
             if let Some(e) = extras.names.last_mut() {
                 e.template = Some(prefix.as_str().into());
@@ -1512,7 +1546,7 @@ fn parse_server_ws(tokens: &[Token], i: usize, server: Option<&str>) -> Result<W
 /// `pool-max-conn <max>` (`srv_parse_pool_max_conn`): `atoi`, so text that is not a number
 /// reads as 0, and anything below -1 is refused.
 fn parse_pool_max_conn(tokens: &[Token], i: usize, who: Option<&str>) -> Result<i32, ConfigError> {
-    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument.")?;
+    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument..")?;
     let t = arg.text.trim_start();
     let (neg, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
@@ -1534,7 +1568,7 @@ fn parse_pool_max_conn(tokens: &[Token], i: usize, who: Option<&str>) -> Result<
 /// `max-reuse <count>` (`srv_parse_max_reuse`): `atoi`, so text that is not a number reads as
 /// 0 (no reuse) and any negative number is no limit.
 fn parse_max_reuse(tokens: &[Token], i: usize, who: Option<&str>) -> Result<i32, ConfigError> {
-    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument.")?;
+    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument..")?;
     let t = arg.text.trim_start();
     let (neg, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
@@ -1552,7 +1586,7 @@ fn parse_max_reuse(tokens: &[Token], i: usize, who: Option<&str>) -> Result<i32,
 /// `pool-low-conn <max>` (`srv_parse_pool_low_conn`): `atoi` into an unsigned count, so text
 /// that is not a number reads as 0 and a negative number wraps.
 fn parse_pool_low_conn(tokens: &[Token], i: usize, who: Option<&str>) -> Result<u32, ConfigError> {
-    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument.")?;
+    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument..")?;
     let t = arg.text.trim_start();
     let (neg, digits) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
@@ -1571,11 +1605,11 @@ fn parse_pool_low_conn(tokens: &[Token], i: usize, who: Option<&str>) -> Result<
 /// `pool-purge-delay <delay>` (`srv_parse_pool_purge_delay`): a time in milliseconds by
 /// default, with `HAProxy`'s messages.
 fn parse_pool_purge_delay(tokens: &[Token], i: usize, who: Option<&str>) -> Result<u32, ConfigError> {
-    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument.")?;
+    let arg = server_kw_arg(tokens, i, who, "expects <value> as argument..")?;
     let prefix = server_keywords::server_prefix(who);
     super::rules_http::parse_time_ms(&arg.text).map_err(|e| {
         let msg = if e.starts_with("unexpected character") {
-            format!("{prefix}{} in argument to <pool-purge-delay>.", e.trim_end_matches('.'))
+            format!("{prefix}{} in argument to <pool-purge-delay>..", e.trim_end_matches('.'))
         } else {
             format!(
                 "{prefix}timer overflow in argument '{}' to 'pool-purge-delay' (maximum value is 2147483647 ms or ~24.8 days)",
@@ -1647,7 +1681,11 @@ pub(crate) fn parse_source_arg(tokens: &[Token], server: Option<&str>, allow_ran
 /// and a QUIC (datagram) prefix is refused (`PA_O_STREAM`).
 fn parse_socks4_addr(tokens: &[Token], i: usize, who: Option<&str>) -> Result<SocketAddr, ConfigError> {
     let tok = server_kw_arg(tokens, i, who, "expects <addr>:<port> as argument.")?;
-    let (addr, is_quic) = address::parse_socks4_addr(tok)?;
+    let (addr, is_quic) = address::parse_socks4_addr(tok).map_err(|e| {
+        let arg = &tok.text;
+        let what = if e.message.starts_with("missing port") { format!("missing port specification in '{arg}'.") } else { e.message };
+        ConfigError::new(tok.line, tok.col, format!("{}'socks4 {arg}' : {what}", server_keywords::server_prefix(who)))
+    })?;
     if is_quic {
         let prefix = server_keywords::server_prefix(who);
         return Err(ConfigError::new(
@@ -1676,7 +1714,7 @@ pub(crate) fn parse_default_server(
     kw: &Token,
 ) -> Result<(), ConfigError> {
     let mut cfg = def.take().unwrap_or_default();
-    parse_default_server_settings(&mut cfg, tokens, 1, kw)?;
+    parse_default_server_settings(&mut cfg, tokens, 1, kw).map_err(ConfigError::placed)?;
     *def = Some(cfg);
     Ok(())
 }
@@ -1701,23 +1739,23 @@ fn parse_default_server_settings(
             "check" => cfg.check = true,
             "no-check" => cfg.check = false,
             "inter" => {
-                cfg.inter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument.")?, "inter", None)?);
+                cfg.inter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument..")?, "inter", None)?);
                 i += 1;
             }
             "fastinter" => {
-                cfg.fastinter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument.")?, "fastinter", None)?);
+                cfg.fastinter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument..")?, "fastinter", None)?);
                 i += 1;
             }
             "downinter" => {
-                cfg.downinter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument.")?, "downinter", None)?);
+                cfg.downinter = Some(parse_server_delay(server_kw_arg(tokens, i, None, "expects a delay as argument..")?, "downinter", None)?);
                 i += 1;
             }
             "fall" => {
-                cfg.fall = Some(parse_check_count(server_kw_arg(tokens, i, None, "expects an integer argument.")?, "fall")?);
+                cfg.fall = Some(parse_check_count(server_kw_arg(tokens, i, None, "expects an integer argument..")?, "fall", None)?);
                 i += 1;
             }
             "rise" => {
-                cfg.rise = Some(parse_check_count(server_kw_arg(tokens, i, None, "expects an integer argument.")?, "rise")?);
+                cfg.rise = Some(parse_check_count(server_kw_arg(tokens, i, None, "expects an integer argument..")?, "rise", None)?);
                 i += 1;
             }
             "send-proxy" => cfg.send_proxy = true,
@@ -1761,12 +1799,12 @@ fn parse_default_server_settings(
             "weight" => {
                 i += 1;
                 if i < tokens.len() {
-                    cfg.weight = Some(parse_u32(&tokens[i], "weight")?);
+                    cfg.weight = Some(parse_weight(&tokens[i], "(null)", None)?);
                 }
             }
             "slowstart" => {
                 cfg.slowstart = Some(server_keywords::parse_slowstart(
-                    server_kw_arg(tokens, i, None, "expects a delay as argument.")?,
+                    server_kw_arg(tokens, i, None, "expects a delay as argument..")?,
                     None,
                 )?);
                 i += 1;
@@ -1813,7 +1851,7 @@ fn parse_default_server_settings(
             }
             "addr" => {
                 let (ip, port) =
-                    parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument.")?, None)?;
+                    parse_check_addr(server_kw_arg(tokens, i, None, "expects <ipv4|ipv6> as argument..")?, None)?;
                 cfg.check_addr = Some(std::net::SocketAddr::new(ip, port));
                 // As for a `server` line: while `agent-addr` was never written the agent
                 // check follows the `addr` address, port included, and the last `addr` wins
@@ -1824,7 +1862,7 @@ fn parse_default_server_settings(
                 i += 1;
             }
             "observe" => {
-                cfg.observe = parse_observe(server_kw_arg(tokens, i, None, "expects <mode> as argument.")?, None)?;
+                cfg.observe = parse_observe(server_kw_arg(tokens, i, None, "expects <mode> as argument..")?, None)?;
                 i += 1;
             }
             "error-limit" => {
@@ -1840,7 +1878,7 @@ fn parse_default_server_settings(
             }
             "on-marked-down" => {
                 cfg.on_marked_down_shutdown = parse_on_marked(
-                    server_kw_arg(tokens, i, None, "expects 'shutdown-sessions' but got ''")?,
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-sessions' but got ''.")?,
                     "on-marked-down",
                     "shutdown-sessions",
                     None,
@@ -1849,7 +1887,7 @@ fn parse_default_server_settings(
             }
             "on-marked-up" => {
                 cfg.on_marked_up_shutdown_backup = parse_on_marked(
-                    server_kw_arg(tokens, i, None, "expects 'shutdown-backup-sessions' but got ''")?,
+                    server_kw_arg(tokens, i, None, "expects 'shutdown-backup-sessions' but got ''.")?,
                     "on-marked-up",
                     "shutdown-backup-sessions",
                     None,
@@ -1869,11 +1907,11 @@ fn parse_default_server_settings(
                 i += 1;
             }
             "cookie" => {
-                cfg.cookie = Some(server_kw_arg(tokens, i, None, "expects <value> as argument.")?.text.clone());
+                cfg.cookie = Some(server_kw_arg(tokens, i, None, "expects <value> as argument..")?.text.clone());
                 i += 1;
             }
             "redir" => {
-                cfg.redir = Some(server_kw_arg(tokens, i, None, "expects <prefix> as argument.")?.text.clone());
+                cfg.redir = Some(server_kw_arg(tokens, i, None, "expects <prefix> as argument..")?.text.clone());
                 i += 1;
             }
             "proxy-v2-options" => {
@@ -1910,7 +1948,7 @@ fn parse_default_server_settings(
                         kw.line,
                         kw.col,
                         // HAProxy: `'pool-conn-name' expects <value> as argument.`
-                        "'pool-conn-name' expects <value> as argument.",
+                        "'pool-conn-name' expects <value> as argument..",
                     ));
                 }
             }
@@ -1949,7 +1987,7 @@ fn parse_default_server_settings(
             "disabled" => cfg.disabled = true,
             "enabled" => cfg.disabled = false,
             "track" => {
-                cfg.track = Some(server_kw_arg(tokens, i, None, "expects [<proxy>/]<server> as argument.")?.text.as_str().into());
+                cfg.track = Some(server_kw_arg(tokens, i, None, "expects [<proxy>/]<server> as argument..")?.text.as_str().into());
                 i += 1;
             }
             "init-state" => {
@@ -2076,7 +2114,7 @@ pub(crate) fn parse_default_server_in_section(
     if let Some(name) = &named {
         extras.name_lines.entry(name.clone().into()).or_insert(u32::try_from(kw.line).unwrap_or(u32::MAX));
     }
-    parse_default_server_settings(target, tokens, i, kw)?;
+    parse_default_server_settings(target, tokens, i, kw).map_err(ConfigError::placed)?;
     Ok(())
 }
 
@@ -2112,11 +2150,11 @@ pub(crate) fn parse_agent_keyword(
             i + 1
         }
         "agent-send" => {
-            agent.send = Some(server_kw_arg(tokens, i, who, "expects a string as argument.")?.text.as_str().into());
+            agent.send = Some(server_kw_arg(tokens, i, who, "expects a string as argument..")?.text.as_str().into());
             i + 1
         }
         "agent-inter" => {
-            agent.inter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument.")?, "agent-inter", who)?);
+            agent.inter = Some(parse_server_delay(server_kw_arg(tokens, i, who, "expects a delay as argument..")?, "agent-inter", who)?);
             i + 1
         }
         _ => return Ok(None),
@@ -2497,7 +2535,7 @@ fn parse_proxy_v2_options(arg: Option<&Token>, kw: &Token) -> Result<u8, ConfigE
             "cert-sig" => opts |= PPV2_SSL | PPV2_CERT_SIG,
             "cert-key" => opts |= PPV2_SSL | PPV2_CERT_KEY,
             _ => {
-                return Err(ConfigError::new(kw.line, kw.col, format!("'{opt}' : proxy v2 option not implemented")));
+                return Err(ConfigError::new(kw.line, kw.col, format!("'{opt}' : proxy v2 option not implemented.")));
             }
         }
     }
@@ -2596,12 +2634,34 @@ fn parse_ppv2_tlv_id(inner: &str, token: &str, who: Option<&str>, line: usize, c
 
 /// `fall`/`rise` are `int`s in HAProxy: one past `i32::MAX` reads negative and is refused
 /// ("'rise' has to be > 0"; measured on 3.5-dev8: 2147483647 accepted, 2147483648 refused).
-fn parse_check_count(token: &Token, keyword: &str) -> Result<u32, ConfigError> {
+fn parse_check_count(token: &Token, keyword: &str, who: Option<&str>) -> Result<u32, ConfigError> {
     let v = parse_u32(token, keyword)?;
     if v == 0 || v > i32::MAX as u32 {
-        return Err(ConfigError::new(token.line, token.col, format!("'{keyword}' has to be > 0.")));
+        return Err(ConfigError::new(token.line, token.col, format!("{}'{keyword}' has to be > 0..", server_keywords::server_prefix(who))));
     }
     Ok(v)
+}
+
+/// The error of a server's address: a bad port in `HAProxy`'s words (`str2sa_range`).
+fn server_addr_error(mut e: ConfigError, addr: &str, who: Option<&str>) -> ConfigError {
+    if let Some((port, _)) = e.message.strip_prefix("invalid port '").and_then(|m| m.split_once("' (must")) {
+        let digits = port.trim_start_matches(['+', '-']);
+        e.message = match digits.chars().find(|c| !c.is_ascii_digit()) {
+            Some(c) => format!("invalid character '{c}' in port number '{digits}' in '{addr}'"),
+            None => format!("invalid port '{port}'"),
+        };
+    }
+    e.prefixed(&server_keywords::server_prefix(who))
+}
+
+/// `weight <n>` of `server` (`(null)` on a `default-server` line): 0 to 256.
+fn parse_weight(token: &Token, server: &str, who: Option<&str>) -> Result<u32, ConfigError> {
+    let w = parse_u32(token, "weight")?;
+    if w > 256 {
+        let prefix = server_keywords::server_prefix(who);
+        return Err(ConfigError::new(token.line, token.col, format!("{prefix}weight of server {server} is not within 0 and 256 ({w})..")));
+    }
+    Ok(w)
 }
 
 /// Dynamic server keywords accepted by Alcyon (`add server help`).
@@ -2974,23 +3034,23 @@ pub fn parse_dynamic_server(
         match word {
             "check" => check = true,
             "inter" => {
-                inter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.") .map_err(|e| e.message)?, "inter", None).map_err(|e| e.message)?);
+                inter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument..") .map_err(|e| e.message)?, "inter", None).map_err(|e| e.message)?);
                 i += 1;
             }
             "fastinter" => {
-                fastinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.").map_err(|e| e.message)?, "fastinter", None).map_err(|e| e.message)?);
+                fastinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument..").map_err(|e| e.message)?, "fastinter", None).map_err(|e| e.message)?);
                 i += 1;
             }
             "downinter" => {
-                downinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument.").map_err(|e| e.message)?, "downinter", None).map_err(|e| e.message)?);
+                downinter = Some(parse_server_delay(server_kw_arg(&tokens, i, None, "expects a delay as argument..").map_err(|e| e.message)?, "downinter", None).map_err(|e| e.message)?);
                 i += 1;
             }
             "fall" => {
-                fall = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "fall").map_err(|e| e.message)?);
+                fall = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "fall", None).map_err(|e| e.message)?);
                 i += 1;
             }
             "rise" => {
-                rise = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "rise").map_err(|e| e.message)?);
+                rise = Some(parse_check_count(server_kw_arg(&tokens, i, None, "expects an integer argument.").map_err(|e| e.message)?, "rise", None).map_err(|e| e.message)?);
                 i += 1;
             }
             "port" => {
@@ -2998,12 +3058,12 @@ pub fn parse_dynamic_server(
                 i += 1;
             }
             "addr" => {
-                let (ip, port) = parse_check_addr(server_kw_arg(&tokens, i, None, "expects <ipv4|ipv6> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                let (ip, port) = parse_check_addr(server_kw_arg(&tokens, i, None, "expects <ipv4|ipv6> as argument..").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
                 check_addr = Some(std::net::SocketAddr::new(ip, port));
                 i += 1;
             }
             "observe" => {
-                observe = parse_observe(server_kw_arg(&tokens, i, None, "expects <mode> as argument.").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
+                observe = parse_observe(server_kw_arg(&tokens, i, None, "expects <mode> as argument..").map_err(|e| e.message)?, None).map_err(|e| e.message)?;
                 i += 1;
             }
             "error-limit" => {

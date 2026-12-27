@@ -803,6 +803,13 @@ fn main() {
                 config_alert(&format!("Error(s) found in configuration file : {file}"));
                 process::exit(1);
             }
+            if err.placed {
+                let (file, line) = locate(&config_starts, err.line);
+                config_alert(&format!("[{file}:{line}] : {}", name_places(&config_starts, &err.message)));
+                config_alert(&format!("Error(s) found in configuration file : {file}"));
+                config_alert("Fatal errors found in configuration.");
+                process::exit(1);
+            }
             config_failed(&config_starts, Some(err.line), &err.message);
         }
     };
