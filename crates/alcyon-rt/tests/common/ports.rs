@@ -89,6 +89,18 @@ pub fn reserve_this(port: u16) -> bool {
     free
 }
 
+/// A socket closed on `exec`: in the call itself, or just after it on macOS, which cannot.
+pub fn socket(family: rustix::net::AddressFamily, kind: rustix::net::SocketType) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    #[cfg(not(target_os = "macos"))]
+    return rustix::net::socket_with(family, kind, rustix::net::SocketFlags::CLOEXEC, None);
+    #[cfg(target_os = "macos")]
+    {
+        let fd = rustix::net::socket(family, kind, None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        Ok(fd)
+    }
+}
+
 /// Whether `addr` can be bound: for TCP the way alcyon binds (`SO_REUSEADDR`) and without
 /// listening, and for UDP by anyone.
 ///
@@ -98,9 +110,9 @@ pub fn reserve_this(port: u16) -> bool {
 /// `EADDRINUSE` (traced in `tcp_proxy` under concurrent runs). A socket that is only bound
 /// does not conflict with a later `SO_REUSEADDR` bind, wherever copies of it live.
 pub fn bindable(addr: SocketAddr) -> bool {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{AddressFamily, SocketType};
     let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-    let Ok(fd) = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC, None)
+    let Ok(fd) = socket(family, SocketType::STREAM)
     else {
         return false;
     };
@@ -112,7 +124,7 @@ pub fn bindable(addr: SocketAddr) -> bool {
     // kept its port, the TCP probe alone handed it out again, and the next QUIC test's alcyon
     // joined the orphan's reuseport group and lost datagrams to it (2026-11-09,
     // tests/it/common_helpers.rs).
-    let Ok(udp) = rustix::net::socket_with(family, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
+    let Ok(udp) = socket(family, SocketType::DGRAM)
     else {
         return false;
     };

@@ -88,6 +88,7 @@ pub mod rule_compiled;
 pub mod reuse;
 pub mod resolvers;
 mod seq_addr;
+mod sock;
 pub mod srv_rt;
 pub mod srv_set;
 pub mod socks4;

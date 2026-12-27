@@ -58,12 +58,7 @@ fn get(port: u16, uri: &str) -> char {
 
 /// One request from a client bound to `src` (its address is the `balance source` key).
 fn from(src: &str, port: u16) -> char {
-    let fd = rustix::net::socket_with(
-        rustix::net::AddressFamily::INET,
-        rustix::net::SocketType::STREAM,
-        rustix::net::SocketFlags::CLOEXEC,
-        None,
-    )
+    let fd = crate::common::socket(rustix::net::AddressFamily::INET, rustix::net::SocketType::STREAM)
     .expect("socket");
     rustix::net::bind(&fd, &format!("{src}:0").parse::<SocketAddr>().expect("addr")).expect("bind source");
     rustix::net::connect(&fd, &format!("127.0.0.1:{port}").parse::<SocketAddr>().expect("addr")).expect("connect");

@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! The FreeBSD and OpenBSD side of this crate: the same functions as `linux.rs`.
+//! The FreeBSD, OpenBSD and macOS side of this crate: the same functions as `linux.rs`.
 //!
 //! What a system has no equivalent for returns [`io::ErrorKind::Unsupported`] (or `None`), and
 //! the configuration parser refuses the keyword that would reach it.
 #![allow(clippy::cast_possible_truncation)]
 
-use super::{get_int_opt, parse_sockaddr, set_int_opt, set_int_opt_fd, BATCH_MAX};
+use super::{parse_sockaddr, set_int_opt_fd, BATCH_MAX};
+#[cfg(not(target_os = "macos"))]
+use super::{get_int_opt, set_int_opt};
 use crate::{align_cmsg, RecvMsg, SendMsg};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -38,13 +40,22 @@ fn set_src_cmsg(hdr: &mut libc::msghdr, space: &mut [u64; SRC_CMSG_WORDS], src: 
         },
         (src, _) => src,
     };
+    #[cfg(not(target_os = "macos"))]
+    type SrcV4 = libc::in_addr;
+    #[cfg(not(target_os = "macos"))]
+    const SRC_V4: libc::c_int = libc::IP_SENDSRCADDR;
+    // macOS has Linux's form instead.
+    #[cfg(target_os = "macos")]
+    type SrcV4 = libc::in_pktinfo;
+    #[cfg(target_os = "macos")]
+    const SRC_V4: libc::c_int = libc::IP_PKTINFO;
     let (level, kind, data_len) = match src {
-        IpAddr::V4(_) => (libc::IPPROTO_IP, libc::IP_SENDSRCADDR, std::mem::size_of::<libc::in_addr>()),
+        IpAddr::V4(_) => (libc::IPPROTO_IP, SRC_V4, std::mem::size_of::<SrcV4>()),
         IpAddr::V6(_) => (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, std::mem::size_of::<libc::in6_pktinfo>()),
     };
     hdr.msg_control = space.as_mut_ptr().cast::<libc::c_void>();
     // SAFETY: `space` is a zeroed, 8-byte aligned buffer of 48 bytes, at least `CMSG_SPACE` of
-    // either payload (16 + 4 and 16 + 20 rounded up), and `msg_control`/`msg_controllen`
+    // any payload (16 + 4, 16 + 12 and 16 + 20 rounded up), and `msg_control`/`msg_controllen`
     // describe it, so `CMSG_FIRSTHDR` returns its start and what is written fits inside it.
     // The payload is written unaligned, as `CMSG_DATA` promises no alignment for it.
     unsafe {
@@ -56,7 +67,9 @@ fn set_src_cmsg(hdr: &mut libc::msghdr, space: &mut [u64; SRC_CMSG_WORDS], src: 
         match src {
             IpAddr::V4(v4) => {
                 let addr = libc::in_addr { s_addr: u32::to_be(u32::from(v4)) };
-                std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in_addr>(), addr);
+                #[cfg(target_os = "macos")]
+                let addr = libc::in_pktinfo { ipi_ifindex: 0, ipi_spec_dst: addr, ipi_addr: libc::in_addr { s_addr: 0 } };
+                std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<SrcV4>(), addr);
             }
             IpAddr::V6(v6) => {
                 let info = libc::in6_pktinfo { ipi6_addr: libc::in6_addr { s6_addr: v6.octets() }, ipi6_ifindex: 0 };
@@ -304,6 +317,26 @@ pub struct TcpInfo {
 
 /// `getsockopt(fd, IPPROTO_TCP, TCP_INFO)`. `None` when the socket is not TCP or the kernel
 /// refuses the read. Any `fd` value is sound, as on Linux.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn get_tcp_info(fd: i32) -> Option<TcpInfo> {
+    // SAFETY: `tcp_connection_info` is a plain C struct, all zero is a valid state.
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_connection_info>() as libc::socklen_t;
+    // SAFETY: `info` is valid for `len` bytes and `getsockopt` writes back the length it used.
+    if unsafe { libc::getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO, (&raw mut info).cast(), &raw mut len) } < 0 {
+        return None;
+    }
+    // Milliseconds here, microseconds on the other systems; no counts of segments in flight.
+    Some(TcpInfo {
+        tcpi_rtt: info.tcpi_srtt.saturating_mul(1000),
+        tcpi_rttvar: info.tcpi_rttvar.saturating_mul(1000),
+        ..TcpInfo::default()
+    })
+}
+
+/// As above, for the BSDs.
+#[cfg(not(target_os = "macos"))]
 #[must_use]
 pub fn get_tcp_info(fd: i32) -> Option<TcpInfo> {
     // <netinet/tcp.h>: 32 on FreeBSD 15, 9 on OpenBSD 8.
@@ -340,12 +373,14 @@ pub fn set_tcp_maxseg(fd: BorrowedFd<'_>, mss: libc::c_int) -> io::Result<()> {
 }
 
 /// `HAProxy`'s `sock_set_mark`: `SO_USER_COOKIE` on FreeBSD, `SO_RTABLE` (the routing table)
-/// on OpenBSD. A refused call is ignored, as `HAProxy` does.
+/// on OpenBSD, nothing on macOS. A refused call is ignored, as `HAProxy` does.
 pub fn set_mark(fd: i32, mark: i32) {
     #[cfg(target_os = "freebsd")]
     set_int_opt(fd, libc::SOL_SOCKET, libc::SO_USER_COOKIE, mark);
     #[cfg(target_os = "openbsd")]
     set_int_opt(fd, libc::SOL_SOCKET, libc::SO_RTABLE, mark);
+    #[cfg(target_os = "macos")]
+    let _ = (fd, mark);
 }
 
 /// FreeBSD shares a port's connections between sockets only with `SO_REUSEPORT_LB`
@@ -357,7 +392,7 @@ pub fn set_mark(fd: i32, mark: i32) {
 pub fn set_reuseport_lb(fd: BorrowedFd<'_>) -> io::Result<()> {
     #[cfg(target_os = "freebsd")]
     return set_int_opt_fd(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT_LB, 1);
-    #[cfg(target_os = "openbsd")]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = fd;
         Ok(())
@@ -399,7 +434,7 @@ pub fn set_tcp_defer_accept(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Resul
         }
         Ok(())
     }
-    #[cfg(target_os = "openbsd")]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = (fd, value);
         Err(unsupported("deferred accept"))
@@ -417,7 +452,7 @@ pub fn get_tcp_defer_accept(fd: BorrowedFd<'_>) -> Option<i32> {
         let ret = unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, SO_ACCEPTFILTER, (&raw mut arg).cast(), &raw mut len) };
         (ret == 0).then_some(1)
     }
-    #[cfg(target_os = "openbsd")]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = fd;
         None
@@ -432,7 +467,7 @@ pub fn get_tcp_defer_accept(fd: BorrowedFd<'_>) -> Option<i32> {
 pub fn set_tcp_fastopen(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()> {
     #[cfg(target_os = "freebsd")]
     return set_int_opt_fd(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, value);
-    #[cfg(target_os = "openbsd")]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = (fd, value);
         Err(unsupported("TCP fast open"))
@@ -444,7 +479,7 @@ pub fn set_tcp_fastopen(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<()
 pub fn get_tcp_fastopen(fd: BorrowedFd<'_>) -> Option<i32> {
     #[cfg(target_os = "freebsd")]
     return get_int_opt(fd, libc::IPPROTO_TCP, libc::TCP_FASTOPEN);
-    #[cfg(target_os = "openbsd")]
+    #[cfg(not(target_os = "freebsd"))]
     {
         let _ = fd;
         None
@@ -462,6 +497,11 @@ pub fn set_ip_transparent(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Result<
     return set_int_opt_fd(fd, libc::IPPROTO_IP, libc::IP_BINDANY, value);
     #[cfg(target_os = "openbsd")]
     return set_int_opt_fd(fd, libc::SOL_SOCKET, libc::SO_BINDANY, value);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (fd, value);
+        Err(unsupported("transparent binding"))
+    }
 }
 
 /// The IPv6 form of [`set_ip_transparent`].
@@ -474,6 +514,11 @@ pub fn set_ipv6_transparent(fd: BorrowedFd<'_>, value: libc::c_int) -> io::Resul
     return set_int_opt_fd(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY, value);
     #[cfg(target_os = "openbsd")]
     return set_int_opt_fd(fd, libc::SOL_SOCKET, libc::SO_BINDANY, value);
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (fd, value);
+        Err(unsupported("transparent binding"))
+    }
 }
 
 /// Whether [`set_ip_transparent`] is set.
@@ -483,6 +528,11 @@ pub fn get_ip_transparent(fd: BorrowedFd<'_>) -> Option<i32> {
     return get_int_opt(fd, libc::IPPROTO_IP, libc::IP_BINDANY);
     #[cfg(target_os = "openbsd")]
     return get_int_opt(fd, libc::SOL_SOCKET, libc::SO_BINDANY).map(|v| i32::from(v != 0));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fd;
+        None
+    }
 }
 
 /// Whether [`set_ipv6_transparent`] is set.
@@ -492,6 +542,11 @@ pub fn get_ipv6_transparent(fd: BorrowedFd<'_>) -> Option<i32> {
     return get_int_opt(fd, libc::IPPROTO_IPV6, libc::IPV6_BINDANY);
     #[cfg(target_os = "openbsd")]
     return get_int_opt(fd, libc::SOL_SOCKET, libc::SO_BINDANY).map(|v| i32::from(v != 0));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = fd;
+        None
+    }
 }
 
 /// No BSD has a free-bind option apart from the transparent one.
@@ -575,7 +630,11 @@ mod tests {
             // SAFETY: an all-zero msghdr is valid.
             let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
             set_src_cmsg(&mut hdr, &mut space, src, dst_v6);
-            // `IP_SENDSRCADDR` and `IP_RECVDSTADDR` are one number, so this reads it back.
+            // `IP_SENDSRCADDR` and `IP_RECVDSTADDR` are one number, so this reads it back. macOS
+            // sends the IPv4 one as `IP_PKTINFO`: `tests/it/source_address.rs` covers it.
+            if cfg!(target_os = "macos") && want.is_ipv4() {
+                continue;
+            }
             assert_eq!(extract_dst_addr(&hdr), Some(want));
         }
     }

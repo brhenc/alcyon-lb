@@ -6,9 +6,9 @@
 
 use rustix::io::Errno;
 use rustix::net::{
-    self, AddressFamily, Ipv4Addr, Ipv6Addr, SocketAddrAny, SocketAddrV4, SocketAddrV6,
-    SocketFlags, SocketType,
+    self, AddressFamily, Ipv4Addr, Ipv6Addr, SocketAddrAny, SocketAddrV4, SocketAddrV6, SocketType,
 };
+use crate::sock::SocketFlags;
 use std::cell::Cell;
 use std::io;
 use std::net::SocketAddr;
@@ -176,9 +176,9 @@ pub fn send_more(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
     WRITES.with(|c| c.set(c.get() + 1));
     // The BSDs have no `MSG_MORE` (`HAProxy` passes 0 there).
     #[cfg(target_os = "linux")]
-    let more = rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL;
+    let more = rustix::net::SendFlags::MORE | crate::sock::NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
-    let more = rustix::net::SendFlags::NOSIGNAL;
+    let more = crate::sock::NOSIGNAL;
     let r = sent(rustix::net::send(fd, buf, more));
     if let Ok(Io::Done(n)) = r {
         count_out(n);
@@ -280,7 +280,7 @@ pub fn connect_opts(
         SocketAddr::V4(_) => AddressFamily::INET,
         SocketAddr::V6(_) => AddressFamily::INET6,
     };
-    let fd = net::socket_with(
+    let fd = crate::sock::socket_with(
         family,
         SocketType::STREAM,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -315,9 +315,9 @@ pub fn connect_opts(
         net::sockopt::set_socket_reuseaddr(&fd, true)?;
         net::bind(&fd, &src)?;
     }
-    #[cfg(target_os = "openbsd")]
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
     let _ = cc; // Refused by the parser there.
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
     if let Some(name) = cc {
         // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
         // connect time and refuses a name it does not allow; the connection is still made
@@ -504,7 +504,7 @@ pub fn silent_drop(fd: BorrowedFd<'_>, is_ipv6: bool, ttl: u8) {
 /// # Errors
 /// Returns the `connect(2)` error.
 pub fn connect_unix_opts(path: &std::path::Path) -> io::Result<(OwnedFd, bool)> {
-    let fd = net::socket_with(
+    let fd = crate::sock::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,

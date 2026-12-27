@@ -123,6 +123,7 @@ fn every_line_naming_no_thread_is_reported() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn a_unix_socket_is_one_for_all_its_threads() {
     for (bind, proto) in [("unix@/tmp/x.sock", "unix_stream"), ("abns@x", "abns_stream")] {
         let (c, r) = placed("tune.listener.default-shards by-thread", &[&format!("{bind} thread 2/all shards 2")]);

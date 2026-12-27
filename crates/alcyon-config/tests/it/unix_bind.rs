@@ -57,6 +57,7 @@ fn unix_bind_forms_are_accepted_in_frontend_and_listen() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn unix_bind_path_length_boundary_at_97_bytes() {
     let ok97 = format!("/{}", "a".repeat(96));
     let bad98 = format!("/{}", "a".repeat(97));
@@ -82,6 +83,7 @@ fn unix_bind_path_length_boundary_at_97_bytes() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn duplicate_id_on_abstract_bind_reports_the_abstract_address() {
     let err = parse_str(
         "frontend f\n    bind abns@foo id 42\n    bind abnsz@bar id 42\n",
@@ -92,6 +94,7 @@ fn duplicate_id_on_abstract_bind_reports_the_abstract_address() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn refused_unix_variants_and_quic_on_unix_report_expected_errors() {
     for f in [in_frontend, in_listen] {
         // Refused prefixes kept out of U1.

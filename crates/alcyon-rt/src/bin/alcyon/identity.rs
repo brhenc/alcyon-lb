@@ -25,7 +25,7 @@
 
 use std::process;
 
-use nix::unistd::{getgroups, setgid, setgroups, setuid, Gid, Uid};
+use nix::unistd::{setgid, setuid, Gid, Uid};
 
 /// What the `global` section asked for.
 #[derive(Debug, Default, Clone)]
@@ -101,10 +101,22 @@ fn empty_dir() -> Result<String, &'static str> {
     std::fs::DirBuilder::new().mode(0o700).create(&name).map(|()| name).map_err(|_| "/tmp/haproxy.XXXXXX")
 }
 
+#[cfg(target_os = "macos")]
+use alcyon_mmsg::process::drop_supplementary_groups;
+
+#[cfg(not(target_os = "macos"))]
+fn drop_supplementary_groups() -> nix::Result<()> {
+    use nix::unistd::{getgroups, setgroups};
+    if getgroups().is_ok_and(|g| !g.is_empty()) {
+        return setgroups(&[]);
+    }
+    Ok(())
+}
+
 /// `set_identity`. Exits 1 when the gid or the uid cannot be taken.
 pub fn set_identity(prog: &str, id: &Identity) {
     if let Some(gid) = id.gid.filter(|g| *g > 0) {
-        if getgroups().is_ok_and(|g| !g.is_empty()) && setgroups(&[]).is_err() {
+        if drop_supplementary_groups().is_err() {
             warning(&format!(
                 "[{prog}.main()] Failed to drop supplementary groups. Using 'gid'/'group' without 'uid'/'user' is generally useless."
             ));

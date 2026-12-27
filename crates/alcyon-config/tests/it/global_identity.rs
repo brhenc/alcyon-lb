@@ -45,6 +45,7 @@ fn rustix_uid() -> u32 {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn user_and_group_are_resolved_while_parsing() {
     let (user, uid, group, gid) = me();
     let g = global(&format!("global\n user {user}\n group {group}\n"));

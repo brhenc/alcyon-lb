@@ -48,8 +48,8 @@ impl Drop for Backends {
 /// Returns `None` if the bind fails (e.g. the port is still held), so the caller can pick
 /// another port instead of panicking.
 fn bind_backend(ip: &str, port: u16) -> Option<TcpListener> {
-    use rustix::net::{bind, listen, socket_with, AddressFamily, SocketFlags, SocketType};
-    let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).ok()?;
+    use rustix::net::{bind, listen, AddressFamily, SocketType};
+    let fd = crate::common::socket(AddressFamily::INET, SocketType::STREAM).ok()?;
     rustix::net::sockopt::set_socket_reuseaddr(&fd, true).ok()?;
     let addr = SocketAddr::V4(SocketAddrV4::new(ip.parse().ok()?, port));
     if let Err(e) = bind(&fd, &addr) {

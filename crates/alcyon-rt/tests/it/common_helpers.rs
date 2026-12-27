@@ -20,9 +20,9 @@ use std::net::SocketAddr;
 /// `bind(:0)` is ephemeral, and in the parallel run any other test's `connect()` could take it
 /// between the drop and the check (`a_free_port_is_bindable` failed so, 2026-11-09).
 fn hold_udp_reuseport() -> (rustix::fd::OwnedFd, SocketAddr) {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{AddressFamily, SocketType};
     let addr = common::reserve_addr();
-    let fd = rustix::net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None).unwrap();
+    let fd = crate::common::socket(AddressFamily::INET, SocketType::DGRAM).unwrap();
     rustix::net::sockopt::set_socket_reuseport(&fd, true).unwrap();
     rustix::net::bind(&fd, &addr).unwrap();
     (fd, addr)
