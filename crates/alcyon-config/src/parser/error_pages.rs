@@ -60,11 +60,11 @@ pub(crate) fn load_errorfile_bytes(path_tok: &Token) -> Result<Vec<u8>, ConfigEr
     // Resolve the path against the current `default-path` base; the errors keep the path as
     // given in the configuration.
     let resolved = crate::default_path::resolve_path(&path_tok.text, path_tok.line);
-    let bytes = std::fs::read(&resolved).map_err(|e| {
+    let bytes = std::fs::read(&resolved).map_err(|_| {
         ConfigError::new(
             path_tok.line,
             path_tok.col,
-            format!("unable to load errorfile '{}': {e}", path_tok.text),
+            format!("errorfile : error opening file '{path}'.", path = path_tok.text),
         )
     })?;
     check_errorfile(&bytes).map_err(|msg| {
