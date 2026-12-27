@@ -5823,16 +5823,11 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     if !routed {
         return;
     }
-    let now_ms = crate::statcnt::now_ms();
-    let now = RateCtr::at(now_ms);
     let be = &proxies[be_idx];
     let calculate_max = be.calculate_max_counters;
-    // A server counts each attempt made on it where it is made (`srv_inc_sess_ctr`): the
-    // retries that failed on other servers, or on this one, were counted there already
-    // ([`count_failed_attempt`]); this is the last attempt.
+    // The session itself was counted where it began: [`enter_backend`], [`count_connect`].
     // `c` is the row the stream writes, `cold` the object's shared maxima.
     let one = |c: &crate::statcnt::HotRow, cold: &crate::statcnt::TxnCounters, server: bool| {
-        w.add(&c.stot, 1);
         if bin != 0 {
             w.add(&c.bin, bin);
         }
@@ -5901,17 +5896,15 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
                 crate::statcnt::max(&cold.tmax[crate::statcnt::TTIME], u32::try_from(a).unwrap_or(u32::MAX));
             }
         }
-        c.last_sess.store(now_ms, Ordering::Relaxed);
-        c.sess_rate.tick_at(now);
-        if calculate_max {
-            let rate = u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX);
-            w.max(&c.sess_rate.peak, rate);
-        }
     };
     let picked = srv_idx.is_some() && s.core().flags.has(sess_flags::LB_PICKED);
     if let Some((c, cold)) = rows.obj(be, crate::statcnt::BE) {
         if picked {
             w.add(&c.lbtot, 1);
+        }
+        // `back_handle_st_rdy`: what an applet answers is the last the backend did.
+        if s.core().strm.log.applet.is_some() {
+            c.last_sess.store(crate::statcnt::now_ms(), Ordering::Relaxed);
         }
         one(c, cold, false);
     }
@@ -13921,7 +13914,8 @@ fn register_new_session(
 
     // (The server itself, not looked up by its address: two may have one.)
     let target_server_idx = target.flatten();
-    if target.is_some() {
+    let direct = target.is_some();
+    if direct {
         count_connect(&engine.proxies, proxy_idx, target_server_idx, false);
     }
     // A balanced pick counted its server when it took the slot (`init_client_session`).
@@ -13989,6 +13983,9 @@ fn register_new_session(
         return;
     };
     entry.task = task_ref;
+    if direct {
+        enter_backend(&entry.route, &engine.proxies, proxy_idx);
+    }
 
     // `bind ... nice <n>`: the accepted session's task runs with the bind's nice.
     // 0 (the default) leaves the task's nice alone, so the common path is one branch.
@@ -15659,7 +15656,13 @@ fn counted_backend(route: &Route) -> Option<usize> {
     Some(route.be_counted.get()).filter(|&i| i != NO_BACKEND).map(|i| i as usize)
 }
 
-/// The stream belongs to backend `be_idx` (`stream_set_backend`: `beconn` counts it).
+fn count_backend_session<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy) {
+    if let Some(c) = rows.row(px, crate::statcnt::BE) {
+        count_session(rows, px, c, crate::statcnt::now_ms());
+    }
+}
+
+/// The stream belongs to backend `be_idx` (`stream_set_backend`: `beconn` counts it, and `stot`).
 fn enter_backend(route: &Route, proxies: &crate::table::Table, be_idx: usize) {
     if counted_backend(route) == Some(be_idx) {
         return;
@@ -15671,6 +15674,12 @@ fn enter_backend(route: &Route, proxies: &crate::table::Table, be_idx: usize) {
         let beconn = p.counters().be_streams.fetch_add(1, Ordering::Relaxed) + 1;
         if p.calculate_max_counters {
             crate::statcnt::max(&p.txn_counters().be.smax, beconn);
+        }
+        // `proxy_inc_be_ctr`.
+        p.counters().be_sess_rate.tick();
+        match crate::statcnt::own_rows(p) {
+            Some(rows) => count_backend_session(rows, p),
+            None => count_backend_session(crate::statcnt::SharedRows, p),
         }
         route.be_counted.set(u32::try_from(be_idx).unwrap_or(NO_BACKEND));
     }
@@ -15687,7 +15696,8 @@ fn leave_backend(route: &Route, proxies: &crate::table::Table) {
 
 /// `connect_server`: an attempt to reach the server counts in `reuse` on the server and the
 /// backend when the stream uses a connection that exists already, in `connect` when it makes
-/// one (failed attempts included).
+/// one (failed attempts included). Each attempt is a session of the server (`srv_inc_sess_ctr`),
+/// and the last time both did something.
 #[inline]
 fn count_connect(proxies: &crate::table::Table, be_idx: usize, srv_idx: Option<usize>, reused: bool) {
     let Some(px) = proxies.get(be_idx) else { return };
@@ -15700,8 +15710,45 @@ fn count_connect(proxies: &crate::table::Table, be_idx: usize, srv_idx: Option<u
 #[inline(never)]
 fn count_connect_on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy, srv_idx: Option<usize>, reused: bool) {
     use crate::statcnt::Write as _;
-    let pick = |c: &crate::statcnt::HotRow| rows.w().add(if reused { &c.reuse } else { &c.connect }, 1);
-    rows.row(px, crate::statcnt::BE).into_iter().chain(srv_idx.and_then(|i| rows.row(px, crate::statcnt::SRV + i))).for_each(pick);
+    let now = crate::statcnt::now_ms();
+    let pick = |c: &crate::statcnt::HotRow| {
+        rows.w().add(if reused { &c.reuse } else { &c.connect }, 1);
+        c.last_sess.store(now, Ordering::Relaxed);
+    };
+    rows.row(px, crate::statcnt::BE).into_iter().for_each(pick);
+    if let Some(c) = srv_idx.and_then(|i| rows.row(px, crate::statcnt::SRV + i)) {
+        pick(c);
+        count_session(rows, px, c, now);
+    }
+}
+
+/// `srv_inc_sess_ctr` and `proxy_inc_be_ctr`: a session more in `stot` and `rate` of a row of `px`.
+#[inline]
+fn count_session<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &Proxy, c: &crate::statcnt::HotRow, now_ms: u64) {
+    use crate::statcnt::Write as _;
+    let now = RateCtr::at(now_ms);
+    rows.w().add(&c.stot, 1);
+    c.sess_rate.tick_at(now);
+    if px.calculate_max_counters {
+        rows.w().max(&c.sess_rate.peak, u32::try_from(c.sess_rate.rate_at(now)).unwrap_or(u32::MAX));
+    }
+}
+
+/// A session of the server that answers with a redirect (`redir`), without a connection.
+fn count_redir_session(proxies: &crate::table::Table, be_idx: usize, srv_idx: usize) {
+    fn on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy, srv_idx: usize) {
+        let now = crate::statcnt::now_ms();
+        rows.row(px, crate::statcnt::BE).into_iter().for_each(|c| c.last_sess.store(now, Ordering::Relaxed));
+        if let Some(c) = rows.row(px, crate::statcnt::SRV + srv_idx) {
+            c.last_sess.store(now, Ordering::Relaxed);
+            count_session(rows, px, c, now);
+        }
+    }
+    let Some(px) = proxies.get(be_idx) else { return };
+    match crate::statcnt::own_rows(px) {
+        Some(rows) => on(rows, px, srv_idx),
+        None => on(crate::statcnt::SharedRows, px, srv_idx),
+    }
 }
 
 // `dresp` for a fired `http-response deny` (measured: the frontend, the backend and the
@@ -15735,24 +15782,6 @@ fn count_denied_resp_on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy,
     use crate::statcnt::Write as _;
     if let Some(c) = srv_idx.and_then(|i| rows.row(px, crate::statcnt::SRV + i)) {
         rows.w().add(&c.dresp, 1);
-    }
-}
-
-/// `srv_inc_sess_ctr` for a connect attempt that failed: the server's `stot` and session
-/// rate count it, as they count the attempt that ends the stream ([`account_stream`]).
-fn count_failed_attempt(proxies: &crate::table::Table, be_idx: usize, srv_idx: usize) {
-    let Some(px) = proxies.get(be_idx) else { return };
-    match crate::statcnt::own_rows(px) {
-        Some(rows) => count_failed_attempt_on(rows, px, srv_idx),
-        None => count_failed_attempt_on(crate::statcnt::SharedRows, px, srv_idx),
-    }
-}
-
-fn count_failed_attempt_on<'a, R: crate::statcnt::Rows<'a>>(rows: R, px: &'a Proxy, srv_idx: usize) {
-    use crate::statcnt::Write as _;
-    if let Some(c) = rows.row(px, crate::statcnt::SRV + srv_idx) {
-        rows.w().add(&c.stot, 1);
-        c.sess_rate.tick_at(RateCtr::at(crate::statcnt::now_ms()));
     }
 }
 
@@ -15944,13 +15973,6 @@ fn retry_server_connect(
     // chosen, and counted, when the wait began.
     let resuming = entry.sess.retry_after.is_set();
     entry.sess.retry_after = Tick::ETERNITY;
-    // The attempt that failed counts on the server it was made on, once (a turnaround that
-    // resumes is the same attempt's retry).
-    if !resuming {
-        if let Some(i) = old_idx {
-            count_failed_attempt(proxies, entry.route.srv_backend_idx, i);
-        }
-    }
     // `force-persist` disables the final redispatch even with `option redispatch`: a
     // request forced onto a down server fails rather than being sent elsewhere.
     let force = entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0);
@@ -22852,8 +22874,6 @@ impl EngineDispatcher<'_> {
         entry.sess.flags.set_to(sess_flags::RETRY_CONN, proxies[be_idx].ids.retry_on & alcyon_config::RE_CONN_FAILED != 0);
         // `option http-drop-request-trailers` is the backend's (`h1_snd_buf`, on the server connection).
         entry.sess.set_drop_req_trailers(proxies[be_idx].h1_adjust & alcyon_config::H1_DROP_REQ_TRAILERS != 0);
-        // `stream_set_backend` counts the stream for the backend (`proxy_inc_be_ctr`).
-        proxies[be_idx].counters().be_sess_rate.tick();
         // `stream_set_backend` (src/stream.c): switching to a backend takes its retry
         // budget, whatever a frontend-side `set-retries` set.
         if be_idx != proxy_idx && !resume_be {
@@ -23317,6 +23337,7 @@ impl EngineDispatcher<'_> {
                     // reply buffer (no per-request allocation; the buffer is reused from one
                     // reply to the next, T437) and then goes through the same header rewrite
                     // and `http-after-response` rules as any other reply.
+                    count_redir_session(proxies, be_idx, idx);
                     send_redir_reply(&mut entry.sess, proxies, entry.route.proxy_idx, be_idx, prefix);
                     return None;
                 }
@@ -23784,8 +23805,6 @@ impl EngineDispatcher<'_> {
         entry.sess.set_backend_timeouts(&proxies[be_idx]);
         stream_timeouts_enter(proxies, entry.route.proxy_idx, be_idx, &entry.sess);
         if !resumed {
-            // `stream_set_backend` counts the stream for the backend (`proxy_inc_be_ctr`).
-            proxies[be_idx].counters().be_sess_rate.tick();
             if be_idx != entry.route.proxy_idx {
                 entry.sess.set_retries(proxies[be_idx].retries);
             }

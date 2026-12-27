@@ -732,7 +732,7 @@ exactly `on` or `off`; anything else, or a missing argument, is a configuration 
 
 ## `tune.alcyon.counters shared|per-thread`: an Alcyon-only global keyword (T582)
 
-Who writes the counters a stream adds to when it ends (`hrsp_*`, `req_tot`, `stot`, `lbtot`,
+Who writes the counters a stream adds to (`hrsp_*`, `req_tot`, `stot`, `lbtot`,
 `connect`, `reuse`, `bin`, `bout`, the aborts and errors, the timing sums, `lastsess`, the
 session rate), for every frontend, backend and server. `shared` (default) is one set of relaxed
 atomics written by every thread, as HAProxy's with one thread group. `per-thread` gives each
