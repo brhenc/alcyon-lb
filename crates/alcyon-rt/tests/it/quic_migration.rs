@@ -480,8 +480,9 @@ fn src_after_a_move() {
         let mut buf = [0u8; 2048];
         let n = syslog.recv(&mut buf).expect("a log line");
         let line = String::from_utf8_lossy(&buf[..n]).trim_end().to_string();
-        // (The probe for the listener is logged as well.)
-        if !line.contains("BADREQ") {
+        // (The probe for the listener is logged as well, and this port may still get the
+        // QUIC packets of a test that had it before.)
+        if line.contains("path=") && !line.contains("BADREQ") {
             return line;
         }
     };
