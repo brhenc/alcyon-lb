@@ -884,6 +884,7 @@ mod server_unix_addr;
 mod server_ws;
 mod del_server_gaps;
 mod cli_health_unchecked;
+mod cli_concurrent_changes;
 mod cli_purge;
 mod cli_del_backend;
 mod cli_add_backend;

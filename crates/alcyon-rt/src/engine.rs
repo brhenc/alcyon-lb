@@ -862,9 +862,26 @@ struct Housekeeping {
     /// The last pass did work: the pools' counts it left may not be published yet, and the
     /// poller must not sleep past the publish interval (T659).
     worked: bool,
-    /// A server flagged for purge whose idle-connection close is in flight: the gather it
-    /// answers with the per-worker stream count, and the server it is for.
-    purge_pending: Option<(usize, usize, std::sync::Arc<crate::mailbox::Gather<u64>>)>,
+    /// The deletion in flight of a server flagged for purge.
+    purge_pending: Option<Purge>,
+}
+
+/// Where the deletion of a server flagged for purge is. It holds the change guard throughout,
+/// as `del server` does.
+enum Purge {
+    /// The door is closed; every worker closes its idle connections and counts its streams.
+    Closing {
+        be: usize,
+        srv: usize,
+        prev: u8,
+        counts: std::sync::Arc<crate::mailbox::Gather<u64>>,
+        guard: crate::applet::RetireGuard,
+    },
+    /// The table without it is on its way to every worker.
+    Publishing {
+        published: std::sync::Arc<crate::mailbox::Gather<u64>>,
+        guard: crate::applet::RetireGuard,
+    },
 }
 
 impl Housekeeping {
@@ -10385,23 +10402,30 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     #[cold]
     #[inline(never)]
     fn purge_flagged_servers(&mut self) {
-        // A pending purge: the idle-connection close is in flight; wait for the gather.
-        if let Some((be, srv, gather)) = self.housekeeping.purge_pending.as_ref() {
-            let be = *be;
-            let srv = *srv;
-            let gather = gather.clone();
-            let Some(counts) = gather.take() else {
+        match self.housekeeping.purge_pending.take() {
+            None => {}
+            Some(Purge::Closing { be, srv, prev, counts, mut guard }) => {
+                let Some(held) = counts.take() else {
+                    self.housekeeping.purge_pending = Some(Purge::Closing { be, srv, prev, counts, guard });
+                    return;
+                };
+                guard.disarm();
+                if !self.proxies[be].srv_set().still_used(srv, &held) {
+                    let published = self.delete_server_now(be, srv);
+                    guard.published(&published);
+                    self.housekeeping.purge_pending = Some(Purge::Publishing { published, guard });
+                } else if let Some(s) = self.proxies[be].srv_set().at(srv) {
+                    // Still attached: it stays flagged for the next pass.
+                    s.store_status(prev);
+                }
                 return;
-            };
-            let held: u64 = counts.iter().sum();
-            self.housekeeping.purge_pending = None;
-            if held == 0 {
-                self.delete_server_now(be, srv);
-            } else {
-                // Still attached: leave it flagged and retry on the next pass.
-                self.proxies[be].srv_set().set_to_purge(srv, true);
             }
-            return;
+            Some(Purge::Publishing { published, guard }) => {
+                if !published.is_complete() {
+                    self.housekeeping.purge_pending = Some(Purge::Publishing { published, guard });
+                    return;
+                }
+            }
         }
         // Find a flagged server that is idle (no active streams on any worker).
         let mut found = None;
@@ -10424,6 +10448,25 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let Some((be, srv)) = found else {
             return;
         };
+        // One change of the table at a time (`HAProxy`'s `srv_purge_task` isolates the thread):
+        // beside a command of the CLI, one of the two would be lost, or the slot be another
+        // server's by the time this one is deleted.
+        let Some(mut guard) = crate::applet::RetireGuard::try_acquire() else {
+            return;
+        };
+        let set = self.proxies[be].srv_set();
+        let Some(prev) = set.at(srv).and_then(|s| s.swap_status(crate::check::RETIRING)) else {
+            return;
+        };
+        if ServerStatus::from(prev) != ServerStatus::Maint {
+            // Put back in service since it was flagged: the purge is off.
+            if let Some(s) = set.at(srv) {
+                s.store_status(prev);
+            }
+            set.set_to_purge(srv, false);
+            return;
+        }
+        guard.arm(self.proxies.arc(), be, Some(srv), prev);
         // Close the idle connections and count the streams, as the del server path does.
         let counts = crate::mailbox::Gather::new(&self.mailboxes, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
         self.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
@@ -10431,14 +10474,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             srv: Some(srv),
             gather: std::sync::Arc::clone(&counts),
         });
-        self.housekeeping.purge_pending = Some((be, srv, counts));
+        self.housekeeping.purge_pending = Some(Purge::Closing { be, srv, prev, counts, guard });
     }
 
     /// Deletes one server now (the del server commit, minus the CLI reply): removes its checks,
     /// its GUID, and publishes the new table.
     #[cold]
     #[inline(never)]
-    fn delete_server_now(&mut self, be: usize, srv: usize) {
+    fn delete_server_now(&mut self, be: usize, srv: usize) -> std::sync::Arc<crate::mailbox::Gather<u64>> {
         if let Some(ci) = self.check_index.remove(be, srv, &mut self.checks) {
             if let Some(c) = self.checks.get_mut(ci) {
                 c.enabled = false;
@@ -10464,7 +10507,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         next_px.srv_set_mut().remove(srv);
         let next = std::sync::Arc::new(self.proxies.table().replace(be, next_px));
-        let _ = crate::table::publish(&self.mailboxes, &next, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
+        crate::table::publish(&self.mailboxes, &next, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE])
     }
 
     fn purge_stick_tables(&mut self) {
@@ -15023,7 +15066,7 @@ fn server_actconn_add<S: StreamSlot>(entry: &S, proxies: &crate::table::Table, a
         if add {
             a.fetch_add(1, Ordering::Relaxed);
         } else {
-            a.fetch_sub(1, Ordering::Relaxed);
+            crate::srv_set::give_back(a);
         }
     }
 }
@@ -15820,7 +15863,7 @@ fn retry_server_connect(
     let old_be = entry.route.srv_backend_idx;
     let give_back_old = || {
         if let Some(a) = old_idx.and_then(|i| proxies.get(old_be)?.srv_set().actconn_cell(i)) {
-            a.fetch_sub(1, Ordering::Relaxed);
+            crate::srv_set::give_back(a);
         }
     };
 
@@ -17710,7 +17753,7 @@ impl EngineDispatcher<'_> {
                 idle_pool.ensure_sized(proxies);
                 idle_pool.note_used(Some(proxies), (s.route().srv_backend_idx, i), used);
                 if let Some(a) = in_use.filter(|_| !s.actconn_reclaimed()) {
-                    a.fetch_sub(1, Ordering::Relaxed);
+                    crate::srv_set::give_back(a);
                 }
                 idle_pool.count_held(proxies, (s.route().srv_backend_idx, i), Held::parked(s), 1);
             } else {
@@ -30145,13 +30188,20 @@ mod redir_path_tests {
 mod purge_tests {
     use super::*;
 
+    /// `purge server` on a server in use: in maintenance, and flagged.
+    fn flag(engine: &Engine) {
+        engine.proxies[0].srv_set().at(0).expect("s1").store_status(ServerStatus::Maint as u8);
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+    }
+
     /// `purge_flagged_servers`: a server flagged for purge is deleted once its active stream
     /// count drops to zero.
     #[test]
     fn a_flagged_server_is_deleted_once_its_streams_are_gone() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30168,9 +30218,10 @@ mod purge_tests {
     /// A flagged server that still has streams is left in place and re-flagged.
     #[test]
     fn a_flagged_server_with_streams_is_reflagged_and_kept() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30187,11 +30238,12 @@ mod purge_tests {
     /// removed from the tree, exactly like `del server`.
     #[test]
     fn a_flagged_server_with_a_check_and_a_guid_is_deleted() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 guid g_srv check inter 1s\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         assert!(engine.check_index.get(0, 0, &engine.checks).is_some(), "the check is registered");
         assert!(engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is registered");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30206,12 +30258,44 @@ mod purge_tests {
         assert!(!engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is gone");
     }
 
+    /// The purge is one change among those of the CLI: it waits for the one in flight, and none
+    /// starts, nor is the server put back in service, before its own is over.
+    #[test]
+    fn a_purge_takes_its_turn_among_the_changes_and_closes_the_door() {
+        let _s = crate::applet::serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        flag(&engine);
+        let other = crate::applet::RetireGuard::try_acquire().expect("free");
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_none(), "another change is in flight");
+        assert!(engine.proxies[0].srv_set().to_purge(0), "the server stays flagged");
+        drop(other);
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "its turn");
+        assert!(crate::applet::RetireGuard::try_acquire().is_none(), "no other change starts meanwhile");
+        assert_eq!(engine.proxies[0].srv_set().status_at(0), Some(crate::check::RETIRING), "the door is closed");
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        assert!(crate::applet::RetireGuard::try_acquire().is_none(), "not every thread has the new table yet");
+        engine.serve_mailbox();
+        engine.purge_flagged_servers();
+        assert!(engine.proxies[0].srv_set().live().next().is_none(), "deleted");
+        assert!(crate::applet::RetireGuard::try_acquire().is_some(), "the next change may start");
+    }
+
     /// A purge in flight is re-checked every pass: the gather is not ready yet, so the pass is a no-op.
     #[test]
     fn a_purge_in_flight_is_retried_on_the_next_pass() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         assert!(engine.housekeeping.purge_pending.is_some(), "the purge is pending");
         // The gather has not been replied to: this pass returns without deleting anything.
@@ -30223,12 +30307,13 @@ mod purge_tests {
     /// A check that is in the checks vec but not in the index is still retired by the fallback.
     #[test]
     fn a_check_missing_from_the_index_is_retired_by_the_fallback() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let orphan = crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY);
         engine.checks.push(orphan);
         assert!(engine.check_index.get(0, 0, &engine.checks).is_none(), "the orphan is not in the index");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30244,10 +30329,11 @@ mod purge_tests {
     /// An agent check is retired by a purge, exactly like a regular check.
     #[test]
     fn an_agent_check_is_retired_by_a_purge() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 agent-check agent-port 1234 agent-inter 1s\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         assert!(!engine.agent_checks.is_empty(), "the agent check is registered");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30263,11 +30349,12 @@ mod purge_tests {
     /// A worker that is not the CLI worker never runs the purge concern.
     #[test]
     fn a_non_cli_worker_never_purges() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
         let mut engine = crate::engine::Engine::new_worker(&cfg, 16, 1, proxies).expect("worker");
         engine.mailbox_wid = 1;
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.run_housekeeping(1 << hk::PURGE, std::time::Instant::now());
         assert!(engine.housekeeping.purge_pending.is_none(), "no purge was started");
         assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there");
@@ -30283,6 +30370,7 @@ mod config_mentions_tests {
     /// included; a configuration without them is told so.
     #[test]
     fn a_fetch_is_found_wherever_the_configuration_writes_it() {
+        let _s = crate::applet::serial();
         let cfg = |rules: &str| {
             alcyon_config::parse_str(&format!(
                 "defaults\n  mode http\nfrontend fe\n  bind 127.0.0.1:1\n{rules}  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"

@@ -851,7 +851,8 @@ impl ServerArrays {
         if slot < base_len {
             let c = &self.cells.base[slot];
             c.status.store(initial_status, Ordering::Relaxed);
-            c.actconn.store(0, Ordering::Relaxed);
+            let left = c.actconn.swap(0, Ordering::Relaxed);
+            debug_assert_eq!(left, 0, "a server's place is another's with streams on it");
             c.rate.reset();
             self.cells.forget_key(slot, |k| &k.name);
             self.cells.forget_key(slot, |k| &k.addr);
@@ -890,7 +891,8 @@ impl ServerArrays {
         } else {
             let added = self.cells.added_or_init(slot);
             added.cell.status.store(initial_status, Ordering::Relaxed);
-            added.cell.actconn.store(0, Ordering::Relaxed);
+            let left = added.cell.actconn.swap(0, Ordering::Relaxed);
+            debug_assert_eq!(left, 0, "a server's place is another's with streams on it");
             added.cell.rate.reset();
             added.addr.store(s.addr);
             added.keys.name.forget();
@@ -1986,6 +1988,15 @@ impl<'a> ServerSet<'a> {
         self.cell(i).map(|c| c.status.load(Ordering::Relaxed))
     }
 
+    /// Whether server `i`, closed to new streams, is still in use once every worker has said
+    /// how many streams and queued requests it `held` (`srv_in_use`). The count of streams is
+    /// read after them: a stream that has its place there, and is not on the server yet, is
+    /// in none of the answers (one taken from the queue by another worker).
+    #[must_use]
+    pub fn still_used(&self, i: usize, held: &[u64]) -> bool {
+        held.iter().any(|&n| n != 0) || self.actconn_at(i) != 0
+    }
+
     /// Streams on slot `i` now, 0 for a slot that is not one.
     #[inline]
     #[must_use]
@@ -2012,7 +2023,7 @@ impl<'a> ServerSet<'a> {
     #[inline]
     pub fn actconn_dec(&self, i: usize) {
         if let Some(a) = self.actconn_cell(i) {
-            a.fetch_sub(1, Ordering::Relaxed);
+            give_back(a);
         }
     }
 
@@ -3297,6 +3308,13 @@ fn fill_key(cell: &KeyCell, mut text: impl FnMut() -> Option<String>) -> Option<
         cell.forget();
     }
     cell.load()
+}
+
+/// Books one stream less in a server's count of streams.
+#[inline]
+pub(crate) fn give_back(count: &AtomicU32) {
+    let was = count.fetch_sub(1, Ordering::Relaxed);
+    debug_assert_ne!(was, 0, "a stream gave back a place it did not hold");
 }
 
 #[cfg(test)]
