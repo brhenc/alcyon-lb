@@ -100,6 +100,7 @@ fn body(addr: SocketAddr, req: &[u8]) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD refuses to connect to port 0, so nothing is local there, nor in HAProxy")]
 fn test_is_local_fetches() {
     // T329: src_is_local, dst_is_local, fc_src_is_local, fc_dst_is_local
     let a = common::reserve_addr();
@@ -126,6 +127,7 @@ backend be
 /// `addr_is_local` binds, then connects, and a broadcast address binds but does not
 /// connect). Every expected value was measured on `HAProxy` 3.5-dev8.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD refuses to connect to port 0, so nothing is local there, nor in HAProxy")]
 fn is_local_behind_a_proxy_header() {
     let a = common::reserve_addr();
     let p = common::reserve_addr();

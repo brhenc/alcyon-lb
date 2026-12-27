@@ -43,11 +43,11 @@ fn section_with(entries: u64, lanes: usize) -> Section {
         remotes: vec![crate::peers::Peer::new("b", addr, lanes, 1).unwrap()],
         used: AtomicUsize::new(1),
         template: None,
-        grown: crate::peers::event().unwrap(),
+        grown: crate::waker::Waker::new().unwrap(),
         resync: Mutex::new(resync::Resync::new(Instant::now(), false, 1)),
         updates_at_once: AT_ONCE,
         bufsize: BUFSIZE,
-        stop: crate::peers::event().unwrap(),
+        stop: crate::waker::Waker::new().unwrap(),
         accepting: AtomicUsize::new(0),
     }
 }

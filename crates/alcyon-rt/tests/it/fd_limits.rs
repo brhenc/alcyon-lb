@@ -159,48 +159,56 @@ fn assert_info(p: &Proxy, soft: u64, ulimit_n: &str, maxsock: &str, maxconn: &st
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f1_no_keywords() {
     let p = start(65536, 65536, "");
     assert_info(&p, 65536, "65535", "65535", "32755");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f2_no_keywords_low_soft() {
     let p = start(1024, 65536, "");
     assert_info(&p, 65535, "65535", "65535", "32755");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f3_fd_hard_limit() {
     let p = start(65536, 65536, "  fd-hard-limit 2048\n");
     assert_info(&p, 65536, "2047", "2047", "1011");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f4_fd_hard_limit_small() {
     let p = start(65536, 65536, "  fd-hard-limit 512\n");
     assert_info(&p, 65536, "511", "511", "243");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f5_fd_hard_limit_low_soft() {
     let p = start(1024, 65536, "  fd-hard-limit 2048\n");
     assert_info(&p, 2047, "2047", "2047", "1011");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f6_ulimit_n_low_soft() {
     let p = start(1024, 65536, "  ulimit-n 4096\n  maxconn 100\n");
     assert_info(&p, 4096, "4096", "225", "100");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f7_ulimit_n_high_soft() {
     let p = start(65536, 65536, "  ulimit-n 4096\n  maxconn 100\n");
     assert_info(&p, 65536, "4096", "225", "100");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f8_ulimit_n_above_hard_refused() {
     let (code, err) = start_refused(65536, 65536, "  ulimit-n 100000\n");
     assert_eq!(code, Some(1), "exit code");
@@ -214,12 +222,14 @@ fn f8_ulimit_n_above_hard_refused() {
 // `if (!global.rlimit_nofile)`), so they behave like the keyword being absent: `fd-hard-limit 0`
 // is F1 (no cap) and `ulimit-n 0` is F2 (soft raised to `maxsock`).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f9_fd_hard_limit_zero_is_not_a_cap() {
     let p = start(65536, 65536, "  fd-hard-limit 0\n");
     assert_info(&p, 65536, "65535", "65535", "32755");
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn f10_ulimit_n_zero_is_not_set() {
     let p = start(1024, 65536, "  ulimit-n 0\n");
     assert_info(&p, 65535, "65535", "65535", "32755");

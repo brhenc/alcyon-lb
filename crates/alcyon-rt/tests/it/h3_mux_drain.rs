@@ -693,10 +693,6 @@ fn a_reset_from_the_client_aborts_its_stream_as_on_h2() {
     });
 }
 
-fn fds(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
-}
-
 /// Row 5 (M2 §4.1 under the mux): 20 requests at once on one connection are served at once,
 /// each a child holding one descriptor, its server connection (`HAProxy` 3.5-dev7, the same
 /// 20 `/slow` streams from aioquic: answered together at 2.0 s, 10 -> 31 descriptors; the
@@ -707,11 +703,11 @@ fn twenty_concurrent_streams_are_served_at_once_one_descriptor_each() {
         let alcyon = alcyon(backend(), "timeout client 5s");
         let mut cl = Client::connect(alcyon.quic);
         cl.run_until(Duration::from_millis(200), |_| false);
-        let before = fds(alcyon.child.id());
+        let before = common::open_fds(alcyon.child.id());
         let t0 = Instant::now();
         let ids: Vec<StreamId> = (0..20).map(|i| cl.open(&get(format!("/slow?{i}").as_bytes()), true)).collect();
         cl.run_until(SLOW / 2, |_| false);
-        let extra = fds(alcyon.child.id()).saturating_sub(before);
+        let extra = common::open_fds(alcyon.child.id()).saturating_sub(before);
         for id in ids {
             let o = cl.outcome(id);
             assert_eq!((o.status, o.fin), (Some(200), true), "{o:?}");

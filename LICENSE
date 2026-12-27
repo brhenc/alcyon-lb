@@ -42,3 +42,6 @@ whose code it rewrites; ebtree is Copyright (C) 2002-2011 Willy Tarreau, and slz
 Copyright (C) 2013-2015 Willy Tarreau. Every source file carries an SPDX
 identifier and that copyright line; a file ported from a specific upstream file
 also names it.
+
+Changes and additions made for Alcyon are Copyright (C) 2026 Bruno Henc, to the
+extent copyright applies to them. Most were written with AI models; see README.md.

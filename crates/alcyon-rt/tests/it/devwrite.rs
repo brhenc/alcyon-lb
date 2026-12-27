@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! `debug dev write [size]`: the expert-mode-gated payload writer (src/debug.c:1497).
 //!
 //! The configuration for every row is:

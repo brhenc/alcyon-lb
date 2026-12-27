@@ -73,13 +73,6 @@ fn rows(sock: &str) -> Vec<(String, String, String, String)> {
         .collect()
 }
 
-fn cpu_ticks(pid: u32) -> u64 {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
-    let rest = &s[s.rfind(')').expect(")") + 2..];
-    let f: Vec<&str> = rest.split(' ').collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
 #[test]
 fn smtpchk_short_greeting_at_close_is_judged_and_does_not_spin() {
     let (c, sh, ok) = (spawn_server(Mode::Close), spawn_server(Mode::Short), spawn_server(Mode::Healthy));
@@ -105,9 +98,9 @@ fn smtpchk_short_greeting_at_close_is_judged_and_does_not_spin() {
     }
     // The first round of checks, then two seconds of idle time to measure.
     std::thread::sleep(Duration::from_millis(1500));
-    let (t0, w0) = (cpu_ticks(child.id()), Instant::now());
+    let (t0, w0) = (common::cpu_ticks(child.id()), Instant::now());
     std::thread::sleep(Duration::from_secs(2));
-    let (t1, wall) = (cpu_ticks(child.id()), w0.elapsed());
+    let (t1, wall) = (common::cpu_ticks(child.id()), w0.elapsed());
     let got: Vec<_> = rows(&sock).into_iter().filter(|r| ["close", "short", "ok"].contains(&r.0.as_str())).collect();
     common::stop(&mut child);
     let _ = std::fs::remove_dir_all(&dir);

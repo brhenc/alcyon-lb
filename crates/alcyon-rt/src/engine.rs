@@ -1738,6 +1738,11 @@ fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
         return;
     }
     let _ = rustix::net::sockopt::set_socket_keepalive(fd, true);
+    // OpenBSD has the counts and times for the whole system only: the parser refuses them.
+    #[cfg(target_os = "openbsd")]
+    let _ = (cnt, idle, intvl);
+    #[cfg(not(target_os = "openbsd"))]
+    {
     if cnt != 0 {
         let _ = rustix::net::sockopt::set_tcp_keepcnt(fd, cnt);
     }
@@ -1746,6 +1751,7 @@ fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
     }
     if intvl != 0 {
         let _ = rustix::net::sockopt::set_tcp_keepintvl(fd, Duration::from_secs(intvl as u64));
+    }
     }
 }
 
@@ -1771,11 +1777,7 @@ fn attach_server_to(
         if let Some(tos) = bc.tos {
             // The server socket's own family picks the option, not the client's: an IPv6
             // client may be relayed to an IPv4 server.
-            let local = match rustix::net::getsockname(&srv_fd) {
-                Ok(rustix::net::SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
-                Ok(rustix::net::SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
-                _ => None,
-            };
+            let local = raw::sock_addr(std::os::fd::AsFd::as_fd(&srv_fd), false).ok().flatten();
             raw::set_tos(srv_fd.as_raw_fd(), local, tos);
         }
         if let Some(mark) = bc.mark {
@@ -2582,6 +2584,10 @@ impl Clone for SharedFlag {
 #[derive(Debug, Default)]
 pub struct FrontendState {
     state: std::sync::atomic::AtomicU8,
+    /// It has a TCP listener, which only Linux can take out of the listening state: the
+    /// frontend cannot be paused.
+    #[cfg(not(target_os = "linux"))]
+    unpausable: std::sync::atomic::AtomicBool,
 }
 
 impl FrontendState {
@@ -2601,6 +2607,20 @@ impl FrontendState {
         let _ = self.state.compare_exchange(Self::PAUSED, Self::OPEN, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// The frontend has a TCP listener.
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_tcp_listener(&self) {
+        self.unpausable.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether `disable frontend` fails: `HAProxy`'s `tcp_suspend_receiver` disconnects a
+    /// listening socket, which works on Linux only (one handed over is only not polled).
+    #[cfg(not(target_os = "linux"))]
+    #[must_use]
+    pub fn cannot_pause(&self) -> bool {
+        self.unpausable.load(Ordering::Relaxed) && !crate::handover::handed_over()
+    }
+
     /// Set the state directly (the CLI has already checked the transition).
     pub fn set(&self, v: u8) {
         self.state.store(v, Ordering::Release);
@@ -2609,7 +2629,11 @@ impl FrontendState {
 
 impl Clone for FrontendState {
     fn clone(&self) -> Self {
-        Self { state: std::sync::atomic::AtomicU8::new(self.state.load(Ordering::Relaxed)) }
+        Self {
+            state: std::sync::atomic::AtomicU8::new(self.state.load(Ordering::Relaxed)),
+            #[cfg(not(target_os = "linux"))]
+            unpausable: std::sync::atomic::AtomicBool::new(self.unpausable.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -3250,7 +3274,7 @@ impl StreamSlot for SessionEntry {
             accept_unsafe_request: self.sess.facts.accept_unsafe_request,
             http_hardening_profile: self.sess.facts.http_hardening_profile,
             use_proxy_header: self.sess.use_proxy_header,
-            is_first_req: self.sess.local.is_first_req,
+            is_first_req: self.sess.core.is_first_req,
             req_index: self.sess.req_index,
             bytes_in: self.sess.bytes_in,
             bytes_out: self.sess.bytes_out,
@@ -3877,6 +3901,15 @@ impl Engine {
     /// of their own); `docs/differences.md`.
     fn pause_on_signal(&mut self) {
         let shared = crate::handover::handed_over();
+        // Only Linux disconnects a listening TCP socket. Elsewhere `HAProxy` fails to pause it
+        // and goes on serving (measured on FreeBSD and OpenBSD): so does this, for the whole
+        // process as soon as it has one, but for the line about the stats sockets.
+        #[cfg(not(target_os = "linux"))]
+        if !shared && self.listeners.iter().any(|l| !l.is_unix() && !l.stopped) {
+            self.sig_paused = true;
+            self.log_global("Paused");
+            return;
+        }
         for l in &self.listeners {
             // A stopped frontend's listener is gone already: nothing to pause.
             if l.stopped {
@@ -3903,6 +3936,12 @@ impl Engine {
         let shared = crate::handover::handed_over();
         let mut has_unix = false;
         self.sig_paused = false;
+        // See `pause_on_signal`: nothing was paused.
+        #[cfg(not(target_os = "linux"))]
+        if !shared && self.listeners.iter().any(|l| !l.is_unix() && !l.stopped) {
+            self.log_global("Resumed");
+            return;
+        }
         let full = self.global_paused || self.accept_limited.is_some();
         for l in &self.listeners {
             // A stopped frontend's listener is gone already: never re-arm it.
@@ -3993,11 +4032,17 @@ impl Engine {
                 continue;
             }
             l.stopped = true;
+            #[cfg(target_os = "linux")]
             if !l.is_unix() {
                 let _ = l.pause();
             }
             let lfd = l.raw_fd();
             let _ = self.poller.delete(l.borrowed_fd());
+            #[cfg(not(target_os = "linux"))]
+            if !l.is_unix() {
+                crate::handover::withdraw(l.addr());
+                let _ = l.close_socket();
+            }
             self.fdtab.remove(lfd);
         }
     }
@@ -4051,11 +4096,10 @@ impl Engine {
     /// when its bind finds one in use, as `HAProxy`'s does (T354). The TCP ones stop
     /// listening (unless handed over). Both leave the poller until `SIGTTIN`.
     fn pause_cli_on_signal(&mut self) {
-        use std::os::linux::net::SocketAddrExt;
         let abstract_name = |l: &crate::cli_listener::CliListener| -> Option<Vec<u8>> {
             match l {
                 crate::cli_listener::CliListener::Unix(u) => {
-                    u.local_addr().ok()?.as_abstract_name().map(<[u8]>::to_vec)
+                    crate::abstract_unix::name(&u.local_addr().ok()?).map(<[u8]>::to_vec)
                 }
                 crate::cli_listener::CliListener::Tcp(_) => None,
             }
@@ -4064,7 +4108,7 @@ impl Engine {
         let first = std::iter::once((None, &mut self.cli_listener));
         let extra = self.extra_cli.iter_mut().enumerate().map(|(i, x)| (Some(i), &mut x.listener));
         for (which, slot) in first.chain(extra) {
-            let Some(l) = slot.take_if(|l| abstract_name(l).is_some() || (l.is_tcp() && !shared)) else {
+            let Some(l) = slot.take_if(|l| abstract_name(l).is_some() || (cfg!(target_os = "linux") && l.is_tcp() && !shared)) else {
                 continue;
             };
             self.fdtab.remove(l.as_raw_fd());
@@ -4119,10 +4163,9 @@ impl Engine {
     /// [WARNING]  (pid) : Some proxies refused to resume, probably due to a conflict on a listening port. You may want to try again after the conflicting application is stopped, otherwise a restart might be needed to resume safe operations.
     /// ```
     fn resume_abns_cli(&mut self) -> bool {
-        use std::os::linux::net::SocketAddrExt;
         let mut refused = false;
         for (which, bytes) in std::mem::take(&mut self.paused_abns) {
-            let bound = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)
+            let bound = crate::abstract_unix::addr(&bytes)
                 .and_then(|a| std::os::unix::net::UnixListener::bind_addr(&a))
                 .and_then(|l| l.set_nonblocking(true).map(|()| l));
             let l = match bound {
@@ -4196,8 +4239,34 @@ fn listeners_for(
     tuning: &alcyon_config::ast::SocketTuning,
     backlog: i32,
 ) -> io::Result<Vec<Listener>> {
+    #[cfg(target_os = "openbsd")]
+    if let Some(shared) = SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+        if !shared.contains_key(&(addr, proxy)) {
+            let inherited = crate::handover::take_inherited_all(crate::handover::Kind::Tcp, addr);
+            shared.insert((addr, proxy), open_listeners(inherited, addr, proxy, tuning, backlog)?);
+        }
+        return shared[&(addr, proxy)].iter().map(|l| l.share(tuning)).collect();
+    }
+    open_listeners(crate::handover::take_inherited(worker_id, addr), addr, proxy, tuning, backlog)
+}
+
+/// The TCP listeners the workers share while they start, by address and proxy: `OpenBSD`'s
+/// `SO_REUSEPORT` gives every connection to one socket, so there each worker polls a duplicate
+/// of the same one, as `HAProxy`'s threads do (one shard). `None` when no process is starting:
+/// an engine alone binds for itself.
+#[cfg(target_os = "openbsd")]
+static SHARED_TCP: std::sync::Mutex<Option<std::collections::BTreeMap<(SocketAddr, u32), Vec<Listener>>>> = std::sync::Mutex::new(None);
+
+/// Takes over the `inherited` sockets of `addr`, or binds one.
+fn open_listeners(
+    inherited: Vec<OwnedFd>,
+    addr: SocketAddr,
+    proxy: u32,
+    tuning: &alcyon_config::ast::SocketTuning,
+    backlog: i32,
+) -> io::Result<Vec<Listener>> {
     let mut out = Vec::new();
-    for fd in crate::handover::take_inherited(worker_id, addr) {
+    for fd in inherited {
         match Listener::adopt(fd, addr, proxy, tuning) {
             Ok(mut l) => {
                 l.backlog = backlog;
@@ -4283,6 +4352,10 @@ fn proxy_binds<'a>(config: &'a Config) -> Vec<(&'static str, &'a str, u32, u32, 
 /// # Errors
 /// Returns the failures; does not fail.
 pub fn prebind_tcp(config: &Config) -> Vec<BindFailure> {
+    #[cfg(target_os = "openbsd")]
+    {
+        *SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::collections::BTreeMap::new());
+    }
     let mut failures = Vec::new();
     for (ptype, name, p_backlog, p_maxconn, binds) in proxy_binds(config) {
         for b in binds {
@@ -4389,6 +4462,10 @@ pub fn prebind_unix(config: &Config) -> io::Result<Vec<BindFailure>> {
 /// Drops the main thread's hold on prebound UNIX listeners once every worker has adopted
 /// its duplicate (or when startup aborts), so soft stop can close the listening socket.
 pub fn finish_prebind_unix() {
+    #[cfg(target_os = "openbsd")]
+    {
+        *SHARED_TCP.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
     if let Ok(mut map) = PREBOUND_UNIX.lock() {
         map.clear();
     }
@@ -4565,12 +4642,19 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
 fn hostname() -> String {
     // uname(2), as HAProxy's gethostname(): a file under /proc is not there in a chroot,
     // and this is first read when the first line is logged, after the chroot (T240).
-    Some(rustix::system::uname().nodename().to_string_lossy().into_owned())
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty() && !h.contains(' '))
-        .map_or_else(|| "-".to_string(), |h| {
-            h.split('.').next().unwrap_or("-").to_string()
-        })
+    loggable_host(&rustix::system::uname().nodename().to_string_lossy())
+}
+
+/// `name` as a log line's host field: a name that would break the line is `-`.
+fn loggable_host(name: &str) -> String {
+    let h = name.trim();
+    if h.is_empty() || h.contains(' ') { "-" } else { h }.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn a_host_name_that_breaks_the_log_line_is_a_dash() {
+    assert_eq!(["a.b.example", " a\n", "", "a b"].map(loggable_host), ["a.b.example", "a", "-", "-"]);
 }
 
 /// A syslog tag as sent: `tag[pid]`. Built once per proxy, after `-D` has re-executed,
@@ -4955,7 +5039,7 @@ fn stream_sample_ctx_of<'a>(
         server_addr: local.server_addr,
         fc_src: facts.fc_src,
         fc_dst: facts.fc_dst,
-        is_first_req: local.is_first_req,
+        is_first_req: s.is_first_req,
         proxy_tlvs: cc.proxy_tlvs(),
         saved_syn: cc.saved_syn(),
         ssl_fc: cc.ssl_fc(),
@@ -8951,6 +9035,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         WORKER_ID.with(|id| id.set(worker_id));
         alcyon_sample::THREAD_ID.with(|t| t.set(worker_id));
         let _ = alcyon_sample::CPU_USAGE_SOURCE.set(crate::cpu::get_usage_pct);
+        #[cfg(not(target_os = "linux"))]
+        alcyon_sample::registry::set_hostname(rustix::system::uname().nodename().to_string_lossy().into_owned());
         let poller = Poller::new(capacity)?;
         let mut scheduler = Scheduler::with_capacity(capacity);
         let mut fdtab = FdTab::with_capacity(capacity * 2);
@@ -9129,6 +9215,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                 };
                 for mut listener in bound {
+                    #[cfg(not(target_os = "linux"))]
+                    if !listener.is_unix() {
+                        proxies[proxy_idx].frontend_state.has_tcp_listener();
+                    }
                     listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                     listener.maxconn = proxies[proxy_idx].maxconn.clone();
                     listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
@@ -9189,6 +9279,10 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                         listeners_for(worker_id, b.addr, usize_to_u32(proxy_idx), b.sock.as_deref().unwrap_or(&alcyon_config::ast::SocketTuning::default()), backlog)?
                     };
                     for mut listener in bound {
+                        #[cfg(not(target_os = "linux"))]
+                        if !listener.is_unix() {
+                            proxies[proxy_idx].frontend_state.has_tcp_listener();
+                        }
                         listener.luid = proxies[proxy_idx].ids.listener_ids.get(bind_idx).copied().unwrap_or(0);
                         listener.maxconn = proxies[proxy_idx].maxconn.clone();
                         listener.bind_maxconn = proxies[proxy_idx].ids.bind_maxconn.get(bind_idx).cloned().unwrap_or_default();
@@ -11460,7 +11554,8 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     /// ([`Self::resume_listeners_after_frontend_limit`]). Called on every pass of `step`.
     fn resume_paused_listeners(&mut self) {
         // Paused by SIGTTOU: SIGTTIN re-arms them ([`Self::resume_on_signal`]).
-        if self.sig_paused {
+        // Elsewhere a TCP listener is not paused, and a limit re-arms it as ever.
+        if self.sig_paused && (cfg!(target_os = "linux") || crate::handover::handed_over() || self.listeners.iter().all(|l| l.is_unix() || l.stopped)) {
             return;
         }
         if self.global_paused && self.accept_limited.is_none() && !crate::globalconn::full() {
@@ -11991,7 +12086,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // (`H1C_F_WAIT_NEXT_REQ`, `src/mux_h1.c`) and serves the first one with
             // `connection: close`; closing it lost requests on every reload under
             // load (T252). An HTTP/2 connection is told with a GOAWAY either way.
-            && (!e.sess.local.is_first_req || e.sess.h2_ctx.is_some())
+            && (!e.sess.core.is_first_req || e.sess.h2_ctx.is_some())
             // An HTTP/2 connection serving a stream is not idle (the stream is its child,
             // T280).
             && e.sess.h2_owner().is_none_or(|o| o.children.is_empty())
@@ -12721,7 +12816,7 @@ fn eval_tcp_req_content(
         cur_max_retries: Some(sess.core.max_retries),
         fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
         sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
-        is_first_req: sess.local.is_first_req,
+        is_first_req: sess.core.is_first_req,
         stick: Some(&stick),
         client_addr: sess.local.client_addr,
         server_addr: sess.local.server_addr,
@@ -13522,11 +13617,11 @@ fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
 /// the common pass: the caller tests the flag bits, and the proxies are read only here.
 #[cold]
 #[inline(never)]
-fn apply_fin_timeouts<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table, now: Tick) {
+fn apply_fin_timeouts<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table) {
     let cli_fin = proxies[s.route().proxy_idx].ids.fin_ms[0];
     let srv_fin = proxies[s.route().backend_idx].ids.fin_ms[1];
     let mut p = s.parts();
-    p.core.apply_fin_timeouts(p.local, now, cli_fin, srv_fin);
+    p.core.apply_fin_timeouts(p.local, cli_fin, srv_fin);
 }
 
 /// One `tcp-response content` pass: evaluate the armed rules and act on the verdict
@@ -13555,7 +13650,7 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
             }
             advance_entry(entry, proxies, now);
             if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
-                apply_fin_timeouts(entry, proxies, now);
+                apply_fin_timeouts(entry, proxies);
             }
         }
         // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
@@ -14979,11 +15074,7 @@ fn release_server<S: StreamSlot>(
                     return Some(a);
                 }
                 let direct = socks4_proxy_of(proxies, srv_backend_idx, target_server_idx).is_none();
-                match rustix::net::getpeername(&srv_fd).ok().flatten().filter(|_| direct)? {
-                    rustix::net::SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
-                    rustix::net::SocketAddrAny::V6(a) => Some(SocketAddr::V6(a)),
-                    _ => None,
-                }
+                raw::sock_addr(std::os::fd::AsFd::as_fd(&srv_fd), true).ok().flatten().filter(|_| direct)
             })
             .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
         if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
@@ -16220,7 +16311,7 @@ impl EngineDispatcher<'_> {
             so_name: facts.so_name.as_deref(),
             so_id: facts.so_id_opt(),
             fc_dst: facts.fc_dst,
-            is_first_req: local.is_first_req,
+            is_first_req: core.is_first_req,
             proxy_tlvs: cc.proxy_tlvs(),
             saved_syn: cc.saved_syn(),
             ssl_fc: cc.ssl_fc(),
@@ -16526,7 +16617,7 @@ impl EngineDispatcher<'_> {
                 // `option http-ignore-probes` (`PR_O_IGNORE_PRB`): a new connection that sent
                 // nothing and closes or times out is a probe, sent nothing, not logged and
                 // not counted (`h1_process`, `h1_handle_req_tout`, T272).
-                if proxies[entry.route.proxy_idx].ignore_probes && entry.sess.local.is_first_req && entry.sess.req.is_empty() {
+                if proxies[entry.route.proxy_idx].ignore_probes && entry.sess.core.is_first_req && entry.sess.req.is_empty() {
                     close_http_session(entry, proxies, fdtab, poller, idle_pool, true);
                     return None;
                 }
@@ -16556,7 +16647,7 @@ impl EngineDispatcher<'_> {
                 // kill, no page (measured: the oracle closes a silent client on an
                 // `accept-proxy` and an `accept-netscaler-cip` bind with no bytes).
                 if entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))
-                    && (!entry.sess.req.is_empty() || entry.sess.local.is_first_req)
+                    && (!entry.sess.req.is_empty() || entry.sess.core.is_first_req)
                     && !entry.sess.handshake_pending()
                     && entry.sess.cli_xprt.is_ready()
                 {
@@ -16576,7 +16667,7 @@ impl EngineDispatcher<'_> {
                     // logs `Timeout during SSL handshake`, no page (measured).
                     entry.sess.cli_xprt.set_handshake_timeout();
                 } else if !entry.sess.req.is_empty()
-                    || (entry.sess.local.is_first_req && matches!(entry.sess.ending, None | Some(crate::proxy::Ending::ClientAbort)))
+                    || (entry.sess.core.is_first_req && matches!(entry.sess.ending, None | Some(crate::proxy::Ending::ClientAbort)))
                 {
                     // Part of a request, or a new connection closed before its first byte,
                     // then the client left: `HAProxy` logs it as a 400 the client aborted
@@ -16787,7 +16878,7 @@ impl EngineDispatcher<'_> {
             // HTTP multiplexers apply `client-fin`/`server-fin`, which Alcyon refuses at load
             // in `mode http` (`validate_config`), so both are unset here: no proxy chase.
             advance_entry(entry, proxies, now);
-            if entry.sess.local.passes_ran_out {
+            if entry.sess.core.passes_ran_out {
                 // It moved its share of this turn; the rest waits for the next one.
                 break;
             }
@@ -16797,7 +16888,7 @@ impl EngineDispatcher<'_> {
             }
         }
         if ran_out {
-            entry.sess.local.passes_ran_out = true;
+            entry.sess.core.passes_ran_out = true;
         }
 
         if entry.sess.upload_has_no_server() {
@@ -16852,6 +16943,7 @@ impl EngineDispatcher<'_> {
         let drained = !entry.sess.has_pending_output();
         // An h2 server's connection outlives the tunnel, once its stream is closed (T548).
         if tunnel {
+            entry.sess.end_h2_tunnel_request();
             entry.sess.keep_tunnel_server();
         }
         let Some(txn) = entry.sess.strm.txn.as_ref() else {
@@ -17380,10 +17472,11 @@ impl EngineDispatcher<'_> {
         // Both ended, it is over and not cut short.
         if txn.req == MsgState::Tunnel
             && (entry.sess.core.srv_state == ScState::ShutR
-                || (srv_eof && entry.sess.core.ending.is_none() && matches!(entry.sess.core.cli_state, ScState::ShutR | ScState::Closed)))
+                || (srv_eof && !entry.sess.core.ending.is_some_and(crate::proxy::Ending::cuts_short) && matches!(entry.sess.core.cli_state, ScState::ShutR | ScState::Closed)))
         {
             return;
         }
+        let txn_tunnel = txn.req == MsgState::Tunnel;
         match txn.rsp {
             MsgState::Waiting => {
                 // No response, or a partial head: HAProxy answers 502, or 504 when it gave
@@ -17456,7 +17549,10 @@ impl EngineDispatcher<'_> {
                     // `sD` when the server stopped sending and `timeout server` ran out,
                     // `SD` when it closed.
                     let timed_out = entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Server));
-                    entry.sess.strm.log.term = Some(if timed_out { *b"sD" } else { *b"SD" });
+                    // (A tunnel whose client was the first to be silent keeps its `cD`, T745.)
+                    if !(txn_tunnel && entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))) {
+                        entry.sess.strm.log.term = Some(if timed_out { *b"sD" } else { *b"SD" });
+                    }
                     // A response cut short is one failed request (`http_fail_cnt`).
                     for_tracked(proxies, &entry.sess, |data| data.count_fail());
                 }
@@ -18157,7 +18253,7 @@ impl EngineDispatcher<'_> {
                 // `timeout client-fin`/`server-fin` (`mode http` refuses them at load), over
                 // a side the pass re-armed with its write direction shut: one flag test here.
                 if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
-                    apply_fin_timeouts(entry, self.proxies, now);
+                    apply_fin_timeouts(entry, self.proxies);
                 }
                 // The same stamp for a layer that completed in the pass: the PROXY or CIP
                 // header read, the TLS accept.
@@ -18422,7 +18518,7 @@ impl EngineDispatcher<'_> {
             // Step 4: Update interests. Not when the turn ended with more to move: the session
             // runs again after this pass whatever the poller says, and what it wants by then
             // is mostly what is registered already (an `epoll_ctl` each way per response).
-            if !entry.sess.local.passes_ran_out || entry.sess.is_done() {
+            if !entry.sess.core.passes_ran_out || entry.sess.is_done() {
                 update_interests(entry, self.fdtab, self.poller);
             }
             // A direction with nothing in transit holds no buffer between two runs
@@ -19768,7 +19864,7 @@ impl EngineDispatcher<'_> {
             so_name: entry.sess.facts.so_name.as_deref(),
             so_id: entry.sess.so_id_opt(),
             fc_dst: entry.sess.fc_dst(),
-            is_first_req: entry.sess.local.is_first_req,
+            is_first_req: entry.sess.core.is_first_req,
             proxy_tlvs: entry.sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
             saved_syn: entry.sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
             ssl_fc: crate::proxy::ssl_fc(&entry.sess.cli_xprt, entry.sess.h2_role.as_deref()),
@@ -20542,7 +20638,7 @@ impl EngineDispatcher<'_> {
             fc_src: facts.fc_src,
             saved_syn: cc.saved_syn(),
             fc_dst: facts.fc_dst,
-            is_first_req: local.is_first_req,
+            is_first_req: sess.is_first_req,
             ssl_fc: cc.ssl_fc(),
             quic_acks: cc.quic_facts(),
             fc_http_major: cc.fc_http_major(),
@@ -21295,7 +21391,7 @@ impl EngineDispatcher<'_> {
                         if proxies[proxy_idx].step_log_flags & STEP_LOG_REQUEST != 0 {
                             emit_step_log_entry(entry, proxies, *emit, alcyon_config::ast::logging::LogProfileStepKind::Request);
                         }
-                    } else if proxies[proxy_idx].mode == Mode::Http || !entry.sess.local.is_first_req {
+                    } else if proxies[proxy_idx].mode == Mode::Http || !entry.sess.core.is_first_req {
                         // (The first request of a TCP stream that became HTTP is in the line of
                         // its connect.)
                         emit_connect_line(entry, &proxies[proxy_idx], *emit);
@@ -21392,7 +21488,7 @@ impl EngineDispatcher<'_> {
                 fc_src: entry.sess.fc_src(),
                 so_id: entry.sess.so_id_opt(),
                 fc_dst: entry.sess.fc_dst(),
-                is_first_req: entry.sess.local.is_first_req,
+                is_first_req: entry.sess.core.is_first_req,
                 fc_tcp_fd: fc_fd,
                 bc_tcp_fd: bc_fd,
                 tcp_info: tcp_info_reader,
@@ -23119,7 +23215,7 @@ impl EngineDispatcher<'_> {
             // and so is every HTTP/3 request, the relay's included (`qcs_new`, `mux_quic.c`): one
             // server connection per HTTP/3 request overflowed a small server's accept queue
             // under a burst of 200 (T523).
-            let first_req = entry.sess.local.is_first_req && !entry.sess.is_h2_child() && entry.sess.facts.client_proto != ClientProto::H3;
+            let first_req = entry.sess.core.is_first_req && !entry.sess.is_h2_child() && entry.sess.facts.client_proto != ClientProto::H3;
             if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.route.srv_served = if safe { 2 } else { 1 };
                 entry.route.bs_id = conn.req_count;
@@ -25470,7 +25566,7 @@ fn reject_req_hdr_names(
                 so_name: sess.facts.so_name.as_deref(),
                 so_id: sess.so_id_opt(),
                 fc_dst: sess.fc_dst(),
-                is_first_req: sess.local.is_first_req,
+                is_first_req: sess.core.is_first_req,
                 ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
                 quic_acks: sess.quic_facts(),
                 fc_http_major: sess.fc_http_major(),
@@ -27782,7 +27878,7 @@ fn after_res_on_reply<'r>(
             so_name: sess.facts.so_name.as_deref(),
             so_id: sess.so_id_opt(),
             fc_dst: sess.fc_dst(),
-            is_first_req: sess.local.is_first_req,
+            is_first_req: sess.core.is_first_req,
             proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
             saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
             ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
@@ -27904,7 +28000,7 @@ fn proxy_error_response_of(
                     so_name: facts.so_name.as_deref(),
                     so_id: facts.so_id_opt(),
                     fc_dst: facts.fc_dst,
-                    is_first_req: local.is_first_req,
+                    is_first_req: sess.is_first_req,
                     ssl_fc: cc.ssl_fc(),
                     quic_acks: cc.quic_facts(),
                     fc_http_major: cc.fc_http_major(),
@@ -28733,7 +28829,7 @@ pub fn bind_unix_listener(
     Ok((listener, path.to_path_buf()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod abstract_bind_tests {
     use super::*;
 

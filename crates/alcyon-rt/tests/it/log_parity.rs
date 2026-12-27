@@ -415,6 +415,7 @@ fn a_unix_socket_log_target_receives_the_line() {
     assert_eq!(mask_timings(&line, 2), r#"127.0.0.1 fe fe/<NOSRV> N/-1/-1/-1/N 200 0 - - LR-- 1/1/0/0/0 0/0 "GET /a HTTP/1.1""#);
 }
 
+#[cfg(target_os = "linux")]
 /// A unix target in the abstract namespace (`unix@@name`: a leading `@`), and the same
 /// socket named by two `log` lines, which share one sink.
 #[test]

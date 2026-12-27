@@ -84,6 +84,7 @@ fn ttls_on(rule: &str, v6: bool) -> (Vec<String>, bool) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the calls with strace")]
 fn rst_ttl_is_set_on_the_socket_before_the_reset() {
     for (rule, want) in [
         ("tcp-request connection silent-drop", "1"),
@@ -101,6 +102,7 @@ fn rst_ttl_is_set_on_the_socket_before_the_reset() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "follows the calls with strace")]
 fn rst_ttl_on_an_ipv6_listener_sets_the_hop_limit() {
     let (hops, reset) = ttls_on("http-request silent-drop rst-ttl 9", true);
     assert_eq!(hops.last().map(String::as_str), Some("9"), "{hops:?}");

@@ -375,6 +375,22 @@ impl Client {
 
 const HOPS: usize = 6;
 
+/// New connections are shared among the workers, also where the kernel gives every datagram of
+/// an address to one socket (`OpenBSD`).
+#[test]
+fn connections_are_spread_over_the_threads() {
+    let s = Server::start(4, "", "  http-request return status 200 content-type text/plain lf-string \"%[thread]\" if { path /thread }\n");
+    let clients: Vec<_> = (0..32)
+        .map(|i| {
+            let mut c = Client::connect(s.quic);
+            let thread = c.get("/thread", &format!("client {i}"));
+            (c, thread)
+        })
+        .collect();
+    let threads: std::collections::BTreeSet<&str> = clients.iter().map(|(_, t)| t.as_str()).collect();
+    assert!(threads.len() > 2, "32 connections on threads {threads:?}");
+}
+
 fn idle(threads: usize, active: bool) {
     let s = Server::start(threads, "", "");
     let mut c = Client::connect(s.quic);

@@ -44,6 +44,9 @@ type Lane = Arc<Mutex<VecDeque<Steered>>>;
 /// What the workers of one bind address share.
 pub struct Steering {
     key: Arc<CidKey>,
+    /// Picks the worker of a new connection by its client's address ([`Self::first_worker`]).
+    #[cfg(any(target_os = "openbsd", test))]
+    by_src: std::hash::RandomState,
     lanes: RwLock<Vec<Lane>>,
 }
 
@@ -60,7 +63,12 @@ impl Steering {
         let s = if let Some((_, s)) = all.iter().find(|(a, _)| *a == addr) {
             Arc::clone(s)
         } else {
-            let s = Arc::new(Self { key: Arc::new(new_key()?), lanes: RwLock::default() });
+            let s = Arc::new(Self {
+                key: Arc::new(new_key()?),
+                #[cfg(any(target_os = "openbsd", test))]
+                by_src: std::hash::RandomState::new(),
+                lanes: RwLock::default(),
+            });
             all.push((addr, Arc::clone(&s)));
             s
         };
@@ -75,6 +83,26 @@ impl Steering {
     #[must_use]
     pub fn key(&self) -> &Arc<CidKey> {
         &self.key
+    }
+
+    /// The worker for a datagram whose connection ID is not ours: a client's first ones, and
+    /// their repeats. `OpenBSD` gives every datagram of an address to one of its sockets, so
+    /// what `SO_REUSEPORT` does elsewhere is done here: the same worker for the same client
+    /// address, by a hash nobody outside can steer. `None` for a short header (its ID names the
+    /// worker) and for an ID of ours.
+    #[cfg(any(target_os = "openbsd", test))]
+    pub fn first_worker(&self, src: SocketAddr, datagram: &[u8]) -> Option<u16> {
+        use std::hash::BuildHasher;
+        if datagram.first()? & 0x80 == 0 {
+            return None;
+        }
+        let len = usize::from(*datagram.get(5)?);
+        let ours = alcyon_quic::fused::path::cid_key(datagram.get(6..6 + len)?).and_then(|cid| self.key.worker_of(cid));
+        if ours.is_some() {
+            return None;
+        }
+        let workers = self.lanes.read().unwrap_or_else(PoisonError::into_inner).len() as u64;
+        u16::try_from(self.by_src.hash_one(src).checked_rem(workers)?).ok()
     }
 
     /// Leaves a datagram for `worker`; whether it is to be told, its lane having been empty.
@@ -125,5 +153,28 @@ mod tests {
         assert_eq!(got.len(), LANE_MAX, "a flood fills the lane and no more");
         assert!(got.iter().all(|d| d.data.as_slice() == b"datagram"));
         assert!(s.send(1, addr, None, b"x"), "told again once it was emptied");
+    }
+    #[test]
+    fn a_new_client_has_one_worker_and_clients_are_spread() {
+        let addr: SocketAddr = "192.0.2.2:4433".parse().expect("address");
+        let s = Steering::join(addr, 3, FusedEndpoint::new_cid_key).expect("joins");
+        let client = |port: u16| SocketAddr::from(([198, 51, 100, 7], port));
+        // A long header: flags, version, then an ID of the client's making.
+        let initial = |cid: &[u8]| [&[0xc0, 0, 0, 0, 1, u8::try_from(cid.len()).expect("short")][..], cid, &[0; 20]].concat();
+        let first = initial(&[7; 18]);
+        let mut per_worker = [0; 4];
+        for port in 1000..1400 {
+            let w = s.first_worker(client(port), &first).expect("a worker");
+            assert_eq!(s.first_worker(client(port), &first), Some(w), "a repeat goes to the same one");
+            per_worker[usize::from(w)] += 1;
+        }
+        assert!(per_worker.iter().all(|n| *n > 50), "{per_worker:?}");
+        // The rest of a handshake names its worker by our ID, wherever it comes from.
+        let ours = s.key().seal(2, 5).to_be_bytes();
+        assert_eq!(s.first_worker(client(1), &initial(&ours)), None);
+        assert_eq!(s.first_worker(client(1), &[0x40; 30]), None, "a short header");
+        for cut in 0..first.len() - 20 {
+            assert_eq!(s.first_worker(client(1), &first[..cut]), None, "cut at {cut}");
+        }
     }
 }

@@ -175,6 +175,7 @@ fn a_place_goes_to_the_next_peer_when_the_one_before_is_gone() {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// The process is at its limit of threads when a peer comes: it says so and goes on.
 #[test]
 fn a_peer_there_is_no_thread_for_is_reported() {

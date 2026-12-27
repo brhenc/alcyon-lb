@@ -415,7 +415,7 @@ fn w1_a_reload_runs_the_command_again() {
     }
     drop(p);
     let end = std::time::Instant::now() + Duration::from_secs(10);
-    while std::path::Path::new(&format!("/proc/{now}")).exists() {
+    while common::alive(now.unsigned_abs()) {
         assert!(std::time::Instant::now() < end, "process {now} is left behind");
         std::thread::sleep(Duration::from_millis(50));
     }

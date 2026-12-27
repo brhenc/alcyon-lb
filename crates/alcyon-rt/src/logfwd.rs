@@ -193,6 +193,8 @@ pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<
         let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
+        #[cfg(not(target_os = "linux"))]
+        alcyon_mmsg::set_reuseport_lb(std::os::fd::AsFd::as_fd(&fd))?;
         net::bind(&fd, &addr)?;
         if kind == Kind::Tcp {
             net::listen(&fd, backlog)?;
@@ -225,13 +227,7 @@ pub(crate) fn sockets_or(kind: Kind, addr: SocketAddr, bind: impl FnOnce() -> io
 /// The address `fd` is bound to; `None` for a socket that is not an ip one (never
 /// registered under an ip address, see `sockets`).
 fn local_addr(fd: &OwnedFd) -> Option<SocketAddr> {
-    use rustix::net::SocketAddrAny;
-    let any = rustix::net::getsockname(fd).ok()?;
-    if let SocketAddrAny::V4(a) = any {
-        return Some(SocketAddr::V4(a));
-    }
-    let SocketAddrAny::V6(a) = any else { return None };
-    Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0)))
+    crate::raw::local_addr(std::os::fd::AsFd::as_fd(fd))
 }
 
 fn started() -> &'static Mutex<HashSet<String>> {

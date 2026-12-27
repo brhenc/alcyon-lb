@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Copyright (c) 2026 The Alcyon authors
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //
 // A stats-socket command line that fills the whole buffer (`tune.bufsize`), final LF included,
 // must be run in full: every `;`-separated command on it is answered and the connection is

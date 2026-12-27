@@ -210,11 +210,13 @@ fn check(size: Option<u32>) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn capture_1024_holds_every_list() {
     check(Some(1024));
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn capture_16_cuts_the_cipher_list() {
     check(Some(16));
 }
@@ -247,16 +249,19 @@ fn table(size: Option<u32>) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn table_1024() {
     table(Some(1024));
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn table_128() {
     table(Some(128));
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn table_16() {
     table(Some(16));
 }
@@ -320,12 +325,14 @@ fn ja4_check(size: Option<u32>) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn ja4_is_answered_with_the_capture_on() {
     ja4_check(Some(1024));
 }
 
 /// The fingerprint reads the whole hello, so a small buffer does not change it.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn ja4_does_not_depend_on_the_buffer_size() {
     ja4_check(Some(16));
 }
@@ -359,6 +366,7 @@ fn haproxy_refuses_ja4() {
 /// default is `foxio`. (The non-ASCII case, `99` against `bd`, is in the `alcyon-sample` vectors:
 /// a TLS client library cannot be made to offer it.)
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has the hellos of the TLS clients of Linux")]
 fn ja4_compat_picks_the_alpn_rule() {
     for (extra, want) in [
         ("", "t13d0211/x_88d8eb61a8ee_3000aeec7d7e"),

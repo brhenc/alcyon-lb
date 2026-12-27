@@ -5404,6 +5404,14 @@ impl CliApplet {
                 self.finish_notice("All sockets are already disabled.");
                 return;
             }
+            #[cfg(not(target_os = "linux"))]
+            if ctx.proxies[p_idx].frontend_state.cannot_pause() {
+                let p = &ctx.proxies[p_idx];
+                let kind = if p.has_backend { "proxy" } else { "frontend" };
+                crate::stderr_line!("[WARNING]  ({}) : {kind} {} failed to enter pause mode.", std::process::id(), p.name);
+                self.finish_err("Failed to pause frontend, check logs for precise cause.");
+                return;
+            }
             // OPEN
             self.frontend_pause(p_idx, ctx);
             return;

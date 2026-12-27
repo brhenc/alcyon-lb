@@ -216,17 +216,7 @@ fn row(
     let listen_deadline = Instant::now() + Duration::from_secs(5);
     let mut cfg_ok = false;
     while Instant::now() < listen_deadline {
-        if let Ok(s) = std::fs::read_to_string("/proc/net/tcp") {
-            for line in s.lines().skip(1) {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() > 3 && f[3] == "0A" {
-                    if f[1].rsplit_once(':').and_then(|(_, h)| u16::from_str_radix(h, 16).ok()) == Some(fe) {
-                        cfg_ok = true;
-                        break;
-                    }
-                }
-            }
-        }
+        cfg_ok = common::tcp_listens(std::net::SocketAddr::from(([127, 0, 0, 1], fe)));
         if cfg_ok {
             break;
         }

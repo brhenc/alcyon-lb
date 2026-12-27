@@ -54,6 +54,7 @@ fn line(mode: &str, bytes: &[u8]) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_client_that_owes_something_is_timed_out_between_two_attempts() {
     let h2 = |head: &[u8], rest: Vec<u8>| [b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(), frame(4, 0, b""), head.to_vec(), rest].concat();
     let post = frame(1, 4, b"\x83\x86\x84\x41\x01x\x0f\x0d\x013");

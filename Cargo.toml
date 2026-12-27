@@ -45,7 +45,7 @@ quinn-proto = { path = "vendor/quinn-proto" }
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["Willy Tarreau and HAProxy contributors"]
+authors = ["Bruno Henc"]
 license = "GPL-2.0-or-later"
 repository = "https://github.com/brhenc/alcyon-lb"
 rust-version = "1.95.0"

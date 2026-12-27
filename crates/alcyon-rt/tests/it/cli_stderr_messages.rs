@@ -75,8 +75,14 @@ fn debug_flags_announce_themselves() {
 /// `-sf` naming a process alcyon may not signal (pid 1) is a warning, the proxy starts anyway;
 /// `-m` above the hard address-space limit is not one: `-m` is a `maxconn` budget and sets no
 /// rlimit, on HAProxy and on Alcyon (see `memmax.rs`).
+///
+/// Not as root, who may signal process 1: `SIGUSR1` halts FreeBSD.
 #[test]
 fn signal_and_memory_limit_failures_warn_and_start() {
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: root would really send SIGUSR1 to process 1");
+        return;
+    }
     let dir = std::path::PathBuf::from(format!("/tmp/t342b-cli2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("c.cfg");
@@ -126,7 +132,8 @@ fn daemon_mode_failures_are_reported() {
     }
     // A process limit of 1 (the user already runs more) makes the daemon's fork fail.
     let cfg = write_cfg("daemon", common::reserve_addr());
-    let out = Command::new("sh")
+    // Not `sh`: OpenBSD's `ulimit` has no `-u`.
+    let out = Command::new("bash")
         .arg("-c")
         .arg(format!("ulimit -S -u 1; exec {} -D -f {}", env!("CARGO_BIN_EXE_alcyon"), cfg.display()))
         .stdin(Stdio::null())

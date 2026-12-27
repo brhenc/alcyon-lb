@@ -125,10 +125,8 @@ macro_rules! startup_line {
 
 /// Sends `line` to the unix datagram socket at `path` (`@name`: the abstract namespace).
 fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::SocketAddr as UnixAddr;
     match path.strip_prefix('@') {
-        Some(name) => UnixAddr::from_abstract_name(name).and_then(|a| sock.send_to_addr(line, &a)).is_ok(),
+        Some(name) => crate::abstract_unix::addr(name.as_bytes()).and_then(|a| sock.send_to_addr(line, &a)).is_ok(),
         None => sock.send_to(line, path).is_ok(),
     }
 }

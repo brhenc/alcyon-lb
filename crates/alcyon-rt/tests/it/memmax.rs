@@ -213,6 +213,7 @@ fn m8_with_200_keepalive_connections_does_not_abort() {
 /// `-m N` sets `RLIMIT_DATA`, soft and hard, to N MiB, as `HAProxy` 3.5-dev8 does (measured:
 /// `Max data size 67108864 67108864 bytes` for `-m 64`, 8388608 for `-m 8`; T465).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the limits of the process in /proc")]
 fn m_sets_rlimit_data_soft_and_hard() {
     for (megs, bytes) in [("64", "67108864"), ("8", "8388608")] {
         let port = common::reserve_port();
@@ -229,6 +230,7 @@ fn m_sets_rlimit_data_soft_and_hard() {
 /// exits 1 with `[ALERT] ... : [haproxy.main()] Cannot fix MEM limit to 300 megs.` (measured
 /// under `prlimit --data=200000000`; T465).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn m_above_the_hard_data_limit_is_refused() {
     let port = common::reserve_port();
     let (cfg, _sock) = config("mhard", port, false, "");
@@ -266,7 +268,7 @@ fn a_tiny_m_serves_or_refuses_cleanly() {
             if let Some(st) = run.child.try_wait().unwrap() {
                 break Some(st);
             }
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() || start.elapsed().as_secs() > 10 {
+            if crate::common::accepts(addr, std::time::Duration::from_millis(100)) || start.elapsed().as_secs() > 10 {
                 break None;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -309,7 +311,7 @@ fn many_threads_under_m_serve_or_refuse_cleanly() {
                     if let Some(st) = run.child.try_wait().unwrap() {
                         break (Some(st), false);
                     }
-                    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() {
+                    if crate::common::accepts(addr, std::time::Duration::from_millis(100)) {
                         break (None, true);
                     }
                     if start.elapsed().as_secs() > 20 {
@@ -352,6 +354,7 @@ fn many_threads_start_under_a_budget_that_holds_them() {
 /// one task, so every `clone` fails with EAGAIN, whatever the host's memory) fails the start
 /// with the alert and exit 1, never a panic (T508; the path `-m` only reaches by chance).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "the limit of processes of a BSD does not count threads")]
 fn a_thread_that_cannot_be_created_fails_the_start_cleanly() {
     let port = common::reserve_port();
     let (cfg, _sock) = config("nproc", port, false, "");
@@ -454,6 +457,7 @@ fn many_h2_streams_under_a_small_m_do_not_abort() {
 /// running process, so the state lasts as long as the test needs it: the load of
 /// `many_h2_streams_under_a_small_m_do_not_abort` meets it only now and then.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "changes the limit of a running process with prlimit")]
 fn a_connection_waits_in_the_backlog_while_memory_is_short() {
     fn limit(pid: u32, soft: &str) {
         let st = Command::new("prlimit").args(["--pid", &pid.to_string(), &format!("--data={soft}:67108864")]).status().expect("prlimit");

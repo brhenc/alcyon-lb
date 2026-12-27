@@ -30,6 +30,8 @@ impl DgramSocket {
         
         let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
         let _ = rustix::net::sockopt::set_socket_reuseport(&fd, true);
+        #[cfg(not(target_os = "linux"))]
+        let _ = alcyon_mmsg::set_reuseport_lb(fd.as_fd());
         if family == AddressFamily::INET6 {
             let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, true);
         }

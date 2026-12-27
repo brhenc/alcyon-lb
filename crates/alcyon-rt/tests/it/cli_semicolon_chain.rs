@@ -92,6 +92,7 @@ fn v4_set_server_state_drain_then_show_stat() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD cannot pause a TCP listener, nor can HAProxy there; bsd.rs has the tests")]
 fn v5_disable_frontend_then_show_stat() {
     let out = run_line("disable frontend fe; show stat");
     let line = out.lines().find(|l| l.starts_with("fe,FRONTEND,")).unwrap_or_else(|| panic!("no fe,FRONTEND line in {out:?}"));
