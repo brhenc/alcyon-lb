@@ -314,62 +314,28 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 );
                 names.defaults(tokens, kw)?;
                 check_inheritance(Inheritor::Defaults, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
-                if tokens.len() >= 2 && !tokens[1].text.is_empty() && tokens[1].text != "from" {
-                    defaults_lines.insert(tokens[1].text.clone(), kw.line);
+                let name = names::defaults_name(tokens);
+                if let Some(name) = name {
+                    defaults_lines.insert(name.to_string(), kw.line);
                 } else {
                     anon_defaults.push(AnonDefaults { line: kw.line, httpchk: false, backend_user: false });
                 }
                 // The new defaults section's `email-alert` starts from its parent (if it
                 // uses `from`), since `DefaultsSection` does not carry the field.
                 let mut def_email_alert = EmailAlert::default();
-                let def = if tokens.len() >= 2 && !tokens[1].text.is_empty() {
-                    if tokens[1].text == "from" {
-                        if tokens.len() < 3 || tokens[2].text.is_empty() {
-                            return Err(ConfigError::new(tokens[1].line, tokens[1].col, "'from' expects a defaults section name".to_string()));
-                        }
-                        let parent = &tokens[2].text;
-                        let parent_def = named_defaults.get(parent).ok_or_else(|| {
-                            ConfigError::new(tokens[2].line, tokens[2].col, format!("defaults section '{parent}' not found for defaults 'unnamed'."))
-                        })?;
-                        def_email_alert = named_email_alerts.get(parent).cloned().unwrap_or_default();
-                        let mut d = parent_def.clone();
-                        d.name = None;
-                        // The implicit `option httpchk` send lives in the parent's own
-                        // ruleset; this section's ruleset only gets one from its own line.
-                        // The parent's own lines are not this section's: its first own
-                        // line drops the inherited rules, as it does in a backend.
-                        d.httpchk_own = false;
-                        d.http_check_own = false;
-                        d
-                    } else {
-                        let name = tokens[1].text.clone();
-                        if tokens.len() >= 4 && tokens[2].text == "from" {
-                            let parent = &tokens[3].text;
-                            let parent_def = named_defaults.get(parent).ok_or_else(|| {
-                                ConfigError::new(tokens[3].line, tokens[3].col, format!("defaults section '{parent}' not found for defaults '{name}'."))
-                            })?;
-                            def_email_alert = named_email_alerts.get(parent).cloned().unwrap_or_default();
-                            let mut d = parent_def.clone();
-                            d.name = Some(name);
-                            // The implicit `option httpchk` send lives in the parent's own
-                            // ruleset; this section's ruleset only gets one from its own line.
-                            // The parent's own lines are not this section's: its first own
-                            // line drops the inherited rules, as it does in a backend.
-                            d.httpchk_own = false;
-                            d.http_check_own = false;
-                            d
-                        } else if tokens.len() >= 3 && tokens[2].text == "from" {
-                            return Err(ConfigError::new(tokens[2].line, tokens[2].col, "'from' expects a defaults section name".to_string()));
-                        } else {
-                            DefaultsSection {
-                                name: Some(name),
-                                ..DefaultsSection::default()
-                            }
-                        }
-                    }
-                } else {
-                    DefaultsSection::default()
-                };
+                let mut def = DefaultsSection::default();
+                // `names.defaults` has checked that the parent is there.
+                if let Some((parent, parent_def)) = names::parent(tokens).and_then(|p| named_defaults.get_key_value(p)) {
+                    def_email_alert = named_email_alerts.get(parent).cloned().unwrap_or_default();
+                    def = parent_def.clone();
+                    // The implicit `option httpchk` send lives in the parent's own
+                    // ruleset; this section's ruleset only gets one from its own line.
+                    // The parent's own lines are not this section's: its first own
+                    // line drops the inherited rules, as it does in a backend.
+                    def.httpchk_own = false;
+                    def.http_check_own = false;
+                }
+                def.name = name.map(str::to_string);
                 current_email_alert = def_email_alert;
                 cur_section = Some(CurrentSection::Defaults(def));
             }
@@ -400,7 +366,6 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Listen(parse_listen_header(
                     tokens,
-                    kw,
                     &named_defaults,
                     defaults.as_ref(),
                     &current_email_alert,
@@ -434,7 +399,6 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Frontend(parse_frontend_header(
                     tokens,
-                    kw,
                     &named_defaults,
                     defaults.as_ref(),
                     &current_email_alert,
@@ -464,7 +428,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 );
                 names.proxy(names::Kind::Backend, tokens, kw)?;
                 check_inheritance(Inheritor::Backend, tokens, &named_defaults, &defaults_lines, &mut defaults_users, defaults.as_ref())?;
-                if !tokens.iter().any(|t| t.text == "from") {
+                if names::parent(tokens).is_none() {
                     if let Some(d) = anon_defaults.last_mut() {
                         d.backend_user = true;
                     }
@@ -473,7 +437,6 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                 proxy_lines.push(kw.line);
                 cur_section = Some(CurrentSection::Backend(parse_backend_header(
                     tokens,
-                    kw,
                     &named_defaults,
                     defaults.as_ref(),
                     &current_email_alert,
@@ -1988,17 +1951,16 @@ fn check_inheritance(
 ) -> Result<(), ConfigError> {
     // A section with no `from` inherits the last `defaults` section above it, and `HAProxy`
     // checks it just the same (`proxy_ref_defaults`, `src/proxy.c`).
-    let at = tokens.iter().skip(1).position(|t| t.text == "from");
+    let parent = names::parent(tokens);
     // A `defaults` section with no `from` inherits nothing (`HAProxy` checks it only when it
     // names its parent), so it is never refused here.
-    if kind == Inheritor::Defaults && at.is_none() {
+    if kind == Inheritor::Defaults && parent.is_none() {
         return Ok(());
     }
-    let (def, def_name, def_at) = if let Some(at) = at {
-        let Some(name_tok) = tokens.get(at + 2) else { return Ok(()) };
-        let Some(def) = named.get(&name_tok.text) else { return Ok(()) };
-        let def_at = lines.get(&name_tok.text).copied().unwrap_or(0);
-        (def, name_tok.text.clone(), def_at)
+    let (def, def_name, def_at) = if let Some(parent) = parent {
+        let Some(def) = named.get(parent) else { return Ok(()) };
+        let def_at = lines.get(parent).copied().unwrap_or(0);
+        (def, parent.to_string(), def_at)
     } else {
         let Some(def) = current else { return Ok(()) };
         let Some(name) = def.name.clone() else { return Ok(()) };

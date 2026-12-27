@@ -4,6 +4,7 @@
 //! two sections cannot share (`cfg_parse_listen` in `src/cfgparse-listen.c`,
 //! `cfg_parse_log_forward` in `src/log.c`).
 
+use super::proxy::invalid_name_char;
 use super::warn;
 use crate::ast::global::WarnStyle;
 use crate::error::ConfigError;
@@ -58,9 +59,35 @@ pub(crate) struct Names {
 
 const SINCE: &str = " This is no longer supported as of 3.3. Please rename one or the other.";
 
-fn refused(kw: &Token, texts: Vec<String>) -> Result<(), ConfigError> {
-    let texts: Vec<_> = texts.into_iter().map(|t| (kw.line, format!("config : Parsing {{at}}: {t}"))).collect();
-    if texts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(texts)) }
+/// The alerts a section's line gets, if any, and the closing ones: an error `HAProxy` stops at
+/// (`ERR_ABORT`) has no `Fatal errors` line.
+fn stop(kw: &Token, mut texts: Vec<String>, fatal: bool) -> Result<(), ConfigError> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    texts.push("config : Error(s) found in configuration file : {file}".to_string());
+    if fatal {
+        texts.push("config : Fatal errors found in configuration.".to_string());
+    }
+    Err(ConfigError::alerts(texts.into_iter().map(|t| (kw.line, t)).collect()))
+}
+
+/// `defaults from <parent>`, the one form of the line without a name.
+fn unnamed(tokens: &[Token]) -> bool {
+    matches!(tokens, [kw, from, _] if kw.text == "defaults" && from.text == "from")
+}
+
+/// The name on a `defaults` line, if it has one.
+pub(crate) fn defaults_name(tokens: &[Token]) -> Option<&str> {
+    Some(name(tokens)).filter(|n| !n.is_empty() && !unnamed(tokens))
+}
+
+/// The `defaults` section a proxy's or a `defaults` line names after `from` (empty when the line
+/// ends there).
+pub(crate) fn parent(tokens: &[Token]) -> Option<&str> {
+    let at = if unnamed(tokens) { 1 } else { 2 };
+    tokens.get(at).filter(|t| t.text == "from")?;
+    Some(tokens.get(at + 1).map_or("", |t| t.text.as_str()))
 }
 
 fn name(tokens: &[Token]) -> &str {
@@ -71,61 +98,78 @@ impl Names {
     /// A `listen`, `frontend` or `backend` line.
     pub(crate) fn proxy(&mut self, kind: Kind, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
         let name = name(tokens);
+        let word = kw.text.as_str();
         if name.is_empty() {
-            return Ok(()); // the header's own error
+            return stop(kw, vec![format!("config : parsing {{at}} : '{word}' expects an <id> argument")], false);
         }
         let new = kind.word();
         let mut texts = Vec::new();
-        if let Some(old) = self.proxies.get(name) {
-            let text = format!("{new} '{name}' has the same name as {} '{name}' declared at {{at:{}}}.", old.kind.word(), old.line);
-            if kind.overlaps(old.kind) {
-                texts.push(text.clone());
-            }
+        if let Some(c) = invalid_name_char(name) {
+            texts.push(format!("config : parsing {{at}} : character '{c}' is not permitted in '{word}' name '{name}'."));
+        }
+        let same = self.proxies.get(name).map(|old| {
+            (old, format!("config : Parsing {{at}}: {new} '{name}' has the same name as {} '{name}' declared at {{at:{}}}.", old.kind.word(), old.line))
+        });
+        if let Some((_, text)) = same.as_ref().filter(|(old, _)| kind.overlaps(old.kind)) {
+            texts.push(text.clone());
+        }
+        // The only form that takes arguments is `<kw> <name> from <defaults>`.
+        let extra = match tokens.get(2..).unwrap_or_default() {
+            [] => None,
+            [from, _, rest @ ..] if from.text == "from" => rest.first().map(|t| (t, false)),
+            [word, ..] => Some((word, kind != Kind::Backend)),
+        };
+        if let Some((extra, address)) = extra {
+            texts.push(if address {
+                "config : parsing {at} : please use the 'bind' keyword for listening addresses.".to_string()
+            } else {
+                format!("config : parsing {{at}} : '{word}' cannot handle unexpected argument '{}'.", extra.text)
+            });
+            return stop(kw, texts, true);
+        }
+        if let Some((old, text)) = same {
             if old.kind == Kind::LogForward {
-                texts.push(format!("{new} '{name}' has the same name as log forward section '{name}' declared at {{at:{}}}.", old.line));
+                texts.push(format!(
+                    "config : Parsing {{at}}: {new} '{name}' has the same name as log forward section '{name}' declared at {{at:{}}}.",
+                    old.line
+                ));
             }
             texts.push(text + SINCE);
-        } else if let Some(old) = self.defaults.get(name) {
-            texts.push(format!("{new} '{name}' has the same name as defaults '{name}' declared at {{at:{}}}.{SINCE}", old.line));
+            return stop(kw, texts, false);
         }
-        refused(kw, texts)?;
+        if let Some(old) = self.defaults.get(name) {
+            texts.push(format!("config : Parsing {{at}}: {new} '{name}' has the same name as defaults '{name}' declared at {{at:{}}}.{SINCE}", old.line));
+            return stop(kw, texts, false);
+        }
         self.proxies.insert(name.to_string(), Seen { kind, line: kw.line });
-        self.from(new, name, tokens.get(2..).unwrap_or_default(), kw)
+        self.from(new, name, tokens, kw, texts)
     }
 
     /// A `defaults` line.
     pub(crate) fn defaults(&mut self, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
-        let name = name(tokens);
-        if name.is_empty() {
-            return Ok(());
-        }
-        // `defaults from <parent>` has no name.
-        if name == "from" && tokens.len() == 3 {
-            return self.from("defaults", "", &tokens[1..], kw);
-        }
-        let mut replaced = None;
-        if let Some(old) = self.defaults.get(name) {
-            if old.named {
-                return refused(
-                    kw,
-                    vec![format!(
-                        "defaults '{name}' has the same name as another defaults section declared at {{at:{}}} which was explicitly referenced hence cannot be replaced. Please remove or rename one of the offending defaults section.",
-                        old.line
-                    )],
-                );
-            }
-            replaced = Some(old.line);
+        let Some(name) = defaults_name(tokens) else { return self.from("defaults", "", tokens, kw, Vec::new()) };
+        // The one it replaces is no longer there to be named, not even by this line.
+        let old = self.defaults.remove(name);
+        if let Some(old) = old.as_ref().filter(|old| old.named) {
+            return stop(
+                kw,
+                vec![format!(
+                    "config : Parsing {{at}}: defaults '{name}' has the same name as another defaults section declared at {{at:{}}} which was explicitly referenced hence cannot be replaced. Please remove or rename one of the offending defaults section.",
+                    old.line
+                )],
+                false,
+            );
         }
         if let Some(old) = self.proxies.get(name) {
             let mut texts = Vec::new();
             if old.kind == Kind::LogForward {
-                texts.push(format!("defaults '{name}' has the same name as log forward section '{name}' declared at {{at:{}}}.", old.line));
+                texts.push(format!("config : Parsing {{at}}: defaults '{name}' has the same name as log forward section '{name}' declared at {{at:{}}}.", old.line));
             }
-            texts.push(format!("defaults '{name}' has the same name as {} '{name}' declared at {{at:{}}}.{SINCE}", old.kind.word(), old.line));
-            return refused(kw, texts);
+            texts.push(format!("config : Parsing {{at}}: defaults '{name}' has the same name as {} '{name}' declared at {{at:{}}}.{SINCE}", old.kind.word(), old.line));
+            return stop(kw, texts, false);
         }
-        self.from("defaults", name, tokens.get(2..).unwrap_or_default(), kw)?;
-        self.defaults.insert(name.to_string(), Defaults { line: kw.line, replaced, named: false });
+        self.from("defaults", name, tokens, kw, Vec::new())?;
+        self.defaults.insert(name.to_string(), Defaults { line: kw.line, replaced: old.map(|old| old.line), named: false });
         Ok(())
     }
 
@@ -141,7 +185,7 @@ impl Names {
             } else {
                 format!("log forward section '{name}' has the same name as {} '{name}' declared at {{at:{}}}.", old.kind.word(), old.line)
             };
-            return refused(kw, vec![text]);
+            return stop(kw, vec![format!("config : Parsing {{at}}: {text}")], true);
         }
         if let Some(old) = self.defaults.get(name) {
             warn::push(kw.line, WarnStyle::Bare, &format!(
@@ -153,21 +197,26 @@ impl Names {
         Ok(())
     }
 
-    /// The `from <defaults>` of a section's line, `rest` being what follows its name.
-    fn from(&mut self, new: &str, name: &str, rest: &[Token], kw: &Token) -> Result<(), ConfigError> {
-        let [from, parent] = rest else { return Ok(()) };
-        let Some(def) = self.defaults.get_mut(&parent.text).filter(|_| from.text == "from") else { return Ok(()) };
+    /// The `from <defaults>` of a section's line, `texts` being the alerts the line already has.
+    fn from(&mut self, new: &str, name: &str, tokens: &[Token], kw: &Token, mut texts: Vec<String>) -> Result<(), ConfigError> {
+        let Some(parent) = parent(tokens) else { return stop(kw, texts, true) };
+        let Some(def) = self.defaults.get_mut(parent) else {
+            texts.push(format!("config : parsing {{at}} : defaults section '{parent}' not found for {new} '{name}'."));
+            return stop(kw, texts, false);
+        };
         if let Some(first) = def.replaced {
-            return Err(ConfigError::new(
-                kw.line,
-                kw.col,
-                format!(
-                    "ambiguous defaults section name '{}' referenced by {new} '{name}' exists at least at {{at:{}}} and {{at:{first}}}.",
-                    parent.text, def.line
-                ),
+            texts.push(format!(
+                "config : parsing {{at}} : ambiguous defaults section name '{parent}' referenced by {new} '{name}' exists at least at {{at:{}}} and {{at:{first}}}.",
+                def.line
+            ));
+        }
+        if let Some(c) = invalid_name_char(parent) {
+            texts.push(format!(
+                "config : parsing {{at}} : character '{c}' is not permitted in defaults section name '{parent}' when designated by its name (section found at {{at:{}}}).",
+                def.line
             ));
         }
         def.named = true;
-        Ok(())
+        stop(kw, texts, true)
     }
 }

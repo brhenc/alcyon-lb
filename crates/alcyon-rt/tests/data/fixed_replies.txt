@@ -1,0 +1,684 @@
+string get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+string log: <200 0 39 LR-- {h} {} GET 18>
+string get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+string log: <200 0 39 LR-- {h} {} GET 18>
+string get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+string log: <200 0 39 LR-- {h} {} GET 18>
+string get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nok [open]
+string log: <200 0 39 LR-- {h} {} GET 18>
+string head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+string log: <200 0 40 LR-- {h} {} HEAD 18>
+string head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+string log: <200 0 40 LR-- {h} {} HEAD 18>
+string post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+string log: <200 0 58 LR-- {h} {} POST 18>
+string two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+string log: <200 0 39 LR-- {h} {} GET 18>
+string log: <200 0 39 LR-- {i} {} GET 18>
+nothing get: HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n [open]
+nothing log: <200 0 39 LR-- {h} {} GET 24>
+nothing get-close: HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+nothing log: <200 0 39 LR-- {h} {} GET 24>
+nothing get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+nothing log: <200 0 39 LR-- {h} {} GET 24>
+nothing get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+nothing log: <200 0 39 LR-- {h} {} GET 24>
+nothing head: HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n [open]
+nothing log: <200 0 40 LR-- {h} {} HEAD 24>
+nothing head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+nothing log: <200 0 40 LR-- {h} {} HEAD 24>
+nothing post: HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n [open]
+nothing log: <200 0 58 LR-- {h} {} POST 24>
+nothing two: HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n [open]
+nothing log: <200 0 39 LR-- {h} {} GET 24>
+nothing log: <200 0 39 LR-- {i} {} GET 24>
+no-content get: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n [open]
+no-content log: <204 0 39 LR-- {h} {} GET 30>
+no-content get-close: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+no-content log: <204 0 39 LR-- {h} {} GET 30>
+no-content get-1.0: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+no-content log: <204 0 39 LR-- {h} {} GET 30>
+no-content get-1.0-keep: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+no-content log: <204 0 39 LR-- {h} {} GET 30>
+no-content head: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n [open]
+no-content log: <204 0 40 LR-- {h} {} HEAD 30>
+no-content head-1.0-keep: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+no-content log: <204 0 40 LR-- {h} {} HEAD 30>
+no-content post: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n [open]
+no-content log: <204 0 58 LR-- {h} {} POST 30>
+no-content two: HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\nHTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n [open]
+no-content log: <204 0 39 LR-- {h} {} GET 30>
+no-content log: <204 0 39 LR-- {i} {} GET 30>
+hdrs get: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+hdrs log: <404 0 39 LR-- {h} {} GET 36>
+hdrs get-close: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nno [closed]
+hdrs log: <404 0 39 LR-- {h} {} GET 36>
+hdrs get-1.0: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nno [closed]
+hdrs log: <404 0 39 LR-- {h} {} GET 36>
+hdrs get-1.0-keep: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nno [open]
+hdrs log: <404 0 39 LR-- {h} {} GET 36>
+hdrs head: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+hdrs log: <404 0 40 LR-- {h} {} HEAD 36>
+hdrs head-1.0-keep: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+hdrs log: <404 0 40 LR-- {h} {} HEAD 36>
+hdrs post: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+hdrs log: <404 0 58 LR-- {h} {} POST 36>
+hdrs two: HTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nnoHTTP/1.1 404 Not Found\r\nx-mixed: Case\r\nx-mixed: Again\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+hdrs log: <404 0 39 LR-- {h} {} GET 36>
+hdrs log: <404 0 39 LR-- {i} {} GET 36>
+percent get: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\n\r\na%%b%[path] [open]
+percent log: <200 0 39 LR-- {h} {} GET 42>
+percent get-close: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\na%%b%[path] [closed]
+percent log: <200 0 39 LR-- {h} {} GET 42>
+percent get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\na%%b%[path] [closed]
+percent log: <200 0 39 LR-- {h} {} GET 42>
+percent get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\na%%b%[path] [open]
+percent log: <200 0 39 LR-- {h} {} GET 42>
+percent head: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\n\r\n [open]
+percent log: <200 0 40 LR-- {h} {} HEAD 42>
+percent head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+percent log: <200 0 40 LR-- {h} {} HEAD 42>
+percent post: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\n\r\na%%b%[path] [open]
+percent log: <200 0 58 LR-- {h} {} POST 42>
+percent two: HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\n\r\na%%b%[path]HTTP/1.1 200 OK\r\ncontent-length: 11\r\ncontent-type: text/plain\r\n\r\na%%b%[path] [open]
+percent log: <200 0 39 LR-- {h} {} GET 42>
+percent log: <200 0 39 LR-- {i} {} GET 42>
+latin1 get: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ncaf\xe9 [open]
+latin1 log: <200 0 39 LR-- {h} {} GET 48>
+latin1 get-close: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ncaf\xe9 [closed]
+latin1 log: <200 0 39 LR-- {h} {} GET 48>
+latin1 get-1.0: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ncaf\xe9 [closed]
+latin1 log: <200 0 39 LR-- {h} {} GET 48>
+latin1 get-1.0-keep: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\ncaf\xe9 [open]
+latin1 log: <200 0 39 LR-- {h} {} GET 48>
+latin1 head: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+latin1 log: <200 0 40 LR-- {h} {} HEAD 48>
+latin1 head-1.0-keep: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+latin1 log: <200 0 40 LR-- {h} {} HEAD 48>
+latin1 post: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ncaf\xe9 [open]
+latin1 log: <200 0 58 LR-- {h} {} POST 48>
+latin1 two: HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ncaf\xe9HTTP/1.1 200 OK\r\nx-l: \xe9t\xe9\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ncaf\xe9 [open]
+latin1 log: <200 0 39 LR-- {h} {} GET 48>
+latin1 log: <200 0 39 LR-- {i} {} GET 48>
+conn-close get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 39 LR-- {h} {} GET 54>
+conn-close get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 39 LR-- {h} {} GET 54>
+conn-close get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 39 LR-- {h} {} GET 54>
+conn-close get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 39 LR-- {h} {} GET 54>
+conn-close head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n [closed]
+conn-close log: <200 0 40 LR-- {h} {} HEAD 54>
+conn-close head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n [closed]
+conn-close log: <200 0 40 LR-- {h} {} HEAD 54>
+conn-close post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 58 LR-- {h} {} POST 54>
+conn-close two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+conn-close log: <200 0 39 LR-- {h} {} GET 54>
+format get: HTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/p [open]
+format log: <200 0 39 LR-- {h} {} GET 60>
+format get-close: HTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n/p [closed]
+format log: <200 0 39 LR-- {h} {} GET 60>
+format get-1.0: HTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n/p [closed]
+format log: <200 0 39 LR-- {h} {} GET 60>
+format get-1.0-keep: HTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n/p [open]
+format log: <200 0 39 LR-- {h} {} GET 60>
+format head: HTTP/1.1 200 OK\r\nx-m: HEAD\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+format log: <200 0 40 LR-- {h} {} HEAD 60>
+format head-1.0-keep: HTTP/1.1 200 OK\r\nx-m: HEAD\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+format log: <200 0 40 LR-- {h} {} HEAD 60>
+format post: HTTP/1.1 200 OK\r\nx-m: POST\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/p [open]
+format log: <200 0 58 LR-- {h} {} POST 60>
+format two: HTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/pHTTP/1.1 200 OK\r\nx-m: GET\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/q [open]
+format log: <200 0 39 LR-- {h} {} GET 60>
+format log: <200 0 39 LR-- {i} {} GET 60>
+lf-text get: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ntext [open]
+lf-text log: <200 0 39 LR-- {h} {} GET 66>
+lf-text get-close: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ntext [closed]
+lf-text log: <200 0 39 LR-- {h} {} GET 66>
+lf-text get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ntext [closed]
+lf-text log: <200 0 39 LR-- {h} {} GET 66>
+lf-text get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\ntext [open]
+lf-text log: <200 0 39 LR-- {h} {} GET 66>
+lf-text head: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+lf-text log: <200 0 40 LR-- {h} {} HEAD 66>
+lf-text head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+lf-text log: <200 0 40 LR-- {h} {} HEAD 66>
+lf-text post: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ntext [open]
+lf-text log: <200 0 58 LR-- {h} {} POST 66>
+lf-text two: HTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ntextHTTP/1.1 200 OK\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ntext [open]
+lf-text log: <200 0 39 LR-- {h} {} GET 66>
+lf-text log: <200 0 39 LR-- {i} {} GET 66>
+file get: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\n\r\nfile %[path]\n [open]
+file log: <200 0 39 LR-- {h} {} GET 72>
+file get-close: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nfile %[path]\n [closed]
+file log: <200 0 39 LR-- {h} {} GET 72>
+file get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nfile %[path]\n [closed]
+file log: <200 0 39 LR-- {h} {} GET 72>
+file get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nfile %[path]\n [open]
+file log: <200 0 39 LR-- {h} {} GET 72>
+file head: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\n\r\n [open]
+file log: <200 0 40 LR-- {h} {} HEAD 72>
+file head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+file log: <200 0 40 LR-- {h} {} HEAD 72>
+file post: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\n\r\nfile %[path]\n [open]
+file log: <200 0 58 LR-- {h} {} POST 72>
+file two: HTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\n\r\nfile %[path]\nHTTP/1.1 200 OK\r\ncontent-length: 13\r\ncontent-type: text/plain\r\n\r\nfile %[path]\n [open]
+file log: <200 0 39 LR-- {h} {} GET 72>
+file log: <200 0 39 LR-- {i} {} GET 72>
+lf-file get: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\n\r\npath /p\n [open]
+lf-file log: <200 0 39 LR-- {h} {} GET 78>
+lf-file get-close: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\npath /p\n [closed]
+lf-file log: <200 0 39 LR-- {h} {} GET 78>
+lf-file get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\npath /p\n [closed]
+lf-file log: <200 0 39 LR-- {h} {} GET 78>
+lf-file get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\npath /p\n [open]
+lf-file log: <200 0 39 LR-- {h} {} GET 78>
+lf-file head: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\n\r\n [open]
+lf-file log: <200 0 40 LR-- {h} {} HEAD 78>
+lf-file head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+lf-file log: <200 0 40 LR-- {h} {} HEAD 78>
+lf-file post: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\n\r\npath /p\n [open]
+lf-file log: <200 0 58 LR-- {h} {} POST 78>
+lf-file two: HTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\n\r\npath /p\nHTTP/1.1 200 OK\r\ncontent-length: 8\r\ncontent-type: text/plain\r\n\r\npath /q\n [open]
+lf-file log: <200 0 39 LR-- {h} {} GET 78>
+lf-file log: <200 0 39 LR-- {i} {} GET 78>
+errorfile get: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+errorfile log: <200 0 39 LR-- {h} {} GET 84>
+errorfile get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+errorfile log: <200 0 39 LR-- {h} {} GET 84>
+errorfile get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+errorfile log: <200 0 39 LR-- {h} {} GET 84>
+errorfile get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\nteapot [open]
+errorfile log: <200 0 39 LR-- {h} {} GET 84>
+errorfile head: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\n [open]
+errorfile log: <200 0 40 LR-- {h} {} HEAD 84>
+errorfile head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\n [open]
+errorfile log: <200 0 40 LR-- {h} {} HEAD 84>
+errorfile post: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+errorfile log: <200 0 58 LR-- {h} {} POST 84>
+errorfile two: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapotHTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+errorfile log: <200 0 39 LR-- {h} {} GET 84>
+errorfile log: <200 0 39 LR-- {i} {} GET 84>
+latin1-page get: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\n\r\nte [open]
+latin1-page log: <200 0 39 LR-- {h} {} GET 90>
+latin1-page get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\nconnection: close\r\n\r\nte [closed]
+latin1-page log: <200 0 39 LR-- {h} {} GET 90>
+latin1-page get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\nconnection: close\r\n\r\nte [closed]
+latin1-page log: <200 0 39 LR-- {h} {} GET 90>
+latin1-page get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\nconnection: keep-alive\r\n\r\nte [open]
+latin1-page log: <200 0 39 LR-- {h} {} GET 90>
+latin1-page head: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\n\r\n [open]
+latin1-page log: <200 0 40 LR-- {h} {} HEAD 90>
+latin1-page head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\nconnection: keep-alive\r\n\r\n [open]
+latin1-page log: <200 0 40 LR-- {h} {} HEAD 90>
+latin1-page post: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\n\r\nte [open]
+latin1-page log: <200 0 58 LR-- {h} {} POST 90>
+latin1-page two: HTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\n\r\nteHTTP/1.1 418 Teapot\r\ncontent-length: 2\r\nx-page: \xe9\r\n\r\nte [open]
+latin1-page log: <200 0 39 LR-- {h} {} GET 90>
+latin1-page log: <200 0 39 LR-- {i} {} GET 90>
+empty-page get:  [closed]
+empty-page log: <200 0 39 LR-- {h} {} GET 96>
+empty-page get-close:  [closed]
+empty-page log: <200 0 39 LR-- {h} {} GET 96>
+empty-page get-1.0:  [closed]
+empty-page log: <200 0 39 LR-- {h} {} GET 96>
+empty-page get-1.0-keep:  [closed]
+empty-page log: <200 0 39 LR-- {h} {} GET 96>
+empty-page head:  [closed]
+empty-page log: <200 0 40 LR-- {h} {} HEAD 96>
+empty-page head-1.0-keep:  [closed]
+empty-page log: <200 0 40 LR-- {h} {} HEAD 96>
+empty-page post:  [closed]
+empty-page log: <200 0 58 LR-- {h} {} POST 96>
+empty-page two:  [closed]
+empty-page log: <200 0 39 LR-- {h} {} GET 96>
+default-pages get: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+default-pages log: <503 0 39 LR-- {h} {} GET 103>
+default-pages get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+default-pages log: <503 0 39 LR-- {h} {} GET 103>
+default-pages get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+default-pages log: <503 0 39 LR-- {h} {} GET 103>
+default-pages get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\nteapot [open]
+default-pages log: <503 0 39 LR-- {h} {} GET 103>
+default-pages head: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\n [open]
+default-pages log: <503 0 40 LR-- {h} {} HEAD 103>
+default-pages head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\n [open]
+default-pages log: <503 0 40 LR-- {h} {} HEAD 103>
+default-pages post: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+default-pages log: <503 0 58 LR-- {h} {} POST 103>
+default-pages two: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapotHTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+default-pages log: <503 0 39 LR-- {h} {} GET 103>
+default-pages log: <503 0 39 LR-- {i} {} GET 103>
+http-error get: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ngone [open]
+http-error log: <503 0 39 LR-- {h} {} GET 110>
+http-error get-close: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ngone [closed]
+http-error log: <503 0 39 LR-- {h} {} GET 110>
+http-error get-1.0: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\ngone [closed]
+http-error log: <503 0 39 LR-- {h} {} GET 110>
+http-error get-1.0-keep: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\ngone [open]
+http-error log: <503 0 39 LR-- {h} {} GET 110>
+http-error head: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+http-error log: <503 0 40 LR-- {h} {} HEAD 110>
+http-error head-1.0-keep: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+http-error log: <503 0 40 LR-- {h} {} HEAD 110>
+http-error post: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ngone [open]
+http-error log: <503 0 58 LR-- {h} {} POST 110>
+http-error two: HTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ngoneHTTP/1.1 503 Service Unavailable\r\nx-a: b\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\ngone [open]
+http-error log: <503 0 39 LR-- {h} {} GET 110>
+http-error log: <503 0 39 LR-- {i} {} GET 110>
+too-big get: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+too-big log: <500 0 39 LR-- {h} {} GET 116>
+too-big get-close: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [closed]
+too-big log: <500 0 39 LR-- {h} {} GET 116>
+too-big get-1.0: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [closed]
+too-big log: <500 0 39 LR-- {h} {} GET 116>
+too-big get-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+too-big log: <500 0 39 LR-- {h} {} GET 116>
+too-big head: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n [open]
+too-big log: <500 0 40 LR-- {h} {} HEAD 116>
+too-big head-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n [open]
+too-big log: <500 0 40 LR-- {h} {} HEAD 116>
+too-big post: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+too-big log: <500 0 58 LR-- {h} {} POST 116>
+too-big two: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\nHTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+too-big log: <500 0 39 LR-- {h} {} GET 116>
+too-big log: <500 0 39 LR-- {i} {} GET 116>
+just-fits get: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\n\r\n<a*16229> [open]
+just-fits log: <200 0 39 LR-- {h} {} GET 122>
+just-fits get-close: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n<a*16229> [closed]
+just-fits log: <200 0 39 LR-- {h} {} GET 122>
+just-fits get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n<a*16229> [closed]
+just-fits log: <200 0 39 LR-- {h} {} GET 122>
+just-fits get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n<a*16229> [open]
+just-fits log: <200 0 39 LR-- {h} {} GET 122>
+just-fits head: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\n\r\n [open]
+just-fits log: <200 0 40 LR-- {h} {} HEAD 122>
+just-fits head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+just-fits log: <200 0 40 LR-- {h} {} HEAD 122>
+just-fits post: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\n\r\n<a*16229> [open]
+just-fits log: <200 0 58 LR-- {h} {} POST 122>
+just-fits two: HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\n\r\n<a*16229>HTTP/1.1 200 OK\r\ncontent-length: 16229\r\ncontent-type: text/plain\r\n\r\n<a*16229> [open]
+just-fits log: <200 0 39 LR-- {h} {} GET 122>
+just-fits log: <200 0 39 LR-- {i} {} GET 122>
+httpclose get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 39 LR-- {h} {} GET 129>
+httpclose get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 39 LR-- {h} {} GET 129>
+httpclose get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 39 LR-- {h} {} GET 129>
+httpclose get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 39 LR-- {h} {} GET 129>
+httpclose head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n [closed]
+httpclose log: <200 0 40 LR-- {h} {} HEAD 129>
+httpclose head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n [closed]
+httpclose log: <200 0 40 LR-- {h} {} HEAD 129>
+httpclose post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 58 LR-- {h} {} POST 129>
+httpclose two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+httpclose log: <200 0 39 LR-- {h} {} GET 129>
+case-adjust get: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+case-adjust log: <200 0 39 LR-- {h} {} GET 136>
+case-adjust get-close: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+case-adjust log: <200 0 39 LR-- {h} {} GET 136>
+case-adjust get-1.0: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+case-adjust log: <200 0 39 LR-- {h} {} GET 136>
+case-adjust get-1.0-keep: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nok [open]
+case-adjust log: <200 0 39 LR-- {h} {} GET 136>
+case-adjust head: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+case-adjust log: <200 0 40 LR-- {h} {} HEAD 136>
+case-adjust head-1.0-keep: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+case-adjust log: <200 0 40 LR-- {h} {} HEAD 136>
+case-adjust post: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+case-adjust log: <200 0 58 LR-- {h} {} POST 136>
+case-adjust two: HTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nokHTTP/1.1 200 OK\r\nX-MiXeD: a\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+case-adjust log: <200 0 39 LR-- {h} {} GET 136>
+case-adjust log: <200 0 39 LR-- {i} {} GET 136>
+after-response get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\n\r\nok [open]
+after-response log: <200 0 39 LR-- {h} {} GET 143>
+after-response get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\nconnection: close\r\n\r\nok [closed]
+after-response log: <200 0 39 LR-- {h} {} GET 143>
+after-response get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\nconnection: close\r\n\r\nok [closed]
+after-response log: <200 0 39 LR-- {h} {} GET 143>
+after-response get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\nconnection: keep-alive\r\n\r\nok [open]
+after-response log: <200 0 39 LR-- {h} {} GET 143>
+after-response head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\n\r\n [open]
+after-response log: <200 0 40 LR-- {h} {} HEAD 143>
+after-response head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\nconnection: keep-alive\r\n\r\n [open]
+after-response log: <200 0 40 LR-- {h} {} HEAD 143>
+after-response post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\n\r\nok [open]
+after-response log: <200 0 58 LR-- {h} {} POST 143>
+after-response two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\n\r\nokHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: 200\r\n\r\nok [open]
+after-response log: <200 0 39 LR-- {h} {} GET 143>
+after-response log: <200 0 39 LR-- {i} {} GET 143>
+after-status get: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+after-status log: <201 0 39 LR-- {h} {} GET 150>
+after-status get-close: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+after-status log: <201 0 39 LR-- {h} {} GET 150>
+after-status get-1.0: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nok [closed]
+after-status log: <201 0 39 LR-- {h} {} GET 150>
+after-status get-1.0-keep: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nok [open]
+after-status log: <201 0 39 LR-- {h} {} GET 150>
+after-status head: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+after-status log: <201 0 40 LR-- {h} {} HEAD 150>
+after-status head-1.0-keep: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+after-status log: <201 0 40 LR-- {h} {} HEAD 150>
+after-status post: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+after-status log: <201 0 58 LR-- {h} {} POST 150>
+after-status two: HTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nokHTTP/1.1 201 Created\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nok [open]
+after-status log: <201 0 39 LR-- {h} {} GET 150>
+after-status log: <201 0 39 LR-- {i} {} GET 150>
+deny get: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [open]
+deny log: <403 0 39 PR-- {h} {} GET 156>
+deny get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [closed]
+deny log: <403 0 39 PR-- {h} {} GET 156>
+deny get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [closed]
+deny log: <403 0 39 PR-- {h} {} GET 156>
+deny get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [open]
+deny log: <403 0 39 PR-- {h} {} GET 156>
+deny head: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n [open]
+deny log: <403 0 40 PR-- {h} {} HEAD 156>
+deny head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n [open]
+deny log: <403 0 40 PR-- {h} {} HEAD 156>
+deny post: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [open]
+deny log: <403 0 58 PR-- {h} {} POST 156>
+deny two: HTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\nHTTP/1.1 403 Forbidden\r\ncontent-length: 93\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>\n [open]
+deny log: <403 0 39 PR-- {h} {} GET 156>
+deny log: <403 0 39 PR-- {i} {} GET 156>
+deny-string get: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nslow [open]
+deny-string log: <429 0 39 PR-- {h} {} GET 162>
+deny-string get-close: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nslow [closed]
+deny-string log: <429 0 39 PR-- {h} {} GET 162>
+deny-string get-1.0: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nslow [closed]
+deny-string log: <429 0 39 PR-- {h} {} GET 162>
+deny-string get-1.0-keep: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nslow [open]
+deny-string log: <429 0 39 PR-- {h} {} GET 162>
+deny-string head: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+deny-string log: <429 0 40 PR-- {h} {} HEAD 162>
+deny-string head-1.0-keep: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+deny-string log: <429 0 40 PR-- {h} {} HEAD 162>
+deny-string post: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nslow [open]
+deny-string log: <429 0 58 PR-- {h} {} POST 162>
+deny-string two: HTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nslowHTTP/1.1 429 Too Many Requests\r\nretry-after: 5\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nslow [open]
+deny-string log: <429 0 39 PR-- {h} {} GET 162>
+deny-string log: <429 0 39 PR-- {i} {} GET 162>
+deny-format get: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/p [open]
+deny-format log: <429 0 39 PR-- {h} {} GET 168>
+deny-format get-close: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n/p [closed]
+deny-format log: <429 0 39 PR-- {h} {} GET 168>
+deny-format get-1.0: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n/p [closed]
+deny-format log: <429 0 39 PR-- {h} {} GET 168>
+deny-format get-1.0-keep: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n/p [open]
+deny-format log: <429 0 39 PR-- {h} {} GET 168>
+deny-format head: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+deny-format log: <429 0 40 PR-- {h} {} HEAD 168>
+deny-format head-1.0-keep: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+deny-format log: <429 0 40 PR-- {h} {} HEAD 168>
+deny-format post: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/p [open]
+deny-format log: <429 0 58 PR-- {h} {} POST 168>
+deny-format two: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/pHTTP/1.1 429 Too Many Requests\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n/q [open]
+deny-format log: <429 0 39 PR-- {h} {} GET 168>
+deny-format log: <429 0 39 PR-- {i} {} GET 168>
+deny-page get: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+deny-page log: <400 0 39 PR-- {h} {} GET 174>
+deny-page get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+deny-page log: <400 0 39 PR-- {h} {} GET 174>
+deny-page get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+deny-page log: <400 0 39 PR-- {h} {} GET 174>
+deny-page get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\nteapot [open]
+deny-page log: <400 0 39 PR-- {h} {} GET 174>
+deny-page head: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\n [open]
+deny-page log: <400 0 40 PR-- {h} {} HEAD 174>
+deny-page head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\n [open]
+deny-page log: <400 0 40 PR-- {h} {} HEAD 174>
+deny-page post: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+deny-page log: <400 0 58 PR-- {h} {} POST 174>
+deny-page two: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapotHTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+deny-page log: <400 0 39 PR-- {h} {} GET 174>
+deny-page log: <400 0 39 PR-- {i} {} GET 174>
+deny-after get: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\n\r\nno [open]
+deny-after log: <403 0 39 PR-- {h} {} GET 181>
+deny-after get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\nconnection: close\r\n\r\nno [closed]
+deny-after log: <403 0 39 PR-- {h} {} GET 181>
+deny-after get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\nconnection: close\r\n\r\nno [closed]
+deny-after log: <403 0 39 PR-- {h} {} GET 181>
+deny-after get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\nconnection: keep-alive\r\n\r\nno [open]
+deny-after log: <403 0 39 PR-- {h} {} GET 181>
+deny-after head: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\n\r\n [open]
+deny-after log: <403 0 40 PR-- {h} {} HEAD 181>
+deny-after head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\nconnection: keep-alive\r\n\r\n [open]
+deny-after log: <403 0 40 PR-- {h} {} HEAD 181>
+deny-after post: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\n\r\nno [open]
+deny-after log: <403 0 58 PR-- {h} {} POST 181>
+deny-after two: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\n\r\nnoHTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-after: yes\r\n\r\nno [open]
+deny-after log: <403 0 39 PR-- {h} {} GET 181>
+deny-after log: <403 0 39 PR-- {i} {} GET 181>
+deny-case get: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+deny-case log: <403 0 39 PR-- {h} {} GET 188>
+deny-case get-close: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nno [closed]
+deny-case log: <403 0 39 PR-- {h} {} GET 188>
+deny-case get-1.0: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nno [closed]
+deny-case log: <403 0 39 PR-- {h} {} GET 188>
+deny-case get-1.0-keep: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nno [open]
+deny-case log: <403 0 39 PR-- {h} {} GET 188>
+deny-case head: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+deny-case log: <403 0 40 PR-- {h} {} HEAD 188>
+deny-case head-1.0-keep: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+deny-case log: <403 0 40 PR-- {h} {} HEAD 188>
+deny-case post: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+deny-case log: <403 0 58 PR-- {h} {} POST 188>
+deny-case two: HTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nnoHTTP/1.1 403 Forbidden\r\nContent-LENGTH: 2\r\ncontent-type: text/plain\r\n\r\nno [open]
+deny-case log: <403 0 39 PR-- {h} {} GET 188>
+deny-case log: <403 0 39 PR-- {i} {} GET 188>
+deny-too-big get: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+deny-too-big log: <500 0 39 PR-- {h} {} GET 194>
+deny-too-big get-close: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [closed]
+deny-too-big log: <500 0 39 PR-- {h} {} GET 194>
+deny-too-big get-1.0: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [closed]
+deny-too-big log: <500 0 39 PR-- {h} {} GET 194>
+deny-too-big get-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+deny-too-big log: <500 0 39 PR-- {h} {} GET 194>
+deny-too-big head: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n [open]
+deny-too-big log: <500 0 40 PR-- {h} {} HEAD 194>
+deny-too-big head-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n [open]
+deny-too-big log: <500 0 40 PR-- {h} {} HEAD 194>
+deny-too-big post: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+deny-too-big log: <500 0 58 PR-- {h} {} POST 194>
+deny-too-big two: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\nHTTP/1.1 500 Internal Server Error\r\ncontent-length: 97\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>500 Internal Server Error</h1>\nAn internal server error occurred.\n</body></html>\n [open]
+deny-too-big log: <500 0 39 PR-- {h} {} GET 194>
+deny-too-big log: <500 0 39 PR-- {i} {} GET 194>
+deny-400 get: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 39 PR-- {h} {} GET 200>
+deny-400 get-close: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 39 PR-- {h} {} GET 200>
+deny-400 get-1.0: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 39 PR-- {h} {} GET 200>
+deny-400 get-1.0-keep: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 39 PR-- {h} {} GET 200>
+deny-400 head: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n [closed]
+deny-400 log: <400 0 40 PR-- {h} {} HEAD 200>
+deny-400 head-1.0-keep: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n [closed]
+deny-400 log: <400 0 40 PR-- {h} {} HEAD 200>
+deny-400 post: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 58 PR-- {h} {} POST 200>
+deny-400 two: HTTP/1.1 400 Bad request\r\ncontent-length: 90\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>400 Bad request</h1>\nYour browser sent an invalid request.\n</body></html>\n [closed]
+deny-400 log: <400 0 39 PR-- {h} {} GET 200>
+tarpit get: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nwait [open]
+tarpit log: <500 0 39 PT-- {h} {} GET 207>
+tarpit get-close: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nwait [closed]
+tarpit log: <500 0 39 PT-- {h} {} GET 207>
+tarpit get-1.0: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nwait [closed]
+tarpit log: <500 0 39 PT-- {h} {} GET 207>
+tarpit get-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nwait [open]
+tarpit log: <500 0 39 PT-- {h} {} GET 207>
+tarpit head: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+tarpit log: <500 0 40 PT-- {h} {} HEAD 207>
+tarpit head-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+tarpit log: <500 0 40 PT-- {h} {} HEAD 207>
+tarpit post: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nwait [open]
+tarpit log: <500 0 58 PT-- {h} {} POST 207>
+tarpit two: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nwaitHTTP/1.1 500 Internal Server Error\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nwait [open]
+tarpit log: <500 0 39 PT-- {h} {} GET 207>
+tarpit log: <500 0 39 PT-- {i} {} GET 207>
+tarpit-plain get: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [open]
+tarpit-plain log: <429 0 39 PT-- {h} {} GET 214>
+tarpit-plain get-close: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [closed]
+tarpit-plain log: <429 0 39 PT-- {h} {} GET 214>
+tarpit-plain get-1.0: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [closed]
+tarpit-plain log: <429 0 39 PT-- {h} {} GET 214>
+tarpit-plain get-1.0-keep: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [open]
+tarpit-plain log: <429 0 39 PT-- {h} {} GET 214>
+tarpit-plain head: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n [open]
+tarpit-plain log: <429 0 40 PT-- {h} {} HEAD 214>
+tarpit-plain head-1.0-keep: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\nconnection: keep-alive\r\n\r\n [open]
+tarpit-plain log: <429 0 40 PT-- {h} {} HEAD 214>
+tarpit-plain post: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [open]
+tarpit-plain log: <429 0 58 PT-- {h} {} POST 214>
+tarpit-plain two: HTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\nHTTP/1.1 429 Too Many Requests\r\ncontent-length: 117\r\ncache-control: no-cache\r\ncontent-type: text/html\r\n\r\n<html><body><h1>429 Too Many Requests</h1>\nYou have sent too many requests in a given amount of time.\n</body></html>\n [open]
+tarpit-plain log: <429 0 39 PT-- {h} {} GET 214>
+tarpit-plain log: <429 0 39 PT-- {i} {} GET 214>
+tarpit-format get: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n [open]
+tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
+tarpit-format get-close: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
+tarpit-format get-1.0: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n [closed]
+tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
+tarpit-format get-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
+tarpit-format head: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n [open]
+tarpit-format log: <500 0 40 PT-- {h} {} HEAD 221>
+tarpit-format head-1.0-keep: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: keep-alive\r\n\r\n [open]
+tarpit-format log: <500 0 40 PT-- {h} {} HEAD 221>
+tarpit-format post: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n [open]
+tarpit-format log: <500 0 58 PT-- {h} {} POST 221>
+tarpit-format two: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\nHTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n [open]
+tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
+tarpit-format log: <500 0 39 PT-- {i} {} GET 221>
+in-backend get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbe [closed]
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbe [closed]
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nbe [open]
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
+in-backend log: <200 0 40 LR-- {h} {} HEAD 255>
+in-backend head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend log: <200 0 40 LR-- {h} {} HEAD 255>
+in-backend post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
+in-backend log: <200 0 58 LR-- {h} {} POST 255>
+in-backend two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbeHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend log: <200 0 39 LR-- {i} {} GET 255>
+in-backend-after get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: close\r\n\r\nbe [closed]
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: close\r\n\r\nbe [closed]
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: keep-alive\r\n\r\nbe [open]
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\n [open]
+in-backend-after log: <200 0 40 LR-- {h} {} HEAD 255>
+in-backend-after head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-after log: <200 0 40 LR-- {h} {} HEAD 255>
+in-backend-after post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
+in-backend-after log: <200 0 58 LR-- {h} {} POST 255>
+in-backend-after two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbeHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after log: <200 0 39 LR-- {i} {} GET 255>
+in-backend-own-after get: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: close\r\n\r\nbe [closed]
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: close\r\n\r\nbe [closed]
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: keep-alive\r\n\r\nbe [open]
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after head: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\n [open]
+in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 258>
+in-backend-own-after head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 258>
+in-backend-own-after post: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
+in-backend-own-after log: <403 0 58 PR-- {h} {} POST 258>
+in-backend-own-after two: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbeHTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after log: <403 0 39 PR-- {i} {} GET 258>
+in-backend-page get: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page head: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\n [open]
+in-backend-page log: <403 0 40 PR-- {h} {} HEAD 260>
+in-backend-page head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-page log: <403 0 40 PR-- {h} {} HEAD 260>
+in-backend-page post: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 58 PR-- {h} {} POST 260>
+in-backend-page two: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapotHTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page log: <403 0 39 PR-- {i} {} GET 260>
+in-backend-own-page get: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmine [closed]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmine [closed]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page head: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+in-backend-own-page log: <403 0 40 PR-- {h} {} HEAD 263>
+in-backend-own-page head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-own-page log: <403 0 40 PR-- {h} {} HEAD 263>
+in-backend-own-page post: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 58 PR-- {h} {} POST 263>
+in-backend-own-page two: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmineHTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page log: <403 0 39 PR-- {i} {} GET 263>
+stat string FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat nothing FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat no-content FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat hdrs FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=9
+stat percent FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat latin1 FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat conn-close FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=9 hrsp_2xx=8 hrsp_4xx=1 hrsp_5xx=0 intercepted=8
+stat format FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat lf-text FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat file FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat lf-file FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat errorfile FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat latin1-page FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat empty-page FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=9 hrsp_2xx=8 hrsp_4xx=1 hrsp_5xx=0 intercepted=8
+stat default-pages FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=9
+stat http-error FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=9
+stat too-big FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=0
+stat just-fits FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat httpclose FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=9 hrsp_2xx=8 hrsp_4xx=1 hrsp_5xx=0 intercepted=8
+stat case-adjust FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat after-response FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat after-status FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
+stat deny FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-string FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-format FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-page FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-after FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-case FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat deny-too-big FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=0
+stat deny-400 FRONTEND: bout=0 dreq=8 ereq=1 eresp= req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=0
+stat tarpit FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=0
+stat tarpit-plain FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat tarpit-format FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=1 hrsp_5xx=9 intercepted=0
+stat in-backend FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=0
+stat in-backend-after FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=0
+stat in-backend-own-after FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat in-backend-page FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat in-backend-own-page FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat b BACKEND: bout=0 dreq=0 ereq= eresp=0 req_tot=18 hrsp_2xx=18 hrsp_4xx=0 hrsp_5xx=0 intercepted=
+stat b2 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=
+stat b3 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=
+stat b4 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=
