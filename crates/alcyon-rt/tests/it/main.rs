@@ -34,6 +34,7 @@ mod h1_lowercase_headers;
 mod hash_balance_factor;
 mod hash_preserve_affinity_maxqueue;
 mod queue_of_a_server;
+mod proxy_header_redispatch;
 mod host_name;
 mod http_check_disable_on_404;
 mod http_check_expect_status_code;

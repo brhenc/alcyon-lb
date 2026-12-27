@@ -14154,9 +14154,19 @@ fn set_target<S: StreamSlot>(s: &mut S, target: SocketAddr) {
     s.core_mut().set_bc_idle(false);
 }
 
+/// The PROXY header of server `srv`, if its line asks for one, put ahead of the request for a
+/// new connection to it. A connect that is tried again finds the header of the server it was
+/// first meant for: that one goes, also when the server is the same (a TLS transport has
+/// taken it along).
 fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, srv: Option<usize>) {
-    if sess.flags.has(sess_flags::SEND_PROXY_PREPENDED) {
-        return;
+    if sess.flags.take(sess_flags::SEND_PROXY_PREPENDED) {
+        let old = std::mem::take(&mut sess.send_proxy_header);
+        if !old.is_empty() && sess.req.readable().starts_with(&old) {
+            sess.req.consume(old.len());
+            if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
+                *left = left.saturating_sub(old.len());
+            }
+        }
     }
     let before = sess.req.len();
     prepend_send_proxy(fe, proxy, proxies, sess, srv);
@@ -14165,11 +14175,11 @@ fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::T
     // `\r\n\r\n`, which read as the end of a head four bytes in.
     let added = sess.req.len() - before;
     if added > 0 {
-        if let Some(t) = sess.core.strm.txn.as_mut() {
-            if let MsgState::Head { left: 0, body } = t.req {
-                let head = crate::proxy::find_eoh(&sess.core.req.readable()[added..]).map_or(0, |(h, e)| h + e);
-                t.req = MsgState::Head { left: added + head, body };
+        if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
+            if *left == 0 {
+                *left = crate::proxy::find_eoh(&sess.core.req.readable()[added..]).map_or(0, |(h, e)| h + e);
             }
+            *left += added;
         }
     }
 }
