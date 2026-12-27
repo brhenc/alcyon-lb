@@ -64,7 +64,7 @@ fn a_server_maxqueue_limit_loads_and_reaches_the_ast() {
     // No argument at all: refused, as in `HAProxy` (`expect_integer`).
     assert_eq!(
         refusal("backend b\n server s 127.0.0.1:1 maxqueue\n"),
-        "'server s' : 'maxqueue' expects an integer argument."
+        "'server b/s' : 'maxqueue' expects an integer argument."
     );
     assert_eq!(
         refusal("backend b\n default-server maxqueue\n"),

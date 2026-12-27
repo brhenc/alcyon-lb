@@ -136,7 +136,7 @@ fn a_server_reset_behind_a_full_buffer_delivers_what_the_proxy_holds() {
     // The readiness probe's server connection waits too: let it go first.
     let _ = sent_rx.recv_timeout(Duration::from_secs(5));
     go_tx.send(()).ok();
-    let fd = rustix::net::socket_with(AddressFamily::INET, SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None).expect("socket");
+    let fd = crate::common::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
     rustix::net::sockopt::set_socket_recv_buffer_size(&fd, 4096).expect("SO_RCVBUF");
     let std::net::SocketAddr::V4(v4) = fe else { panic!("v4") };
     rustix::net::connect_v4(&fd, &v4).expect("connect");
@@ -159,6 +159,15 @@ fn a_server_reset_behind_a_full_buffer_delivers_what_the_proxy_holds() {
         thread::sleep(Duration::from_millis(100));
         s.write_all(b"again")
     });
+    // A write that arrives between the proxy's shutdown() and its close() gets no reset on a BSD.
+    let late = if cfg!(target_os = "linux") {
+        late
+    } else {
+        late.and_then(|()| {
+            thread::sleep(Duration::from_millis(100));
+            s.write_all(b"more")
+        })
+    };
     common::stop(&mut child);
     let log = log.join().expect("log");
     let line = log.lines().rev().find(|l| l.contains(" be/s1 ")).unwrap_or_else(|| panic!("no log line: {log}"));

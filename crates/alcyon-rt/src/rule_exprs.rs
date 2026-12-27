@@ -203,9 +203,11 @@ pub fn response_part(fetch: &str) -> Option<&'static str> {
 pub fn checkpoint_part(kw: &str, action: &str, fetch: &str, has_backend: bool) -> Option<&'static str> {
     match kw {
         "http-request" | "tcp-request content" => {
+            // `http-request capture` is frontend-only (`SMP_VAL_FE_HRQ_HDR`), even in `defaults`.
+            let has_be = has_backend && !(kw == "http-request" && action == "capture");
             response_part(fetch)
                 .or_else(|| server_part(fetch))
-                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                .or_else(|| if has_be { None } else { backend_part(fetch) })
         }
         // The `content` checkpoint runs once the request's first bytes are in,
         // which is the head in `mode http`: `req.timer.tq` and the `txn.timer.*`
@@ -232,7 +234,7 @@ pub fn checkpoint_part(kw: &str, action: &str, fetch: &str, has_backend: bool) -
             response_part(fetch)
                 .or_else(|| server_part(fetch))
                 .or_else(|| tcp_request_part(fetch))
-                .or_else(|| if has_backend { None } else { backend_part(fetch) })
+                .or_else(|| backend_part(fetch))
                 .or(request)
                 .or(client_side)
         }
@@ -832,9 +834,18 @@ fn validate_rule_exprs_line(
     line: &Cell<Option<NonZeroU32>>,
 ) -> Result<(), String> {
     let mut sections = Vec::new();
-    if let Some(d) = &config.defaults {
+    let mut defaults_req_lines = std::collections::HashSet::new();
+    let mut defaults_tcp_lines = std::collections::HashSet::new();
+    for d in config.defaults_sections.iter().chain(config.defaults.iter().filter(|d| d.name.is_none())) {
+        for r in &d.http_req_rules {
+            defaults_req_lines.insert(r.line);
+        }
+        for r in &d.tcp_req_content_rules {
+            defaults_tcp_lines.insert(r.line);
+        }
+        let what = d.name.as_deref().map_or_else(|| "defaults section".to_string(), |n| format!("defaults '{n}'"));
         sections.push(Section {
-            what: "defaults section".to_string(),
+            what,
             at: Where { section: SectionKind::Defaults, proxy: d.name.as_deref() },
             http_req: &d.http_req_rules,
             http_res: &d.http_res_rules,
@@ -859,15 +870,27 @@ fn validate_rule_exprs_line(
         });
     }
     for f in &config.frontends {
+        // Rules inherited from a `defaults` section were validated with that `defaults` section's
+        // capabilities (`PR_CAP_DEF | PR_CAP_LISTEN`), matching HAProxy (`src/cfgparse-listen.c`).
+        let http_req_own = f
+            .http_req_rules
+            .iter()
+            .position(|r| !defaults_req_lines.contains(&r.line))
+            .unwrap_or(f.http_req_rules.len());
+        let tcp_content_own = f
+            .tcp_req_content_rules
+            .iter()
+            .position(|r| !defaults_tcp_lines.contains(&r.line))
+            .unwrap_or(f.tcp_req_content_rules.len());
         sections.push(Section {
             what: format!("frontend '{}'", f.name),
             at: Where { section: SectionKind::Frontend, proxy: Some(&f.name) },
-            http_req: &f.http_req_rules,
+            http_req: &f.http_req_rules[http_req_own..],
             http_res: &f.http_res_rules,
             http_after_res: &f.http_after_res_rules,
             tcp_conn: &f.tcp_req_conn_rules,
             tcp_session: &f.tcp_req_session_rules,
-            tcp_content: &f.tcp_req_content_rules,
+            tcp_content: &f.tcp_req_content_rules[tcp_content_own..],
             tcp_res_content: &[],
         });
     }
@@ -1133,12 +1156,8 @@ fn validate_spoe_args(config: &Config, registry: &Registry) -> Result<(), String
         for filter in &fe.spoe_filters {
             for message in &filter.messages {
                 for arg in &message.args {
-                    let head = arg.fetch.split(['(', ' ', '\t']).next().unwrap_or("");
-                    if Expr::parse_syntax(&arg.fetch).is_err() || !registry.has_fetch(head) {
-                        return Err(format!(
-                            "'args': unknown fetch method '{head}'."
-                        ));
-                    }
+                    check_sample_expr(&arg.fetch, registry)
+                        .map_err(|e| format!("'args': {e}."))?;
                 }
             }
         }
@@ -1235,6 +1254,7 @@ fn cond_fetch_conflicts(keyword: &str, where_: CondWhere) -> bool {
             matches!(fetch, "method" | "req.ver" | "req.proto_http")
                 || request_part(fetch, true).is_some()
                 || response_part(fetch).is_some()
+                || backend_part(fetch).is_some()
         }
         // `SMP_VAL_FE_REQ_CNT` carries `SMP_USE_HRQHV`: only the response's samples conflict.
         CondWhere::ReqCnt => response_part(fetch).is_some(),
@@ -1524,61 +1544,112 @@ fn http_section_cond_warnings(
 #[must_use]
 pub fn cond_warnings(config: &Config) -> Vec<(u32, String, WarnStyle)> {
     let mut out = Vec::new();
+    let mut def_conn = std::collections::HashSet::new();
+    let mut def_sess = std::collections::HashSet::new();
+    let mut def_treq = std::collections::HashSet::new();
+    let mut def_tres = std::collections::HashSet::new();
+    let mut def_hreq = std::collections::HashSet::new();
+    let mut def_hres = std::collections::HashSet::new();
+    let mut def_hafter = std::collections::HashSet::new();
+    for d in &config.defaults_sections {
+        for r in &d.tcp_req_conn_rules { def_conn.insert(r.line); }
+        for r in &d.tcp_req_session_rules { def_sess.insert(r.line); }
+        for r in &d.tcp_req_content_rules { def_treq.insert(r.line); }
+        for r in &d.tcp_res_content_rules { def_tres.insert(r.line); }
+        for r in &d.http_req_rules { def_hreq.insert(r.line); }
+        for r in &d.http_res_rules { def_hres.insert(r.line); }
+        for r in &d.http_after_res_rules { def_hafter.insert(r.line); }
+        out.extend(section_cond_warnings(
+            "frontend",
+            "backend",
+            &[],
+            &d.tcp_req_conn_rules,
+            &d.tcp_req_session_rules,
+            &d.tcp_req_content_rules,
+            &d.tcp_res_content_rules,
+        ));
+        out.extend(http_section_cond_warnings(
+            "defaults",
+            &[],
+            true,
+            &d.http_req_rules,
+            &d.http_res_rules,
+            &d.http_after_res_rules,
+        ));
+    }
     for f in &config.frontends {
+        let c0 = f.tcp_req_conn_rules.iter().position(|r| !def_conn.contains(&r.line)).unwrap_or(f.tcp_req_conn_rules.len());
+        let s0 = f.tcp_req_session_rules.iter().position(|r| !def_sess.contains(&r.line)).unwrap_or(f.tcp_req_session_rules.len());
+        let t0 = f.tcp_req_content_rules.iter().position(|r| !def_treq.contains(&r.line)).unwrap_or(f.tcp_req_content_rules.len());
+        let hr0 = f.http_req_rules.iter().position(|r| !def_hreq.contains(&r.line)).unwrap_or(f.http_req_rules.len());
+        let hs0 = f.http_res_rules.iter().position(|r| !def_hres.contains(&r.line)).unwrap_or(f.http_res_rules.len());
+        let ha0 = f.http_after_res_rules.iter().position(|r| !def_hafter.contains(&r.line)).unwrap_or(f.http_after_res_rules.len());
         out.extend(section_cond_warnings(
             "frontend",
             "frontend",
             &f.acls,
-            &f.tcp_req_conn_rules,
-            &f.tcp_req_session_rules,
-            &f.tcp_req_content_rules,
+            &f.tcp_req_conn_rules[c0..],
+            &f.tcp_req_session_rules[s0..],
+            &f.tcp_req_content_rules[t0..],
             &[],
         ));
         out.extend(http_section_cond_warnings(
             "frontend",
             &f.acls,
             false,
-            &f.http_req_rules,
-            &f.http_res_rules,
-            &f.http_after_res_rules,
+            &f.http_req_rules[hr0..],
+            &f.http_res_rules[hs0..],
+            &f.http_after_res_rules[ha0..],
         ));
     }
     for b in &config.backends {
+        let t0 = b.tcp_req_content_rules.iter().position(|r| !def_treq.contains(&r.line)).unwrap_or(b.tcp_req_content_rules.len());
+        let tr0 = b.tcp_res_content_rules.iter().position(|r| !def_tres.contains(&r.line)).unwrap_or(b.tcp_res_content_rules.len());
+        let hr0 = b.http_req_rules.iter().position(|r| !def_hreq.contains(&r.line)).unwrap_or(b.http_req_rules.len());
+        let hs0 = b.http_res_rules.iter().position(|r| !def_hres.contains(&r.line)).unwrap_or(b.http_res_rules.len());
+        let ha0 = b.http_after_res_rules.iter().position(|r| !def_hafter.contains(&r.line)).unwrap_or(b.http_after_res_rules.len());
         out.extend(section_cond_warnings(
             "backend",
             "backend",
             &b.acls,
             &[],
             &[],
-            &b.tcp_req_content_rules,
-            &b.tcp_res_content_rules,
+            &b.tcp_req_content_rules[t0..],
+            &b.tcp_res_content_rules[tr0..],
         ));
         out.extend(http_section_cond_warnings(
             "backend",
             &b.acls,
             true,
-            &b.http_req_rules,
-            &b.http_res_rules,
-            &b.http_after_res_rules,
+            &b.http_req_rules[hr0..],
+            &b.http_res_rules[hs0..],
+            &b.http_after_res_rules[ha0..],
         ));
     }
     for l in &config.listens {
+        let c0 = l.tcp_req_conn_rules.iter().position(|r| !def_conn.contains(&r.line)).unwrap_or(l.tcp_req_conn_rules.len());
+        let s0 = l.tcp_req_session_rules.iter().position(|r| !def_sess.contains(&r.line)).unwrap_or(l.tcp_req_session_rules.len());
+        let t0 = l.tcp_req_content_rules.iter().position(|r| !def_treq.contains(&r.line)).unwrap_or(l.tcp_req_content_rules.len());
+        let tr0 = l.tcp_res_content_rules.iter().position(|r| !def_tres.contains(&r.line)).unwrap_or(l.tcp_res_content_rules.len());
+        let hr0 = l.http_req_rules.iter().position(|r| !def_hreq.contains(&r.line)).unwrap_or(l.http_req_rules.len());
+        let hs0 = l.http_res_rules.iter().position(|r| !def_hres.contains(&r.line)).unwrap_or(l.http_res_rules.len());
+        let ha0 = l.http_after_res_rules.iter().position(|r| !def_hafter.contains(&r.line)).unwrap_or(l.http_after_res_rules.len());
         out.extend(section_cond_warnings(
             "frontend",
             "backend",
             &l.acls,
-            &l.tcp_req_conn_rules,
-            &l.tcp_req_session_rules,
-            &l.tcp_req_content_rules,
-            &l.tcp_res_content_rules,
+            &l.tcp_req_conn_rules[c0..],
+            &l.tcp_req_session_rules[s0..],
+            &l.tcp_req_content_rules[t0..],
+            &l.tcp_res_content_rules[tr0..],
         ));
         out.extend(http_section_cond_warnings(
             "listen",
             &l.acls,
             true,
-            &l.http_req_rules,
-            &l.http_res_rules,
-            &l.http_after_res_rules,
+            &l.http_req_rules[hr0..],
+            &l.http_res_rules[hs0..],
+            &l.http_after_res_rules[ha0..],
         ));
     }
     out
@@ -1615,15 +1686,33 @@ pub fn validate_pool_conn_name(config: &Config, registry: &Registry) -> Result<(
 /// # Errors
 /// The first `acl` line that does not compile, with its proxy and ACL named.
 pub fn validate_acls(config: &Config) -> Result<(), String> {
+    let mut read: Vec<(usize, &str, String)> = Vec::new();
     let listens = config.listens.iter().map(|l| ("proxy", &l.name, &l.acls));
     let frontends = config.frontends.iter().map(|f| ("frontend", &f.name, &f.acls));
     let backends = config.backends.iter().map(|b| ("backend", &b.name, &b.acls));
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
-            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| {
-                format!("error detected in {kind} '{name}' while parsing ACL '{}' : {e}", rule.name)
-            })?;
+            let place = format!("error detected in {kind} '{name}' while parsing ACL '{}'", rule.name);
+            alcyon_sample::Expr::parse_acl(&rule.expr).map_err(|e| format!("{place} : {e}"))?;
+            read.push((rule.origin.map_or(0, |o| o.line), &rule.expr, place));
         }
+    }
+    for r in &config.sample_refs {
+        if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
+            let place = format!("error detected while parsing an '{}' condition", r.directive);
+            alcyon_sample::Expr::parse_acl(full).map_err(|e| format!("{place} : {e}"))?;
+            read.push((r.line, full, place));
+        }
+    }
+    // The ids of `-u`, in the order the configuration is written: whether `-1` is free depends
+    // on what was loaded before.
+    read.sort_by_key(|(line, ..)| *line);
+    let mut ids = alcyon_sample::expr::IdCheck::default();
+    for (line, expr, place) in &read {
+        if config.first_map_line.is_some_and(|map| map <= *line) {
+            ids.loaded();
+        }
+        ids.read(expr).map_err(|e| format!("{place} : {e}"))?;
     }
     Ok(())
 }
@@ -1809,11 +1898,11 @@ pub fn validate_formats(
                     check_expect_fmt("http-check expect", fmt, registry)
                         .map_err(|e| format!("{what} '{name}': {e}"))?;
                 }
-                if pattern.is_none() {
+                let Some(pattern) = pattern.as_ref() else {
                     return Err(format!("{what} '{name}': 'http-check expect' : pattern not found."));
-                }
+                };
                 use alcyon_config::ast::HttpCheckExpectPattern as P;
-                let lfs: Vec<&str> = match pattern.as_ref().unwrap() {
+                let lfs: Vec<&str> = match pattern {
                     P::StringLf(t) => vec![t.as_str()],
                     P::Hdr { name, value, .. } => [Some(name), value.as_ref()]
                         .into_iter()

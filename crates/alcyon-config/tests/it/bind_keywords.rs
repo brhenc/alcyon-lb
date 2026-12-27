@@ -14,7 +14,7 @@
 //! `haproxy -dKall` lists the other keywords; Alcyon refuses those it does not implement
 //! when running without them would change security or who may connect. T207: the rest
 //! are refused too, unless they reach the socket (`backlog`, `v6only`, `v4v6`, `tcp-ut`,
-//! `cc`) or are a no-op (`thread all`).
+//! `cc`) or say which threads listen (`thread`, `shards`: `bind_threads`).
 
 use alcyon_config::{parse_str, Config, ConfigError};
 
@@ -128,7 +128,7 @@ fn bind_keywords_missing_their_argument_are_refused() {
 #[test]
 fn unimplemented_security_keywords_are_refused_in_both_sections() {
     let refused = [
-        "ssl curves P-384",
+        "ssl sigalgs RSA-PSS+SHA256",
     ];
     for b in refused {
         for f in [in_listen, in_frontend] {
@@ -142,6 +142,7 @@ fn unimplemented_security_keywords_are_refused_in_both_sections() {
 /// The four socket-option `bind` keywords parse into `SocketTuning` (T281). `interface` takes a
 /// device name; without one it is refused, as in HAProxy.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn bind_socket_options_keywords_are_parsed() {
     let cfg = in_frontend("bind 127.0.0.1:8080 defer-accept tfo transparent").unwrap();
     let sock = &cfg.frontends[0].binds[0].sock.as_ref().unwrap();
@@ -528,6 +529,7 @@ fn accept_netscaler_cip_is_read_with_its_magic() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn tuning_keywords_are_read_and_their_argument_is_skipped() {
     // `name` and `backlog` take an argument: `ssl` after it must still be read.
     for f in [in_listen, in_frontend] {
@@ -555,7 +557,7 @@ fn frontend_quic_bind_defaults_its_alpn_to_h3() {
 #[test]
 fn bind_keywords_that_would_be_dropped_are_refused() {
     for kw in [
-        "process 1", "thread 1", "nbconn 1", "shards 2",
+        "process 1", "nbconn 1",
         "idle-ping 1s", "label foo",
     ] {
         let name = kw.split(' ').next().unwrap();
@@ -597,6 +599,7 @@ fn bind_mss_takes_an_absolute_value_between_1_and_65535() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn bind_tcp_ss_parses_the_save_mode() {
     // 0 = off, 1 = save the SYN, 2 = save with the MAC header (`bind_parse_tcp_ss`).
     for f in [in_listen, in_frontend] {

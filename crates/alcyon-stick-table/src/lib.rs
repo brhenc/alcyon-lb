@@ -13,6 +13,7 @@ pub mod bwlim;
 pub mod entry;
 pub mod rate;
 pub mod server_key;
+mod sync_types;
 pub mod table;
 
 pub use entry::{EncodeKey, KeyBytes, StickEntryData, StickKey};

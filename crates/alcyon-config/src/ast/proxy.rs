@@ -70,6 +70,9 @@ pub struct DefaultsSection {
     pub maxconn: Option<u32>,
     /// Default `fullconn` (the backend's dynamic-connection limit; see `BackendSection`).
     pub fullconn: Option<u32>,
+    /// `max-session-srv-conns <nb>`: how many idle server connections of its own a session
+    /// keeps; `None`: the default, 5.
+    pub max_session_srv_conns: Option<u32>,
     /// Default `backlog` (the proxy `backlog` keyword).
     pub backlog: Option<u32>,
     /// `default_backend`, inherited by the frontends and listens that name none.
@@ -140,6 +143,9 @@ pub struct DefaultsSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
+    /// `persist rdp-cookie`: the name of the RDP cookie that names the server (`msts` when the
+    /// statement gives none).
+    pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
     /// `option dontlognull`: no log line for a connection that carried nothing.
@@ -344,6 +350,8 @@ pub struct SocketTuning {
     /// `interface <name>`: `SO_BINDTODEVICE = <name>` on the listening socket (before
     /// `bind()`).
     pub interface: Option<String>,
+    /// `thread <set>` and `shards <n>` (T736): which workers listen, on how many sockets.
+    pub threads: Option<Box<crate::threads::BindThreads>>,
 }
 
 /// Maximum OpenSSL `X509_V_ERR_*` code accepted by `HAProxy`'s `crt-ignore-err` and
@@ -679,6 +687,10 @@ pub struct BindConfig {
     /// (IANA names, `,`/`:`-separated). `None` when the bind sets none (the provider's
     /// default). The raw string is kept verbatim, as HAProxy does.
     pub ciphersuites: Option<String>,
+    /// `curves <list>`: the key-exchange groups this bind takes, in its order of preference.
+    pub curves: Option<String>,
+    /// `ecdhe <list>`: the same, used where no `curves` is set.
+    pub ecdhe: Option<String>,
     /// `prefer-client-ciphers`: the server chooses the suite by the client's order instead of
     /// its own.
     pub prefer_client_ciphers: bool,
@@ -847,6 +859,9 @@ pub struct ListenSection {
     pub maxconn: u32,
     /// `fullconn <n>`: the dynamic connection limit (0 when not set; see `BackendSection`).
     pub fullconn: Option<u32>,
+    /// `max-session-srv-conns <nb>`: how many idle server connections of its own a session
+    /// keeps; `None`: the default, 5.
+    pub max_session_srv_conns: Option<u32>,
     /// `backlog <n>`: the `listen()` backlog of its binds that set none; 0 when not set.
     pub backlog: u32,
     /// Default dispatch address to connect to.
@@ -916,6 +931,8 @@ pub struct ListenSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
+    /// `persist rdp-cookie`: see [`BackendSection::rdp_cookie_name`].
+    pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
     /// `option prefer-last-server`: see [`BackendSection::prefer_last_server`].
@@ -1206,6 +1223,7 @@ impl Default for ListenSection {
             redisp_after: -1,
             maxconn: 0,
             fullconn: None,
+            max_session_srv_conns: None,
             backlog: 0,
             dispatch: None,
             default_server: None,
@@ -1236,6 +1254,7 @@ impl Default for ListenSection {
             http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
+            rdp_cookie_name: None,
             checkcache: false,
             prefer_last_server: false,
             max_keep_alive_queue: None,
@@ -1332,6 +1351,9 @@ pub struct FrontendSection {
     pub timeouts: TimeoutConfig,
     /// Maximum concurrent connections for this proxy; 0 when not set, which is the global `maxconn`.
     pub maxconn: u32,
+    /// `max-session-srv-conns <nb>`: how many idle server connections of its own a session
+    /// keeps; `None`: the default, 5.
+    pub max_session_srv_conns: Option<u32>,
     /// `backlog <n>`: the `listen()` backlog of its binds that set none; 0 when not set.
     pub backlog: u32,
     /// Default backend name to forward traffic to.
@@ -1502,6 +1524,7 @@ impl Default for FrontendSection {
             clitimeout: None,
             timeouts: TimeoutConfig::default(),
             maxconn: 0,
+            max_session_srv_conns: None,
             backlog: 0,
             default_backend: None,
             use_backends: Vec::new(),
@@ -1617,6 +1640,9 @@ pub struct BackendSection {
     pub restrict_req_hdr_names: HttpRestrictReqHdrNames,
     /// `option persist`: a server a cookie or stick table names is used even when it is down.
     pub persist: bool,
+    /// `persist rdp-cookie`: in `mode tcp`, the server whose address this RDP cookie carries is
+    /// used (`msts` when the statement gives no name).
+    pub rdp_cookie_name: Option<String>,
     /// `option checkcache`: a cacheable response that sets a cookie is blocked with a 502.
     pub checkcache: bool,
     /// Operating mode (tcp, http, health).
@@ -1800,6 +1826,7 @@ impl Default for BackendSection {
             http_pretend_keepalive: None,
             restrict_req_hdr_names: HttpRestrictReqHdrNames::Preserve,
             persist: false,
+            rdp_cookie_name: None,
             checkcache: false,
             mode: Mode::Tcp,
             disabled: false,

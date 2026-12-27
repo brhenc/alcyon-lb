@@ -14,7 +14,7 @@ items 1 and 6 are the furthest from it. Runs are in `data/verification_runs.csv`
 | 5 | Resource exhaustion | with every gate; `-m` by hand 2026-12-23 | file descriptors, `maxconn` and queues tested; VV-36 fixed | VV-37 open (abort under a small `-m`); disk full for logs has no test |
 | 6 | Soak | running since 2026-12-21 | clean at 56 h | the 72 h run with 1% hostile clients and a reload every 10 min has never been done as written |
 | 7 | Panic audit | T238, T447 | a panic ends one stream, not the process | T621 and T622 open; the list of reachable panics is not complete |
-| 8 | Concurrency | with every gate | race, reload and shared-pool tests pass | `loom` is not used anywhere |
+| 8 | Concurrency | with every gate | race, reload and shared-pool tests pass; `tools/loom.sh` when a modelled file changes and before a release | seven `loom` models (stick table changes and slots, server address, server key); the pool, the mailbox and the buffer queue are only read and tested; ThreadSanitizer was run by hand (T751) |
 
 ## 1. Fuzzing
 

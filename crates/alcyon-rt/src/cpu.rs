@@ -3,8 +3,8 @@
 
 //! Process-level CPU measurement.
 
-use std::fs::File;
-use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::{fs::File, io::Read};
 use std::time::{Duration, Instant};
 
 /// Monitors process-level CPU utilization.
@@ -14,6 +14,7 @@ pub struct CpuMonitor {
     last_system_ticks: u64,
     cpu_usage_pct: u8,
     sample_window: Duration,
+    #[cfg(target_os = "linux")]
     buf: [u8; 1024],
 }
 
@@ -27,6 +28,7 @@ impl CpuMonitor {
             last_system_ticks: 0,
             cpu_usage_pct: 0,
             sample_window,
+            #[cfg(target_os = "linux")]
             buf: [0; 1024],
         };
         monitor.sample();
@@ -50,6 +52,7 @@ impl CpuMonitor {
         100u8.saturating_sub(self.usage_pct())
     }
 
+    #[cfg(target_os = "linux")]
     fn sample(&mut self) {
         let mut file = match File::open("/proc/self/stat") {
             Ok(f) => f,
@@ -85,6 +88,19 @@ impl CpuMonitor {
             None => return,
         };
         
+        self.account(utime, stime);
+    }
+
+    /// The process's CPU clock in place of `/proc`, in the same 10 ms ticks.
+    #[cfg(not(target_os = "linux"))]
+    fn sample(&mut self) {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        let ticks = t.tv_sec * 100 + t.tv_nsec / 10_000_000;
+        self.account(u64::try_from(ticks).unwrap_or(0), 0);
+    }
+
+    /// The usage since the last sample, from the ticks of CPU used so far.
+    fn account(&mut self, utime: u64, stime: u64) {
         let now = Instant::now();
         if let Some(last_time) = self.last_sample_time {
             let elapsed = now.duration_since(last_time);
@@ -107,7 +123,7 @@ impl CpuMonitor {
     }
 }
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 static GLOBAL_MONITOR: OnceLock<Mutex<CpuMonitor>> = OnceLock::new();
 
@@ -116,7 +132,7 @@ pub fn get_idle_pct() -> u8 {
     let mut monitor = GLOBAL_MONITOR
         .get_or_init(|| Mutex::new(CpuMonitor::new(Duration::from_millis(500))))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     monitor.idle_pct()
 }
 
@@ -125,6 +141,23 @@ pub fn get_usage_pct() -> u8 {
     let mut monitor = GLOBAL_MONITOR
         .get_or_init(|| Mutex::new(CpuMonitor::new(Duration::from_millis(500))))
         .lock()
-        .unwrap();
+        .unwrap_or_else(PoisonError::into_inner);
     monitor.usage_pct()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T725: a panic while the monitor is locked must not make every later `show info` panic.
+    #[test]
+    fn a_poisoned_monitor_still_answers() {
+        let _ = get_idle_pct();
+        let held = std::thread::spawn(|| {
+            let _held = GLOBAL_MONITOR.get().expect("made above").lock();
+            panic!("poison the lock");
+        });
+        assert!(held.join().is_err());
+        assert!(get_idle_pct() <= 100 && get_usage_pct() <= 100);
+    }
 }

@@ -808,7 +808,7 @@ pub fn decode_integer(prefix_bits: u8, src: &[u8], offset: &mut usize) -> Result
     }
 
     let mut result = max_prefix;
-    let mut shift = 0;
+    let mut shift = 0u32;
 
     loop {
         if *offset >= src.len() {
@@ -817,16 +817,16 @@ pub fn decode_integer(prefix_bits: u8, src: &[u8], offset: &mut usize) -> Result
         let b = src[*offset];
         *offset += 1;
 
-        if shift > 28 {
-            return Err(H2Error::CompressionError);
-        }
-
+        // Past 32 bits only zero groups may follow, any number of them (`get_var_int`).
         let val = (b & 0x7f) as usize;
-        let addition = val.checked_shl(shift).ok_or(H2Error::CompressionError)?;
-        result = result
-            .checked_add(addition)
-            .ok_or(H2Error::CompressionError)?;
-        shift += 7;
+        if val != 0 {
+            if val > (u32::MAX as usize).checked_shr(shift).unwrap_or(0) {
+                return Err(H2Error::CompressionError);
+            }
+            // (`usize` has 32 bits on some systems: the sum can pass them although `val` does not.)
+            result = result.checked_add(val << shift).ok_or(H2Error::CompressionError)?;
+        }
+        shift = (shift + 7).min(35);
 
         if (b & 0x80) == 0 {
             break;
@@ -1349,6 +1349,30 @@ mod tests {
         assert_eq!(buf, vec![42]);
     }
 
+    /// Padding with zero groups adds nothing to a number, however long (measured on `HAProxy`
+    /// 3.6-dev1, `get_var_int`); a value past 32 bits is refused, or left larger than any use of
+    /// it allows, and never wraps.
+    #[test]
+    fn integer_padding_and_overflow() {
+        for zeros in [0, 3, 4, 5, 6, 20, 300] {
+            let mut src = vec![0x7f, 0x83];
+            src.resize(2 + zeros, 0x80);
+            src.push(0);
+            let mut off = 0;
+            assert_eq!(decode_integer(7, &src, &mut off), Ok(130), "{zeros} zero groups");
+            assert_eq!(off, src.len());
+        }
+        for (src, want) in [
+            (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x0f][..], Some(127 + (15 << 28))),
+            (&[0x7f, 0x84, 0xff, 0xff, 0xff, 0x0f], usize::try_from((1u64 << 32) + 3).ok()),
+            (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x10], None),
+            (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], None),
+            (&[0x7f, 0x80, 0x80], None),
+        ] {
+            assert_eq!(decode_integer(7, src, &mut 0).ok(), want, "{src:02x?}");
+        }
+    }
+
     #[test]
     fn test_rfc7541_c41_huffman_vector() {
         // RFC 7541 C.4.1: "www.example.com" Huffman encoded
@@ -1528,5 +1552,51 @@ mod tests {
             let decoded = dec.decode(&block).expect("decode hpack");
             prop_assert_eq!(decoded, req);
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::decode_integer;
+
+    /// What RFC 7541 section 5.1 says the bytes mean, summed in 128 bits so that it cannot wrap:
+    /// the value and the length, `None` when the input ends first.
+    fn spec(prefix: u8, src: &[u8]) -> Option<(u128, usize)> {
+        let max = (1u128 << prefix) - 1;
+        let first = u128::from(*src.first()?) & max;
+        if first < max {
+            return Some((first, 1));
+        }
+        let (mut v, mut i) = (max, 1);
+        while i < src.len() {
+            v += u128::from(src[i] & 0x7f) << (7 * (i - 1));
+            i += 1;
+            if src[i - 1] & 0x80 == 0 {
+                return Some((v, i));
+            }
+        }
+        None
+    }
+
+    const N: usize = 8;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn decode_integer_is_exact_or_refused() {
+        let buf: [u8; N] = kani::any();
+        let len: usize = kani::any_where(|l| *l <= N);
+        let prefix: u8 = kani::any_where(|p| (1..=8).contains(p));
+        let src = &buf[..len];
+        let mut offset = 0;
+        let got = decode_integer(prefix, src, &mut offset);
+        assert!(offset <= len);
+        if let Ok(v) = got {
+            assert!(spec(prefix, src) == Some((v as u128, offset)));
+        } else if let Some((v, _)) = spec(prefix, src) {
+            // Refused although complete: only a number past 32 bits.
+            assert!(v >= 1 << 32);
+        }
+        kani::cover!(got.is_ok() && offset == 6);
+        kani::cover!(got.is_err() && len == N);
     }
 }

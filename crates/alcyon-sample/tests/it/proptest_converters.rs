@@ -175,7 +175,8 @@ proptest! {
         prop_assert_eq!(result, Sample::Ipv4(expected_ip));
     }
 
-    /// `ipmask` converter for IPv6 correctly masks host bits.
+    /// `ipmask` converter for IPv6 correctly masks host bits. An address that stands for an IPv4
+    /// one becomes that one first (`v6tov4`), so the IPv4 mask, 32 here, is its mask.
     #[test]
     fn prop_conv_ipmask_v6(octets in any::<[u8; 16]>(), prefix in 0u32..=128) {
         let ip = Ipv6Addr::from(octets);
@@ -186,6 +187,14 @@ proptest! {
             Sample::Ipv6(ip),
             &["32".to_string(), prefix.to_string()],
         ).expect("ipmask v6");
+        let v4 = match ip.segments() {
+            [0x2002, a, b, ..] | [0, 0, 0, 0, 0, 0 | 0xffff, a, b] => Some(u32::from(a) << 16 | u32::from(b)),
+            _ => None,
+        };
+        if let Some(v4) = v4 {
+            prop_assert_eq!(result, Sample::Ipv4(Ipv4Addr::from(v4)));
+            return Ok(());
+        }
         let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
         let expected_ip = Ipv6Addr::from(u128::from(ip) & mask);
         prop_assert_eq!(result, Sample::Ipv6(expected_ip));
@@ -200,5 +209,24 @@ proptest! {
         let res1 = (conv_crc.func)(Sample::Bin(data.clone()), &[]).expect("crc32 first");
         let res2 = (conv_crc.func)(Sample::Bin(data), &[]).expect("crc32 second");
         prop_assert_eq!(res1, res2);
+    }
+}
+
+/// Which IPv6 addresses `ipmask` takes for IPv4 ones, and what it makes of them (measured on
+/// `HAProxy` 3.6-dev1).
+#[test]
+fn ipmask_of_an_ipv6_address_that_stands_for_an_ipv4_one() {
+    let reg = Registry::new();
+    let ipmask = reg.get_converter("ipmask").unwrap();
+    for (ip, v4, v6, want) in [
+        ("2002:c000:204::1", "32", "0", "192.0.2.4"),
+        ("2002:c000:204::1", "24", "64", "192.0.2.0"),
+        ("::ffff:1.2.3.4", "24", "64", "1.2.3.0"),
+        ("::1.2.3.4", "24", "64", "1.2.3.0"),
+        ("2003:c000:204::1", "24", "32", "2003:c000::"),
+    ] {
+        let got = (ipmask.func)(Sample::Ipv6(ip.parse().unwrap()), &[v4.to_string(), v6.to_string()]);
+        let want = want.parse().map(Sample::Ipv4).or_else(|_| want.parse().map(Sample::Ipv6)).unwrap();
+        assert_eq!(got, Some(want), "{ip}");
     }
 }

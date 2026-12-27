@@ -61,10 +61,17 @@ fn test_version_flags() {
         stdout_vv.contains("Feature list"),
         "-vv should display feature list"
     );
-    assert!(
-        stdout_vv.contains("+EPOLL"),
-        "-vv should display epoll feature"
-    );
+    // The system and the poller are this build's.
+    let (system, has, poller) = match std::env::consts::OS {
+        "linux" => ("Linux", "+EPOLL", "epoll"),
+        "macos" => ("macOS", "+KQUEUE", "kqueue"),
+        "freebsd" => ("FreeBSD", "+KQUEUE", "kqueue"),
+        "openbsd" => ("OpenBSD", "+KQUEUE", "kqueue"),
+        os => panic!("what -vv says on {os}"),
+    };
+    let running = format!("Running on: {system} {}\n", std::env::consts::ARCH);
+    assert!(stdout_vv.contains(&running) && stdout_v.contains(&running), "{stdout_vv}");
+    assert!(stdout_vv.contains(has) && stdout_vv.contains(&format!("will use {poller}.")), "{stdout_vv}");
     assert!(
         stdout_vv.contains("Available polling systems"),
         "-vv should display available polling systems"
@@ -349,6 +356,7 @@ fn test_working_directory_change() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "-dL lists the libraries from /proc/self/maps; HAProxy has no -dL on a BSD")]
 fn test_diagnostic_flags() {
     let dir = tempdir().expect("create tempdir");
     let cfg_path = dir.path().join("test.cfg");
@@ -546,4 +554,24 @@ fn the_version_names_the_tag_and_the_commit() {
         None => assert_eq!(vq, format!("{}-g{commit}", env!("CARGO_PKG_VERSION")), "-vq"),
     }
     assert!(v.starts_with(&format!("Alcyon version {vq} ")), "-v: {v}");
+}
+
+/// Without `maxconn` it comes from the hard limit on open files; an unlimited one (macOS as
+/// installed, where the kernel refuses more than `kern.maxfilesperproc`) must still start.
+#[test]
+fn an_unlimited_hard_limit_on_open_files_starts() {
+    let dir = tempdir().expect("dir");
+    let cfg = dir.path().join("a.cfg");
+    let port = crate::common::reserve_port();
+    std::fs::write(&cfg, format!("global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 5s\nfrontend f\n  bind 127.0.0.1:{port}\n  http-request return status 200\n")).expect("cfg");
+    let log = std::fs::File::create(dir.path().join("err")).expect("err");
+    let mut child = crate::common::Alcyon(Command::new(ALCYON_BIN).args(["-db", "-f"]).arg(&cfg).stderr(log).spawn().expect("start"));
+    let addr = format!("127.0.0.1:{port}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        let err = std::fs::read_to_string(dir.path().join("err")).unwrap_or_default();
+        assert!(child.0.try_wait().expect("wait").is_none(), "{err}");
+        assert!(std::time::Instant::now() < until, "{err}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }

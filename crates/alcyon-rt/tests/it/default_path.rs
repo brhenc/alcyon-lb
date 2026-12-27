@@ -468,3 +468,135 @@ fn current_mode_keeps_the_written_acl_name() {
     assert!(entries.contains("/allowed"), "show acl paths.lst: {entries}");
     common::stop(&mut child);
 }
+
+/// One command on the stats socket.
+fn cli(sock: &std::path::Path, cmd: &str) -> String {
+    let mut s = std::os::unix::net::UnixStream::connect(sock).expect("connect stats");
+    s.write_all(format!("{cmd}\n").as_bytes()).expect("write");
+    let mut out = String::new();
+    s.read_to_string(&mut out).expect("read");
+    out
+}
+
+/// The files named in `( … )` in what `show map` or `show acl` prints, sorted.
+fn listed(out: &str) -> Vec<String> {
+    let mut names: Vec<String> = out
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('(')?.1.split_once(')'))
+        .map(|(name, _)| name.to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The maps and pattern files of converters, actions and conditions are read from the
+/// `default-path` directory of the configuration file that names them first, and keep the name
+/// written there, which is the one the CLI knows them by.
+#[test]
+fn maps_and_acl_files_follow_the_mode() {
+    let d = TempDir::new().expect("tempdir");
+    let root = d.path().to_path_buf();
+    for dir in ["a/conf", "b/conf", "o", "elsewhere"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+        std::fs::write(root.join(dir).join("m.map"), format!("/k {dir}\n")).expect("write");
+        std::fs::write(root.join(dir).join("n.map"), format!("/k n-{dir}\n")).expect("write");
+        std::fs::write(root.join(dir).join("p.lst"), format!("/in-{dir}\n")).expect("write");
+    }
+    for dir in ["a", "b"] {
+        std::fs::write(root.join(dir).join("m.map"), format!("/k {dir}\n")).expect("write");
+        std::fs::write(root.join(dir).join("n.map"), format!("/k n-{dir}\n")).expect("write");
+        std::fs::write(root.join(dir).join("p.lst"), format!("/in-{dir}\n")).expect("write");
+    }
+    // (mode, the directory the first file's names are in)
+    let rows = [
+        ("default-path config".to_string(), "a/conf"),
+        ("default-path parent".to_string(), "a"),
+        (format!("default-path origin {}/o", root.display()), "o"),
+        ("default-path current".to_string(), "elsewhere"),
+    ];
+    for (i, (mode, dir)) in rows.iter().enumerate() {
+        let (fe, fe2) = (common::reserve_addr(), common::reserve_addr());
+        let sock = root.join(format!("{i}.sock"));
+        let first = root.join("a/conf").join(format!("{i}.cfg"));
+        std::fs::write(
+            &first,
+            format!(
+                "global\n    thread-groups 1\n    stats socket {} level admin\n    {mode}\ndefaults\n    mode http\n    \
+                 timeout client 2s\n    timeout server 2s\n    timeout connect 2s\n\
+                 frontend f\n    bind {fe}\n    acl listed path -f p.lst\n    \
+                 http-request set-map(m.map) /new set if {{ path /set }}\n    \
+                 http-request add-acl(p.lst) /added if {{ path /set }}\n    \
+                 http-request return status 200 content-type text/plain string in if listed\n    \
+                 http-request return status 200 content-type text/plain lf-string \
+                 \"%[path,map(m.map,none)] %[path,map_str(file@n.map,none)] %[path,map(opt@absent.map,none)]\"\n",
+                sock.display()
+            ),
+        )
+        .expect("write");
+        let second = root.join("b/conf").join(format!("{i}.cfg"));
+        std::fs::write(
+            &second,
+            format!(
+                "frontend g\n    bind {fe2}\n    \
+                 http-request return status 200 content-type text/plain lf-string \"%[path,map(m.map,none)]\"\n"
+            ),
+        )
+        .expect("write");
+        let mut child = start_multi(&[first, second], &root.join("elsewhere"), fe);
+        assert_eq!(http_get(fe, "/k"), (200, format!("{dir} n-{dir} none")), "{mode}: values");
+        assert_eq!(http_get(fe2, "/k"), (200, (*dir).to_string()), "{mode}: the same map from the second file");
+        assert_eq!(http_get(fe, &format!("/in-{dir}")).1, "in", "{mode}: pattern file");
+        http_get(fe, "/set");
+        assert_eq!(http_get(fe2, "/new").1, "set", "{mode}: set-map");
+        assert_eq!(http_get(fe, "/added").1, "in", "{mode}: add-acl");
+        assert_eq!(listed(&cli(&sock, "show map")), ["absent.map", "m.map", "n.map"], "{mode}: show map");
+        assert_eq!(listed(&cli(&sock, "show acl")), ["p.lst"], "{mode}: show acl");
+        assert!(cli(&sock, "show map m.map").contains("/k "), "{mode}: show map m.map");
+        common::stop(&mut child);
+    }
+}
+
+/// A `crt-store`'s files too, whether `crt-base` is relative, absolute or not there.
+#[test]
+fn crt_store_follows_the_mode() {
+    let d = TempDir::new().expect("tempdir");
+    let root = d.path().to_path_buf();
+    for dir in ["pkg/conf/certs", "elsewhere"] {
+        std::fs::create_dir_all(root.join(dir)).expect("mkdir");
+    }
+    let key = STATIC_CERT.find("-----BEGIN PRIVATE KEY").expect("key");
+    for (file, text) in [
+        ("cert.pem", STATIC_CERT),
+        ("certs/cert.pem", STATIC_CERT),
+        ("certs/alone.crt", &STATIC_CERT[..key]),
+        ("certs/alone.key", &STATIC_CERT[key..]),
+    ] {
+        std::fs::write(root.join("pkg/conf").join(file), text).expect("write");
+    }
+    let absolute = format!("    crt-base {}/pkg/conf/certs\n    load crt cert.pem\n", root.display());
+    for (i, (store, name)) in [
+        ("    load crt cert.pem\n", "cert.pem"),
+        ("    crt-base certs\n    load crt cert.pem\n", "cert.pem"),
+        ("    crt-base certs\n    key-base certs\n    load crt alone.crt key alone.key alias x\n", "x"),
+        (absolute.as_str(), "cert.pem"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let fe = common::reserve_addr();
+        let cfg = root.join("pkg/conf").join(format!("{i}.cfg"));
+        std::fs::write(
+            &cfg,
+            format!(
+                "global\n    thread-groups 1\n    default-path config\ncrt-store web\n{store}defaults\n    mode http\n    \
+                 timeout client 2s\n    timeout server 2s\n    timeout connect 2s\n\
+                 frontend f\n    bind {fe} ssl crt @web/{name}\n    http-request return status 200\n"
+            ),
+        )
+        .expect("write");
+        let mut child = start_cfg(&cfg, &root.join("elsewhere"), fe);
+        common::stop(&mut child);
+    }
+}

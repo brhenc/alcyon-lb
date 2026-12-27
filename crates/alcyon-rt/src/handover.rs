@@ -155,6 +155,15 @@ pub fn withdraw_all() {
     }
 }
 
+/// Drops the registered TCP listeners of `addr`: `shutdown frontend` closes the socket where
+/// it cannot be disconnected, and the duplicate held here would keep it listening.
+#[cfg(not(target_os = "linux"))]
+pub fn withdraw(addr: SocketAddr) {
+    if let Ok(mut g) = EXPOSED.lock() {
+        g.retain(|(kind, a, _)| *kind != Kind::Tcp || *a != addr);
+    }
+}
+
 /// Answers `_getsocks` on a CLI stream: sends every registered listener.
 ///
 /// # Errors
@@ -257,7 +266,7 @@ pub fn fetch(sock: &Path) -> io::Result<Fetched> {
             &stream,
             &mut [IoSliceMut::new(&mut buf)],
             &mut control,
-            RecvFlags::CMSG_CLOEXEC,
+            crate::sock::CMSG_CLOEXEC,
         )?;
         for msg in control.drain() {
             if let RecvAncillaryMessage::ScmRights(rights) = msg {
@@ -317,9 +326,10 @@ pub fn fetch(sock: &Path) -> io::Result<Fetched> {
     Ok(Fetched { inet, unix })
 }
 
-/// Spreads every socket from [`fetch`] across workers (inet) and the UNIX inheritance table.
-pub fn distribute_fetched(fetched: Fetched, nbthread: usize) {
-    distribute(fetched.inet, nbthread);
+/// Spreads every socket from [`fetch`] across workers (inet; `only` names those of an address
+/// not all listen on) and the UNIX inheritance table.
+pub fn distribute_fetched(fetched: Fetched, nbthread: usize, only: &HashMap<SocketAddr, Vec<usize>>) {
+    distribute(fetched.inet, nbthread, only);
     if let Ok(mut g) = INHERITED_UNIX.lock() {
         g.clear();
         for (path, fd) in fetched.unix {
@@ -331,14 +341,19 @@ pub fn distribute_fetched(fetched: Fetched, nbthread: usize) {
 /// Spreads fetched sockets over `nbthread` workers: the i-th socket for an address goes to
 /// worker `i % nbthread`. The old process may have run a different number of threads, so
 /// a worker can end up with several sockets for one address, or none; every socket is
-/// adopted by someone, because closing one would reset its queue.
-pub fn distribute(sockets: Vec<(Kind, SocketAddr, OwnedFd)>, nbthread: usize) {
+/// adopted by someone, because closing one would reset its queue. An address in `only` goes to
+/// the workers named there alone (`bind ... thread`).
+pub fn distribute(sockets: Vec<(Kind, SocketAddr, OwnedFd)>, nbthread: usize, only: &HashMap<SocketAddr, Vec<usize>>) {
     let nbthread = nbthread.max(1);
     let mut per_worker: Vec<PerWorker> = (0..nbthread).map(|_| HashMap::new()).collect();
     let mut seen: HashMap<(Kind, SocketAddr), usize> = HashMap::new();
     for (kind, addr, fd) in sockets {
         let i = seen.entry((kind, addr)).or_insert(0);
-        per_worker[*i % nbthread].entry((kind, addr)).or_default().push(fd);
+        let worker = match only.get(&addr) {
+            Some(w) if kind == Kind::Tcp && !w.is_empty() => w[*i % w.len()],
+            _ => *i % nbthread,
+        };
+        per_worker[worker].entry((kind, addr)).or_default().push(fd);
         *i += 1;
     }
     if let Ok(mut g) = INHERITED.lock() {

@@ -109,8 +109,8 @@ The `global` section configures process-wide parameters, system security limits,
 | `h1-accept-payload-with-any-method` | `h1-accept-payload-with-any-method` | Standard | Allows body payloads on GET/DELETE/HEAD requests without rejecting. |
 | `h1-do-not-close-on-insecure-transfer-encoding` | `h1-do-not-close-on-insecure-transfer-encoding` | Standard | Disables strict smuggling closure on anomalous transfer encodings. |
 | `h2-workaround-bogus-websocket-clients` | `h2-workaround-bogus-websocket-clients` | Standard | Accommodates clients that violate RFC 8441 extended CONNECT syntax. |
-| `harden.reject-privileged-ports.tcp` | `harden.reject-privileged-ports.tcp` | New in 3.x | Rejects outbound TCP connections to ports < 1024 to mitigate SSRF. |
-| `harden.reject-privileged-ports.quic`| `harden.reject-privileged-ports.quic`| New in 3.x | Rejects outbound QUIC connections to ports < 1024. |
+| `harden.reject-privileged-ports.tcp` | `harden.reject-privileged-ports.tcp` | New in 3.x | Refuses TCP clients whose source port is 1 to 1023 (default off). |
+| `harden.reject-privileged-ports.quic`| `harden.reject-privileged-ports.quic`| New in 3.x | Refuses QUIC clients whose source port is 1 to 1023 (default on). |
 | `setenv` | `setenv <name> <value>` | Standard | Sets an environment variable for process runtime and child processes. |
 | `presetenv` | `presetenv <name> <value>` | Standard | Sets an environment variable only if not already present. |
 | `unsetenv` | `unsetenv <name>` | Standard | Unsets an environment variable. |

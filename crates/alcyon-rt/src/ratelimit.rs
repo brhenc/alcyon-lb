@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Copyright (c) 2026 The Alcyon authors
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 //
 //! The per-process per-second rate limits: `global.cps_lim`, `global.sps_lim` and
 //! `global.ssl_lim` (src/global-t.h), set at load by `maxconnrate` / `maxsessrate` /

@@ -90,12 +90,11 @@ impl CliListener {
     /// The name is too long, or bind/listen fails (`EADDRINUSE` while another process holds
     /// the name).
     pub fn bind_abstract(name: &str, padded: bool) -> io::Result<Self> {
-        use std::os::linux::net::SocketAddrExt;
         let mut bytes = name.as_bytes().to_vec();
         if padded {
             bytes.resize(107, 0);
         }
-        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
+        let addr = crate::abstract_unix::addr(&bytes)?;
         let l = UnixListener::bind_addr(&addr)?;
         l.set_nonblocking(true)?;
         Ok(Self::Unix(l))
@@ -110,14 +109,17 @@ impl CliListener {
     /// # Errors
     /// Socket creation, bind or listen failure.
     pub fn bind_tcp(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType};
+        use rustix::net::{AddressFamily, SocketType};
+        use crate::sock::SocketFlags;
         let fd: OwnedFd = if let Some(fd) = crate::handover::take_inherited(0, addr).pop() {
             fd
         } else {
             let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-            let fd = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
+            let fd = crate::sock::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
             rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
             rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
+            #[cfg(not(target_os = "linux"))]
+            alcyon_mmsg::set_reuseport_lb(std::os::fd::AsFd::as_fd(&fd))?;
             rustix::net::bind(&fd, &addr)?;
             rustix::net::listen(&fd, backlog)?;
             fd

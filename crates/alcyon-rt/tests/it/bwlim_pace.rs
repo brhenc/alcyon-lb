@@ -108,6 +108,7 @@ fn min_size_is_the_smallest_piece_sent() {
 /// The rate is reached in segments worth sending, not in the 100 bytes each millisecond allows
 /// (`MSG_MORE` while a limit holds the rest), down and up.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD has no MSG_MORE, so HAProxy dribbles there too")]
 fn a_steady_stream_is_no_dribble() {
     let head = "HTTP/1.1 200 OK\r\nContent-Length: 250000\r\n\r\n".to_string();
     let (mut child, fe) = start_with("filter bwlim-out lim default-limit 100k default-period 1s", "http-response set-bandwidth-limit lim", "", server_with(head, vec![b'x'; 250_000]));

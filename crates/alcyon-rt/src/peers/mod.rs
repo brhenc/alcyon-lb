@@ -39,10 +39,9 @@ use link::{Numbers, Parts, Reached, Shared};
 use alcyon_peers::handshake::Lanes;
 pub(crate) use show::show;
 use resync::Resync;
-use rustix::event::{eventfd, EventfdFlags};
+use crate::waker::Waker;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -95,7 +94,7 @@ pub(crate) struct Info {
 /// the connections it is made of.
 struct Lane {
     inbox: Mutex<Option<Incoming>>,
-    wake: OwnedFd,
+    wake: Waker,
     /// It found nothing to send, as one of this many lanes: the next change of an entry it sends
     /// has to wake it. 0 while it is at work.
     sleeps: AtomicUsize,
@@ -104,11 +103,11 @@ struct Lane {
 
 impl Lane {
     fn new() -> io::Result<Self> {
-        Ok(Self { inbox: Mutex::default(), wake: event()?, sleeps: AtomicUsize::new(0), shown: Mutex::default() })
+        Ok(Self { inbox: Mutex::default(), wake: Waker::new()?, sleeps: AtomicUsize::new(0), shown: Mutex::default() })
     }
 
     fn wake(&self) {
-        let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
+        self.wake.wake();
     }
 }
 
@@ -183,13 +182,13 @@ pub(crate) struct Section {
     used: AtomicUsize,
     template: Option<Mutex<Members>>,
     /// Readable when places are taken whose threads are not there yet.
-    grown: OwnedFd,
+    grown: Waker,
     resync: Mutex<Resync>,
     updates_at_once: usize,
     /// The size of the buffers, and of the longest message.
     bufsize: usize,
     /// Readable once the process stops.
-    stop: OwnedFd,
+    stop: Waker,
     /// The threads that accept.
     accepting: AtomicUsize,
 }
@@ -252,7 +251,7 @@ pub fn soft_stop() {
     // Once for the process, not once a worker.
     if !STOPPING.swap(true, Ordering::Relaxed) {
         for s in sections() {
-            let _ = rustix::io::write(&s.stop, &1u64.to_ne_bytes());
+            s.stop.wake();
             s.wake_all();
         }
     }
@@ -261,10 +260,6 @@ pub fn soft_stop() {
 /// The next process knows the tables, or there is none: this one may exit.
 pub(crate) fn handed_over() -> bool {
     TO_HAND_OVER.load(Ordering::Acquire) == 0
-}
-
-fn event() -> io::Result<OwnedFd> {
-    Ok(eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?)
 }
 
 fn stopping() -> bool {
@@ -364,11 +359,11 @@ fn start_section(section: &PeersSection, (listener_tls, mut peers_tls): SectionT
         remotes,
         used: AtomicUsize::new(fixed),
         template,
-        grown: event()?,
+        grown: Waker::new()?,
         resync: Mutex::new(resync),
         updates_at_once,
         bufsize: crate::buf::get_bufsize(),
-        stop: event()?,
+        stop: Waker::new()?,
         accepting: AtomicUsize::new(listeners.len()),
     });
     for shared in &s.tables {

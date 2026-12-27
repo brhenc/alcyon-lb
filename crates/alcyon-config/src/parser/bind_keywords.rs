@@ -145,12 +145,9 @@ pub(crate) const UNIMPLEMENTED_BIND_KEYWORDS: &[BindKeyword] = &[
     refuse!("nbconn", 1),
     refuse!("process", 1),
     refuse!("severity-output", 1),
-    refuse!("shards", 1),
     refuse!("ca-sign-file", 1),
     refuse!("ca-sign-pass", 1),
     refuse!("client-sigalgs", 1),
-    refuse!("curves", 1),
-    refuse!("ecdhe", 1),
     refuse!("generate-certificates", 0),
     refuse!("ktls", 1),
     // `no-strict-sni` is accepted (it clears the flag); the last of `strict-sni` /
@@ -177,15 +174,6 @@ pub(crate) fn unimplemented_bind_keyword(
     };
     if i + k.args >= tokens.len() {
         return ConfigError::new(tok.line, tok.col, format!("{prefix} : '{}' expects an argument.", k.name));
-    }
-    // `shards` is refused with a message that says so explicitly: the three forms
-    // (`<n>`, `by-thread`, `by-group`) are all refused at load, never served without it.
-    if k.name == "shards" {
-        return ConfigError::new(
-            tok.line,
-            tok.col,
-            format!("{prefix} : 'shards' is not supported: shards are not implemented."),
-        );
     }
     ConfigError::new(
         tok.line,

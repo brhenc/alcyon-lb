@@ -180,7 +180,9 @@ fn serve_opts(cfg: Option<Arc<ServerConfig>>, accept_proxy: bool, close_after_on
                         // Record the handshake as soon as it completes: a bare connect
                         // check sends no request, and still counts.
                         while tls.conn.is_handshaking() {
-                            if tls.conn.complete_io(tls.sock).is_err() {
+                            // (A check's connection is reset once its handshake is done, as
+                            // HAProxy's is: the session tickets may have nowhere to go.)
+                            if tls.conn.complete_io(tls.sock).is_err() && tls.conn.is_handshaking() {
                                 return;
                             }
                         }

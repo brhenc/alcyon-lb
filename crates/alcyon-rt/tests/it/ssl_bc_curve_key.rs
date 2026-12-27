@@ -77,12 +77,10 @@ fn plain_backend() -> SocketAddr {
 /// A TLS 1.2 server pinned to `ECDHE-RSA-AES128-GCM-SHA256` and curve `prime256v1`.
 fn tls12_backend() -> (Proc, SocketAddr) {
     let (cert, key) = rsa_cert();
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    drop(listener);
+    let port = common::reserve_port();
     let child = Command::new("openssl")
         .args([
-            "s_server", "-accept", &port.to_string(),
+            "s_server", "-accept", &format!("127.0.0.1:{port}"),
             "-cert", &cert.path().display().to_string(),
             "-key", &key.path().display().to_string(),
             "-tls1_2",

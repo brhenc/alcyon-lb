@@ -36,7 +36,6 @@ NOT_CACHES: dict[tuple[str, str], str] = {
     ("crates/alcyon-config/src/ast/userlist.rs", "USERLISTS"): "the userlist sections of the parse in progress, handed to the config by `take_userlists` (configuration, built once at start-up; no spare memory is kept for a later owner)",
     ("crates/alcyon-config/src/ast/http_hardening.rs", "HTTP_HARDENING_PROFILES"): "the http-hardening sections of the parse in progress, registered by `register_http_hardening_profile` and read by `resolve_profile_mask` (configuration, built once at start-up; no spare memory is kept for a later owner)",
     ("crates/alcyon-config/src/local_peer.rs", "KEYWORD"): "what `localpeer` says in the configuration being parsed, emptied by `begin` and read by `name` for its `peers` sections (configuration; no spare memory is kept for a later owner)",
-    ("crates/alcyon-sample/src/patref.rs", "BUILD_PROXY"): "the name of the proxy whose ACLs are being compiled, set by `with_build_proxy` around one proxy's build and read by `inline_ref` to stamp the reference it makes (configuration build context; no spare memory is kept for a later owner)",
     ("crates/alcyon-sample/src/registry.rs", "DEBUG_DESTS"): "the `debug()` destinations named while a config was checked, handed to the runtime once by `take_debug_destinations` (configuration)",
 }
 

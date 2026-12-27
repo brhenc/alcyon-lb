@@ -1056,7 +1056,7 @@ impl H1Parser {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "underscore in header field name"));
         }
-        if value_bytes.iter().any(|&b| (b < 0x20 && b != 9) || b == 0x7f) && self.harden(HTTP_HRD_REJ_CTL_IN_HDR) {
+        if crate::harden::has_ctl(value_bytes) && self.harden(HTTP_HRD_REJ_CTL_IN_HDR) {
             self.phase = H1Phase::Error;
             return Err(Refusal::error(400, "control character in header field value"));
         }

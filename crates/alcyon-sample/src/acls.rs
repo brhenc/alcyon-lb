@@ -74,10 +74,15 @@ impl Acls {
     /// of that name. A line whose expression does not parse is skipped (the configuration
     /// check refuses it first).
     pub fn compile<'a>(lines: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self::compile_at(lines.into_iter().map(|(name, text)| (name, text, None)))
+    }
+
+    /// [`Self::compile`] with the place each line was written at.
+    pub fn compile_at<'a>(lines: impl IntoIterator<Item = (&'a str, &'a str, Option<alcyon_config::AclOrigin>)>) -> Self {
         let mut own: HashMap<String, usize> = HashMap::new();
         let mut exprs: Vec<Expr> = Vec::new();
-        for (name, text) in lines {
-            let Ok(expr) = Expr::parse(text) else { continue };
+        for (name, text, origin) in lines {
+            let Ok(expr) = Expr::parse_at(text, origin) else { continue };
             if let Some(&first) = own.get(name) {
                 exprs[first].alternates.push(expr);
             } else {

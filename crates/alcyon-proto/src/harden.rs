@@ -27,7 +27,7 @@ pub(crate) enum Refusal {
 }
 
 /// A control character other than TAB, or DEL (`ist_find_ctl_del`).
-fn has_ctl(v: &[u8]) -> bool {
+pub(crate) fn has_ctl(v: &[u8]) -> bool {
     v.iter().fold(false, |bad, &b| bad | ((b < b' ') & (b != b'\t')) | (b == 0x7f))
 }
 

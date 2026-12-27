@@ -16,15 +16,6 @@ use tempfile::NamedTempFile;
 
 const CLIENTS: usize = 20;
 
-/// User + system CPU of `pid`, in clock ticks (100 per second).
-fn cpu_ticks(pid: u32) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
-    // Fields after the parenthesised command name; utime and stime are fields 14 and 15.
-    let rest = &stat[stat.rfind(')').expect("comm") + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
 /// Ticks Alcyon spends in the second after `CLIENTS` clients sent a request to a server that
 /// never answers and then left, each with `leave`.
 fn ticks_after_clients_leave(leave: fn(TcpStream)) -> u64 {
@@ -54,9 +45,9 @@ fn ticks_after_clients_leave(leave: fn(TcpStream)) -> u64 {
         leave(c);
     }
     std::thread::sleep(Duration::from_millis(300));
-    let before = cpu_ticks(child.id());
+    let before = common::cpu_ticks(child.id());
     std::thread::sleep(Duration::from_secs(1));
-    let spent = cpu_ticks(child.id()) - before;
+    let spent = common::cpu_ticks(child.id()) - before;
     common::stop(&mut child);
     spent
 }

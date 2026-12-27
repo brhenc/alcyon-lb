@@ -11,6 +11,8 @@
 //!   (`tune.memory.hot-size`), declared with [`declare_pool!`] (`docs/design/memory-2026-10-24.md`).
 //! - [`PoolRegistry`]: Registry for pool tracking and `HAProxy`-compatible `show pools` CLI dumps.
 
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
+
 pub mod arena;
 pub mod headroom;
 pub mod reserve;
@@ -237,6 +239,8 @@ impl CountingAllocator {
 }
 
 #[allow(unsafe_code)]
+// SAFETY: every block comes from `System` and goes back to it with its layout; the counters are
+// atomics and a thread-local without a destructor, so nothing here allocates or unwinds.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if failing(layout.size()) {
@@ -245,7 +249,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
             zero_on_free::drain_for_refusal();
             return std::ptr::null_mut();
         }
-        let ptr = System.alloc(layout);
+        // SAFETY: the caller's.
+        let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             let sz = layout.size();
             self.allocs.fetch_add(1, Ordering::SeqCst);
@@ -260,7 +265,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // `tune.alcyon.zero-on-free`: freed, wiped and freed, or quarantined (and the test watch).
-        zero_on_free::release::<true>(ptr, layout);
+        // SAFETY: the caller's.
+        unsafe { zero_on_free::release::<true>(ptr, layout) };
         let sz = layout.size();
         self.deallocs.fetch_add(1, Ordering::SeqCst);
         self.bytes_dealloc.fetch_add(sz, Ordering::SeqCst);
@@ -276,9 +282,11 @@ unsafe impl GlobalAlloc for CountingAllocator {
             return std::ptr::null_mut();
         }
         let new_ptr = if zero_on_free::wipes() {
-            zero_on_free::realloc_by_copy(ptr, layout, new_size, |l| System.alloc(l))
+            // SAFETY: the caller's; the layout handed to the closure has the size asked for, not 0.
+            unsafe { zero_on_free::realloc_by_copy(ptr, layout, new_size, |l| System.alloc(l)) }
         } else {
-            System.realloc(ptr, layout, new_size)
+            // SAFETY: the caller's.
+            unsafe { System.realloc(ptr, layout, new_size) }
         };
         if !new_ptr.is_null() {
             let old_size = layout.size();

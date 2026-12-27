@@ -38,6 +38,10 @@ fn binary() -> String {
 /// What the server read of a request's body, and whether its connection ended by a reset.
 type Heard = (String, bool);
 
+/// Whether a reader always sees the end alone when a reset follows a FIN at once. Elsewhere the
+/// reset is reported if it is there before the read.
+const END_HIDES_A_RESET: bool = cfg!(target_os = "linux");
+
 /// A server that answers as soon as it has `abcdef`, reads on to the end of the connection, and
 /// tells what it heard; or, if it `leaves`, closes right behind its answer.
 fn backend(leaves: bool) -> (u16, Receiver<Heard>) {
@@ -232,7 +236,7 @@ fn h2_a_silent_client_is_waited_for_until_timeout_client() {
         let p = start();
         let _c = upload(&p, length);
         let (line, heard, took) = ended(&p);
-        assert_eq!((line.as_str(), heard.1), ("end 200 cL", false), "{length:?}");
+        assert_eq!((line.as_str(), heard.1 && END_HIDES_A_RESET), ("end 200 cL", false), "{length:?}");
         assert!(took > Duration::from_millis(700), "{length:?}: {took:?}");
     }
 }
@@ -322,7 +326,7 @@ fn h3_a_silent_client_is_waited_for_until_timeout_client() {
         let p = start_with(false, true);
         let (mut c, _) = upload_h3(&p, length);
         let (line, heard, took) = ended_h3(&p, &mut c);
-        assert_eq!((line.as_str(), heard.1), ("end 200 cL", false), "{length:?}");
+        assert_eq!((line.as_str(), heard.1 && END_HIDES_A_RESET), ("end 200 cL", false), "{length:?}");
         assert!(took > Duration::from_millis(700), "{length:?}: {took:?}");
     }
 }

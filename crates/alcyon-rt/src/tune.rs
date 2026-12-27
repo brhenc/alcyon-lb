@@ -19,6 +19,7 @@ use rustix::net::sockopt;
 /// `TCP_NOTSENT_LOWAT` (`IPPROTO_TCP`): a 32-bit option `HAProxy` sets on the client and server
 /// connections. `rustix` has no getter/setter for it, so it is declared the way `nix` declares
 /// its own socket options.
+#[cfg(target_os = "linux")]
 sockopt_impl!(
     TcpNotSentLowat,
     Both,
@@ -64,6 +65,10 @@ pub fn apply_client_tuning<Fd: AsFd>(fd: &Fd, is_tcp: bool) {
     if sndbuf != 0 {
         let _ = sockopt::set_socket_send_buffer_size(fd, sndbuf);
     }
+    // `tune.notsent-lowat` is refused by the parser where there is no `TCP_NOTSENT_LOWAT`.
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_tcp;
+    #[cfg(target_os = "linux")]
     if is_tcp {
         let notsent = NOTSENT_LOWAT_CLIENT.load(Ordering::Relaxed);
         if notsent != 0 {
@@ -85,7 +90,9 @@ pub fn apply_server_tuning(fd: &OwnedFd) {
     if sndbuf != 0 {
         let _ = sockopt::set_socket_send_buffer_size(fd, sndbuf);
     }
+    #[cfg(target_os = "linux")]
     let notsent = NOTSENT_LOWAT_SERVER.load(Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
     if notsent != 0 {
         let _ = setsockopt(fd, TcpNotSentLowat, &(notsent as u32));
     }

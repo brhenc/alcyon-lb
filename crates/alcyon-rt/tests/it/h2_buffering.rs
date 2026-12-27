@@ -252,12 +252,7 @@ fn a_client_that_reads_nothing_is_not_queued_replies_without_bound() {
 }
 
 fn rss_kib(i: &Alcyon) -> i64 {
-    let status = std::fs::read_to_string(format!("/proc/{}/status", i.child.id())).expect("status");
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
-        .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        .expect("VmRSS")
+    i64::try_from(common::rss_kb(i.child.id())).expect("kB")
 }
 
 /// Rapid reset (CVE-2023-44487): HEADERS then RST_STREAM on new ids while a request is at a
@@ -289,9 +284,7 @@ fn reset_streams_are_let_go_at_once() {
 
 /// CPU time (utime + stime, clock ticks) the proxy has used.
 fn cpu_ticks(i: &Alcyon) -> u64 {
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", i.child.id())).expect("stat");
-    let f: Vec<&str> = stat.rsplit_once(')').expect("comm").1.split_whitespace().collect();
-    f[11].parse::<u64>().expect("utime") + f[12].parse::<u64>().expect("stime")
+    common::cpu_ticks(i.child.id())
 }
 
 /// While a stream's buffer is full the client socket is not read, and not polled for

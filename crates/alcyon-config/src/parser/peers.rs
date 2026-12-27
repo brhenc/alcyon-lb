@@ -285,7 +285,7 @@ impl Reading {
             warn::push(kw.line, WarnStyle::Spaced, &format!("'{who}' : 'shard' has no effect on a peer."));
         }
         let called = |text: String| Token { text, ..kw.clone() };
-        let mut line = vec![called("server".to_string()), called(format!("{}/{}", self.local, peer.name)), called(NO_ADDRESS.to_string())];
+        let mut line = vec![called("server".to_string()), called(peer.name.clone()), called(NO_ADDRESS.to_string())];
         line.extend_from_slice(&words);
         let (mut servers, mut extras) = (Vec::new(), ServerExtras::default());
         parse_server(&mut servers, &mut extras, self.default_server.as_ref(), &ServerFrom::UnnamedDefault, &self.local, Mode::Tcp, &line, kw)?;

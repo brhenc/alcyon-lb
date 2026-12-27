@@ -325,23 +325,33 @@ fn backend(resp: &'static [u8], got: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     backend_counted(resp, got, Arc::new(AtomicUsize::new(0)))
 }
 
-/// [`backend`], counting in `conns` the connections it accepts.
+/// [`backend`], counting in `conns` the connections that bring a byte: another test's proxy or
+/// probe can still try a port this server was given.
 fn backend_counted(resp: &'static [u8], got: Arc<Mutex<Vec<String>>>, conns: Arc<AtomicUsize>) -> SocketAddr {
     let ls = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let addr = ls.local_addr().expect("backend addr");
     thread::spawn(move || {
         for c in ls.incoming() {
             let Ok(mut c) = c else { return };
-            conns.fetch_add(1, Ordering::SeqCst);
-            let got = Arc::clone(&got);
+            let (got, conns) = (Arc::clone(&got), Arc::clone(&conns));
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 16384];
+                let mut counted = false;
                 loop {
                     let n = match c.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => {
+                            if !counted {
+                                eprintln!("a connection from {:?} brought no request", c.peer_addr());
+                            }
+                            return;
+                        }
                         Ok(n) => n,
                     };
+                    if !counted {
+                        counted = true;
+                        conns.fetch_add(1, Ordering::SeqCst);
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                     while let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..at]).into_owned();
@@ -611,17 +621,16 @@ fn a_keep_alive_a_rule_wrote_keeps_the_connection_an_option_would_close() {
     }
 }
 
-/// T442: a request whose rules gave it a length longer than the body it has. `HAProxy` sends
-/// it and closes the server connection after (measured on 3.5-dev8, `/tmp/t442/p442c.py`
-/// cases `m7`, `m7b`): used again, the next request would be read by the server as the rest
-/// of the body. (`HAProxy` then answers that next request 500 after sending part of its
-/// head; Alcyon sends it whole on a new connection.)
+/// T442, T720: a request whose rules gave it a length longer than the body it has. The server
+/// gets the head alone and its connection is closed, the client gets a 500 and its connection
+/// goes on (3.6-dev1; 3.5 sent the body and waited). Used again, the server would read the next
+/// request as the rest of the body. `h1_clen_short_payload.rs` has the other cases.
 #[test]
 fn a_request_length_a_rule_made_longer_than_its_body_closes_the_server_connection() {
     let parts: &[&[u8]] = &[b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", b"GET /y HTTP/1.1\r\nHost: a\r\n\r\n"];
     let (srv, cli, closed, conns) = run_counted("http-request set-header content-length 7", parts, OK);
     assert_eq!(srv, ["POST / HTTP/1.1\r\nhost: a\r\ncontent-length: 7", "GET /y HTTP/1.1\r\nhost: a"], "the server read the next request as the body");
     assert_eq!(conns, 2, "server connections");
-    assert!(cli.starts_with(CLI_OK), "client got {:?}", String::from_utf8_lossy(&cli));
+    assert!(cli.starts_with(b"HTTP/1.1 500 "), "client got {:?}", String::from_utf8_lossy(&cli));
     assert!(!closed, "the client connection closed");
 }

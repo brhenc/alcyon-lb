@@ -369,18 +369,23 @@ fn thread_of(c: &mut TcpStream) -> String {
 
 /// Idle keep-alive connections: eight on one thread ("A") and one on the other ("B").
 fn split_threads(p: &Proxy) -> (Vec<TcpStream>, TcpStream) {
+    split_threads_n(p, 8)
+}
+
+/// [`split_threads`] with `n` connections on thread A.
+fn split_threads_n(p: &Proxy, n: usize) -> (Vec<TcpStream>, TcpStream) {
     let mut by: std::collections::BTreeMap<String, Vec<TcpStream>> = std::collections::BTreeMap::new();
     for _ in 0..400 {
         let mut c = TcpStream::connect(("127.0.0.1", p.port)).expect("connect");
         let t = thread_of(&mut c);
         by.entry(t).or_default().push(c);
-        if by.len() == 2 && by.values().all(|v| v.len() >= 8) {
+        if by.len() == 2 && by.values().all(|v| v.len() >= n) {
             break;
         }
     }
     let mut it = by.into_values();
     let (a, mut b) = (it.next().expect("thread A"), it.next().expect("thread B: one thread accepts everything"));
-    (a.into_iter().take(8).collect(), b.remove(0))
+    (a.into_iter().take(n).collect(), b.remove(0))
 }
 
 /// Each of `held` sends a partial request head: it holds a buffer on its thread, all eight of
@@ -398,6 +403,23 @@ fn hold_on(p: &Proxy, held: &mut [TcpStream]) {
             return;
         }
         assert!(Instant::now() < deadline, "{} holders on one thread hold {} buffers:\n{}", held.len(), used - cached, p.cli("show pools"));
+    }
+}
+
+/// Stops the proxy's process, and returns once every thread of it stands still: the signal alone
+/// returns earlier, and a thread that still runs would see the events that follow one by one.
+fn pause(p: &Proxy) -> rustix::process::Pid {
+    let pid = rustix::process::Pid::from_child(&p.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+    let stopped = |stat: String| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('T'));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", p.child.id())).expect("threads");
+        if tasks.flatten().all(|t| std::fs::read_to_string(t.path().join("stat")).is_ok_and(stopped)) {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "the proxy did not stop");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -425,6 +447,56 @@ fn buffers_another_thread_gave_back_serve_this_thread() {
     thread::sleep(Duration::from_millis(300));
     let (got, took) = get_on(b).join().expect("B");
     assert!(got.starts_with("HTTP/1.1 200") && took < Duration::from_secs(2), "B after A gave its buffers back, {took:?}: {got:?}\n{}", p.cli("show pools"));
+}
+
+/// Both threads have a waiter, and four of A's holders leave at once: A's waiter takes one buffer
+/// and B's gets one of the three left. Before, those stayed in A's cache, which A had not been
+/// asked for while it had a waiter itself, until a stream of A's gave another one back (T751).
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "looks in /proc whether every thread stands still")]
+fn buffers_left_by_the_waiters_of_one_thread_serve_the_other() {
+    let p = start_two_threads();
+    let (mut a, b) = split_threads_n(&p, 9);
+    let mut waiting = a.pop().expect("nine");
+    hold_on(&p, &mut a);
+    waiting.write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n").expect("partial head");
+    let waiter = get_on(b);
+    thread::sleep(Duration::from_millis(500));
+    assert!(!waiter.is_finished(), "B did not wait: {:?}", waiter.join().ok());
+    // A reads the four ends in one pass, before any waiter of its own runs.
+    let pid = pause(&p);
+    a.drain(..4);
+    thread::sleep(Duration::from_millis(50));
+    rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
+    let since = Instant::now();
+    let (got, _) = waiter.join().expect("B");
+    let took = since.elapsed();
+    assert!(got.starts_with("HTTP/1.1 200") && took < Duration::from_secs(1), "B after four of A's holders left, {took:?}: {got:?}\n{}", p.log());
+}
+
+/// One of A's holders leaves, and A's waiter with it, reset, before it can take the buffer it is
+/// woken for: B's waiter gets it (T751).
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "looks in /proc whether every thread stands still")]
+fn a_buffer_offered_to_a_stream_that_ends_serves_the_other_thread() {
+    let p = start_two_threads();
+    let (mut a, b) = split_threads_n(&p, 9);
+    let mut waiting = a.pop().expect("nine");
+    hold_on(&p, &mut a);
+    waiting.write_all(b"GET /held HTTP/1.1\r\nHost: x\r\n").expect("partial head");
+    let waiter = get_on(b);
+    thread::sleep(Duration::from_millis(500));
+    assert!(!waiter.is_finished(), "B did not wait: {:?}", waiter.join().ok());
+    let pid = pause(&p);
+    rustix::net::sockopt::set_socket_linger(&waiting, Some(Duration::ZERO)).expect("linger");
+    drop(waiting);
+    drop(a.pop());
+    thread::sleep(Duration::from_millis(50));
+    rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
+    let since = Instant::now();
+    let (got, _) = waiter.join().expect("B");
+    let took = since.elapsed();
+    assert!(got.starts_with("HTTP/1.1 200") && took < Duration::from_secs(1), "B after one of A's holders left, {took:?}: {got:?}\n{}", p.log());
 }
 
 /// Thread B waits while thread A holds the limit; A's holders leave: B is woken and served,

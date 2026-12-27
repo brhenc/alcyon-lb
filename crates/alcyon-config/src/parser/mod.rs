@@ -118,9 +118,11 @@ pub(crate) mod http_hardening;
 pub(crate) use http_hardening::*;
 pub(crate) mod healthcheck;
 pub(crate) mod bind_keywords;
+pub(crate) mod platform;
 pub(crate) mod tls_versions;
 pub mod crt_list;
 pub mod ticket_keys;
+mod threads;
 pub(crate) mod server_keywords;
 pub(crate) use server_keywords::*;
 pub(crate) mod rules_tcp;
@@ -189,6 +191,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     // same process (tests parse many configs) cannot leak a profile into this one.
     clear_http_hardening_profiles();
     warn::reset();
+    LISTS.take();
     // Reset the `default-path` mode so a previous `parse_str` call in the same process cannot
     // leak its mode into this one; the file starts and working directory are set by the binary
     // before each parse.
@@ -224,6 +227,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut healthchecks: Vec<crate::ast::HealthcheckSection> = Vec::new();
     let mut cur_section: Option<CurrentSection> = None;
     let mut sample_refs = Vec::new();
+    let mut first_map_line = None;
     // The proxy sections in the order written, and the explicit `id` of each, for the
     // numbering of the others (`Config::proxy_ids`) and for refusing a reused one.
     let mut proxy_order: Vec<(ProxyKind, usize)> = Vec::new();
@@ -243,14 +247,23 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     let mut current_email_alert: EmailAlert = EmailAlert::default();
     let mut named_email_alerts: std::collections::HashMap<String, EmailAlert> = std::collections::HashMap::new();
 
+    // Whether a section other than `global` has begun (`non_global_section_parsed`).
+    let mut other_section = false;
     for line in &lines {
         let tokens = &line.tokens;
         if tokens.is_empty() {
             continue;
         }
+        match cur_section {
+            None => {}
+            Some(CurrentSection::Global(_)) if other_section => threads::check_first(tokens)?,
+            Some(CurrentSection::Global(_)) => {}
+            Some(_) => other_section = true,
+        }
 
         scope::check(tokens)?;
         acl_scope::enter_line(tokens);
+        crate::default_path::note_files(tokens);
         let kw = &tokens[0];
         match kw.text.as_str() {
             "global" => {
@@ -676,7 +689,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     &current_email_alert,
                     &mut named_email_alerts,
                 );
-                let Some(name) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+                let Some(name) = tokens.get(1) else {
                     return Err(ConfigError::new(kw.line, kw.col, "'userlist' expects <name> as arguments."));
                 };
                 cur_section = Some(CurrentSection::Userlist(Userlist { name: name.text.clone(), ..Userlist::default() }));
@@ -744,6 +757,9 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
                     .as_mut()
                     .ok_or_else(|| ConfigError::new(kw.line, kw.col, "<listen> expected."))?;
                 sample_refs::collect(section, tokens, &mut sample_refs);
+                if first_map_line.is_none() && tokens.iter().any(|t| sample_refs::reads_map(&t.text)) {
+                    first_map_line = Some(kw.line);
+                }
                 if matches!(section, CurrentSection::Defaults(d) if d.name.is_none())
                     && kw.text == "option"
                     && tokens.get(1).is_some_and(|t| t.text == "httpchk")
@@ -862,6 +878,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     apply_ssl_server_verify(global.as_ref().and_then(|g| g.ssl_server_verify), &mut listens, &mut backends)?;
     check_rings(&mut rings, global.as_ref().and_then(|g| g.ssl_server_verify) == Some(SslVerify::None))?;
     apply_early_data(global.as_ref(), &mut listens, &mut frontends)?;
+    check_bind_lists(&listens, &frontends)?;
     if let Some(g) = global.as_ref() {
         apply_ssl_default_versions(g, &mut listens, &mut frontends, &mut backends)?;
         apply_ssl_maxrecord(g, &mut listens, &mut frontends, &mut backends);
@@ -894,7 +911,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     crate::server_state_file::read_names(global.as_ref(), &mut listens, &mut backends);
     let mut init_notices = resolve_server_addrs(&mut listens, &mut backends, &mut peers)?;
 
-    let config = Config {
+    let mut config = Config {
         global,
         defaults,
         defaults_sections,
@@ -910,6 +927,7 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
         peers,
         section_tables,
         sample_refs,
+        first_map_line,
         userlists,
         proxy_order,
         proxy_lines,
@@ -926,6 +944,10 @@ pub fn parse_str(input: &str) -> Result<Config, ConfigError> {
     };
     register_checks_from_config(&config);
 
+    // A section's list of servers grows by doubling, from four: most backends have fewer.
+    for servers in config.backends.iter_mut().map(|b| &mut b.servers).chain(config.listens.iter_mut().map(|l| &mut l.servers)) {
+        servers.shrink_to_fit();
+    }
     Ok(config)
 }
 
@@ -1322,6 +1344,7 @@ fn finish_tls(global: Option<&GlobalSection>, listens: &mut [ListenSection]) -> 
         apply_ssl_bases(g, listens, &mut [], &mut [], &mut []);
     }
     resolve_ssl_paths(listens, &mut [], &mut [], &mut []);
+    check_bind_lists(listens, &[])?;
     check_bind_client_auth(listens, &[], &[])?;
     apply_ssl_server_verify(global.and_then(|g| g.ssl_server_verify), listens, &mut [])?;
     if let Some(g) = global {
@@ -1730,22 +1753,91 @@ fn apply_ssl_default_versions(
     if !alerts.is_empty() {
         return Err(ConfigError::alerts(alerts));
     }
-    let default = global.ssl_default_server_versions;
-    let mut servers: Vec<&mut Server> = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut())).collect();
-    for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
-        let range = crate::ast::TlsRange { min: ssl.min_ver, max: ssl.max_ver }.or(default);
-        ssl.min_ver = range.min;
-        ssl.max_ver = range.max;
+    let versions = crate::ast::global::ServerTlsDefaults { versions: global.ssl_default_server.versions, ..Default::default() };
+    let servers = listens.iter_mut().flat_map(|l| l.servers.iter_mut()).chain(backends.iter_mut().flat_map(|b| b.servers.iter_mut()));
+    for ssl in servers.filter_map(|s| s.ssl.as_mut()) {
+        versions.fill(ssl);
     }
-    // The global curves default: a server that names no `curves` of its own gets it.
-    if let Some(default_curves) = &global.ssl_default_server_curves {
-        for ssl in servers.iter_mut().filter_map(|s| s.ssl.as_mut()) {
-            if ssl.curves.is_none() {
-                ssl.curves = Some(default_curves.clone());
+    Ok(())
+}
+
+/// What a `ciphers`, `ciphersuites`, `curves` or `ecdhe` list names that Alcyon does not have,
+/// as a warning.
+///
+/// # Errors
+/// Why the list is refused.
+pub(super) fn list_warning(keyword: &str, text: &str) -> Result<Option<String>, String> {
+    use crate::tls_lists as l;
+    match keyword {
+        "ciphers" => l::ciphers(text).map(|c| c.warning(keyword)),
+        "ciphersuites" => l::ciphersuites(text).map(|c| c.warning(keyword)),
+        "ecdhe" => l::groups(text).map(|c| c.warning(keyword)).map_err(|e| format!("unable to set elliptic named curve to '{text}'{e}")),
+        _ => l::groups(text).map(|c| c.warning(keyword)).map_err(|e| format!("unable to set SSL curves list to '{text}'{e}")),
+    }
+}
+
+thread_local! {
+    /// The `ssl-default-{bind,server}-{ciphers,ciphersuites,curves}` read so far: a line gets those
+    /// that stand above it (`bind_parse_ssl`, `ssl_sock_init_srv`), not those of a `global` below.
+    static LISTS: std::cell::RefCell<(BindLists, crate::ast::global::ServerTlsDefaults)> = std::cell::RefCell::default();
+}
+
+/// `ciphers`, `ciphersuites` and `curves`.
+type BindLists = [Option<String>; 3];
+
+/// The `bind` defaults (`backend` false) or the `server` ones, to set one.
+pub(super) fn set_default_list(backend: bool, keyword: &str, text: &str) {
+    LISTS.with(|l| {
+        let (bind, server) = &mut *l.borrow_mut();
+        let [ciphers, suites, curves] = bind;
+        let slot = match (backend, keyword) {
+            (false, "ciphers") => ciphers,
+            (false, "ciphersuites") => suites,
+            (false, _) => curves,
+            (true, "ciphers") => &mut server.ciphers,
+            (true, "ciphersuites") => &mut server.ciphersuites,
+            (true, _) => &mut server.curves,
+        };
+        *slot = Some(text.to_string());
+    });
+}
+
+/// Gives a `bind ... ssl` line the default lists it does not name, and warns of what its own ones
+/// name that Alcyon does not have. One that cannot be used is refused by `check_bind_lists`.
+pub(super) fn default_bind_lists(bind: &mut BindConfig) {
+    let own = [("ciphers", &bind.ciphers), ("ciphersuites", &bind.ciphersuites), ("curves", &bind.curves), ("ecdhe", &bind.ecdhe)];
+    for text in own.into_iter().filter_map(|(k, list)| list_warning(k, list.as_deref()?).ok().flatten()) {
+        warn::push(bind.line, crate::ast::global::WarnStyle::Spaced, &text);
+    }
+    LISTS.with(|l| {
+        for (own, default) in [&mut bind.ciphers, &mut bind.ciphersuites, &mut bind.curves].into_iter().zip(&l.borrow().0) {
+            if own.is_none() {
+                own.clone_from(default);
+            }
+        }
+    });
+}
+
+/// Gives a `server` line the default lists it does not name.
+pub(super) fn default_server_lists(ssl: &mut crate::ast::ServerSsl) {
+    LISTS.with(|l| l.borrow().1.fill(ssl));
+}
+
+/// # Errors
+/// A `bind` with a list that cannot be used: `HAProxy`'s alert.
+fn check_bind_lists(listens: &[ListenSection], frontends: &[FrontendSection]) -> Result<(), ConfigError> {
+    let mut alerts = Vec::new();
+    let binds = listens.iter().flat_map(|l| l.binds.iter().map(|b| (&l.name, b))).chain(frontends.iter().flat_map(|f| f.binds.iter().map(|b| (&f.name, b))));
+    for (name, bind) in binds.filter(|(_, b)| b.ssl) {
+        // `ecdhe` counts where there is no `curves`.
+        let ecdhe = if bind.curves.is_some() { &None } else { &bind.ecdhe };
+        for (keyword, list) in [("ciphers", &bind.ciphers), ("ciphersuites", &bind.ciphersuites), ("curves", &bind.curves), ("ecdhe", ecdhe)] {
+            if let Some(Err(e)) = list.as_deref().map(|text| list_warning(keyword, text)) {
+                alerts.push((bind.line, format!("Proxy '{name}': {e} for bind '{}' at {{at}}.", bind.addr)));
             }
         }
     }
-    Ok(())
+    if alerts.is_empty() { Ok(()) } else { Err(ConfigError::alerts(alerts)) }
 }
 
 /// The early data one connection may send with the default `tune.bufsize` and `tune.maxrewrite`.
@@ -2505,6 +2597,18 @@ pub(crate) fn parse_maxconn(maxconn: &mut u32, tokens: &[Token], kw: &Token) -> 
     Ok(())
 }
 
+/// `max-session-srv-conns <nb>`: C `atoi`; at 0 or less a session keeps no idle connection.
+pub(crate) fn parse_max_session_srv_conns(max: &mut Option<u32>, tokens: &[Token], kw: &Token) -> Result<(), ConfigError> {
+    if let Some(extra) = tokens.get(2).filter(|t| !t.text.is_empty()) {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
+    }
+    let Some(n) = tokens.get(1).filter(|t| !t.text.is_empty()) else {
+        return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects an integer argument.", kw.text)));
+    };
+    *max = Some(u32::try_from(atol(&n.text) as i32).unwrap_or(0));
+    Ok(())
+}
+
 /// `fullconn <n>` in a backend (and inherited from `defaults`): the backend's dynamic
 /// connection limit (`srv_dynamic_maxconn`). In a frontend it is ignored with a warning
 /// (handled in `parse_frontend_directive`). C `atol`: a non-numeric argument is 0, so the
@@ -2643,6 +2747,29 @@ pub(crate) fn parse_force_be_switch(
     // The check above leaves a condition to parse, so this never yields `None`.
     rules.extend(parse_acl_condition_from_tokens(&tokens[1..])?);
     Ok(())
+}
+
+/// `persist rdp-cookie[(<name>)]` (`proxy_parse_persist`): the name of the cookie, `msts` when the
+/// statement gives none. What follows the closing parenthesis is ignored, as `HAProxy` does.
+pub(crate) fn parse_persist_rdp_cookie(tokens: &[Token], kw: &Token) -> Result<String, ConfigError> {
+    let err = |msg: String| Err(ConfigError::new(kw.line, kw.col, msg));
+    if let Some(extra) = tokens.get(2) {
+        return err(format!("'persist' cannot handle unexpected argument '{}'.", extra.text));
+    }
+    let Some(method) = tokens.get(1) else {
+        return err("missing persist method.".to_owned());
+    };
+    let Some(rest) = method.text.strip_prefix("rdp-cookie") else {
+        return err("unknown persist method.".to_owned());
+    };
+    if rest.is_empty() {
+        return Ok("msts".to_owned());
+    }
+    match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((name, _)) if !name.is_empty() => Ok(name.to_owned()),
+        // The lone quote is `HAProxy`'s.
+        _ => err("persist rdp-cookie(name)' requires an rdp cookie name.".to_owned()),
+    }
 }
 
 pub(crate) fn parse_persist_rule(
@@ -2812,6 +2939,23 @@ pub(crate) fn validate_config(
             ));
         }
     }
+    // `persist rdp-cookie` finds a server by its address and port (`proxy_finalize`).
+    let rdp = backends.iter().filter(|b| b.rdp_cookie_name.is_some()).map(|b| ("backend", &b.name, &b.servers, &b.server_extras));
+    let rdp = rdp.chain(listens.iter().filter(|l| l.rdp_cookie_name.is_some()).map(|l| ("proxy", &l.name, &l.servers, &l.server_extras)));
+    for (kind, name, servers, extras) in rdp {
+        for (i, s) in servers.iter().enumerate() {
+            let i = u32::try_from(i).unwrap_or(u32::MAX);
+            // `SRV_F_MAPPORTS`: no port, a port offset, or a UNIX socket.
+            if s.addr.port() == 0 || extras.port_ofst.iter().any(|(j, _)| *j == i) || extras.unix.iter().any(|(j, _)| *j == i) {
+                warn::push(
+                    0,
+                    crate::ast::global::WarnStyle::Bare,
+                    &format!("{kind} '{name}' : RDP cookie persistence will not work for server '{}' because it lacks an explicit port number.", s.id),
+                );
+            }
+        }
+    }
+
     // `filter spoe`'s `use-backend`: the SPOE agent is reached through a `mode spop`
     // backend (`flt_spoe.c`, after the SPOE file is parsed).
     for f in frontends {

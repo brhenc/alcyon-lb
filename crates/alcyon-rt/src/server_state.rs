@@ -183,16 +183,17 @@ fn apply_server(p: &mut Proxy, i: usize, srv: &alcyon_config::Server, f: &[&str;
             crate::srvlog::stderr(false, &text);
         }
     }
+    // `i` is a server of the configuration, so of `p.servers`.
+    let Some(me) = p.srv_set().at(i) else { return };
     // The CLI's weight is kept unless the configuration's changed.
     if v.iweight == cfg_iweight {
-        p.srv_set().at(i).expect("server of the file").set_weight(v.uweight);
+        me.set_weight(v.uweight);
         p.fwrr.changed();
         p.chash.changed();
     }
-    // `i` is a server of the configuration, so of `p.servers`.
-    let me = p.srv_set().at(i).expect("server of the file");
-    let addr = me.addr().expect("address of a configured server");
-    me.set_addr(std::net::SocketAddr::new(addr.ip(), v.port));
+    if let Some(addr) = me.addr() {
+        me.set_addr(std::net::SocketAddr::new(addr.ip(), v.port));
+    }
     if !has_check {
         // What `show servers state` prints as the health of a server with no check.
         p.srv_set_mut().set_init_health(i, health);

@@ -699,11 +699,12 @@ fn existing_path_permissions_and_hostile_filesystem_cases() {
     assert_eq!(std::fs::read(&sym_target).expect("read target"), b"TARGET_INTACT");
     assert!(!dir.path().join("nowhere").exists(), "the dangling symlink must not be followed");
 
-    // 6. Overlong path (> 97 bytes): refused by `-c` on both binaries.
-    let over98 = PathBuf::from(format!("/{}", "a".repeat(97)));
+    // 6. Overlong path (97 bytes at most, 93 on BSD and macOS): refused by `-c` on both binaries.
+    let max = if cfg!(target_os = "linux") { 97 } else { 93 };
+    let over98 = PathBuf::from(format!("/{}", "a".repeat(max)));
     let (ok_98, err_98) = probe_bind_path(dir.path(), &over98, None);
-    assert!(!ok_98, "98-byte path must be refused: {err_98}");
-    assert!(err_98.contains("too long (max 97)"), "expected max 97 message: {err_98}");
+    assert!(!ok_98, "a path one byte too long must be refused: {err_98}");
+    assert!(err_98.contains(&format!("too long (max {max})")), "expected max {max} message: {err_98}");
 }
 
 #[test]

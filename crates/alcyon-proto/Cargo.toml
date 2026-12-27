@@ -23,9 +23,13 @@ proptest = { workspace = true }
 quinn-proto = { version = "0.11", default-features = false, features = ["rustls-ring"] }
 rustls = { workspace = true }
 alcyon-sample = { path = "../alcyon-sample" }
+# The port reservation the tests share (alcyon-rt/tests/common/ports.rs, T766).
+rustix = { version = "0.38", features = ["net", "fs"] }
 
 [lints.rust]
 unsafe_code = "forbid"
+# `cfg(kani)`: the proofs (tools/kani.sh), compiled by Kani only.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

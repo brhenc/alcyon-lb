@@ -166,8 +166,8 @@ const KEYWORDS: &[(&str, Alcyon)] = &[
     ("check-sni foo", Accepts),
     ("check-sni-auto", Accepts),
     ("check-ssl", Refuses),
-    ("ciphers ECDHE-RSA-AES128-GCM-SHA256", Refuses),
-    ("ciphersuites TLS_AES_128_GCM_SHA256", Refuses),
+    ("ciphers ECDHE-RSA-AES128-GCM-SHA256", Accepts),
+    ("ciphersuites TLS_AES_128_GCM_SHA256", Accepts),
     ("client-sigalgs RSA-PSS+SHA256", Refuses),
     ("crl-file /etc/ssl/crl.pem", Accepts),
     ("curves X25519", Accepts),
@@ -254,6 +254,7 @@ fn check(line: &str, expect: Alcyon, outcome: &Result<Config, ConfigError>, plac
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn every_haproxy_server_keyword_is_implemented_refused_or_warned_about() {
     for &(line, expect) in KEYWORDS {
         check(line, expect, &server_line(line), "server");
@@ -261,6 +262,7 @@ fn every_haproxy_server_keyword_is_implemented_refused_or_warned_about() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn every_haproxy_server_keyword_on_a_default_server_line() {
     for &(line, expect) in KEYWORDS {
         // HAProxy skips these on a default-server line with an alert, and the configuration

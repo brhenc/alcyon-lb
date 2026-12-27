@@ -7,9 +7,10 @@
 //! hold the values in atomics behind an `Arc`, and cloning one shares it, as the counters
 //! of a `Proxy` already are.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use crate::seq_addr::SeqAddr;
 
 /// A frontend's connection limit and the connections it holds, shared by every worker and
 /// listener of the proxy: `maxconn N` is a total over all threads (`feconn` against
@@ -213,83 +214,6 @@ impl ServerMaxconns {
 impl FromIterator<Option<u32>> for ServerMaxconns {
     fn from_iter<I: IntoIterator<Item = Option<u32>>>(iter: I) -> Self {
         Self(iter.into_iter().map(|v| v.unwrap_or(Self::NONE)).collect())
-    }
-}
-
-/// A socket address readable and writable from any thread without a lock: a sequence
-/// lock over four atomic words. A reader that overlaps a write reads again, so it never
-/// sees half of an old address and half of a new one; writes are rare (`set server
-/// addr`), reads are one per connection.
-#[derive(Debug)]
-pub(crate) struct SeqAddr {
-    seq: AtomicU32,
-    w: [AtomicU64; 4],
-}
-
-fn encode(a: SocketAddr) -> [u64; 4] {
-    match a {
-        SocketAddr::V4(v) => [0, u64::from(v.ip().to_bits()), u64::from(v.port()), 0],
-        SocketAddr::V6(v) => {
-            let ip = v.ip().to_bits();
-            [
-                (ip >> 64) as u64,
-                ip as u64,
-                u64::from(v.port()) | 1 << 16 | u64::from(v.flowinfo()) << 32,
-                u64::from(v.scope_id()),
-            ]
-        }
-    }
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn decode(w: [u64; 4]) -> SocketAddr {
-    let port = (w[2] & 0xffff) as u16;
-    if w[2] & 1 << 16 == 0 {
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from_bits(w[1] as u32), port))
-    } else {
-        let ip = u128::from(w[0]) << 64 | u128::from(w[1]);
-        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from_bits(ip), port, (w[2] >> 32) as u32, w[3] as u32))
-    }
-}
-
-impl SeqAddr {
-    pub(crate) fn new(a: SocketAddr) -> Self {
-        Self { seq: AtomicU32::new(0), w: encode(a).map(AtomicU64::new) }
-    }
-
-    pub(crate) fn load(&self) -> SocketAddr {
-        loop {
-            let s1 = self.seq.load(Ordering::Acquire);
-            if s1 & 1 == 0 {
-                let w = [0, 1, 2, 3].map(|i| self.w[i].load(Ordering::Relaxed));
-                fence(Ordering::Acquire);
-                if self.seq.load(Ordering::Relaxed) == s1 {
-                    return decode(w);
-                }
-            }
-            std::hint::spin_loop();
-        }
-    }
-
-    pub(crate) fn store(&self, a: SocketAddr) {
-        // Writers take the sequence to odd one at a time.
-        let mut s = self.seq.load(Ordering::Relaxed);
-        loop {
-            if s & 1 == 1 {
-                std::hint::spin_loop();
-                s = self.seq.load(Ordering::Relaxed);
-                continue;
-            }
-            match self.seq.compare_exchange_weak(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(cur) => s = cur,
-            }
-        }
-        fence(Ordering::Release);
-        for (slot, v) in self.w.iter().zip(encode(a)) {
-            slot.store(v, Ordering::Relaxed);
-        }
-        self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 }
 
@@ -505,6 +429,7 @@ impl ServerNames {
 
 impl std::ops::Index<usize> for ServerNames {
     type Output = str;
+    #[expect(clippy::expect_used, reason = "`Index` panics out of range, as a slice does")]
     fn index(&self, i: usize) -> &str {
         self.get(i).expect("server index in range")
     }
@@ -602,6 +527,7 @@ impl ServerDynCookies {
 
 impl std::ops::Index<usize> for ServerDynCookies {
     type Output = str;
+    #[expect(clippy::expect_used, reason = "`Index` panics out of range, as a slice does")]
     fn index(&self, i: usize) -> &str {
         self.get(i).expect("server index in range")
     }
@@ -722,6 +648,7 @@ mod dyn_cookie_tests {
         assert!(last.ends_with(&format!("-{RECOMPUTES}")), "the last recompute of some writer wins: {last}");
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_slot_is_two_words() {
         assert_eq!(std::mem::size_of::<DynCookieSlot>(), 32);
@@ -779,6 +706,7 @@ mod name_tests {
 
     /// The 60,000-server memory bound (`request_allocations.rs`) has 0.4 MB of headroom: a
     /// slot is two words of name and two of link, and a third field would not fit.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_slot_is_four_words() {
         assert_eq!(std::mem::size_of::<NameSlot>(), 32);

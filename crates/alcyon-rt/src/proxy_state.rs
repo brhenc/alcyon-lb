@@ -952,7 +952,7 @@ pub fn check_sample_refs(
             }
         }
         if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
-            if let Err(e) = Expr::parse_syntax(full) {
+            if let Err(e) = Expr::parse_acl(full) {
                 return Err(in_line(format!("error detected while parsing {} : {e}.", condition())));
             }
         }
@@ -1068,6 +1068,14 @@ pub fn check_sample_refs(
         if let (SectionKind::Defaults, "unique-id-format" | "log-format" | "error-log-format" | "log-format-sd") = (r.section, r.directive.as_str()) {
             // Resolved in each proxy that inherited it, as if written there.
             for (section, name) in format_users(config, &r.directive, &r.expr) {
+                if r.directive == "unique-id-format" && !section.has_backend() {
+                    let fetch = crate::rule_exprs::leading_fetch(&r.expr);
+                    if let Some(part) = crate::rule_exprs::backend_part(fetch) {
+                        return Err(in_line(format!(
+                            "failed to parse unique-id : sample fetch <{fetch}> may not be reliably used here because it needs '{part}' which is not available here."
+                        )));
+                    }
+                }
                 check_expr(config, registry, Where { section, proxy: Some(name) }, &r.expr, false).map_err(in_line)?;
             }
             continue;

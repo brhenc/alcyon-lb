@@ -148,12 +148,6 @@ fn fill(fe: SocketAddr, n: usize, klen: usize) {
     let _ = drain.join();
 }
 
-fn rss_kb(pid: u32) -> u64 {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
-    let l = s.lines().find(|l| l.starts_with("VmRSS:")).expect("VmRSS");
-    l.split_whitespace().nth(1).expect("kb").parse().expect("number")
-}
-
 /// 40000 entries of 450-byte keys make a reply of about 20 MB; read 100 bytes of it and stop
 /// reading: the process must not have built the rest in memory (T250, review item 10).
 #[test]
@@ -161,14 +155,14 @@ fn show_table_is_streamed_not_built() {
     let (alcyon, fe) = start("stick-table type string len 500 size 100000 expire 60s");
     fill(fe, 40_000, 450);
     thread::sleep(Duration::from_millis(300));
-    let before = rss_kb(alcyon.0.id());
+    let before = common::rss_kb(alcyon.0.id());
     let mut s = UnixStream::connect(&alcyon.2).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
     s.write_all(b"show table t\n").expect("send");
     let mut head = [0u8; 100];
     s.read_exact(&mut head).expect("first bytes");
     thread::sleep(Duration::from_millis(800));
-    let grown = rss_kb(alcyon.0.id()).saturating_sub(before);
+    let grown = common::rss_kb(alcyon.0.id()).saturating_sub(before);
     assert!(grown < 5_000, "RSS grew {grown} KB while one client held a show table");
     // and the whole of it comes out, once the client reads
     let mut rest = Vec::new();

@@ -34,10 +34,7 @@ impl Drop for Proxy {
 impl Proxy {
     /// CPU time (user + system, clock ticks) the proxy has used so far.
     fn cpu_ticks(&self) -> u64 {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.0.id())).expect("read /proc stat");
-        let rest = &stat[stat.rfind(')').expect("comm") + 2..];
-        let f: Vec<&str> = rest.split_whitespace().collect();
-        f[11].parse::<u64>().expect("utime") + f[12].parse::<u64>().expect("stime")
+        common::cpu_ticks(self.0.id())
     }
 }
 

@@ -68,9 +68,8 @@ fn server(reply: Vec<u8>, seen: Arc<Mutex<Option<String>>>) -> SocketAddr {
             if !line.ends_with(b"\n") {
                 continue;
             }
-            if c.write_all(&reply).is_err() {
-                return;
-            }
+            // A rejection may close before the reply is written: the read tells how it ended.
+            let _ = c.write_all(&reply);
             let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
             let mut b = [0u8; 64];
             match c.read(&mut b) {
@@ -215,7 +214,7 @@ fn run_row(rules: &str, reply: &[u8], logfmt: &str) -> (Vec<u8>, String, f64, Op
     // The server thread records its read's end within 3 s of the reply; wait for it.
     let t0 = Instant::now();
     loop {
-        if seen.lock().unwrap().is_some() || t0.elapsed() > Duration::from_secs(3_500) {
+        if seen.lock().unwrap().is_some() || t0.elapsed() > Duration::from_secs(8) {
             break;
         }
         thread::sleep(Duration::from_millis(10));

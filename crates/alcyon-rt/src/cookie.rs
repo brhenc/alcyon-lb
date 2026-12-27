@@ -293,12 +293,11 @@ fn client_value<'a>(
             }
         }
 
-        let is_ours = cfg.is_some_and(|c| {
+        let ours = cfg.filter(|c| {
             let name = c.name.as_bytes();
             att_end - att_beg == name.len() && &h[att_beg..att_end] == name
         });
-        if is_ours {
-            let cfg = cfg.expect("`is_ours` needs the cookie line");
+        if let Some(cfg) = ours {
             // `NAME=SRV[|<lastseen>[|<firstseen>]]`, or in prefix mode `NAME=SRV~VALUE`.
             let mut delim;
             if cfg.prefix {

@@ -16,10 +16,6 @@ fn binary() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_owned())
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn backend(port: u16) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
@@ -46,8 +42,8 @@ impl Drop for Proc {
 
 /// Start a backend and the proxy with `{fe}`, `{be}`, `{log}` substituted in `cfg`.
 fn start(cfg: &str, name: &str) -> (Proc, u16, UdpSocket) {
-    let fe = free_port();
-    let be = free_port();
+    let fe = crate::common::reserve_port();
+    let be = crate::common::reserve_port();
     let collector = UdpSocket::bind("127.0.0.1:0").unwrap();
     let log_port = collector.local_addr().unwrap().port();
     let text = cfg

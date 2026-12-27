@@ -118,10 +118,10 @@ fn cli_abrt(sock: &PathBuf) -> (u64, u64) {
 
 /// A listener whose accept queue is full: a connect to it neither completes nor fails.
 fn full_listener() -> (rustix::fd::OwnedFd, SocketAddr, TcpStream) {
-    use rustix::net::{bind, listen, socket_with, AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{bind, listen, AddressFamily, SocketType};
     // CLOEXEC: every alcyon another test spawns would inherit a listener that stays open for the
     // whole run, and its highest descriptor number moves `maxsock_limit`'s ceiling (T355).
-    let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("socket");
+    let fd = crate::common::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
     bind(&fd, &any).expect("bind");
     listen(&fd, 0).expect("listen");
@@ -333,6 +333,7 @@ fn without_abortonclose_the_server_keeps_the_request() {
 /// Nor does a backend's option do anything: whether the request is at the server, queued or
 /// connecting, or its response on the way.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn the_backend_has_no_say() {
     let no = "  no option abortonclose\n";
     let o = run_with("", "", no, Phase::Server, Leave::HalfClose);
@@ -377,6 +378,7 @@ fn a_queued_request_is_dropped_only_with_abortonclose() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_connecting_request_is_dropped_only_with_abortonclose() {
     let o = run("", "", Phase::Connect, Leave::Close);
     assert_eq!(o.log.as_deref(), Some("/ ts=CC ST=-1"));

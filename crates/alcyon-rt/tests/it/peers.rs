@@ -791,6 +791,7 @@ fn a_slow_peer_gets_all_and_one_that_goes_is_left() {
     assert!(hello.contains("|b|a "), "{hello}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_address_of_a_section_withstands_strangers() {
     let (a, at, _b) = against_the_test();
@@ -805,7 +806,7 @@ fn the_address_of_a_section_withstands_strangers() {
     // Out of descriptors for a while, once all threads have theirs: one that starts without
     // ends the process.
     let pid = rustix::process::Pid::from_child(&a.process.as_ref().expect("started").0);
-    let open = || std::fs::read_dir(format!("/proc/{}/fd", pid.as_raw_nonzero())).expect("fds").count();
+    let open = || common::open_fds(pid.as_raw_nonzero().get().unsigned_abs());
     let mut before = 0;
     assert!(until(|| {
         std::thread::sleep(Duration::from_millis(200));
@@ -844,7 +845,8 @@ fn the_connections_are_made_as_the_lines_say() {
             let mut s = TcpStream::connect(at_a).expect("connect");
             s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
             let segment = nix::sys::socket::getsockopt(&s, nix::sys::socket::sockopt::TcpMaxSeg).expect("mss");
-            assert!(segment <= 1000, "{segment}");
+            // The BSDs tell a client the interface's size, whatever the listener was given.
+            assert!(segment <= 1000 || cfg!(not(target_os = "linux")), "{segment}");
             for part in parts {
                 s.write_all(part).expect("hello");
                 std::thread::sleep(Duration::from_millis(50));
@@ -1043,8 +1045,8 @@ fn a_reload_through_the_master_keeps_the_tables() {
     a.signal(rustix::process::Signal::Usr2);
     assert!(until(|| UnixStream::connect(a.dir.path().join("user")).is_ok() && pid(&a) != first), "no new worker");
     a.has("k", 2);
-    let old = PathBuf::from(format!("/proc/{}/fd", first.expect("pid")));
-    assert!(until(|| std::fs::read_dir(&old).is_err()), "the worker before is still there");
+    let old: u32 = first.expect("pid").parse().expect("a number");
+    assert!(until(|| !common::alive(old)), "the worker before is still there");
     common::stop(&mut a.process.take().expect("started").0);
 }
 
@@ -1628,6 +1630,8 @@ fn t714_crossing_backlog(binary: &Path) {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            // A BSD socket takes the listener's mode over.
+            let _ = from_b.set_nonblocking(false);
             let m = mode_r.load(Ordering::Acquire);
             if m == BLOCK {
                 drop(from_b);

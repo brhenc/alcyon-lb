@@ -24,6 +24,7 @@ fn reject_global(config: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn the_six_keywords_parse_to_their_sizes() {
     let g = parse_global(
         "global\n  tune.rcvbuf.client 50000\n  tune.sndbuf.client 40000\n  tune.notsent-lowat.client 16384\n  tune.rcvbuf.server 30k\n  tune.sndbuf.server 50000\n  tune.notsent-lowat.server 8k\n",
@@ -70,6 +71,7 @@ fn a_size_that_overflows_after_the_suffix_is_refused() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn a_keyword_with_no_argument_is_refused() {
     assert_eq!(
         reject_global("global\n  tune.notsent-lowat.server\n"),
@@ -108,6 +110,7 @@ fn a_second_specification_keeps_the_first_and_warns() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn zero_means_not_set_and_loads_without_warning() {
     let g = parse_global(
         "global\n  tune.rcvbuf.server 0\n  tune.rcvbuf.client 1k\n  tune.notsent-lowat.client 1k\n",

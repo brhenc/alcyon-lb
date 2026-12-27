@@ -79,8 +79,8 @@ fn server() -> SocketAddr {
 /// listening) for as long as the returned socket lives; a port that was only freed was, in a
 /// loaded parallel run, taken by another test's listener, which then answered the connect.
 fn refused() -> (SocketAddr, rustix::fd::OwnedFd) {
-    use rustix::net::{AddressFamily, SocketAddrAny, SocketFlags, SocketType};
-    let sock = rustix::net::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("socket");
+    use rustix::net::{AddressFamily, SocketAddrAny, SocketType};
+    let sock = crate::common::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
     rustix::net::bind_v4(&sock, &std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
     let Ok(SocketAddrAny::V4(addr)) = rustix::net::getsockname(&sock) else { panic!("an IPv4 address") };
     (SocketAddr::V4(addr), sock)

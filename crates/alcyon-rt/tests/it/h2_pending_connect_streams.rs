@@ -77,10 +77,10 @@ fn hpack_post(len: usize) -> Vec<u8> {
 
 /// A listener whose accept queue is full: a connect to it neither completes nor fails.
 fn full_listener() -> (rustix::fd::OwnedFd, SocketAddr, TcpStream) {
-    use rustix::net::{bind, listen, socket_with, AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{bind, listen, AddressFamily, SocketType};
     // CLOEXEC: every alcyon another test spawns would inherit a listener that stays open for the
     // whole run, and its highest descriptor number moves `maxsock_limit`'s ceiling (T355).
-    let fd = socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("socket");
+    let fd = crate::common::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
     // A reserved port may still have connections of an earlier run in TIME_WAIT.
     rustix::net::sockopt::set_socket_reuseaddr(&fd, true).expect("SO_REUSEADDR");
     bind(&fd, &common::reserve_addr()).expect("bind");
@@ -289,10 +289,6 @@ impl Client {
     }
 }
 
-fn fds(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, Iterator::count)
-}
-
 /// A new HTTP/1.1 client: the status line it is answered with within 20 s (a loaded host
 /// takes seconds to serve a client while 100 streams per connection are held), or what happened.
 fn new_client(port: u16) -> String {
@@ -355,11 +351,12 @@ fn start(hung: SocketAddr, defaults_extra: &str, maxconn: u32) -> (Proxy, u32, u
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
     let (hung, hung_addr, filler) = full_listener();
     let (proxy, pid, h2, h1) = start(hung_addr, "timeout connect 30s", RELEASE_MAXCONN);
     let _proxy = proxy;
-    let idle = fds(pid);
+    let idle = common::open_fds(pid);
 
     // Build: the clients send all they can for four seconds while every connect hangs.
     let mut clients: Vec<Client> = (0..CONNS).map(|_| Client::new(h2)).collect();
@@ -372,7 +369,7 @@ fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
         }
         thread::sleep(Duration::from_millis(2));
     }
-    let held = fds(pid).saturating_sub(idle);
+    let held = common::open_fds(pid).saturating_sub(idle);
     let reset: usize = clients.iter().map(|c| c.reset.len()).sum();
     let closed = clients.iter().filter(|c| c.closed).count();
     let fresh = new_client(h1);
@@ -426,6 +423,7 @@ fn streams_waiting_for_a_connect_hold_the_demux_not_an_fd_each() {
 /// (`RST_STREAM` 5 and 7, the body not fully received); Alcyon answers them 503. That
 /// difference is not this test's subject.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn streams_whose_connect_fails_give_their_buffers_back() {
     let (_hung, hung_addr, _filler) = full_listener();
     let (proxy, _pid, h2, _) = start(hung_addr, "timeout connect 300ms\n\tretries 0", 60);
@@ -453,7 +451,7 @@ fn hold(extra: &str, secs: u64) -> (usize, usize, usize) {
     let (_hung, hung_addr, _filler) = full_listener();
     let (proxy, pid, h2, _) = start(hung_addr, extra, 60);
     let _proxy = proxy;
-    let idle = fds(pid);
+    let idle = common::open_fds(pid);
     let mut clients: Vec<Client> = (0..CONNS).map(|_| Client::new(h2)).collect();
     let end = Instant::now() + Duration::from_secs(secs);
     let mut peak = 0;
@@ -463,7 +461,7 @@ fn hold(extra: &str, secs: u64) -> (usize, usize, usize) {
             c.send_some(Duration::from_millis(500));
             c.io();
         }
-        peak = peak.max(fds(pid).saturating_sub(idle));
+        peak = peak.max(common::open_fds(pid).saturating_sub(idle));
         thread::sleep(Duration::from_millis(2));
     }
     let reset: usize = clients.iter().map(|c| c.reset.len()).sum();
@@ -490,6 +488,7 @@ fn a_connect_timeout_retries_and_does_not_free_the_demux() {
 /// `timeout client`, the demux went on and each connection opened ~50 connects). Measured on
 /// HAProxy 3.5-dev8 (`timeout client 3s`, `timeout connect 60s`, 8 s): +24 fds, nothing reset.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs a connect() held up by a full accept queue, which a BSD refuses")]
 fn a_full_request_buffer_waiting_for_the_server_does_not_time_out_at_timeout_client() {
     let (peak, reset, closed) = hold("timeout connect 60s\n\ttimeout client 3s", 8);
     assert!(peak <= CONNS * 16, "+{peak} fds for {CONNS} connections: held streams timed out at timeout client");

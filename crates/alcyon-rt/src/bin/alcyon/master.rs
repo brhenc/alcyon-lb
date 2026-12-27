@@ -420,6 +420,8 @@ pub fn run(
         }
         let initial_level = sock.map(|s| s.level).unwrap_or(Level::Admin);
         while let Some(Ok((stream, _))) = listener.as_ref().map(UnixListener::accept) {
+            // A session waits for its commands; on macOS the connection has the mode of its listener.
+            let Ok(()) = stream.set_nonblocking(false) else { continue };
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || session(&shared, stream, initial_level));
         }
@@ -889,8 +891,8 @@ fn resolve_target(shared: &Shared, target: &str) -> Result<Option<u32>, String> 
     } else if let Some(pid) = target.strip_prefix('!') {
         let p = pid.parse::<u32>().ok();
         let st = shared.lock();
-        if p.map(|p| st.workers.iter().any(|w| w.pid == p)).unwrap_or(false) {
-            return Ok(Some(p.unwrap()));
+        if let Some(p) = p.filter(|&p| st.workers.iter().any(|w| w.pid == p)) {
+            return Ok(Some(p));
         }
     }
     Err(format!("Can't find the target PID matching the prefix '@{target}'\n"))

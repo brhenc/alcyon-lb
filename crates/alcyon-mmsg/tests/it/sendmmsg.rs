@@ -28,6 +28,10 @@ fn test_sendmmsg_basic() {
     let mut msg6 = SendMsg::new(b"msg6");
     msg6.dst_addr = Some(addr6);
     
+    // An IPv6 socket of macOS takes no IPv4 `sockaddr`, only the mapped form.
+    if cfg!(target_os = "macos") {
+        msg4.dst_addr = Some((std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(), addr4.port()).into());
+    }
     let batch = [msg4, msg6];
     let client6 = UdpSocket::bind("[::]:0").unwrap(); // Can send both IPv4 and IPv6 on dual-stack OS
     let sent = sendmmsg(client6.as_fd(), &batch).unwrap();
@@ -117,6 +121,8 @@ fn test_empty_slices() {
     let mut recvs = [RecvMsg::new(&mut empty_buf, &mut empty_cmsg)];
     
     client.send_to(b"hello", server.local_addr().unwrap()).unwrap();
+    // The BSDs' loopback delivers after the send returns: wait until it is there.
+    server.peek_from(&mut [0u8; 8]).unwrap();
     
     let n = recvmmsg(server.as_fd(), &mut recvs).unwrap();
     assert_eq!(n, 1);

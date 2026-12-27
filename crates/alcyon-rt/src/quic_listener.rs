@@ -51,7 +51,7 @@ const MAX_FRAME_HEADER: usize = 16;
 /// address, each waiting for its worker to take it.
 static PREBOUND: std::sync::Mutex<Vec<(SocketAddr, usize, DgramSocket)>> = std::sync::Mutex::new(Vec::new());
 
-/// Binds every worker's `SO_REUSEPORT` socket on `addr` now, on the calling thread (T210).
+/// Binds the `SO_REUSEPORT` socket of each of `workers` on `addr` now, on the calling thread (T210).
 ///
 /// The kernel hashes a datagram's four-tuple over the sockets in the reuseport group *at the
 /// time it arrives*. Bound one by one from inside the worker threads, while the first workers
@@ -63,20 +63,25 @@ static PREBOUND: std::sync::Mutex<Vec<(SocketAddr, usize, DgramSocket)>> = std::
 ///
 /// # Errors
 /// The first socket that cannot be bound; none of this address's sockets are kept then.
-pub fn prebind(addr: SocketAddr, workers: usize) -> io::Result<()> {
+pub fn prebind(addr: SocketAddr, workers: &[usize]) -> io::Result<()> {
     // The old process's sockets first (`-x`, T558): the reuseport group stays as it was, and
     // the old process stops reading them at its soft stop. More of them than workers (fewer
     // threads now): the rest are closed here, and the old process's copies leave the group
     // when it exits.
     let mut inherited = crate::handover::take_inherited_all(crate::handover::Kind::Quic, addr).into_iter();
-    let mut socks = Vec::with_capacity(workers);
-    for worker in 0..workers {
+    let mut socks = Vec::with_capacity(workers.len());
+    for &worker in workers {
         let sock = match inherited.next() {
             Some(fd) => DgramSocket::from_inherited(fd),
             None => DgramSocket::bind(addr)?,
         };
         crate::handover::expose_kind(crate::handover::Kind::Quic, addr, sock.borrowed_fd())?;
         socks.push((addr, worker, sock));
+    }
+    // The lanes of all workers, before the first datagram is hashed over them.
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
+    for &worker in workers.iter().filter(|&&w| w < alcyon_quic::fused::path::CidKey::MAX_WORKERS) {
+        crate::quic_steer::Steering::join(addr, worker, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
     }
     PREBOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(socks);
     Ok(())
@@ -697,6 +702,9 @@ impl QuicListener {
         };
         let mut ql = Self::from_socket(addr, socket, endpoint);
         ql.steering = steering;
+        // The first clients may have been left here before this worker was up.
+        #[cfg(any(target_os = "openbsd", target_os = "macos"))]
+        ql.mark_steered();
         Ok(ql)
     }
 
@@ -764,11 +772,18 @@ impl QuicListener {
         self.mux = true;
     }
 
-    /// `tune.quic.fe.stream.max-total` (T525): a connection that has finished this many request
-    /// streams is closed with `H3_NO_ERROR` (`HAProxy` stops granting stream credit at that
-    /// number and ends the connection when they are done). 0 is no limit.
+    /// `tune.quic.fe.stream.max-total` (T525): the last request stream it allows is answered
+    /// with a GOAWAY, and the connection is closed with `H3_NO_ERROR` once that many are
+    /// finished, as `HAProxy` does. 0 is no limit.
     pub fn set_stream_max_total(&mut self, n: u32) {
         self.stream_max_total = n;
+    }
+
+    /// Whether `next_request` (one past the highest request stream opened) is at or past the
+    /// end of what `tune.quic.fe.stream.max-total` allows: the time for the GOAWAY.
+    #[must_use]
+    pub const fn max_total_reached(&self, next_request: u64) -> bool {
+        self.stream_max_total != 0 && next_request >= self.stream_max_total as u64 * 4
     }
 
     /// Sets the handshake timeout (`timeout client-hs`, else `timeout client`, T715).
@@ -1222,6 +1237,13 @@ impl QuicListener {
         }
     }
 
+    fn session_resumed(&mut self, conn: ConnHandle) -> bool {
+        match &mut self.endpoint {
+            QuicBackend::Fused(e) => e.session_resumed(conn),
+            QuicBackend::Quinn(e) => e.tls_facts(conn).is_some_and(|i| i.session_resumed),
+        }
+    }
+
     /// Whether a connection waits for admission.
     #[must_use]
     pub fn has_waiting(&self) -> bool {
@@ -1389,6 +1411,19 @@ impl QuicListener {
                 self.rx_len -= 1;
                 n += 1;
                 let Some(src) = meta.src.filter(|_| !meta.truncated) else { continue };
+                if crate::privileged_ports::refused(&src, crate::privileged_ports::QUIC) {
+                    continue;
+                }
+                #[cfg(any(target_os = "openbsd", target_os = "macos"))]
+                if let Some((s, me)) = &self.steering {
+                    let data = &self.recv_raw_bufs[i][..meta.len];
+                    if let Some(w) = s.first_worker(src, data).filter(|w| usize::from(*w) != *me) {
+                        if s.send(usize::from(w), src, meta.dst, data) {
+                            self.steered_to.push(w);
+                        }
+                        continue;
+                    }
+                }
                 if let Ok(alcyon_quic::DatagramOutcome::Elsewhere(w)) = self.endpoint.handle_datagram(now, src, meta.dst, &self.recv_raw_bufs[i][..meta.len]) {
                     if self.steering.as_ref().is_some_and(|(s, _)| s.send(usize::from(w), src, meta.dst, &self.recv_raw_bufs[i][..meta.len])) {
                         self.steered_to.push(w);
@@ -1502,17 +1537,16 @@ impl QuicListener {
             // One or two datagrams is the common case (an h3 response and an ACK): build only
             // those, not all BATCH_SIZE messages (H3-A: 1.2-2.2k instructions per h3 request).
             if count <= 2 {
-                let sent = if count == 1 { self.socket.send_batch(&[one(0)])? } else { self.socket.send_batch(&[one(0), one(1)])? };
-                total_sent += sent;
+                total_sent += if count == 1 { send_all(&self.socket, &[one(0)]).0 } else { send_all(&self.socket, &[one(0), one(1)]).0 };
                 break; // a short round, see below
             }
             let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(one);
 
-            let sent = self.socket.send_batch(&send_msgs[..count])?;
+            let (sent, full) = send_all(&self.socket, &send_msgs[..count]);
             total_sent += sent;
             // A short round means the endpoint had nothing more: another round would only
             // sweep it again to hear `None`.
-            if sent < count || count < BATCH_SIZE {
+            if full || count < BATCH_SIZE {
                 break;
             }
         }
@@ -1616,6 +1650,9 @@ impl QuicListener {
             match ev {
                 TransportEvent::HandshakeComplete { conn, alpn, .. } => {
                     self.finish_handshake(conn);
+                    if !self.session_resumed(conn) {
+                        crate::engine::count_ssl_key(false);
+                    }
                     // Only speak HTTP/3 if that is what was negotiated. Anything else is a
                     // connection we have no layer for, and pretending otherwise would send
                     // a client frames it never asked for.
@@ -1627,6 +1664,7 @@ impl QuicListener {
                         // (`quic_accept_push_qc` -> `listener_accept`): one connection and
                         // one session however many request streams it carries.
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         if self.gated {
                             self.handshaken.push(conn);
                             if let Some(slot) = slot_of(&mut self.conns, conn) {
@@ -1646,6 +1684,7 @@ impl QuicListener {
                     if serve && self.gated && alpn.as_deref() == Some(b"h3".as_slice()) {
                         slot.early = true;
                         crate::engine::count_global_conn(calculate_max);
+                        crate::stats::ssl_conn_accepted(calculate_max);
                         self.handshaken.push(conn);
                     }
                 }
@@ -1679,8 +1718,10 @@ impl QuicListener {
                     let Some(slot) = slot_of(&mut self.conns, conn) else { continue };
                     // A client-initiated bidirectional stream (a request) is done once its
                     // response is acknowledged: the last one the limit allows ends the connection.
+                    // One opened past the limit does not count, or it would end the connection
+                    // under a request the limit allows.
                     let mut close = false;
-                    if self.stream_max_total != 0 && stream_id.0.trailing_zeros() >= 2 {
+                    if self.stream_max_total != 0 && stream_id.0.is_multiple_of(4) && stream_id.0 < u64::from(self.stream_max_total) * 4 {
                         slot.streams_done += 1;
                         close = slot.streams_done >= self.stream_max_total;
                     }
@@ -2052,10 +2093,14 @@ impl QuicListener {
         if self.owned_news(conn_id, Some(stream_id.0), None) {
             return;
         }
+        let last = opened && self.max_total_reached(stream_id.0 + 4);
         let Some(st) = h3_of(&mut self.conns, conn_id) else { return };
         if opened {
             st.req.entry(stream_id).or_default();
             st.next_request = st.next_request.max(stream_id.0 + 4);
+            if last {
+                Self::send_goaway(&mut self.endpoint, conn_id, st);
+            }
         }
         // A stream whose first flight already carries the whole request is opened and readable
         // at once, and quinn-proto raises no separate `Readable` for data that arrived before
@@ -2190,9 +2235,9 @@ impl QuicListener {
                 return;
             }
         };
-        let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
+        let flags = crate::sock::SocketFlags::NONBLOCK | crate::sock::SocketFlags::CLOEXEC;
         let Ok((ours, theirs)) =
-            rustix::net::socketpair(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, flags, None)
+            crate::sock::socketpair(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, flags, None)
         else {
             self.respond(conn_id, stream_id, &mux_h3::encode_response(503, &[], b""));
             return;
@@ -2330,10 +2375,34 @@ pub struct QuicConnection {
     pub state: alcyon_quic::QuicConnectionState,
 }
 
+/// Sends `msgs`, and says how many went and whether the socket is full. One the kernel refuses
+/// (a firewall rule, no route, port 0) is lost alone, as on a network: `sendmmsg` stops at it, and
+/// those behind it are other clients'.
+fn send_all(socket: &DgramSocket, msgs: &[DgramOut]) -> (usize, bool) {
+    let (mut at, mut sent, mut full) = (0, 0, false);
+    while at < msgs.len() && !full {
+        match socket.send_batch(&msgs[at..]) {
+            Ok(n) => {
+                at += n;
+                sent += n;
+                full = n == 0;
+            }
+            Err(_) => at += 1,
+        }
+    }
+    (sent, full)
+}
+
 #[cfg(test)]
 mod fused_backend_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
+
+    /// Linux has put a loopback datagram into the socket when `sendto` returns; others do it later.
+    fn delivered() {
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     /// T672: the first read of a pass asks for `FIRST_READ` datagrams and goes on with
     /// `BATCH_SIZE` when that many came, so a burst still arrives whole, in order, in one pass;
@@ -2350,6 +2419,7 @@ mod fused_backend_tests {
             for i in 0..count {
                 client.send_to(&[u8::try_from(i).expect("small"); 5], to).expect("send");
             }
+            delivered();
             assert_eq!(ql.fill_ring().expect("read"), count);
             assert_eq!((ql.rx_len, ql.rx_burst), (count, burst_after), "{count} datagrams");
             for i in 0..count {
@@ -2358,6 +2428,43 @@ mod fused_backend_tests {
                 assert_eq!(ql.recv_raw_bufs[i][..5], [u8::try_from(i).expect("small"); 5], "datagram {i} of {count}");
             }
             ql.rx_len = 0;
+        }
+    }
+
+    /// A datagram the kernel refuses to send (here to port 0) is lost alone: what was queued
+    /// behind it for other clients still goes out, in the same round, whole batches included.
+    #[test]
+    fn a_datagram_the_kernel_refuses_does_not_take_the_others_with_it() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n")).expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
+        client.set_nonblocking(true).expect("nonblocking");
+        let good = client.local_addr().expect("addr");
+        // Linux and OpenBSD refuse port 0; the others a broadcast the socket did not ask for.
+        const TO_PORT_0: bool = cfg!(any(target_os = "macos", target_os = "freebsd"));
+        const REFUSED: (Ipv4Addr, u16) = if TO_PORT_0 { (Ipv4Addr::BROADCAST, 9) } else { (Ipv4Addr::LOCALHOST, 0) };
+        let bad = SocketAddr::V4(SocketAddrV4::new(REFUSED.0, REFUSED.1));
+        // A packet of an unknown version is answered at once, by a Version Negotiation.
+        let mut hello = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+        hello.extend([7; 8]);
+        hello.push(8);
+        hello.extend([9; 8]);
+        hello.resize(1200, 0);
+        for mode in [alcyon_config::QuicTransportMode::Quinn, alcyon_config::QuicTransportMode::Fused] {
+            let mut ql = QuicListener::bind_for_worker_with_mode(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), &bind, None, None, mode).expect("bind");
+            // `x`: refused, `o`: not.
+            for round in ["xo", "ox", "xxo", "oxoxo", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxoo", "x", "o"] {
+                let now = Instant::now();
+                for who in round.chars() {
+                    let _ = ql.endpoint.handle_datagram(now, if who == 'x' { bad } else { good }, None, &hello);
+                }
+                let want = round.matches('o').count();
+                assert_eq!(ql.send_batch(now).expect("the socket is fine"), want, "{round}: sent");
+                delivered();
+                let got = std::iter::from_fn(|| client.recv(&mut [0u8; 1500]).ok()).count();
+                assert_eq!(got, want, "{round}: received");
+            }
         }
     }
 

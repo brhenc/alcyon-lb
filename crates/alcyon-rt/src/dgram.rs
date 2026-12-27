@@ -4,7 +4,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd, AsFd};
-use rustix::net::{AddressFamily, SocketType, SocketFlags, bind_any};
+use rustix::net::{AddressFamily, SocketType, bind_any};
+use crate::sock::SocketFlags;
 
 use crate::raw::to_any;
 
@@ -21,7 +22,7 @@ impl DgramSocket {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
         };
-        let fd = rustix::net::socket_with(
+        let fd = crate::sock::socket_with(
             family,
             SocketType::DGRAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -30,6 +31,8 @@ impl DgramSocket {
         
         let _ = rustix::net::sockopt::set_socket_reuseaddr(&fd, true);
         let _ = rustix::net::sockopt::set_socket_reuseport(&fd, true);
+        #[cfg(not(target_os = "linux"))]
+        let _ = alcyon_mmsg::set_reuseport_lb(fd.as_fd());
         if family == AddressFamily::INET6 {
             let _ = rustix::net::sockopt::set_ipv6_v6only(&fd, true);
         }

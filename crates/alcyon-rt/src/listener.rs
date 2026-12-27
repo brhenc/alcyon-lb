@@ -5,7 +5,8 @@
 //! Listening sockets, one per thread via `SO_REUSEPORT`.
 
 use rustix::io::Errno;
-use rustix::net::{self, AddressFamily, SocketFlags, SocketType};
+use rustix::net::{self, AddressFamily, SocketType};
+use crate::sock::SocketFlags;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -13,8 +14,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// `sizeof(sockaddr_un.sun_path)` on Linux, including the trailing NUL byte.
-const UNIX_SUN_PATH_MAX: usize = 108;
+/// `sizeof(sockaddr_un.sun_path)`, including the trailing NUL byte.
+const UNIX_SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 108 } else { 104 };
 
 /// Unlinks a temporary UNIX bind socket on early error, only if `lstat` confirms it is
 /// still a socket (never removes a regular file, symlink, FIFO, or directory).
@@ -111,12 +112,17 @@ pub struct Listener {
     /// Stopped by `shutdown frontend`: the listening socket is disconnected and never
     /// re-armed, so `enable frontend` (and the signal/resume paths) can never open it again.
     pub stopped: bool,
+    /// Paused by `disable frontend`: only `enable frontend` and `SIGTTIN` re-arm it.
+    pub paused: bool,
     /// `bind ... nice <n>`: the task nice of the sessions this listener accepts. 0 (the
     /// default) leaves the accepted task's nice alone.
     pub nice: i16,
     /// `bind ... transparent`: the socket takes connections to addresses it is not bound to
     /// (TPROXY), so theirs are read from the accepted sockets ([`Listener::dst_of`]).
     transparent: bool,
+    /// `defer-accept`: `FreeBSD`'s accept filter goes on a socket that listens.
+    #[cfg(target_os = "freebsd")]
+    defer_accept: bool,
     /// True for a freshly bound socket that has not been `listen()`ed yet: the engine
     /// listens on every listener once all workers have bound (T281), so the first bind
     /// accepts only after every bind accepts. False for an adopted socket, which is
@@ -128,13 +134,20 @@ pub struct Listener {
 /// loaded, say) is reported and the socket is served without the option, as `HAProxy` does
 /// (`tcp_bind_listener` warns and keeps the listener).
 fn apply_tuning(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning) {
+    // `tcp-ut` is refused by the parser where there is no `TCP_USER_TIMEOUT`.
+    #[cfg(target_os = "linux")]
     if let Some(ut) = tuning.tcp_user_timeout {
         let ms = u32::try_from(ut.as_millis()).unwrap_or(u32::MAX);
         warn_if_refused("the TCP user timeout", net::sockopt::set_tcp_user_timeout(fd, ms));
     }
     if let Some(mss) = tuning.mss {
+        #[cfg(target_os = "linux")]
         warn_if_refused("the MSS", nix::sys::socket::setsockopt(fd, nix::sys::socket::sockopt::TcpMaxSeg, &mss));
+        #[cfg(not(target_os = "linux"))]
+        warn_if_refused("the MSS", alcyon_mmsg::set_tcp_maxseg(fd.as_fd(), mss.cast_signed()));
     }
+    // `cc` is refused by the parser on OpenBSD.
+    #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
     if let Some(algo) = &tuning.congestion {
         warn_if_refused("the congestion control", net::sockopt::set_tcp_congestion(fd, algo));
     }
@@ -176,6 +189,9 @@ fn apply_bind_options(fd: &OwnedFd, family: AddressFamily, tuning: &alcyon_confi
 /// The `defer-accept` and `tfo` options of a `bind` line, set before the `listen()` (as
 /// `HAProxy` does in `tcp_bind_listener`).
 fn apply_listen_options(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning, backlog: i32) {
+    // `FreeBSD`'s accept filter waits for the `listen()` ([`Listener::listen`]); the parser
+    // refuses the keyword on `OpenBSD`.
+    #[cfg(target_os = "linux")]
     if tuning.defer_accept {
         warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(fd.as_fd(), 1));
     }
@@ -248,7 +264,7 @@ impl Listener {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
         };
-        let fd = net::socket_with(
+        let fd = crate::sock::socket_with(
             family,
             SocketType::STREAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -259,6 +275,8 @@ impl Listener {
         // The whole point: every thread binds the same address, and the kernel
         // distributes connections across them.
         net::sockopt::set_socket_reuseport(&fd, true)?;
+        #[cfg(not(target_os = "linux"))]
+        alcyon_mmsg::set_reuseport_lb(fd.as_fd())?;
         if family == AddressFamily::INET6 {
             // `v6only` / `v4v6` on the bind line; otherwise Alcyon's own default (v6 only).
             let _ = net::sockopt::set_ipv6_v6only(&fd, tuning.v6only.unwrap_or(true));
@@ -275,21 +293,9 @@ impl Listener {
         apply_listen_options(&fd, tuning, backlog);
 
         let bound_addr = if addr.port() == 0 {
-            net::getsockname(&fd)
+            crate::raw::sock_addr(fd.as_fd(), false)
                 .ok()
-                .and_then(|sa| match sa {
-                    rustix::net::SocketAddrAny::V4(v4) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(
-                        *v4.ip(),
-                        v4.port(),
-                    ))),
-                    rustix::net::SocketAddrAny::V6(v6) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-                        *v6.ip(),
-                        v6.port(),
-                        v6.flowinfo(),
-                        v6.scope_id(),
-                    ))),
-                    _ => None,
-                })
+                .flatten()
                 .unwrap_or(addr)
         } else {
             addr
@@ -299,9 +305,14 @@ impl Listener {
             bind_md5sig(&fd, bound_addr, key)?;
         }
 
-        Ok(Listener {
+        Ok(Self::inet(fd, bound_addr, backlog, proxy, tuning, true))
+    }
+
+    /// A TCP listener around `fd`; the engine fills in what the `bind` line says.
+    fn inet(fd: OwnedFd, addr: SocketAddr, backlog: i32, proxy: u32, tuning: &alcyon_config::ast::SocketTuning, fresh: bool) -> Self {
+        Listener {
             fd,
-            addr: bound_addr,
+            addr,
             unix_path: None,
             abstract_name: None,
             proxy,
@@ -320,10 +331,21 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: tuning.transparent,
-            fresh: true,
-        })
+            #[cfg(target_os = "freebsd")]
+            defer_accept: tuning.defer_accept,
+            fresh,
+        }
+    }
+
+    /// Another listener on the same socket, for the next worker that polls it (`shards`).
+    ///
+    /// # Errors
+    /// Propagates a failure to duplicate the descriptor.
+    pub fn share(&self, tuning: &alcyon_config::ast::SocketTuning) -> io::Result<Self> {
+        Ok(Self::inet(self.fd.try_clone()?, self.addr, self.backlog, self.proxy, tuning, self.fresh))
     }
 
     /// `listen()`s a freshly bound socket. A no-op on an adopted one (already listening).
@@ -335,6 +357,10 @@ impl Listener {
             return Ok(());
         }
         net::listen(&self.fd, self.backlog)?;
+        #[cfg(target_os = "freebsd")]
+        if self.defer_accept {
+            warn_if_refused("the deferred accept", alcyon_mmsg::set_tcp_defer_accept(self.fd.as_fd(), 1));
+        }
         self.fresh = false;
         Ok(())
     }
@@ -361,50 +387,19 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        let listening = net::sockopt::get_socket_acceptconn(&fd)?;
+        let listening = crate::sock::get_socket_acceptconn(&fd)?;
         if !listening {
             return Err(bad("not listening"));
         }
-        let local = match net::getsockname(&fd)? {
-            rustix::net::SocketAddrAny::V4(v4) => SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port())),
-            rustix::net::SocketAddrAny::V6(v6) => SocketAddr::V6(std::net::SocketAddrV6::new(
-                *v6.ip(),
-                v6.port(),
-                v6.flowinfo(),
-                v6.scope_id(),
-            )),
-            _ => return Err(bad("not an inet socket")),
+        let Some(local) = crate::raw::sock_addr(fd.as_fd(), false)? else {
+            return Err(bad("not an inet socket"));
         };
         if local != addr {
             return Err(bad(&format!("bound to {local}")));
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
         apply_tuning(&fd, tuning);
-        Ok(Listener {
-            fd,
-            addr,
-            unix_path: None,
-            abstract_name: None,
-            proxy,
-            maxconn: crate::srv_rt::ConnLimit::default(),
-            bind_maxconn: crate::srv_rt::ConnLimit::default(),
-            tls: None,
-            name: None,
-            accept_proxy: false,
-            accept_proxy_v2: false,
-            accept_netscaler_cip: None,
-            proto_h2: false,
-            proto_h1: false,
-            tcp_save_syn: tuning.tcp_save_syn,
-            luid: 0,
-            http_hardening_profile: None,
-            backlog: 1024,
-            rate_paused: false,
-            stopped: false,
-            nice: 0,
-            transparent: tuning.transparent,
-            fresh: false,
-        })
+        Ok(Self::inet(fd, addr, 1024, proxy, tuning, false))
     }
 
     /// Binds a UNIX domain stream listening socket at `path` for a proxy, through
@@ -445,8 +440,11 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
         })
     }
@@ -466,12 +464,11 @@ impl Listener {
     /// The name is too long, or bind/listen fails (`EADDRINUSE` while another process holds
     /// the name).
     pub fn bind_abstract(name: &str, padded: bool, backlog: i32, proxy: u32) -> io::Result<Self> {
-        use std::os::linux::net::SocketAddrExt;
         let mut bytes = name.as_bytes().to_vec();
         if padded {
             bytes.resize(107, 0);
         }
-        let addr = std::os::unix::net::SocketAddr::from_abstract_name(&bytes)?;
+        let addr = crate::abstract_unix::addr(&bytes)?;
         let l = std::os::unix::net::UnixListener::bind_addr(&addr)?;
         l.set_nonblocking(true)?;
         // bind_addr listens with the default backlog; re-apply the bind's backlog.
@@ -499,8 +496,11 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
         })
     }
 
@@ -520,10 +520,10 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        if !crate::sock::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
-        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+        if !crate::raw::is_unix(fd.as_fd())? {
             return Err(bad("not a unix socket"));
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
@@ -549,8 +549,11 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
         })
     }
 
@@ -570,10 +573,10 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        if !crate::sock::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
-        if !matches!(net::getsockname(&fd)?, rustix::net::SocketAddrAny::Unix(_)) {
+        if !crate::raw::is_unix(fd.as_fd())? {
             return Err(bad("not a unix socket"));
         }
         rustix::io::ioctl_fionbio(&fd, true)?;
@@ -598,8 +601,11 @@ impl Listener {
             backlog,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
         })
     }
@@ -614,6 +620,19 @@ impl Listener {
     /// What `connect` reports.
     pub fn pause(&self) -> io::Result<()> {
         net::connect_unspec(&self.fd).map_err(Into::into)
+    }
+
+    /// `shutdown frontend` where nothing takes a socket out of the listening state
+    /// ([`Self::pause`] is Linux's): the socket is closed, and its descriptor number kept on
+    /// `/dev/null`, so that nothing else gets the number while this listener has it.
+    ///
+    /// # Errors
+    /// What opening `/dev/null` or `dup2` reports; the socket then still listens.
+    #[cfg(not(target_os = "linux"))]
+    pub fn close_socket(&mut self) -> io::Result<()> {
+        let null = std::fs::File::open("/dev/null")?;
+        rustix::io::dup2(&null, &mut self.fd)?;
+        rustix::io::fcntl_setfd(&self.fd, rustix::io::FdFlags::CLOEXEC).map_err(Into::into)
     }
 
     /// `SIGTTIN`: listens again, with the bind's backlog (`tcp_resume_receiver`).
@@ -710,7 +729,7 @@ impl Listener {
     /// still ready, so the caller must stop polling it for a while (`HAProxy`'s
     /// `CO_AC_PAUSE`) rather than call again at once (T237).
     pub fn accept(&self) -> io::Result<Option<(OwnedFd, SocketAddr)>> {
-        match net::acceptfrom_with(
+        match crate::sock::acceptfrom_with(
             self.fd.as_fd(),
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
@@ -721,6 +740,10 @@ impl Listener {
                     .as_ref()
                     .and_then(from_any)
                     .unwrap_or_else(|| SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0));
+                // Closed; the listener is still ready for the connections behind this one.
+                if crate::privileged_ports::refused(&peer, crate::privileged_ports::TCP) {
+                    return Ok(None);
+                }
                 // HAProxy sets TCP_NODELAY on every accepted TCP socket (session_accept_fd).
                 // Without it a response written in several segments (anything over the
                 // initial window, e.g. 64 KB) stalls ~40 ms on Nagle + the client's delayed
@@ -764,7 +787,11 @@ impl Listener {
         if self.transparent || own.is_ipv6() {
             return own;
         }
-        net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4)
+        // `SO_ORIGINAL_DST` is netfilter's; a BSD redirection keeps the address on the socket.
+        #[cfg(target_os = "linux")]
+        return net::sockopt::get_ip_original_dst(fd).map_or(own, SocketAddr::V4);
+        #[cfg(not(target_os = "linux"))]
+        own
     }
 
     /// Accepts one connection on a UNIX domain stream listener.
@@ -772,7 +799,7 @@ impl Listener {
     /// # Errors
     /// Same pause-worthy error semantics as [`Listener::accept`].
     pub fn accept_unix(&self) -> io::Result<Option<OwnedFd>> {
-        match net::accept_with(
+        match crate::sock::accept_with(
             self.fd.as_fd(),
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
@@ -880,14 +907,14 @@ pub fn bind_unix_listener_with_opts(
     let backname = sibling("bak");
     unlink_previous(&tempname)?;
     unlink_previous(&backname)?;
-    match std::fs::hard_link(path, &backname) {
+    match preserve_link(path, &backname) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         res => {
             unix_step(UNIX_PRESERVE_FAILED, res)?;
             unlink_previous(&backname)?;
         }
     }
-    let fd = net::socket_with(
+    let fd = crate::sock::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -901,6 +928,15 @@ pub fn bind_unix_listener_with_opts(
     unix_step(UNIX_SWITCH_FAILED, std::fs::rename(&tempname, path))?;
     cleanup.1 = false;
     Ok(std::os::unix::net::UnixListener::from(fd))
+}
+
+/// `link(2)`, which follows a symbolic link on macOS and not on the other systems. The standard
+/// library's call follows none, and macOS refuses to make a second name for a symbolic link.
+fn preserve_link(path: &Path, backname: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return Ok(rustix::fs::linkat(rustix::fs::CWD, path, rustix::fs::CWD, backname, rustix::fs::AtFlags::SYMLINK_FOLLOW)?);
+    #[cfg(not(target_os = "macos"))]
+    std::fs::hard_link(path, backname)
 }
 
 /// Applies the requested ownership and permissions to a UNIX socket file.
@@ -1048,15 +1084,23 @@ mod tests {
 
     #[test]
     fn adopt_refuses_a_socket_that_is_not_listening() {
-        let fd = net::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)
+        let fd = crate::sock::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let err = Listener::adopt(fd, loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
         assert!(err.to_string().contains("not listening"), "{err}");
     }
 
     #[test]
+    fn adopt_refuses_a_unix_listener_for_an_inet_address() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let l = std::os::unix::net::UnixListener::bind(dir.path().join("s")).expect("bind");
+        let err = Listener::adopt(l.into(), loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
+        assert!(err.to_string().contains("not an inet socket"), "{err}");
+    }
+
+    #[test]
     fn adopt_refuses_a_datagram_socket() {
-        let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
+        let fd = crate::sock::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let err = Listener::adopt(fd, loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
         assert!(err.to_string().contains("not a stream socket"), "{err}");
@@ -1065,9 +1109,10 @@ mod tests {
     /// The kernel refuses `IPPROTO_TCP` options on a socket that does not speak TCP:
     /// the bind must fail with the error, as `HAProxy` aborts the load when
     /// `setsockopt(TCP_MD5SIG)` fails (`ERR_ALERT | ERR_ABORT`).
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_key_the_kernel_refuses_fails_the_bind() {
-        let udp = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
+        let udp = crate::sock::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let err = bind_md5sig(&udp, addr, "secret").err().expect("the kernel must refuse the key");
@@ -1122,7 +1167,7 @@ mod tests {
         std::fs::write(&reg, b"keep-me").expect("write");
         let link = dir.path().join("link");
         symlink(&reg, &link).expect("symlink");
-        assert!(Listener::bind_unix(&link, 16, 0).is_ok());
+        Listener::bind_unix(&link, 16, 0).expect("a symlink is replaced");
         assert_eq!(std::fs::read(&reg).expect("read"), b"keep-me");
 
         let replaced_file = dir.path().join("replaced");
@@ -1144,7 +1189,7 @@ mod tests {
 
         // accept_unix propagates kernel errors on an unlistening descriptor.
         let unlistening = Listener {
-            fd: net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)
+            fd: crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)
                 .expect("unlistening unix"),
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(sock.clone())),
@@ -1164,8 +1209,11 @@ mod tests {
             backlog: 16,
             rate_paused: false,
             stopped: false,
+            paused: false,
             nice: 0,
             transparent: false,
+            #[cfg(target_os = "freebsd")]
+            defer_accept: false,
             fresh: false,
             http_hardening_profile: None,
         };
@@ -1177,9 +1225,9 @@ mod tests {
         assert!(err.to_string().contains("name too long"), "{err}");
 
         // adopt_unix refuses datagram, non-listening, and inet sockets.
-        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        let dgram = crate::sock::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
         assert!(Listener::adopt_unix(dgram, &sock, 16, 0).is_err());
-        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        let idle_ux = crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
         assert!(Listener::adopt_unix(idle_ux, &sock, 16, 0).is_err());
         let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
         let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");
@@ -1199,6 +1247,7 @@ mod tests {
         assert!(reg.exists(), "TempSocketGuard must not unlink a regular file");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn abstract_bind_accept_adopt_and_fail_closed_checks() {
         use std::os::unix::net::UnixStream;
@@ -1236,9 +1285,9 @@ mod tests {
         drop(p);
 
         // adopt_abstract refuses datagram, non-listening, and inet sockets.
-        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        let dgram = crate::sock::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
         assert!(Listener::adopt_abstract(dgram, &name, 16, 0).is_err());
-        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        let idle_ux = crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
         assert!(Listener::adopt_abstract(idle_ux, &name, 16, 0).is_err());
         let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
         let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");

@@ -23,8 +23,8 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use alcyon_config::{Config, LogForwardBind, LogForwardHost, LogForwardSection};
@@ -42,7 +42,9 @@ struct Forwarder {
     dont_parse: bool,
     host: LogForwardHost,
     maxconn: usize,
-    conns: AtomicUsize,
+    conns: Mutex<usize>,
+    /// Signalled when a connection ends, for the listener threads waiting in [`Self::admit`].
+    ended: Condvar,
     timeout: Option<Duration>,
 }
 
@@ -113,12 +115,19 @@ impl Forwarder {
         }
     }
 
-    /// Takes a connection if the section has room (`maxconn`).
+    /// Waits for the section to have room for one more connection (`maxconn`); `None` once the
+    /// process is stopping. Called before the accept: a client over the limit stays in the
+    /// listener's backlog until another leaves, as in `HAProxy` (`listener_accept`), which
+    /// accepts nobody it would have to turn away with its messages unread.
     fn admit(self: &Arc<Self>) -> Option<Admission> {
-        if self.conns.fetch_add(1, Ordering::AcqRel) >= self.maxconn {
-            self.conns.fetch_sub(1, Ordering::AcqRel);
-            return None;
+        let mut conns = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        while *conns >= self.maxconn {
+            if stopping() {
+                return None;
+            }
+            conns = self.ended.wait_timeout(conns, STOP_POLL).unwrap_or_else(PoisonError::into_inner).0;
         }
+        *conns += 1;
         Some(Admission(Arc::clone(self)))
     }
 }
@@ -128,7 +137,8 @@ struct Admission(Arc<Forwarder>);
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        self.0.conns.fetch_sub(1, Ordering::AcqRel);
+        *self.0.conns.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.ended.notify_one();
     }
 }
 
@@ -176,13 +186,16 @@ fn accept_failed(e: &io::Error) {
 /// without `-x` (`-sf` alone) can bind beside the old one. Each is exposed for the next
 /// reload.
 pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
-    use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{self as net, sockopt, AddressFamily, SocketType};
+    use crate::sock::SocketFlags;
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     sockets_or(kind, addr, || {
         let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-        let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
+        let fd = crate::sock::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
+        #[cfg(not(target_os = "linux"))]
+        alcyon_mmsg::set_reuseport_lb(std::os::fd::AsFd::as_fd(&fd))?;
         net::bind(&fd, &addr)?;
         if kind == Kind::Tcp {
             net::listen(&fd, backlog)?;
@@ -199,7 +212,7 @@ pub(crate) fn sockets_or(kind: Kind, addr: SocketAddr, bind: impl FnOnce() -> io
         .into_iter()
         .filter(|fd| {
             sockopt::get_socket_type(fd).is_ok_and(|t| t == want)
-                && (kind == Kind::Udp || sockopt::get_socket_acceptconn(fd).unwrap_or(false))
+                && (kind == Kind::Udp || crate::sock::get_socket_acceptconn(fd).unwrap_or(false))
                 && local_addr(fd) == Some(addr)
         })
         .collect();
@@ -215,13 +228,7 @@ pub(crate) fn sockets_or(kind: Kind, addr: SocketAddr, bind: impl FnOnce() -> io
 /// The address `fd` is bound to; `None` for a socket that is not an ip one (never
 /// registered under an ip address, see `sockets`).
 fn local_addr(fd: &OwnedFd) -> Option<SocketAddr> {
-    use rustix::net::SocketAddrAny;
-    let any = rustix::net::getsockname(fd).ok()?;
-    if let SocketAddrAny::V4(a) = any {
-        return Some(SocketAddr::V4(a));
-    }
-    let SocketAddrAny::V6(a) = any else { return None };
-    Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0)))
+    crate::raw::local_addr(std::os::fd::AsFd::as_fd(fd))
 }
 
 fn started() -> &'static Mutex<HashSet<String>> {
@@ -334,6 +341,7 @@ fn serve_tcp(name: &str, listener: TcpListener, fwd: Arc<Forwarder>, tls: Option
     listener.set_nonblocking(true)?;
     spawn(&format!("logfwd-{name}"), move || {
         while wait_readable(&listener) {
+            let Some(slot) = fwd.admit() else { break };
             let conn = match listener.accept() {
                 Ok((c, _)) => c,
                 Err(e) => {
@@ -342,7 +350,6 @@ fn serve_tcp(name: &str, listener: TcpListener, fwd: Arc<Forwarder>, tls: Option
                 }
             };
             let Ok(()) = conn.set_nonblocking(false) else { continue };
-            let Some(slot) = fwd.admit() else { continue };
             let (fwd, tls) = (Arc::clone(&fwd), tls.clone());
             let _ = spawn("logfwd-conn", move || {
                 let _slot = slot;
@@ -374,7 +381,8 @@ fn start_section(config: &Config, section: &LogForwardSection, table: Option<&Ar
         dont_parse: section.dont_parse,
         host: section.host,
         maxconn: section.maxconn as usize,
-        conns: AtomicUsize::new(0),
+        conns: Mutex::new(0),
+        ended: Condvar::new(),
         timeout: section.timeout_client,
     });
     for addr in &section.dgram_binds {
@@ -424,6 +432,7 @@ fn start_section(config: &Config, section: &LogForwardSection, table: Option<&Ar
                 let fwd = Arc::clone(&fwd);
                 spawn(&format!("logfwd-{}", section.name), move || {
                     while wait_readable(&listener) {
+                        let Some(slot) = fwd.admit() else { break };
                         let conn = match listener.accept() {
                             Ok((c, _)) => c,
                             Err(e) => {
@@ -432,7 +441,6 @@ fn start_section(config: &Config, section: &LogForwardSection, table: Option<&Ar
                             }
                         };
                         let Ok(()) = conn.set_nonblocking(false) else { continue };
-                        let Some(slot) = fwd.admit() else { continue };
                         let fwd = Arc::clone(&fwd);
                         let _ = spawn("logfwd-conn", move || {
                             let _slot = slot;

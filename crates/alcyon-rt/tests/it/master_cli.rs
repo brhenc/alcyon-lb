@@ -169,10 +169,7 @@ fn show_proc(text: &str) -> (Row, Vec<Row>, Vec<Row>) {
     (m, cur, old)
 }
 
-fn alive(pid: u32) -> bool {
-    Path::new(&format!("/proc/{pid}")).exists()
-        && !std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default().contains(") Z ")
-}
+use common::alive;
 
 fn sig(pid: u32, s: rustix::process::Signal) {
     let p = rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();

@@ -125,10 +125,8 @@ macro_rules! startup_line {
 
 /// Sends `line` to the unix datagram socket at `path` (`@name`: the abstract namespace).
 fn send_unix(sock: &UnixDatagram, path: &str, line: &[u8]) -> bool {
-    use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::net::SocketAddr as UnixAddr;
     match path.strip_prefix('@') {
-        Some(name) => UnixAddr::from_abstract_name(name).and_then(|a| sock.send_to_addr(line, &a)).is_ok(),
+        Some(name) => crate::abstract_unix::addr(name.as_bytes()).and_then(|a| sock.send_to_addr(line, &a)).is_ok(),
         None => sock.send_to(line, path).is_ok(),
     }
 }
@@ -249,6 +247,7 @@ enum Sink {
 /// A `log-profile` resolved for a target: its `on <step>` lines with compiled formats,
 /// looked up per log step at send time. A target keeps one only when a `log` line named a
 /// profile, so a proxy without profiles holds none and pays nothing for them.
+#[derive(Debug)]
 pub struct ResolvedProfile {
     /// The profile's name, as written on the `log` line: targets are interned by it, so two
     /// `log` lines naming different profiles are different loggers even at one collector.
@@ -260,6 +259,7 @@ pub struct ResolvedProfile {
 }
 
 /// One `on <step> [drop] [format <fmt>] [sd <sd_fmt>]` line, its formats compiled once.
+#[derive(Debug)]
 pub struct ResolvedStep {
     pub step: alcyon_config::ast::logging::LogProfileStepKind,
     pub drop: bool,
@@ -323,9 +323,9 @@ pub struct SyslogTarget {
     /// fields choose it (`LOG_FORMAT_UNSPEC`).
     format: Option<RingFormat>,
     /// `profile <name>`: the resolved `log-profile` the line is sent under, or `None` when
-    /// the `log` line named no profile. `Box`ed so a target without a profile holds eight
+    /// the `log` line named no profile. A pointer, so a target without a profile holds eight
     /// bytes, not the profile's tables.
-    profile: Option<Box<ResolvedProfile>>,
+    profile: Option<Arc<ResolvedProfile>>,
 }
 
 impl SyslogTarget {
@@ -366,12 +366,11 @@ impl SyslogTarget {
                     Sink::Discard
                 }
             },
-            LogTarget::Backend(name) => match table.as_ref().and_then(|t| t.slot_by_name(name)) {
-                Some(slot) => {
+            LogTarget::Backend(name) => match table.and_then(|t| t.slot_by_name(name).map(|slot| (t, slot))) {
+                Some((table, slot)) => {
                     let sock = UdpSocket::bind("0.0.0.0:0")
                         .ok()
                         .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
-                    let table = table.unwrap();
                     let n = table.get(slot).map_or(0, |p| p.srv_set().len());
                     let stream = |i| table.get(slot).is_some_and(|p| !p.srv_set().log_server_at(i).dgram);
                     let rings = (0..n).map(|i| stream(i).then(|| crate::ring::log_server(&table, slot, i)).flatten()).collect();
@@ -406,7 +405,7 @@ impl SyslogTarget {
             sink,
             sample: cfg.sample.clone(),
             format: cfg.format.as_deref().and_then(RingFormat::from_name),
-            profile: profile.map(|p| Box::new(Self::resolve_profile(p))),
+            profile: profile.map(|p| Arc::new(Self::resolve_profile(p))),
         }
     }
 
@@ -585,6 +584,12 @@ impl SyslogTarget {
     #[must_use]
     pub fn profile(&self) -> Option<&ResolvedProfile> {
         self.profile.as_deref()
+    }
+
+    /// [`Self::profile`], shared: a proxy keeps those of its targets.
+    #[must_use]
+    pub fn shared_profile(&self) -> Option<Arc<ResolvedProfile>> {
+        self.profile.clone()
     }
 
     #[must_use]

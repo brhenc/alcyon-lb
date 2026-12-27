@@ -100,3 +100,25 @@ fn listeners_number_from_the_previous_bind() {
         .expect("parse");
     assert_eq!(listener_ids(&cfg.frontends[0].binds), [2, 1, 3, 4, 5, 6]);
 }
+
+/// `server-template ... id <n>` numbers the first server only; the others are numbered as if
+/// it were not there (HAProxy 3.6-dev1, column `sid` of `show stat`: 4, 2, 3).
+#[test]
+fn the_id_of_a_template_is_its_first_servers() {
+    let c = alcyon_config::parse_str("backend b\n  server-template s 1-3 127.0.0.1:1 id 4 hash-key id\n").expect("loads");
+    assert_eq!(server_puids(3, &c.backends[0].server_extras.puid), [4, 2, 3]);
+}
+
+/// The counter passes the servers with an explicit id too (measured on 3.6-dev1, `sid`).
+#[test]
+fn an_explicit_id_moves_the_counter() {
+    for (lines, want) in [
+        ("server a 127.0.0.1:1 id 4\n server b 127.0.0.1:1\n server c 127.0.0.1:1", vec![4, 2, 3]),
+        ("server a 127.0.0.1:1\n server b 127.0.0.1:1 id 1\n server c 127.0.0.1:1", vec![2, 1, 4]),
+        ("server-template s 1-3 127.0.0.1:1 id 2", vec![2, 3, 4]),
+        ("server x 127.0.0.1:1\n server-template s 1-3 127.0.0.1:1 id 3\n server z 127.0.0.1:1", vec![1, 3, 4, 5, 6]),
+    ] {
+        let c = parse_str(&format!("backend b\n {lines}\n")).expect(lines);
+        assert_eq!(server_puids(want.len(), &c.backends[0].server_extras.puid), want, "{lines}");
+    }
+}

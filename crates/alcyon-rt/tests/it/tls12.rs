@@ -141,7 +141,7 @@ fn via_server(global: &str, upstream: &str, server_opts: &str) -> String {
     let crt = cert();
     let up = common::reserve_addr();
     let child = Command::new("openssl")
-        .args(["s_server", "-accept", &up.port().to_string(), "-cert", &crt.path().display().to_string(), "-key", &crt.path().display().to_string(), &format!("-{upstream}"), "-www", "-quiet"])
+        .args(["s_server", "-accept", &up.to_string(), "-cert", &crt.path().display().to_string(), "-key", &crt.path().display().to_string(), &format!("-{upstream}"), "-www", "-quiet"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

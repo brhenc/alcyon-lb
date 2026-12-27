@@ -258,7 +258,7 @@ fn the_server_timeout_set_on_the_response_applies_to_the_rest_of_the_body() {
 fn the_rule_only_fires_when_its_condition_does() {
     let srv = split_server(1500);
     let (_alcyon, fe) = start(&format!(
-        "  default_backend b\nbackend b\n  http-request set-var(txn.p) path\n  http-response set-timeout server 200ms if {{ var(txn.p) /short }}\n  server s {srv}\n"
+        "  default_backend b\nbackend b\n  http-request set-var(txn.p) path\n  http-response set-timeout server 200ms if {{ var(txn.p) -m str /short }}\n  server s {srv}\n"
     ));
     let (data, _) = exchange_all(fe, "GET /short HTTP/1.1\r\nHost: x\r\n\r\n");
     let s = String::from_utf8_lossy(&data);

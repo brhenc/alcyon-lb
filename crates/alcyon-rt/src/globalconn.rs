@@ -123,6 +123,13 @@ pub fn past_maxsock(fd: std::os::fd::RawFd) -> bool {
 /// The descriptors open when the process started: whatever launched it left them.
 static INHERITED_FDS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
 
+/// Alcyon's own are opened from the bottom, so the list may end where a long gap starts.
+#[cfg(not(target_os = "linux"))]
+fn open_fds() -> Vec<u64> {
+    alcyon_mmsg::process::open_fds()
+}
+
+#[cfg(target_os = "linux")]
 fn open_fds() -> Vec<u64> {
     std::fs::read_dir("/proc/self/fd")
         .map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok()).collect())
@@ -271,9 +278,12 @@ pub fn memmax_maxconn(megs: u32, maxconn: Option<u32>, sides: u64, bufsize: u64,
 /// one `HAProxy` computes from the file descriptor limit; counting starts from zero when it
 /// is configured.
 pub fn configure(maxconn: Option<u32>, fd_hard_limit: Option<u32>, listeners: usize, stats_socket: bool) {
-    let hard_nofile = {
-        let l = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-        l.maximum
+    let hard_nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    // macOS as installed says "unlimited" and refuses more than `kern.maxfilesperproc`.
+    #[cfg(target_os = "macos")]
+    let hard_nofile = match (hard_nofile, alcyon_mmsg::process::max_files_per_process()) {
+        (Some(limit), Some(most)) => Some(limit.min(most)),
+        (limit, most) => limit.or(most),
     };
     let v = maxconn.unwrap_or_else(|| ideal_maxconn(
         hard_nofile,

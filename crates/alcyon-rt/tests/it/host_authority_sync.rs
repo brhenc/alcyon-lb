@@ -10,6 +10,8 @@ use crate::common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What the server receives (head only) when alcyon, configured with `rule`, gets `req`.
@@ -32,25 +34,36 @@ fn upstream_head_in(tag: &str, global: &str, rule: &str, req: &str) -> String {
     std::fs::write(&path, cfg).unwrap();
     let mut child = common::Alcyon(Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
     assert!(common::wait_listening(bind), "alcyon did not listen");
+    let done = Arc::new(AtomicBool::new(false));
+    let client_done = done.clone();
     let h = std::thread::spawn(move || {
-        let (mut c, _) = srv.accept().unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut d = Vec::new();
-        let mut b = [0u8; 4096];
-        while !d.windows(4).any(|w| w == b"\r\n\r\n") {
-            match c.read(&mut b) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => d.extend_from_slice(&b[..n]),
+        // Another test's proxy or probe can still try a port this one was given: a connection that
+        // ends without a byte is not the request.
+        while let Some(mut c) = common::accept_until_released(&srv, &client_done) {
+            c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut d = Vec::new();
+            let mut b = [0u8; 4096];
+            while !d.windows(4).any(|w| w == b"\r\n\r\n") {
+                match c.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => d.extend_from_slice(&b[..n]),
+                }
             }
+            if d.is_empty() {
+                eprintln!("a connection from {:?} brought no request", c.peer_addr());
+                continue;
+            }
+            let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            return String::from_utf8_lossy(&d).into_owned();
         }
-        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-        String::from_utf8_lossy(&d).into_owned()
+        String::new()
     });
     let mut c = TcpStream::connect(bind).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     c.write_all(req.as_bytes()).unwrap();
     let mut sink = [0u8; 256];
     let _ = c.read(&mut sink);
+    done.store(true, Ordering::SeqCst);
     let head = h.join().unwrap();
     // (After a CONNECT its side of the tunnel is still open, the server's being closed: T548.)
     drop(c);
