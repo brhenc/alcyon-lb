@@ -72,10 +72,14 @@ const FRONTENDS: &[(&str, &str)] = &[
     ("in-backend", "default_backend b"),
     ("in-backend-after", "http-after-response set-header x-fe yes\n  default_backend b"),
     ("in-backend-own-after", "default_backend b2"),
+    ("in-backend-page", "errorfile 403 @D@/page.http\n  default_backend b3"),
+    ("in-backend-own-page", "default_backend b4"),
 ];
 
 const BACKENDS: &str = "backend b\n  http-request return status 200 content-type text/plain string be\n\
-    backend b2\n  http-after-response set-header x-be yes\n  http-request deny content-type text/plain string be\n";
+    backend b2\n  http-after-response set-header x-be yes\n  http-request deny content-type text/plain string be\n\
+    backend b3\n  http-request deny\n\
+    backend b4\n  http-error status 403 content-type text/plain string mine\n  http-request deny\n";
 
 fn config(dir: &Path, logs: &[UdpSocket], stats: SocketAddr, fes: &[SocketAddr]) -> String {
     let mut cfg = format!(

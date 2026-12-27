@@ -22016,6 +22016,10 @@ impl EngineDispatcher<'_> {
                         entry.sess.strm.log.term.get_or_insert(*b"LR");
                         if let Some(f) = fixed_as_is(rc, &entry.sess, &proxies[proxy_idx], &proxies[pages_idx]) {
                             entry.sess.write_reply_facts(&f.wire, &f.facts, true);
+                            // The rule's status, not an `errorfile`'s: see below.
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
+                                t.status = *status;
+                            }
                             entry.sess.strm.log.status = Some(*status);
                             note_last_rule(&mut entry.sess, rule.line.get());
                             return Ok(RuleFlow::Replied);
@@ -28552,7 +28556,7 @@ fn copy_page(page: &[u8]) -> Vec<u8> {
     v
 }
 
-fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
+pub(crate) fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
     BUILTIN_ERROR_PAGES
         .iter()
         .find(|(code, _)| *code == status)
@@ -28665,14 +28669,19 @@ fn fit_or_500(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, b
 /// `h1-case-adjust` and rules without `http-after-response`.
 pub(crate) fn fixed_reply(status: u16, content_type: Option<&str>, reply: Option<&crate::rule_compiled::Reply>) -> crate::rule_compiled::FixedReply {
     let raw = build_templated_error_response(status, content_type, reply, None, &SampleContext::default(), sample_registry());
+    crate::rule_compiled::FixedReply { need: templated_reply_need(&raw), ..fixed_page(&raw, None) }
+}
+
+/// [`fixed_reply`] of a whole page: an `errorfile`, or the one built in for the status `built_in`.
+pub(crate) fn fixed_page(raw: &[u8], built_in: Option<u16>) -> crate::rule_compiled::FixedReply {
     let mut wire = Vec::with_capacity(raw.len());
-    htx_reply_into(&raw, &mut wire);
-    crate::rule_compiled::FixedReply { facts: crate::txn::ReplyFacts::scan(&wire), need: templated_reply_need(&raw), wire }
+    htx_reply_into(raw, &mut wire);
+    crate::rule_compiled::FixedReply { facts: crate::txn::ReplyFacts::scan(&wire), need: 0, built_in, wire }
 }
 
 /// The answer of a rule made at load, when it goes to this client as it is: no
-/// `http-after-response` rule to run on it, no `h1-case-adjust` table for its names, and room
-/// for it in the buffer. Otherwise the reply is built for the request, as one with a format is.
+/// `http-after-response` rule to run on it, no `h1-case-adjust` table for its names, room for it
+/// in the buffer, and no page of the proxies' own in place of a built-in one. Otherwise the reply is built for the request, as one with a format is.
 fn fixed_as_is<'r>(
     rule: &'r crate::rule_compiled::Rule,
     sess: &TcpSession,
@@ -28684,6 +28693,7 @@ fn fixed_as_is<'r>(
             && fe.http_after_res_rules.is_empty()
             && client_case_table(fe).is_none()
             && f.need <= (sess.facts.bufsize + 15) & !15
+            && f.built_in.is_none_or(|status| [be, fe].iter().all(|p| !p.error_replies.contains_key(&status) && !p.error_files.contains_key(&status)))
     })
 }
 

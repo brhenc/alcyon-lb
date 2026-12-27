@@ -556,56 +556,90 @@ tarpit-format two: HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r
 tarpit-format log: <500 0 39 PT-- {h} {} GET 221>
 tarpit-format log: <500 0 39 PT-- {i} {} GET 221>
 in-backend get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
-in-backend log: <200 0 39 LR-- {h} {} GET 242>
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
 in-backend get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbe [closed]
-in-backend log: <200 0 39 LR-- {h} {} GET 242>
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
 in-backend get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nbe [closed]
-in-backend log: <200 0 39 LR-- {h} {} GET 242>
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
 in-backend get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nbe [open]
-in-backend log: <200 0 39 LR-- {h} {} GET 242>
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
 in-backend head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\n [open]
-in-backend log: <200 0 40 LR-- {h} {} HEAD 242>
+in-backend log: <200 0 40 LR-- {h} {} HEAD 255>
 in-backend head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
-in-backend log: <200 0 40 LR-- {h} {} HEAD 242>
+in-backend log: <200 0 40 LR-- {h} {} HEAD 255>
 in-backend post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
-in-backend log: <200 0 58 LR-- {h} {} POST 242>
+in-backend log: <200 0 58 LR-- {h} {} POST 255>
 in-backend two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbeHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\n\r\nbe [open]
-in-backend log: <200 0 39 LR-- {h} {} GET 242>
-in-backend log: <200 0 39 LR-- {i} {} GET 242>
+in-backend log: <200 0 39 LR-- {h} {} GET 255>
+in-backend log: <200 0 39 LR-- {i} {} GET 255>
 in-backend-after get: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
-in-backend-after log: <200 0 39 LR-- {h} {} GET 242>
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
 in-backend-after get-close: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: close\r\n\r\nbe [closed]
-in-backend-after log: <200 0 39 LR-- {h} {} GET 242>
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
 in-backend-after get-1.0: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: close\r\n\r\nbe [closed]
-in-backend-after log: <200 0 39 LR-- {h} {} GET 242>
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
 in-backend-after get-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: keep-alive\r\n\r\nbe [open]
-in-backend-after log: <200 0 39 LR-- {h} {} GET 242>
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
 in-backend-after head: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\n [open]
-in-backend-after log: <200 0 40 LR-- {h} {} HEAD 242>
+in-backend-after log: <200 0 40 LR-- {h} {} HEAD 255>
 in-backend-after head-1.0-keep: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\nconnection: keep-alive\r\n\r\n [open]
-in-backend-after log: <200 0 40 LR-- {h} {} HEAD 242>
+in-backend-after log: <200 0 40 LR-- {h} {} HEAD 255>
 in-backend-after post: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
-in-backend-after log: <200 0 58 LR-- {h} {} POST 242>
+in-backend-after log: <200 0 58 LR-- {h} {} POST 255>
 in-backend-after two: HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbeHTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-fe: yes\r\n\r\nbe [open]
-in-backend-after log: <200 0 39 LR-- {h} {} GET 242>
-in-backend-after log: <200 0 39 LR-- {i} {} GET 242>
+in-backend-after log: <200 0 39 LR-- {h} {} GET 255>
+in-backend-after log: <200 0 39 LR-- {i} {} GET 255>
 in-backend-own-after get: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
-in-backend-own-after log: <403 0 39 PR-- {h} {} GET 245>
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
 in-backend-own-after get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: close\r\n\r\nbe [closed]
-in-backend-own-after log: <403 0 39 PR-- {h} {} GET 245>
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
 in-backend-own-after get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: close\r\n\r\nbe [closed]
-in-backend-own-after log: <403 0 39 PR-- {h} {} GET 245>
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
 in-backend-own-after get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: keep-alive\r\n\r\nbe [open]
-in-backend-own-after log: <403 0 39 PR-- {h} {} GET 245>
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
 in-backend-own-after head: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\n [open]
-in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 245>
+in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 258>
 in-backend-own-after head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\nconnection: keep-alive\r\n\r\n [open]
-in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 245>
+in-backend-own-after log: <403 0 40 PR-- {h} {} HEAD 258>
 in-backend-own-after post: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
-in-backend-own-after log: <403 0 58 PR-- {h} {} POST 245>
+in-backend-own-after log: <403 0 58 PR-- {h} {} POST 258>
 in-backend-own-after two: HTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbeHTTP/1.1 403 Forbidden\r\ncontent-length: 2\r\ncontent-type: text/plain\r\nx-be: yes\r\n\r\nbe [open]
-in-backend-own-after log: <403 0 39 PR-- {h} {} GET 245>
-in-backend-own-after log: <403 0 39 PR-- {i} {} GET 245>
+in-backend-own-after log: <403 0 39 PR-- {h} {} GET 258>
+in-backend-own-after log: <403 0 39 PR-- {i} {} GET 258>
+in-backend-page get: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-close: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-1.0: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: close\r\n\r\nteapot [closed]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page get-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page head: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\n [open]
+in-backend-page log: <403 0 40 PR-- {h} {} HEAD 260>
+in-backend-page head-1.0-keep: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-page log: <403 0 40 PR-- {h} {} HEAD 260>
+in-backend-page post: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 58 PR-- {h} {} POST 260>
+in-backend-page two: HTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapotHTTP/1.1 418 Teapot\r\ncontent-length: 6\r\nx-page: 1\r\n\r\nteapot [open]
+in-backend-page log: <403 0 39 PR-- {h} {} GET 260>
+in-backend-page log: <403 0 39 PR-- {i} {} GET 260>
+in-backend-own-page get: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-close: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmine [closed]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-1.0: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\nmine [closed]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page get-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page head: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\n [open]
+in-backend-own-page log: <403 0 40 PR-- {h} {} HEAD 263>
+in-backend-own-page head-1.0-keep: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\n\r\n [open]
+in-backend-own-page log: <403 0 40 PR-- {h} {} HEAD 263>
+in-backend-own-page post: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 58 PR-- {h} {} POST 263>
+in-backend-own-page two: HTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmineHTTP/1.1 403 Forbidden\r\ncontent-length: 4\r\ncontent-type: text/plain\r\n\r\nmine [open]
+in-backend-own-page log: <403 0 39 PR-- {h} {} GET 263>
+in-backend-own-page log: <403 0 39 PR-- {i} {} GET 263>
 stat string FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
 stat nothing FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
 stat no-content FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=9
@@ -642,5 +676,9 @@ stat tarpit-format FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 h
 stat in-backend FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=0
 stat in-backend-after FRONTEND: bout=0 dreq=0 ereq=1 eresp= req_tot=10 hrsp_2xx=9 hrsp_4xx=1 hrsp_5xx=0 intercepted=0
 stat in-backend-own-after FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat in-backend-page FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
+stat in-backend-own-page FRONTEND: bout=0 dreq=9 ereq=1 eresp= req_tot=10 hrsp_2xx=0 hrsp_4xx=10 hrsp_5xx=0 intercepted=0
 stat b BACKEND: bout=0 dreq=0 ereq= eresp=0 req_tot=18 hrsp_2xx=18 hrsp_4xx=0 hrsp_5xx=0 intercepted=
 stat b2 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=
+stat b3 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=
+stat b4 BACKEND: bout=0 dreq=9 ereq= eresp=0 req_tot=9 hrsp_2xx=0 hrsp_4xx=9 hrsp_5xx=0 intercepted=

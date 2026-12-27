@@ -403,15 +403,18 @@ impl Reply {
     }
 }
 
-/// The answer of a `return`, `deny` or `tarpit` whose `string` and `hdr` hold no sample and no
-/// alias: the same bytes for every request, made once when the configuration is loaded (T769).
+/// The answer of a `return`, `deny` or `tarpit` that is the same bytes for every request, made
+/// once when the configuration is loaded (T769): its `string` and `hdr` hold no sample and no
+/// alias, or it is an `errorfile`, or the built-in page.
 #[derive(Debug)]
 pub struct FixedReply {
     /// The reply as [`crate::engine`] sends one: header names in lower case.
     pub wire: Vec<u8>,
     pub facts: crate::txn::ReplyFacts,
-    /// The `tune.bufsize` it needs: one that does not fit is a 500.
+    /// The `tune.bufsize` it needs: one that does not fit is a 500. (0 for a page.)
     pub need: usize,
+    /// The built-in page of this status: a page the proxies have for it goes first.
+    pub built_in: Option<u16>,
 }
 
 /// The templates of a proxy's `http-error` / `errorfiles` replies, compiled.
@@ -556,7 +559,7 @@ pub struct Rule {
     /// its `error_page` when that is a template.
     pub reply: Option<std::sync::Arc<Reply>>,
     pub page: Option<std::sync::Arc<Reply>>,
-    /// What [`Self::reply`] comes to when it is the same for every request.
+    /// What the rule answers when it is the same for every request.
     pub fixed: Option<std::sync::Arc<FixedReply>>,
     /// The variable of a `set-var`, `set-var-fmt` or `unset-var`, resolved to its number at
     /// load (T595): the request path looks up no name.
@@ -649,11 +652,15 @@ impl Rule {
     /// The rule (after [`Self::with_reply`]) with the answer it gives with `status` made now, when
     /// no request changes it.
     fn with_fixed(mut self, status: u16, content_type: Option<&str>, page: Option<&alcyon_config::ErrorPageSource>) -> Self {
-        // A page is a file's bytes, or is looked up in the proxy that serves the request.
         let reply = self.reply.as_deref();
-        if page.is_none() && reply.is_none_or(Reply::is_fixed) {
-            self.fixed = Some(std::sync::Arc::new(crate::engine::fixed_reply(status, content_type, reply)));
+        self.fixed = match page {
+            None if reply.is_none_or(Reply::is_fixed) => Some(crate::engine::fixed_reply(status, content_type, reply)),
+            Some(alcyon_config::ErrorPageSource::Raw(bytes)) => Some(crate::engine::fixed_page(bytes, None)),
+            Some(alcyon_config::ErrorPageSource::DefaultErrorfiles) => crate::engine::builtin_error_page(status).map(|p| crate::engine::fixed_page(p, Some(status))),
+            // A format, or the empty answer of an `errorfiles` section without the status.
+            _ => None,
         }
+        .map(std::sync::Arc::new);
         self
     }
 
