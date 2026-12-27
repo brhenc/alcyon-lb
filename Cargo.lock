@@ -57,6 +57,7 @@ dependencies = [
 name = "alcyon-alloc"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rustix 0.38.44",
  "zeroize",
 ]

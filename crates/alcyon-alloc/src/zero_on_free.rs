@@ -144,9 +144,23 @@ fn max_bytes() -> usize {
 // The quarantine
 // -----------------------------------------------------------------------------
 
-/// What a quarantined block holds in its first bytes: the next block, its size, and its time
-/// (milliseconds since [`EPOCH`]) shifted left by 8 over the log2 of its alignment.
-const HEADER: usize = 3 * std::mem::size_of::<usize>();
+/// What a quarantined block holds in its first bytes. Read and written unaligned, whatever the
+/// block's alignment. The link is kept as a pointer, not as a number, so that it stays one the
+/// allocator gave us (T757).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Header {
+    /// The next block, null at the tail.
+    next: *mut u8,
+    /// The size the block was allocated with.
+    size: usize,
+    /// When it was freed (milliseconds since [`EPOCH`]) shifted left by 8 over the log2 of its
+    /// alignment.
+    meta: u64,
+}
+
+/// A block smaller than this cannot wait.
+const HEADER: usize = std::mem::size_of::<Header>();
 
 struct Quarantine {
     /// Whether this thread runs passes (so something frees its quarantine).
@@ -254,10 +268,14 @@ pub(crate) unsafe fn release<const WATCH: bool>(ptr: *mut u8, layout: Layout) {
     unsafe { release_slow(ptr, layout, mode) };
 }
 
+/// [`release`] with a mode other than `off`.
+///
+/// # Safety
+/// As [`release`].
 #[cold]
 #[inline(never)]
 unsafe fn release_slow(ptr: *mut u8, layout: Layout, mode: u8) {
-    // SAFETY: the caller's.
+    // SAFETY: the caller's, and the size is checked first.
     if mode == SOFT && layout.size() >= HEADER && unsafe { quarantine(ptr, layout) } {
         return;
     }
@@ -271,6 +289,10 @@ unsafe fn release_slow(ptr: *mut u8, layout: Layout, mode: u8) {
 
 /// Puts the block at the tail of this thread's quarantine; false when it is to be wiped now
 /// (no passes on this thread, or larger than the bound).
+///
+/// # Safety
+/// `ptr` was allocated by `System` with `layout`, of at least [`HEADER`] bytes, and, when this
+/// returns true, is not used again.
 unsafe fn quarantine(ptr: *mut u8, layout: Layout) -> bool {
     Q.try_with(|q| {
         if !q.on.get() {
@@ -283,19 +305,16 @@ unsafe fn quarantine(ptr: *mut u8, layout: Layout) -> bool {
             return false;
         }
         let meta = (q.now_ms.get() << 8) | u64::from(layout.align().trailing_zeros());
-        // SAFETY: the block is at least `HEADER` bytes and ours until it is freed; unaligned
-        // writes, whatever the block's alignment.
-        unsafe {
-            ptr.cast::<usize>().write_unaligned(0);
-            ptr.cast::<usize>().add(1).write_unaligned(size);
-            ptr.cast::<u64>().add(2).write_unaligned(meta);
-        }
+        // SAFETY: the block is at least `HEADER` bytes (the caller's) and ours until it is freed;
+        // an unaligned write, whatever the block's alignment.
+        unsafe { ptr.cast::<Header>().write_unaligned(Header { next: std::ptr::null_mut(), size, meta }) };
         let tail = q.tail.get();
         if tail.is_null() {
             q.head.set(ptr);
         } else {
-            // SAFETY: the tail is a quarantined block: its first word is its next pointer.
-            unsafe { tail.cast::<usize>().write_unaligned(ptr as usize) };
+            // SAFETY: the tail is a quarantined block: its header's first field (`repr(C)`) is
+            // its link.
+            unsafe { tail.cast::<*mut u8>().write_unaligned(ptr) };
         }
         q.tail.set(ptr);
         q.bytes.set(q.bytes.get() + size);
@@ -314,7 +333,7 @@ unsafe fn quarantine(ptr: *mut u8, layout: Layout) -> bool {
 fn head_time(q: &Quarantine) -> Option<u64> {
     let h = q.head.get();
     // SAFETY: a non-null head is a quarantined block with its header.
-    (!h.is_null()).then(|| unsafe { h.cast::<u64>().add(2).read_unaligned() } >> 8)
+    (!h.is_null()).then(|| unsafe { h.cast::<Header>().read_unaligned() }.meta >> 8)
 }
 
 /// Wipes and frees the oldest block; returns its size (0: empty).
@@ -326,9 +345,8 @@ fn free_head(q: &Quarantine) -> usize {
     // SAFETY: a quarantined block: its header was written by `quarantine`, its size and
     // alignment are the layout it was allocated with, and nothing else refers to it.
     unsafe {
-        let next = h.cast::<usize>().read_unaligned() as *mut u8;
-        let size = h.cast::<usize>().add(1).read_unaligned();
-        let align = 1usize << (h.cast::<u64>().add(2).read_unaligned() & 0xff);
+        let Header { next, size, meta } = h.cast::<Header>().read_unaligned();
+        let align = 1usize << (meta & 0xff);
         q.head.set(next);
         if next.is_null() {
             q.tail.set(std::ptr::null_mut());
@@ -399,7 +417,11 @@ pub fn pass(now: Instant, idle: bool) {
 #[cold]
 #[inline(never)]
 fn pass_slow(now: Instant, idle: bool) {
-    END.with(|_| {});
+    // In another thread-local's destructor, after `END` is gone, nothing would empty what this
+    // thread quarantines from here on: it goes on without one.
+    if END.try_with(|_| {}).is_err() {
+        return;
+    }
     let epoch = *EPOCH.get_or_init(|| now);
     let now_ms = u64::try_from(now.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX >> 8);
     let soft = MODE.load(Ordering::Relaxed) == SOFT;

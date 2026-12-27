@@ -7,16 +7,14 @@ use super::{get_int_opt, parse_sockaddr, set_int_opt, set_int_opt_fd, BATCH_MAX}
 use crate::{align_cmsg, RecvMsg, SendMsg};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// One message's source-address control message: `CMSG_SPACE` of the larger of the two
 /// payloads, in `u64`s so the buffer has `cmsghdr`'s alignment.
 const SRC_CMSG_WORDS: usize = 6;
 // SAFETY: `CMSG_SPACE` is arithmetic on its argument; it reads no memory.
-
 const SRC_CMSG_SPACE_V6: usize = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in6_pktinfo>() as libc::c_uint) } as usize;
 // SAFETY: as above.
-
 const SRC_CMSG_SPACE_V4: usize = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::in_pktinfo>() as libc::c_uint) } as usize;
 
 const _: () = assert!(SRC_CMSG_SPACE_V6 <= SRC_CMSG_WORDS * 8 && SRC_CMSG_SPACE_V4 <= SRC_CMSG_SPACE_V6);
@@ -71,8 +69,9 @@ fn extract_dst_addr(hdr: &libc::msghdr) -> Option<IpAddr> {
     if hdr.msg_control.is_null() || hdr.msg_controllen == 0 {
         return None;
     }
-    // SAFETY: the kernel fills the cmsg buffer during recvmmsg, so CMSG_FIRSTHDR and CMSG_NXTHDR
-    // traverse a well-formed list of control messages.
+    // SAFETY: `hdr` is one the kernel filled: `msg_control` is the aligned buffer `recvmmsg` gave it
+    // (`align_cmsg`) and `msg_controllen` what it wrote there, so CMSG_FIRSTHDR and CMSG_NXTHDR
+    // walk well-formed messages inside it, and a payload is read only when `cmsg_len` covers it.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(hdr);
         while !cmsg.is_null() {
@@ -130,7 +129,9 @@ pub fn recvmmsg(fd: BorrowedFd<'_>, msgs: &mut [RecvMsg]) -> io::Result<usize> {
         // SAFETY: mem::zeroed() is sound for these types because an all-zero bit pattern is valid for every field.
         addrs[i].write(unsafe { std::mem::zeroed() });
 
+        // SAFETY: written just above.
         let iov = unsafe { iovecs[i].assume_init_mut() };
+        // SAFETY: written just above.
         let msg = unsafe { mmsgs[i].assume_init_mut() };
 
         iov.iov_base = msgs[i].buf.as_mut_ptr().cast::<libc::c_void>();
@@ -175,6 +176,7 @@ pub fn recvmmsg(fd: BorrowedFd<'_>, msgs: &mut [RecvMsg]) -> io::Result<usize> {
         for i in 0..ret {
             // SAFETY: Elements 0..ret were filled by the kernel and correctly initialized earlier.
             let mmsg = unsafe { mmsgs[i].assume_init_ref() };
+            // SAFETY: as above.
             let addr = unsafe { addrs[i].assume_init_ref() };
             
             let wire = mmsg.msg_len as usize;
@@ -224,7 +226,9 @@ pub fn sendmmsg(fd: BorrowedFd<'_>, msgs: &[SendMsg]) -> io::Result<usize> {
         // SAFETY: mem::zeroed() is sound for these types because an all-zero bit pattern is valid for every field.
         addrs[i].write(unsafe { std::mem::zeroed() });
 
+        // SAFETY: written just above.
         let iov = unsafe { iovecs[i].assume_init_mut() };
+        // SAFETY: written just above.
         let msg = unsafe { mmsgs[i].assume_init_mut() };
 
         iov.iov_base = msgs[i].buf.as_ptr() as *mut libc::c_void;
@@ -408,8 +412,8 @@ pub fn set_tcp_md5sig(fd: BorrowedFd<'_>, addr: SocketAddr, key: &[u8]) -> io::R
 /// `__proto_tcp_init` registers `HAVE_WORKING_TCP_MD5SIG` exactly when a key can
 /// be set on a fresh socket. Probes once, the way `HAProxy` does at startup.
 pub fn probe_tcp_md5sig() -> bool {
-    // SAFETY: `socket()` with a valid family/type/protocol; on success the fd is
-    // a valid TCP socket that `probe_fd` closes before returning.
+    // SAFETY: `socket()` takes no pointer; on success the fd is a new one that nothing else
+    // owns, which `probe_fd` takes over.
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     probe_fd(fd)
 }
@@ -422,17 +426,10 @@ fn probe_fd(fd: i32) -> bool {
         return false;
     }
     let addr = SocketAddr::new(IpAddr::from(Ipv4Addr::new(127, 0, 0, 1)), 0);
-    let ok = set_tcp_md5sig(
-        // SAFETY: `fd` is valid for the duration of this call and is not used
-        // by anyone else; it is closed below.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) },
-        addr,
-        b"foobar",
-    )
-    .is_ok();
-    // SAFETY: `fd` is valid and exclusively owned here.
-    unsafe { libc::close(fd) };
-    ok
+    // SAFETY: `fd` is open and this function's alone (its caller has just made it); it is closed
+    // when `sock` goes.
+    let sock = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_tcp_md5sig(sock.as_fd(), addr, b"foobar").is_ok()
 }
 
 /// Sets or unsets the `IPV6_RECVPKTINFO` socket option.

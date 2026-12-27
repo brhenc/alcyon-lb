@@ -88,18 +88,18 @@ fn bind(prov: TlsCryptoProvider, cert: Cert, kx: Kx, log: &Arc<Secrets>) -> Arc<
 /// window into `snap`.
 #[inline(never)]
 fn step(ctx: &mut TlsCtx, input: &mut VecInput, snap: &mut [u8]) -> Result<(), rustls24::Error> {
-    stack_probe::paint_below(snap.len(), PAINT);
+    let painted = stack_probe::paint_below(snap.len(), PAINT);
     let r = ctx.handshake(input);
-    stack_probe::copy_below(snap);
+    stack_probe::copy_below(snap, painted);
     r
 }
 
 /// [`step`] for the client's first flight (`TlsCtx::connect`).
 #[inline(never)]
 fn connect_step(cfg: &Arc<rustls24::ClientConfig>, snap: &mut [u8]) -> TlsCtx {
-    stack_probe::paint_below(snap.len(), PAINT);
+    let painted = stack_probe::paint_below(snap.len(), PAINT);
     let ctx = TlsCtx::connect(cfg, ServerName::try_from("localhost").unwrap(), Some("localhost".into()));
-    stack_probe::copy_below(snap);
+    stack_probe::copy_below(snap, painted);
     ctx
 }
 
@@ -229,7 +229,7 @@ fn the_scrub_follows_ssl_zero_buffers_on_this_thread() {
 
 #[inline(never)]
 fn scrub_at_depth(snap: &mut [u8]) {
-    stack_probe::paint_below(snap.len(), PAINT);
+    let painted = stack_probe::paint_below(snap.len(), PAINT);
     alcyon_alloc::scrub_stack();
-    stack_probe::copy_below(snap);
+    stack_probe::copy_below(snap, painted);
 }
