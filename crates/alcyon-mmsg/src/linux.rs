@@ -698,6 +698,22 @@ fn options_and_messages_on_what_is_no_socket_are_errors() {
 }
 
 #[cfg(test)]
+#[test]
+#[cfg_attr(miri, ignore = "socket/sendmmsg syscalls")]
+fn a_refused_datagram_is_an_error_and_a_source_of_the_other_family_is_left_out() {
+    use std::os::fd::AsFd;
+    let (from, to) = (std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket"), std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket"));
+    let mut msg = SendMsg::new(b"x");
+    msg.dst_addr = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+    assert_eq!(sendmmsg(from.as_fd(), &[msg]).expect_err("port 0").raw_os_error(), Some(libc::EINVAL));
+    let mut msg = SendMsg::new(b"y");
+    msg.dst_addr = Some(to.local_addr().expect("an address"));
+    msg.src_addr = Some(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    assert_eq!(sendmmsg(from.as_fd(), &[msg]).expect("sent"), 1);
+    assert_eq!(to.recv(&mut [0; 9]).expect("received"), 1);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{TcpListener, UdpSocket};
