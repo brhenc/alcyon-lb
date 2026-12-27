@@ -82,6 +82,7 @@ pub(crate) fn parse_server_from(scope: &FromScope<'_>, tokens: &[Token], kw: &To
     // `'server <proxy>/<name>' : ` (HAProxy's `_srv_parse_init`); a `default-server` line uses
     // no prefix.
     let prefix = format!("'server {}/{}' : ", scope.name, tokens[1].text);
+// no change needed here yet but keep as-is
     let Some(value) = tokens.get(4).map(|t| t.text.as_str()) else {
         return Err(ConfigError::new(
             kw.line,
@@ -204,12 +205,14 @@ pub(crate) fn parse_server(
             "<server> expects <name> and <addr:port> as arguments.",
         ));
     }
+    let label = format!("{proxy}/{}", tokens[1].text);
+    let who = Some(label.as_str());
     if let Some(first) = extras.name_lines.get(tokens[1].text.as_str()) {
         let id = &tokens[1].text;
         return Err(ConfigError::new(
             kw.line,
             kw.col,
-            format!("'server {proxy}/{id}' : another server named '{id}' was already defined at line {first}, please use a distinct name."),
+            format!("{}another server named '{id}' was already defined at line {first}, please use a distinct name", server_keywords::server_prefix(who)),
         ));
     }
     // No port is port 0: the server connects to the stream's destination port
@@ -232,12 +235,11 @@ pub(crate) fn parse_server(
                 std::net::IpAddr::V4(ip) => ip.to_string(),
             };
             return Err(ConfigError::alerts(vec![
-                (kw.line, format!("{{at}} : 'server {proxy}/{}' : could not resolve address '{display}'.", tokens[1].text)),
+                (kw.line, format!("{{at}} : {}could not resolve address '{display}'.", server_keywords::server_prefix(who))),
                 (0, "Failed to initialize server(s) addr.".to_string()),
             ]));
         }
     }
-    let who = Some(tokens[1].text.as_str());
     if let Some(name) = &fqdn {
         let prefix = server_keywords::server_prefix(who);
         // A name starting with `_` is an SRV record (T487): `crate::resolvers` in alcyon-rt
@@ -538,11 +540,11 @@ pub(crate) fn parse_server(
                 i += 1;
             }
             "log-proto" => {
-                log.octet_count = server_keywords::parse_log_proto(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
+                log.octet_count = server_keywords::parse_log_proto(tokens, i, who)?;
                 i += 1;
             }
             "log-bufsize" => {
-                log.bufsize = server_keywords::parse_log_bufsize(tokens, i, Some(&format!("{proxy}/{}", tokens[1].text)))?;
+                log.bufsize = server_keywords::parse_log_bufsize(tokens, i, who)?;
                 i += 1;
             }
             "http-hardening" => {
@@ -564,14 +566,14 @@ pub(crate) fn parse_server(
                     return Err(ConfigError::new(
                         arg.line,
                         arg.col,
-                        format!("'server {}' : 'id' : custom id has to be between 1 and 4294967295.", tokens[1].text),
+                        format!("{}'id' : custom id has to be between 1 and 4294967295.", server_keywords::server_prefix(who)),
                     ));
                 };
                 if let Some(other) = extras.puid.iter().find(|e| e.1 == id).and_then(|e| servers.get(e.0 as usize)) {
                     return Err(ConfigError::new(
                         arg.line,
                         arg.col,
-                        format!("'server {}' : 'id' : custom id {id} already used by 'server {}'", tokens[1].text, other.id),
+                        format!("{}'id' : custom id {id} already used by 'server {}'", server_keywords::server_prefix(who), other.id),
                     ));
                 }
                 puid = id;
@@ -608,8 +610,8 @@ pub(crate) fn parse_server(
                         kw.line,
                         kw.col,
                         format!(
-                            "'server {proxy}/{}' : 'cc' : missing TCP congestion control algorithm.",
-                            tokens[1].text.as_str()
+                            "{}'cc' : missing TCP congestion control algorithm.",
+                            server_keywords::server_prefix(who)
                         ),
                     ));
                 }
@@ -621,8 +623,8 @@ pub(crate) fn parse_server(
                 let kw = &tokens[i];
                 if let Some(arg) = tokens.get(i + 1) {
                     tcp_ut = Some(parse_tcp_ut(arg, &format!(
-                        "'server {proxy}/{}' : ",
-                        tokens[1].text.as_str()
+                        "{}",
+                        server_keywords::server_prefix(who)
                     ))?);
                     i += 1;
                 } else {
@@ -630,8 +632,8 @@ pub(crate) fn parse_server(
                         kw.line,
                         kw.col,
                         format!(
-                            "'server {proxy}/{}' : 'tcp-ut' : missing TCP User Timeout value.",
-                            tokens[1].text.as_str()
+                            "{}'tcp-ut' : missing TCP User Timeout value.",
+                            server_keywords::server_prefix(who)
                         ),
                     ));
                 }
