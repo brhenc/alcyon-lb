@@ -39,6 +39,11 @@ def _bindable(port: int) -> bool:
     return True
 
 
+def in_window(port: int) -> bool:
+    """Whether a test can be given `port`."""
+    return any(first <= port < first + count for first, count in WINDOWS)
+
+
 def candidate(start: int, i: int) -> int:
     """The `i`th port a process tries: the first window is used up before the others."""
     (first, count), (low, low_count), (high, high_count) = WINDOWS

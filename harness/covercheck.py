@@ -740,6 +740,11 @@ def main() -> int:
     if not changed:
         print(f"covercheck: no source lines changed since {base[:12]}")
         return 0
+    # Before any test runs: a proxy an earlier run left behind would disturb them (T765).
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import leftovers  # noqa: E402
+    if leftovers.main():
+        return 1
     total = sum(len(v) for v in changed.values())
     print(f"covercheck: {total} source lines changed in {len(changed)} files"
           f" since {base[:12]}")

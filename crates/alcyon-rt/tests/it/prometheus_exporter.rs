@@ -264,20 +264,40 @@ fn read(body: &str, name: &str) -> f64 {
 
 /// A burst of held connections raises the pool and connection numbers, and they come back.
 /// In a process of its own: the counts are the process's, and here other tests' engines share it.
+/// The spawned proxy of the burst test, stopped and its file removed however the test ends.
+struct BurstProxy {
+    child: std::process::Child,
+    path: std::path::PathBuf,
+}
+
+impl BurstProxy {
+    fn spawn(cfg: &str, path: std::path::PathBuf) -> BurstProxy {
+        std::fs::write(&path, cfg).expect("cfg");
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_alcyon"))
+            .args(["-db", "-f"])
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        BurstProxy { child, path }
+    }
+}
+
+impl Drop for BurstProxy {
+    fn drop(&mut self) {
+        common::stop(&mut self.child);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[test]
 fn a_burst_moves_the_connection_and_pool_numbers() {
     let fe = common::reserve_addr();
     let cfg = CFG.replace("@FE@", &fe.to_string()).replace("@S1@", &common::reserve_port().to_string()).replace("@S2@", &common::reserve_port().to_string());
     let path = std::env::temp_dir().join(format!("alcyon-promex-burst-{}.cfg", std::process::id()));
     // One thread, as the pools are kept per thread.
-    std::fs::write(&path, format!("global\n  nbthread 1\n{}", cfg.replace("timeout client 5s", "timeout client 60s"))).expect("cfg");
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_alcyon"))
-        .args(["-db", "-f"])
-        .arg(&path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn");
+    let _proxy = BurstProxy::spawn(&format!("global\n  nbthread 1\n{}", cfg.replace("timeout client 5s", "timeout client 60s")), path);
     // Without connecting: a probe connection still open would be in the first count and gone
     // from the second.
     assert!(common::wait_bound(&[fe], &[]), "the proxy listens");
@@ -323,8 +343,30 @@ fn a_burst_moves_the_connection_and_pool_numbers() {
     // Q2 (S4): the burst's slots are kept, as `HAProxy` keeps its pools, and only `pool_gc` gives
     // them back; the use must not grow past the peak (a scrape or two may take a slot more).
     assert!(read(&after, "haproxy_process_pool_used_bytes") <= read(&during, "haproxy_process_pool_used_bytes") + 16384.0, "pool use grows after the burst: {} then {} then {}", read(&before, "haproxy_process_pool_used_bytes"), read(&during, "haproxy_process_pool_used_bytes"), read(&after, "haproxy_process_pool_used_bytes"));
-    common::stop(&mut child);
-    let _ = std::fs::remove_file(&path);
+}
+
+/// T765: a burst proxy whose test failed stayed, health-checking two test ports for a day.
+#[test]
+fn a_burst_proxy_is_gone_when_its_test_panics() {
+    let path = std::env::temp_dir().join(format!("alcyon-promex-guard-{}.cfg", std::process::id()));
+    let fe = common::reserve_addr();
+    let pid = std::sync::atomic::AtomicU32::new(0);
+    let died = std::panic::catch_unwind(|| {
+        let proxy = BurstProxy::spawn(&format!("defaults\n  mode http\n  timeout client 5s\n  timeout server 5s\n  timeout connect 1s\nfrontend f\n  bind {fe}\n"), path.clone());
+        pid.store(proxy.child.id(), std::sync::atomic::Ordering::SeqCst);
+        assert!(common::wait_bound(&[fe], &[]), "the proxy listens");
+        panic!("the test fails");
+    });
+    assert!(died.is_err());
+    let proc = std::path::PathBuf::from(format!("/proc/{}", pid.load(std::sync::atomic::Ordering::SeqCst)));
+    let left = proc.exists();
+    if left {
+        // Do not leave behind what this test is about.
+        let id = i32::try_from(pid.load(std::sync::atomic::Ordering::SeqCst)).ok().and_then(rustix::process::Pid::from_raw);
+        let _ = id.map(|id| rustix::process::kill_process(id, rustix::process::Signal::Kill));
+    }
+    assert!(!left, "the proxy outlived its test");
+    assert!(!path.exists(), "its configuration stayed");
 }
 
 /// The memory numbers are `show info`'s: the same names in both, and the process memory
