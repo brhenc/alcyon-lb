@@ -366,7 +366,7 @@ impl alcyon_alloc::Poolable for Box<QueueWait> {
             if let Some(q) = self.srv_q.take() {
                 q.dec();
             }
-            let _ = QUEUED.try_with(|q| q.borrow_mut().retain(|&(t, b, _)| !(t == task && b == be)));
+            let _ = QUEUED.try_with(|q| q.borrow_mut().retain(|&(t, b, ..)| !(t == task && b == be)));
         }
     }
 
@@ -408,9 +408,10 @@ impl QueueSlot {
     /// Puts the request of `task` in the queue of backend `be_idx` (`stats` are the
     /// backend's, where `qcur` and `qmax` are kept), waiting for server `srv` if it is
     /// assigned one (`srv_q` its queue counter, so it is counted there too, unless `counted`: the
-    /// caller reserved its place already); returns its
+    /// caller reserved its place already; `stays`: `force-persist`, it waits for that server
+    /// whatever becomes of it); returns its
     /// place in it, for `%bq`.
-    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, counted: bool, deadline: Tick, calculate_max: bool) -> u32 {
+    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, counted: bool, stays: bool, deadline: Tick, calculate_max: bool) -> u32 {
         self.leave();
         let mut q = PENDCONN.take_raw(<Box<QueueWait> as alcyon_alloc::Poolable>::try_new).unwrap_or_else(QueueWait::blank);
         let st = &stats[0];
@@ -418,7 +419,7 @@ impl QueueSlot {
         if calculate_max {
             st.queue_max.fetch_max(pos, std::sync::atomic::Ordering::Relaxed);
         }
-        QUEUED.with(|l| l.borrow_mut().push((task, be_idx, srv)));
+        QUEUED.with(|l| l.borrow_mut().push((task, be_idx, srv, stays)));
         if let (Some(q), false) = (srv_q.as_ref(), counted) {
             q.inc();
         }
@@ -438,7 +439,7 @@ thread_local! {
     /// The requests queued on this thread, oldest first, with the backend each waits for:
     /// what `Engine::wake_queued` hands slots to. (A session never leaves its thread.) Live
     /// state, not a cache: the boxes behind it are the `pendconn` pool.
-    static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -463,14 +464,14 @@ pub fn set_socks4_port_ofst(ofst: i32) {
 /// part of `del server`'s `srv_in_use`).
 #[must_use]
 pub fn queued_on(be: usize, srv: usize) -> usize {
-    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, s)| *b == be && *s == Some(srv)).count())
+    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, s, _)| *b == be && *s == Some(srv)).count())
 }
 
 /// The requests this thread queued on backend `be`, for any server or none (T637 S6a: one
 /// worker's part of `del backend`'s `beconn`).
 #[must_use]
 pub fn queued_on_backend(be: usize) -> usize {
-    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, _)| *b == be).count())
+    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, ..)| *b == be).count())
 }
 
 impl QueueWait {
@@ -487,17 +488,18 @@ impl QueueWait {
 
     /// The tasks to wake: for each backend, the oldest `free(be, None)` of those waiting on
     /// it for any server, and for each server assigned, the oldest `free(be, Some(srv))` of
-    /// those waiting for that one.
-    pub fn take_due(mut free: impl FnMut(usize, Option<usize>) -> usize) -> Vec<alcyon_sched::TaskRef> {
+    /// those waiting for that one (`free`'s last argument: those that stay with it, whatever
+    /// becomes of it).
+    pub fn take_due(mut free: impl FnMut(usize, Option<usize>, bool) -> usize) -> Vec<alcyon_sched::TaskRef> {
         QUEUED.with(|q| {
             let q = q.borrow();
-            let mut left: Vec<((usize, Option<usize>), usize)> = Vec::new();
+            let mut left: Vec<((usize, Option<usize>, bool), usize)> = Vec::new();
             let mut due = Vec::new();
-            for &(task, be, srv) in q.iter() {
-                let slot = if let Some(i) = left.iter().position(|(b, _)| *b == (be, srv)) {
+            for &(task, be, srv, stays) in q.iter() {
+                let slot = if let Some(i) = left.iter().position(|(b, _)| *b == (be, srv, stays)) {
                     i
                 } else {
-                    left.push(((be, srv), free(be, srv)));
+                    left.push(((be, srv, stays), free(be, srv, stays)));
                     left.len() - 1
                 };
                 if left[slot].1 > 0 {
@@ -7630,13 +7632,13 @@ fn h3_log_line(line: &str, host: Option<&str>) -> String {
         let stats = Arc::new(vec![crate::engine::ProxyStats::default()]);
         let mut slot = QueueSlot::default();
         assert!(!slot.leave() && slot.deadline().is_none() && !QueueWait::any());
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1);
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, false, false, Tick::ETERNITY, true), 1);
         assert!(slot.is_some() && QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 0);
         assert!(slot.leave());
         assert!(!QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 1, "the box went back to the pool");
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1, "the queue length went down with the first");
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, false, false, Tick::ETERNITY, true), 1, "the queue length went down with the first");
         assert_eq!(PENDCONN.local_count(), 0, "the box came from the pool");
         drop(slot);
         assert!(!QueueWait::any());

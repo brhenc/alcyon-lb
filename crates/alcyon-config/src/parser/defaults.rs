@@ -224,6 +224,7 @@ pub(crate) fn parse_defaults_directive(
             Ok(())
         }
         "hash-preserve-affinity" => {
+            // Checked, and not handed to the backends: `HAProxy` does not either (3.6-dev1).
             let mut a = defaults.hash_preserve_affinity.unwrap_or_default();
             parse_hash_preserve_affinity(&mut a, tokens, kw)?;
             defaults.hash_preserve_affinity = Some(a);

@@ -1721,3 +1721,16 @@ Alcyon only:
 - No `MSG_MORE`: `filter bwlim-*` and split heads may leave in more, smaller segments.
 - Under a data limit (`ulimit -d`) too low for the configuration the start aborts; on Linux it is
   refused with a message.
+
+## `option redispatch`: requests waiting for a server that goes away
+
+A request assigned to a server (cookie, `use-server`, a hash) that waits for its `maxconn` leaves the
+queue when the server is put in maintenance, or, with `option redispatch` and without `option persist`,
+in drain. Both proxies do this; what they do next differs with `option redispatch`:
+
+| | without `option redispatch` | with it |
+|---|---|---|
+| HAProxy 3.6-dev1 | another server | the same server at once, past its `maxconn` |
+| Alcyon | another server | another server |
+
+HAProxy's documentation of `option redispatch` describes what Alcyon does.

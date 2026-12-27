@@ -3005,6 +3005,18 @@ impl Proxy {
         })
     }
 
+    /// Whether the requests that wait for server `idx` are to be balanced anew
+    /// (`pendconn_redistribute`): it is in maintenance, or down or drained with `option
+    /// redispatch` and no `option persist`.
+    #[must_use]
+    pub fn server_leaving(&self, idx: usize) -> bool {
+        match self.srv_set().status_at(idx).map(ServerStatus::from) {
+            None | Some(ServerStatus::Maint) => true,
+            Some(ServerStatus::Up) => false,
+            Some(_) => self.redisp && !self.ids.persist,
+        }
+    }
+
     /// How many queued requests assigned server `idx` can take now (`usize::MAX`: no limit).
     #[must_use]
     pub fn server_headroom(&self, idx: usize) -> usize {
@@ -5401,9 +5413,10 @@ fn stream_log_data_of<'a, S: StreamSlot>(entry: &'a S, cc: &crate::proxy::ColdCo
                 .unwrap_or(0)
         }),
         backend_addr: core.bc_src_active(),
-        server: route.target_server_idx
-            .or_else(|| core.strm.log.server.map(|i| i.get() as usize - 1))
-            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().name_at(i))
+        // One let go of, or waited for without a connection, is one of the stream's backend.
+        server: route.target_server_idx.map(|i| (route.srv_backend_idx, i))
+            .or_else(|| core.strm.log.server.map(|i| (route.backend_idx, i.get() as usize - 1)))
+            .and_then(|(b, i)| proxies.get(b)?.srv_set().name_at(i))
             .or_else(|| core.strm.log.applet.log_name()),
         term_state: term_state(entry),
         // The stream has let go of its backend when the line is made: only the others count.
@@ -10388,7 +10401,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             return;
         }
         let proxies = &self.proxies;
-        let due = crate::proxy::QueueWait::take_due(|be, srv| proxies.get(be).map_or(0, |p| srv.map_or_else(|| p.queue_headroom(), |i| p.server_headroom(i))));
+        let due = crate::proxy::QueueWait::take_due(|be, srv, stays| proxies.get(be).map_or(0, |p| srv.map_or_else(|| p.queue_headroom(), |i| if !stays && p.server_leaving(i) { usize::MAX } else { p.server_headroom(i) })));
         if !due.is_empty() {
             LAST_WAKE.set(Some(self.now));
         }
@@ -10461,17 +10474,15 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             return;
         };
         let set = self.proxies[be].srv_set();
-        let Some(prev) = set.at(srv).and_then(|s| s.swap_status(crate::check::RETIRING)) else {
-            return;
-        };
-        if ServerStatus::from(prev) != ServerStatus::Maint {
+        let was = set.at(srv).and_then(|s| s.swap_status(crate::check::RETIRING));
+        let Some(prev) = was.filter(|&p| ServerStatus::from(p) == ServerStatus::Maint) else {
             // Put back in service since it was flagged: the purge is off.
-            if let Some(s) = set.at(srv) {
-                s.store_status(prev);
+            if let Some((s, p)) = set.at(srv).zip(was) {
+                s.store_status(p);
             }
             set.set_to_purge(srv, false);
             return;
-        }
+        };
         guard.arm(self.proxies.arc(), be, Some(srv), prev);
         // Close the idle connections and count the streams, as the del server path does.
         let counts = crate::mailbox::Gather::new(&self.mailboxes, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
@@ -15775,6 +15786,35 @@ fn observe_l4_ok(route: &Route, proxies: &crate::table::Table) {
     }
 }
 
+/// `force-persist` applies to the transaction.
+fn forced_persist(entry: &SessionEntry) -> bool {
+    entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0)
+}
+
+/// The server a request woken in the queue is assigned to. One that waited for a server which
+/// takes no more of them ([`Proxy::server_leaving`]) leaves its queue and is balanced anew, a
+/// redispatch, unless `force`d (`pendconn_redistribute`). (With `option redispatch`, `HAProxy`
+/// keeps the assignment and sends it to that very server, past its `maxconn`: not copied.)
+fn queued_server(entry: &mut SessionEntry, proxies: &crate::table::Table, be_idx: usize, force: bool) -> Option<usize> {
+    let idx = entry.sess.queue.server()?;
+    let be = &proxies[be_idx];
+    if force || !be.server_leaving(idx) {
+        return Some(idx);
+    }
+    entry.sess.queue.leave();
+    entry.sess.strm.log.server = None;
+    entry.sess.flags.set(sess_flags::REDISPATCHED);
+    entry.sess.strm.log.redispatched = true;
+    be.srv_set().bump_retr(idx, (0, 1, 0));
+    be.counters().redispatches.fetch_add(1, Ordering::Relaxed);
+    if let Some(txn) = entry.sess.strm.txn.as_mut() {
+        txn.ck.direct = false;
+        // TX_CK_VALID (3) becomes TX_CK_DOWN (2).
+        txn.ck.ck = if txn.ck.ck == 3 { 2 } else { txn.ck.ck };
+    }
+    None
+}
+
 /// Out of retries, the failure counts in `econ` on the backend and on the server tried
 /// last (once per stream, not per attempt: measured on `HAProxy`, `retries 2` shows
 /// `wretr` 2, `econ` 1) and the stream ends, with a 503 in HTTP.
@@ -16854,7 +16894,8 @@ impl EngineDispatcher<'_> {
         // A request in the queue goes on when a slot is free, or ends when its time is up;
         // one assigned a server waits for that one.
         if entry.sess.queue.is_some() {
-            let (be_idx, srv) = (entry.route.backend_idx, entry.sess.queue.server());
+            let be_idx = entry.route.backend_idx;
+            let srv = queued_server(entry, proxies, be_idx, forced_persist(entry));
             let was_connected = track_connect && entry.sess.strm.log.connect.is_some();
             admin = Self::route_to_server(entry, proxies, fdtab, poller, idle_pool, now, be_idx, srv, lb_snap, step_emit);
             log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
@@ -23571,13 +23612,19 @@ impl EngineDispatcher<'_> {
                             queued_counted = !waiting;
                             break;
                         }
+                        // Its queue is full too (`maxqueue`): the hash names no other server,
+                        // and only a persistent request is redispatched (`SRV_STATUS_FULL`).
+                        if be.srv_set().maxqueue_at(i) > 0 {
+                            Self::srv_queue_full(entry, proxies, be_idx, i, step_emit);
+                            return Err(());
+                        }
                     }
                 }
                 full = t_take.is_none() && be.all_servers_full();
                 if t_take.is_some() || full || tries.next().is_none() || !limited() { t = t_take; break; }
             }
             if let Some(i) = queued_srv {
-                Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), queued_counted, step_emit);
+                Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), force, queued_counted, step_emit);
                 return Err(());
             }
             t
@@ -23601,7 +23648,7 @@ impl EngineDispatcher<'_> {
                 if mq > 0 && others >= mq {
                     // `force-persist` disables the redispatch: the request stays on the
                     // forced server, at its `maxconn`.
-                    let force = force.unwrap_or_else(|| entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0));
+                    let force = force.unwrap_or_else(|| forced_persist(entry));
                     if be.redisp && !force {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
@@ -23631,21 +23678,28 @@ impl EngineDispatcher<'_> {
                             txn.ck.ck = if txn.ck.ck == 3 { 2 } else { txn.ck.ck };
                         });
                     } else {
-                        be.counters().failed_conn.fetch_add(1, Ordering::Relaxed);
-                        be.srv_set().bump_retr(idx, (0, 0, 1));
-                        entry.sess.strm.log.term = Some(*b"sQ");
-                        entry.sess.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
-                        Self::queue_failed(entry, proxies, step_emit);
+                        Self::srv_queue_full(entry, proxies, be_idx, idx, step_emit);
                         return Err(());
                     }
                 }
             }
         }
         if target.is_none() && full {
-            Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, false, step_emit);
+            Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, force, false, step_emit);
             return Err(());
         }
         Ok(target)
+    }
+
+    /// The server of the stream is full, and so is its queue (`STRM_ET_QUEUE_ERR`).
+    #[cold]
+    fn srv_queue_full(entry: &mut SessionEntry, proxies: &crate::table::Table, be_idx: usize, idx: usize, step_emit: Option<&LogEmit<'_>>) {
+        let be = &proxies[be_idx];
+        be.counters().failed_conn.fetch_add(1, Ordering::Relaxed);
+        be.srv_set().bump_retr(idx, (0, 0, 1));
+        entry.sess.strm.log.server = crate::txnlog::server_slot(idx);
+        entry.sess.strm.log.term = Some(*b"SQ");
+        Self::queue_failed(entry, proxies, step_emit);
     }
 
     /// A stream whose place in the queue is lost, or that found none: `503`; in `mode tcp` the
@@ -23662,9 +23716,12 @@ impl EngineDispatcher<'_> {
 
     /// The request found every server full: it waits for a slot, or, once there, gives up
     /// when `timeout queue` is over (`503`, `sQ`; `econ` counts it, as for a failed connect).
-    fn wait_in_queue(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, be_idx: usize, srv: Option<usize>, counted: bool, step_emit: Option<&LogEmit<'_>>) {
+    fn wait_in_queue(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, be_idx: usize, srv: Option<usize>, force: Option<bool>, counted: bool, step_emit: Option<&LogEmit<'_>>) {
         if let Some(deadline) = entry.sess.queue.deadline() {
             if deadline.is_expired(now) {
+                if let Some(i) = entry.sess.queue.server() {
+                    proxies[be_idx].srv_set().bump_retr(i, (0, 0, 1));
+                }
                 entry.sess.queue.leave();
                 proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
                 // Unless `timeout client` passed first in the wait (`mode tcp`).
@@ -23679,8 +23736,12 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, deadline, proxies[be_idx].calculate_max_counters);
+        let stays = srv.is_some() && force.unwrap_or_else(|| forced_persist(entry));
+        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, stays, deadline, proxies[be_idx].calculate_max_counters);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
+        // The stream is assigned to it (`s->target`): its log names it, also when the wait ends
+        // without a connection.
+        entry.sess.strm.log.server = srv.and_then(crate::txnlog::server_slot);
     }
 
     /// The backend of a `mode tcp` stream, entered: its counters, timeouts and
@@ -23794,7 +23855,7 @@ impl EngineDispatcher<'_> {
         // picks they change (`ignore-persist` only acts on the HTTP cookie).
         let (force, _) = Self::persist_flags(&entry.sess, be_idx, proxies);
         let direct = if queued {
-            entry.sess.queue.server()
+            queued_server(entry, proxies, be_idx, force)
         } else {
             let chosen = Self::use_server(&entry.sess, be_idx, proxies, force).or_else(|| rdp_cookie_server(&entry.sess, &proxies[be_idx]));
             let assigned = chosen.is_some();
@@ -30300,10 +30361,27 @@ mod purge_tests {
         for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
         engine.purge_flagged_servers();
         assert!(crate::applet::RetireGuard::try_acquire().is_none(), "not every thread has the new table yet");
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "and the purge waits for them");
         engine.serve_mailbox();
         engine.purge_flagged_servers();
         assert!(engine.proxies[0].srv_set().live().next().is_none(), "deleted");
         assert!(crate::applet::RetireGuard::try_acquire().is_some(), "the next change may start");
+    }
+
+    /// A server put back in service after it was flagged is not deleted, and keeps its state.
+    #[test]
+    fn a_flagged_server_back_in_service_is_kept() {
+        let _s = crate::applet::serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        flag(&engine);
+        engine.proxies[0].srv_set().at(0).expect("s1").store_status(ServerStatus::Up as u8);
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_none(), "no purge starts");
+        assert_eq!(engine.proxies[0].srv_set().status_at(0), Some(ServerStatus::Up as u8));
+        assert!(!engine.proxies[0].srv_set().to_purge(0), "the flag is gone");
+        assert!(crate::applet::RetireGuard::try_acquire().is_some(), "and the guard is free");
     }
 
     /// A purge in flight is re-checked every pass: the gather is not ready yet, so the pass is a no-op.

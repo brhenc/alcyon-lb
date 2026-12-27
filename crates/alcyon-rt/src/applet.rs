@@ -6475,6 +6475,24 @@ mod rv_d_tests {
         assert!(!change_state().busy);
     }
 
+    /// A change whose table some worker has yet to take: the next one is not started, its
+    /// connection looks again on the worker's next pass.
+    #[test]
+    fn a_change_waits_until_every_worker_has_the_last_table() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let boxes = Mailboxes::new(2).expect("mailboxes");
+        let ctx = test_ctx(&mut proxies, &boxes);
+        let gather = Gather::new(&boxes, 0, TaskRef::NONE);
+        RetireGuard::try_acquire().expect("free").published(&gather);
+        gather.reply(0, 1);
+        assert!(RetireGuard::acquire_or_wait(&ctx).is_none(), "one worker has yet to answer");
+        assert!(boxes.take(0).iter().any(|m| matches!(m, crate::mailbox::Msg::Wake(_))), "looks again");
+        gather.reply(1, 1);
+        assert!(RetireGuard::acquire_or_wait(&ctx).is_some(), "every worker has it");
+    }
+
     #[test]
     fn retiring_refuses_enable_disable_and_set_server_state() {
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
