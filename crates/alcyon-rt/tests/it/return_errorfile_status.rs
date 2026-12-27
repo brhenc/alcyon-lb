@@ -94,8 +94,8 @@ fn start() -> (Alcyon, SocketAddr, UdpSocket, Arc<AtomicUsize>) {
             http-request set-var(txn.p) path\n  \
             default_backend b\nbackend b\n  server s {srv}\n  \
             errorfile 503 {dir}/503.http\n  \
-            http-response return status 200 errorfile {dir}/418.http if {{ var(txn.p) /rr }}\n  \
-            http-response return status 503 default-errorfiles if {{ var(txn.p) /de }}\n",
+            http-response return status 200 errorfile {dir}/418.http if {{ var(txn.p) -m str /rr }}\n  \
+            http-response return status 503 default-errorfiles if {{ var(txn.p) -m str /de }}\n",
         dir = dir.path().display()
     )
     .replace("{log}", &logs.local_addr().expect("addr").to_string());

@@ -13,15 +13,13 @@
 //! connection (`HAProxy`'s `h2s` and `struct stream`).
 
 use crate::buf::Buf;
-use crate::proxy::{find_eoh, sess_flags, ConnRef, H2ActiveStream, H2Child, H2ReqBody, StreamCore};
-use crate::raw;
+use crate::proxy::{find_eoh, sess_flags, ConnRef, H2ActiveStream, H2Child, H2ReqBody, StreamCore, RESET_SRV};
 use crate::txn::{self, HttpTxn, MsgState};
 use alcyon_proto::endpoint::ScState;
 use alcyon_proto::h2::{HeadFacts, TextHead};
 use alcyon_proto::htx::{HtxBlock, RxHead};
 use alcyon_proto::htx_mux::{HtxMux, HtxStream, MuxReset};
 use alcyon_proto::mux_h2::H2MuxContext;
-use std::os::fd::AsFd;
 
 /// A stream taken from the mux to be served: everything its transaction starts from.
 pub struct H2Dispatch {
@@ -914,9 +912,7 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
     txn.rsp = MsgState::Done;
     if !response_done {
         // `SC_FL_NOLINGER`: closed when the transaction ends, the server connection is reset.
-        if let Some(srv) = core.srv.as_ref() {
-            raw::abort_with_rst(srv.as_fd());
-        }
+        core.bc_flags |= RESET_SRV;
         if txn.local {
             // A reply of the proxy's own keeps the status and ending it was given.
         } else if waiting {
@@ -929,9 +925,7 @@ pub fn abort_reset_stream(core: &mut StreamCore, open: bool) -> bool {
             core.strm.log.term = Some(*b"CD");
         }
     } else if open && !txn.local {
-        if let Some(srv) = core.srv.as_ref() {
-            raw::abort_with_rst(srv.as_fd());
-        }
+        core.bc_flags |= RESET_SRV;
         core.strm.log.term.get_or_insert(if tunnel { *b"CD" } else { *b"CL" });
     }
     core.rep.clear();
@@ -973,9 +967,7 @@ pub fn abort_on_client_left(core: &mut StreamCore, open: bool) -> bool {
         return false;
     };
     let (waiting, answered) = (txn.rsp == MsgState::Waiting, txn.rsp.is_done());
-    if let Some(srv) = core.srv.as_ref() {
-        raw::abort_with_rst(srv.as_fd());
-    }
+    core.bc_flags |= RESET_SRV;
     if answered {
         core.strm.log.term.get_or_insert(*b"CL");
     } else if waiting {

@@ -1697,14 +1697,14 @@ pub fn validate_acls(config: &Config) -> Result<(), String> {
     for (kind, name, acls) in listens.chain(frontends).chain(backends) {
         for rule in acls {
             let place = format!("error detected in {kind} '{name}' while parsing ACL '{}'", rule.name);
-            alcyon_sample::Expr::parse_syntax(&rule.expr).map_err(|e| format!("{place} : {e}"))?;
+            alcyon_sample::Expr::parse_acl(&rule.expr).map_err(|e| format!("{place} : {e}"))?;
             read.push((rule.origin.map_or(0, |o| o.line), &rule.expr, place));
         }
     }
     for r in &config.sample_refs {
         if let (true, Some(full)) = (r.acl, r.full.as_deref()) {
             let place = format!("error detected while parsing an '{}' condition", r.directive);
-            alcyon_sample::Expr::parse_syntax(full).map_err(|e| format!("{place} : {e}"))?;
+            alcyon_sample::Expr::parse_acl(full).map_err(|e| format!("{place} : {e}"))?;
             read.push((r.line, full, place));
         }
     }

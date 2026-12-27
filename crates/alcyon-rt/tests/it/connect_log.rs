@@ -24,6 +24,11 @@ fn talk(port: u16, parts: &[&[u8]]) {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
     let mut buf = [0_u8; 4096];
+    if parts.is_empty() {
+        // Until the proxy closes or has had the time to take it: of two connections that wait
+        // on two listeners, the later one may be taken first.
+        let _ = c.read(&mut buf);
+    }
     for p in parts {
         if c.write_all(p).is_err() {
             break;

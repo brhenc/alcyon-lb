@@ -30,6 +30,8 @@ pub enum HttpCheckAction {
         addr: Option<SocketAddr>,
         port: Option<u16>,
         send_proxy: bool,
+        /// `linger`: an ordinary close, not a reset (`TCPCHK_OPT_LINGER`).
+        linger: bool,
     },
     Send {
         method: Option<String>,
@@ -157,6 +159,8 @@ pub enum TcpCheckAction {
         port: Option<u16>,
         send_proxy: bool,
         comment: Option<String>,
+        /// `linger`: an ordinary close, not a reset (`TCPCHK_OPT_LINGER`).
+        linger: bool,
     },
     Send(Vec<u8>),
     /// `send-lf <fmt>`: `fmt` is a log-format string rendered at check time.
@@ -338,6 +342,8 @@ pub enum ResolvedHttpStep {
         addr: Option<SocketAddr>,
         port: Option<u16>,
         send_proxy: CheckSendProxy,
+        /// `linger`: an ordinary close, not a reset (`TCPCHK_OPT_LINGER`).
+        linger: bool,
     },
     Send(ResolvedHttpSend),
     Expect(ResolvedHttpExpectRule),
@@ -407,6 +413,8 @@ pub enum ResolvedTcpStep {
         /// message names (`port` also folds in the server's `port`/`check_port`).
         rule_port: Option<u16>,
         comment: Option<String>,
+        /// `linger`: an ordinary close, not a reset (`TCPCHK_OPT_LINGER`).
+        linger: bool,
     },
     Send(Vec<u8>),
     /// `send-lf` / `send-binary-lf`: `fmt` is a log-format string rendered at check time

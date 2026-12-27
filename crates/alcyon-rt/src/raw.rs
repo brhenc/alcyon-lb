@@ -356,6 +356,11 @@ pub fn abort_with_rst(fd: BorrowedFd<'_>) {
     let _ = net::sockopt::set_socket_linger(fd, Some(std::time::Duration::ZERO));
 }
 
+/// Undoes [`abort_with_rst`]: an ordinary close.
+pub fn close_with_fin(fd: BorrowedFd<'_>) {
+    let _ = net::sockopt::set_socket_linger(fd, None);
+}
+
 /// One value of `getsockopt(fd, IPPROTO_TCP, TCP_INFO)`: what the `fc_*`/`bc_*` fetches
 /// (`smp_fetch_fc_*`/`smp_fetch_bc_*`, `HAProxy`'s `src/tcp_sample.c`) read, only when one
 /// of them is evaluated. `val` is `HAProxy`'s `tcp_get_info` numbering (`src/proto_tcp.c`):

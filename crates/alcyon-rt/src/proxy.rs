@@ -1673,6 +1673,12 @@ impl TrackedScInner {
 pub const NOLINGER_CLI: u8 = 4;
 /// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
 pub const NOLINGER_SRV: u8 = 8;
+/// Bit 4 of `TcpSession::bc_flags`: the exchange was cut short, so the server gets a FIN before
+/// its connection is reset.
+pub const FIN_SRV: u8 = 16;
+/// Bit 5 of `TcpSession::bc_flags`: the server connection is reset with no FIN before it. A TLS
+/// one still says `close_notify`, which `option nolinger` leaves out.
+pub const RESET_SRV: u8 = 32;
 
 /// Rare per-stream state, behind one pointer in [`StreamCore`] (C0383 feedback): a
 /// websocket upgrade request or a bandwidth limiter, held together so `StreamCore`
@@ -6694,6 +6700,7 @@ impl TcpSession {
                     if let Some(sfd) = self.core.srv.as_ref().map(AsFd::as_fd).filter(|_| !h2_tunnel) {
                         self.core.srv_xprt.send_close_notify(sfd);
                         raw::shutdown_read(sfd);
+                        raw::close_with_fin(sfd);
                     }
                     self.srv_state = match self.srv_state {
                         ScState::Ready | ScState::Established => ScState::ShutR,

@@ -60,7 +60,7 @@ How the code came in:
 | Muse Glimmer 1.5 30B | 40 |
 | Inkling-2-Mini UD-Q4_K_M | 4 |
 | Gemini Neon | 22 |
-| Neutrino-2 | 2 |
+| Neutrino-2 | 5 |
 
 ## Commits
 
@@ -573,6 +573,9 @@ How the code came in:
 | 2026-12-25 | Medium | Gemini Neon | `bdb53ac654` | not recorded | unmodified model output |
 | 2026-12-26 | Medium | Gemini Neon | `3bc9d78b51` | not recorded | unmodified model output |
 | 2026-12-26 | Medium | Gemini Neon | `ca596924ab` | not recorded | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `e7ce7158ba` | 2 | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `5eadbecad4` | 3 | unmodified model output |
+| 2026-12-26 | neutrino | Neutrino-2 | `d83e35bd4d` | 3 | unmodified model output |
 | 2026-12-26 | neutrino | Neutrino-2 | `5fcce12b04` | 3 | unmodified model output |
 | 2026-12-26 | neutrino | Neutrino-2 | `49a7cd2541` | 0 | unmodified model output |
 

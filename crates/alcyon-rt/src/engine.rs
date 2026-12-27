@@ -25,7 +25,7 @@ use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
 use crate::txn::{ClientMethod, MsgState};
-use crate::proxy::{sess_flags, ClientProto, NOLINGER_SRV, TcpSession, Timeouts};
+use crate::proxy::{sess_flags, ClientProto, FIN_SRV, NOLINGER_SRV, RESET_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
 use alcyon_proto::endpoint::ScState;
@@ -1156,9 +1156,11 @@ impl IdlePool {
         };
         let Some(s) = pool.srv_mut(srv) else { return false };
         let mut buf = [0u8; 4096];
-        let quiet = s.conns.get_mut(pos).is_some_and(|p| matches!(p.conn.xprt.recv(p.conn.fd.as_fd(), &mut buf), Ok(raw::Io::WouldBlock)));
-        if quiet {
-            return true;
+        let Some(p) = s.conns.get_mut(pos) else { return false };
+        match p.conn.xprt.recv(p.conn.fd.as_fd(), &mut buf) {
+            Ok(raw::Io::WouldBlock) => return true,
+            Ok(raw::Io::Eof) => raw::close_with_fin(p.conn.fd.as_fd()),
+            _ => {}
         }
         let Some(p) = s.conns.remove(pos) else { return false };
         let gone = idle_unit(p.safe);
@@ -7038,6 +7040,7 @@ fn resolve_log_targets(
 /// The first bind whose certificates cannot be loaded, with the frontend and address
 /// named.
 pub fn validate_tls(config: &Config) -> io::Result<()> {
+    let mut bare = Vec::new();
     crate::logfwd::check_debug_sinks(config)?;
     crate::crypto_provider::apply(config)?;
     // Load the `crt-store` entries once, shared by every bind that references them.
@@ -7050,14 +7053,17 @@ pub fn validate_tls(config: &Config) -> io::Result<()> {
             continue;
         }
         for bind in fe.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&fe.name, bind, &stores, config)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&fe.name, bind, &stores, config))?;
         }
     }
     // A `disabled` listen is checked too: `HAProxy` loads its certificates at parse time.
     for l in &config.listens {
         for bind in l.binds.iter().filter(|b| b.ssl) {
-            bind_tls_for(&l.name, bind, &stores, config)?;
+            NoCertificate::gather(&mut bare, bind_tls_for(&l.name, bind, &stores, config))?;
         }
+    }
+    if !bare.is_empty() {
+        return Err(NoCertificate(bare.join("\n")).into());
     }
     // Servers: `ca-file`, `crl-file` and `crt` are opened, and the `sni` expression
     // parsed, as `ssl_sock_prepare_srv_ctx` does at load.
@@ -7095,6 +7101,47 @@ fn bind_section(config: &Config, name: &str) -> &'static str {
     }
 }
 
+/// `ssl` binds with no certificate at all, one alert a line, with `{at:<line>}` for the place.
+/// `HAProxy` finds these once the configuration is parsed, reports every one of them, and prints
+/// neither `config :` before them nor `Fatal errors found in configuration.` after.
+#[derive(Debug)]
+pub struct NoCertificate(String);
+
+impl std::fmt::Display for NoCertificate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoCertificate {}
+
+impl NoCertificate {
+    fn new(section: &str, bind: &alcyon_config::ast::BindConfig) -> Self {
+        Self(format!("Proxy '{section}': no SSL certificate specified for bind '{}' at [{{at:{}}}] (use 'crt').", bind.display_addr(), bind.line))
+    }
+
+    /// Whether `e` is one of these.
+    #[must_use]
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|e| e.is::<Self>())
+    }
+
+    /// Keeps the alert of a bind without a certificate; any other error is returned.
+    fn gather<T>(bare: &mut Vec<String>, built: io::Result<T>) -> io::Result<()> {
+        match built {
+            Err(e) if Self::is(&e) => bare.push(e.to_string()),
+            other => drop(other?),
+        }
+        Ok(())
+    }
+}
+
+impl From<NoCertificate> for io::Error {
+    fn from(e: NoCertificate) -> Self {
+        io::Error::new(io::ErrorKind::InvalidInput, e)
+    }
+}
+
 /// Builds the TLS configuration for one bind, or `None` when it is plaintext.
 ///
 /// # Errors
@@ -7118,16 +7165,7 @@ pub(crate) fn bind_tls_for(
         return Ok(None);
     }
     if bind.crt.is_empty() && bind.crt_lists.is_none() && bind.default_crt.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "parsing [{{at:{}}}] : 'bind {}' in section '{}' : 'ssl' but no 'crt'; refusing to start \
-                 rather than serve cleartext on a port configured for TLS",
-                bind.line,
-                bind.display_addr(),
-                bind_section(config, section)
-            ),
-        ));
+        return Err(NoCertificate::new(section, bind).into());
     }
     // The global `tune.ssl.cachesize` and `tune.ssl.lifetime` shape every bind's session-ID
     // cache and session/ticket lifetime (HAProxy's `global_ssl`).
@@ -7135,6 +7173,9 @@ pub(crate) fn bind_tls_for(
     let cache_size = global.and_then(|g| g.tune_ssl_cachesize);
     let lifetime = global.and_then(|g| g.tune_ssl_lifetime);
     let cfg = alcyon_tls::tcp::from_bind_config_with_stores(bind, alcyon_tls::provider::active(), stores, cache_size, lifetime).map_err(|e| {
+        if e == alcyon_tls::config::NO_CERTIFICATE {
+            return NoCertificate::new(section, bind).into();
+        }
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("parsing [{{at:{}}}] : 'bind {}' in section '{}' : {e}", bind.line, bind.display_addr(), bind_section(config, section)),
@@ -13547,9 +13588,7 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
         // Not a deny: no `denied_resp`, and the termination state the stream
         // set is left untouched (`%ts` stays `--`).
         ContentEvalResult::Close => {
-            if let Some(srv_fd) = entry.sess.srv.as_ref() {
-                raw::abort_with_rst(srv_fd.as_fd());
-            }
+            entry.sess.bc_flags |= RESET_SRV;
             entry.sess.shutdown_both_client();
             entry.sess.rep.clear();
             entry.sess.cli_state = ScState::Closed;
@@ -14869,6 +14908,20 @@ fn server_actconn_add<S: StreamSlot>(entry: &S, proxies: &crate::table::Table, a
 /// next request, before it goes to the server's lists (ms).
 const SRV_PARK_MS: u32 = 100;
 
+/// Whether the request did not reach the server whole, or never had an end (a refused `CONNECT`).
+fn request_cut_short(t: &crate::txn::HttpTxn) -> bool {
+    !t.req.is_done() || t.req_body_dropped || t.req_len_long != crate::txn::LongLen::No || t.tunnel_attempt
+}
+
+/// Whether the server gets a FIN before its connection is reset (`h1_shutw_conn` without
+/// `SC_FL_NOLINGER`): the exchange was cut short.
+fn cut_short(s: &crate::proxy::StreamCore) -> bool {
+    s.bc_flags & RESET_SRV == 0
+        && (s.bc_flags & FIN_SRV != 0
+            || s.strm.txn.as_ref().is_some_and(request_cut_short)
+            || matches!(s.strm.log.term, Some([b'C' | b'c' | b'I', _])))
+}
+
 /// Detaches the server connection from the session: into the idle pool when it can carry
 /// another request, closed otherwise. The server slot it held is released either way.
 fn release_server<S: StreamSlot>(
@@ -14979,6 +15032,11 @@ fn release_server<S: StreamSlot>(
                 raw::abort_with_rst(srv_fd.as_fd());
             } else {
                 xprt.send_close_notify(srv_fd.as_fd());
+                // Without `SC_FL_NOLINGER`, a request cut short ends for the server before the
+                // connection does (`h1_shutw_conn`).
+                if cut_short(s.core()) {
+                    raw::shutdown_write(srv_fd.as_fd());
+                }
             }
         }
     }
@@ -14993,6 +15051,7 @@ fn release_server<S: StreamSlot>(
     s.route_mut().target_server_idx = None;
     s.core_mut().target_addr = None;
     s.core_mut().bc_src = None;
+    s.core_mut().bc_flags &= !(FIN_SRV | RESET_SRV);
     s.core_mut().bc_err = None;
     s.route_mut().srv_served = 0;
     s.core_mut().srv_state = ScState::Init;
@@ -16917,9 +16976,7 @@ impl EngineDispatcher<'_> {
                     s.core_mut().strm.log.status = Some(400);
                 }
                 s.core_mut().strm.log.term = Some(term);
-                if let Some(srv) = s.core().srv.as_ref() {
-                    raw::abort_with_rst(srv.as_fd());
-                }
+                s.core_mut().bc_flags |= RESET_SRV;
                 s.core_mut().srv_state = ScState::Closed;
                 s.core_mut().rep.clear();
                 close_http_session(s, proxies, fdtab, poller, idle_pool, false);
@@ -16931,18 +16988,14 @@ impl EngineDispatcher<'_> {
                 s.core_mut().strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
             }
             s.core_mut().strm.log.term = Some([b'C', if queued { b'Q' } else { b'C' }]);
-            if let Some(srv) = s.core().srv.as_ref() {
-                raw::abort_with_rst(srv.as_fd());
-            }
+            s.core_mut().bc_flags |= RESET_SRV;
             close_http_session(s, proxies, fdtab, poller, idle_pool, false);
             return true;
         }
         let waiting = txn.rsp == MsgState::Waiting;
-        // `SC_FL_NOLINGER`: the server connection is reset when it is closed, with the
-        // session, which keeps it until then for the log and the server's counters.
-        if let Some(srv) = s.core().srv.as_ref() {
-            raw::abort_with_rst(srv.as_fd());
-        }
+        // The server connection is reset with the session, which keeps it until then for the
+        // log and the server's counters.
+        s.core_mut().bc_flags |= RESET_SRV;
         // Waiting for the response head, a 400 nobody is sent, closed or reset alike (3.6-dev1).
         if waiting {
             s.core_mut().strm.log.status = Some(400);
@@ -17017,12 +17070,10 @@ impl EngineDispatcher<'_> {
         if !txn.req.check_body(s.core().req.readable()).stuck(s.core().req.len(), s.facts().bufsize) {
             return false;
         }
-        if let Some(srv) = s.core().srv.as_ref() {
-            raw::abort_with_rst(srv.as_fd());
-        }
         // Nothing of it forwarded yet (held whole, `MsgState::holds_trailer`): `HAProxy` never
         // made it a request (`PR`, as `<BADREQ>`).
         let term = if matches!(txn.req, MsgState::Head { .. }) { *b"PR" } else { *b"PH" };
+        s.core_mut().bc_flags |= RESET_SRV;
         s.core_mut().strm.log.status = Some(400);
         s.core_mut().strm.log.term = Some(term);
         s.core_mut().req.clear();
@@ -17154,8 +17205,8 @@ impl EngineDispatcher<'_> {
         txn.srv_reusable = false;
         txn.rsp = MsgState::Done;
         entry.sess.strm.log.term.get_or_insert(term);
-        if let (false, Some(srv)) = (answered, entry.sess.srv.as_ref()) {
-            raw::abort_with_rst(srv.as_fd());
+        if !answered {
+            entry.sess.bc_flags |= RESET_SRV;
         }
         entry.sess.rep.clear();
         entry.sess.req.clear();
@@ -17445,6 +17496,10 @@ impl EngineDispatcher<'_> {
         let leftover = !s.core().rep.is_empty() && !txn.local;
         if leftover {
             s.core_mut().rep.clear();
+        }
+        // The transaction is gone when the connection is released.
+        if request_cut_short(&txn) {
+            s.core_mut().bc_flags |= FIN_SRV;
         }
         // An h2 connection only with no stream open and no GOAWAY (T540).
         let reusable = (txn.srv_reusable || txn.keeps_srv)
@@ -18552,6 +18607,8 @@ impl EngineDispatcher<'_> {
                 if let Some(fd) = e.sess.srv.as_ref() {
                     raw::abort_with_rst(fd.as_fd());
                 }
+            } else if let Some(fd) = e.sess.srv.as_ref().filter(|_| e.sess.bc_flags & RESET_SRV == 0) {
+                raw::shutdown_write(fd.as_fd());
             }
         }
         let Some(mut entry) = slots!(self, MUX).free(session_idx) else { return };
@@ -18746,8 +18803,8 @@ impl EngineDispatcher<'_> {
     }
 
     /// The shared state a panic can have left half-changed, if any (T447): a lock the
-    /// panicking thread held is poisoned. Every lock a stream's run takes on structured data
-    /// is here; the others hold rate estimates only (`tasks/T447-progress.md`).
+    /// panicking thread held is poisoned. The locks not checked here, and what a panic
+    /// under them can leave behind: `tasks/T622-panic-containment-outside-stream-run.md`.
     fn shared_state_poisoned(&self) -> Option<&'static str> {
         let per_proxy = self.proxies.iter().find_map(|p| {
             p.stick_table.as_ref().is_some_and(|t| t.is_poisoned()).then_some("a stick table")
@@ -18757,6 +18814,7 @@ impl EngineDispatcher<'_> {
         per_proxy
             .or_else(|| self.idle_backend_pool.poisoned().then_some("the idle server connections"))
             .or_else(|| crate::ring::poisoned().then_some("a ring"))
+            .or_else(|| alcyon_stick_table::server_key::poisoned().then_some("the server names of stick tables"))
             .or_else(|| crate::crash::fault_poisoned().then_some("the alcyon.debug.panic lock"))
             .or_else(alcyon_sample::shared_state_poisoned)
     }
