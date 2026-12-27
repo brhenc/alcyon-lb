@@ -86,42 +86,44 @@ pub(crate) fn backend() -> (SocketAddr, Seen) {
             let seen = Arc::clone(&seen2);
             thread::spawn(move || {
                 s.set_read_timeout(Some(Duration::from_secs(5))).ok();
-                let mut got = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut continued = false;
+                // A client keeps this connection for its next request (T764).
                 loop {
-                    let head_in = got.windows(4).any(|w| w == b"\r\n\r\n");
-                    if head_in && !continued && got.starts_with(b"POST /cont") {
-                        continued = true;
-                        let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut continued = false;
+                    loop {
+                        let head_in = got.windows(4).any(|w| w == b"\r\n\r\n");
+                        if head_in && !continued && got.starts_with(b"POST /cont") {
+                            continued = true;
+                            let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                        }
+                        if complete(&got) {
+                            break;
+                        }
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
                     }
-                    if complete(&got) {
-                        break;
-                    }
-                    match s.read(&mut buf) {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => got.extend_from_slice(&buf[..n]),
-                    }
+                    let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or_default().to_string();
+                    seen.lock().unwrap().push(got);
+                    let _ = match path.as_str() {
+                        "/trailers" => s.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-sum\r\n\r\n3\r\nabc\r\n0\r\nx-sum: 42\r\n\r\n"),
+                        "/split" => {
+                            // The trailer section arrives in two reads.
+                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-sum\r\n\r\n3\r\nabc\r\n0\r\nx-sum: ");
+                            thread::sleep(Duration::from_millis(300));
+                            s.write_all(b"42\r\n\r\n")
+                        }
+                        "/early2" => {
+                            let _ = s.write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </s.css>; rel=preload\r\n\r\n");
+                            thread::sleep(Duration::from_millis(300));
+                            s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                        }
+                        "/early1" => s.write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </s.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
+                        _ => s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
+                    };
                 }
-                let path = String::from_utf8_lossy(&got).split(' ').nth(1).unwrap_or_default().to_string();
-                seen.lock().unwrap().push(got);
-                let _ = match path.as_str() {
-                    "/trailers" => s.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-sum\r\n\r\n3\r\nabc\r\n0\r\nx-sum: 42\r\n\r\n"),
-                    "/split" => {
-                        // The trailer section arrives in two reads.
-                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-sum\r\n\r\n3\r\nabc\r\n0\r\nx-sum: ");
-                        thread::sleep(Duration::from_millis(300));
-                        s.write_all(b"42\r\n\r\n")
-                    }
-                    "/early2" => {
-                        let _ = s.write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </s.css>; rel=preload\r\n\r\n");
-                        thread::sleep(Duration::from_millis(300));
-                        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-                    }
-                    "/early1" => s.write_all(b"HTTP/1.1 103 Early Hints\r\nlink: </s.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
-                    _ => s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"),
-                };
-                thread::sleep(Duration::from_millis(500));
             });
         }
     });
