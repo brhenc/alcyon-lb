@@ -27,6 +27,15 @@ conf cpu-policy resource
 2/1-16 17-32 24-31,56-63
 conf cpu-policy none
 1/1-16 1-16 0-63
+conf nbthread 80;cpu-map 1/1 0
+warning Found 1 thread(s) mapped to a CPU and 79 thread(s) not mapped to any CPU. This will result in some threads being randomly assigned to the same CPU, which will occasionally cause severe performance degradation. First thread bound is 0 and first thread not bound is 1. Please either bind all threads or none (maybe some cpu-map directives are missing?).
+warning This configuration enables 80 threads running on a total of 64 CPUs. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please either the 'cpu-map' directives to adjust the CPUs to use, or fix the global 'nbthread' value.
+1/1 1 0
+1/2-16 2-16 <all>
+2/1-16 17-32 <all>
+3/1-16 33-48 <all>
+4/1-16 49-64 <all>
+5/1-16 65-80 <all>
 conf cpu-policy group-by-cluster;cpu-affinity per-core
 1/1-2 1-2 0,32
 1/3-4 3-4 1,33

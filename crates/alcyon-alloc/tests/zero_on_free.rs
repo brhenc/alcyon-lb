@@ -342,3 +342,29 @@ fn small_blocks_hold_their_header_or_do_not_wait() {
     .join()
     .unwrap();
 }
+
+/// Frees the secret when its thread ends, after one more pass.
+struct FreesLate;
+
+impl Drop for FreesLate {
+    fn drop(&mut self) {
+        zof::pass(Instant::now(), false);
+        free_secret();
+    }
+}
+
+/// A thread-local older than the quarantine's own end guard is dropped after it. A block freed
+/// there has nobody left to empty the quarantine: it is wiped and freed at once (T757).
+#[test]
+fn a_block_freed_after_the_threads_quarantine_ended_is_wiped_at_once() {
+    thread_local!(static LATE: FreesLate = const { FreesLate });
+    let _t = turn(ZeroOnFree::Soft);
+    std::thread::spawn(|| {
+        LATE.with(|_| {});
+        zof::pass(Instant::now(), false);
+    })
+    .join()
+    .unwrap();
+    let got = alcyon_alloc::freed_bytes().expect("freed at the thread's end");
+    assert!(zeros(&got), "{got:?}");
+}

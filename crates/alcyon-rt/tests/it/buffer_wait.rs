@@ -406,6 +406,23 @@ fn hold_on(p: &Proxy, held: &mut [TcpStream]) {
     }
 }
 
+/// Stops the proxy's process, and returns once every thread of it stands still: the signal alone
+/// returns earlier, and a thread that still runs would see the events that follow one by one.
+fn pause(p: &Proxy) -> rustix::process::Pid {
+    let pid = rustix::process::Pid::from_child(&p.child);
+    rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+    let stopped = |stat: String| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('T'));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", p.child.id())).expect("threads");
+        if tasks.flatten().all(|t| std::fs::read_to_string(t.path().join("stat")).is_ok_and(stopped)) {
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "the proxy did not stop");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// A `GET` on `c` in a thread: what it read and how long it took.
 fn get_on(mut c: TcpStream) -> thread::JoinHandle<(String, Duration)> {
     thread::spawn(move || {
@@ -446,8 +463,7 @@ fn buffers_left_by_the_waiters_of_one_thread_serve_the_other() {
     thread::sleep(Duration::from_millis(500));
     assert!(!waiter.is_finished(), "B did not wait: {:?}", waiter.join().ok());
     // A reads the four ends in one pass, before any waiter of its own runs.
-    let pid = rustix::process::Pid::from_child(&p.child);
-    rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+    let pid = pause(&p);
     a.drain(..4);
     thread::sleep(Duration::from_millis(50));
     rustix::process::kill_process(pid, rustix::process::Signal::Cont).expect("continue");
@@ -469,8 +485,7 @@ fn a_buffer_offered_to_a_stream_that_ends_serves_the_other_thread() {
     let waiter = get_on(b);
     thread::sleep(Duration::from_millis(500));
     assert!(!waiter.is_finished(), "B did not wait: {:?}", waiter.join().ok());
-    let pid = rustix::process::Pid::from_child(&p.child);
-    rustix::process::kill_process(pid, rustix::process::Signal::Stop).expect("stop");
+    let pid = pause(&p);
     rustix::net::sockopt::set_socket_linger(&waiting, Some(Duration::ZERO)).expect("linger");
     drop(waiting);
     drop(a.pop());

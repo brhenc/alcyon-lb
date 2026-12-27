@@ -39,13 +39,14 @@ fn stack_floor() -> usize {
     // filled them, and freed once.
     unsafe {
         let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
-        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
-            return usize::MAX;
-        }
+        let filled = libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) == 0;
         let (mut low, mut size, mut guard) = (std::ptr::null_mut(), 0, 0);
-        let known = libc::pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size) == 0
+        let known = filled
+            && libc::pthread_attr_getstack(attr.as_ptr(), &raw mut low, &raw mut size) == 0
             && libc::pthread_attr_getguardsize(attr.as_ptr(), &raw mut guard) == 0;
-        libc::pthread_attr_destroy(attr.as_mut_ptr());
+        if filled {
+            libc::pthread_attr_destroy(attr.as_mut_ptr());
+        }
         if known { low.addr().saturating_add(guard) } else { usize::MAX }
     }
 }
@@ -120,12 +121,10 @@ pub fn set_thread_ssl_zero_on_free(on: bool) {
 mod tests {
     use super::*;
 
-    fn drop_token(_: Painted) {}
-
     /// Before T757 the first call wrote over the guard area and beyond.
     #[test]
     fn more_than_the_stack_is_refused() {
-        let too_much = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| drop_token(paint_below(256 * 1024, 0)));
+        let too_much = std::thread::Builder::new().stack_size(256 * 1024).spawn(|| drop(paint_below(256 * 1024, 0)));
         assert!(too_much.unwrap().join().is_err());
         std::thread::spawn(|| {
             let mut out = vec![0u8; 32 * 1024];
