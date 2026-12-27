@@ -7300,6 +7300,11 @@ fn open_quic_bind(
     if let Some(n) = config.global.as_ref().and_then(|g| g.quic_retry_threshold) {
         qc.retry_threshold = n;
     }
+    // Every thread gets the same share, rounded up (`quic_stateless_reset_rate_init`).
+    if let Some(n) = config.global.as_ref().and_then(|g| g.quic_reset_rate) {
+        qc.reset_rate = n;
+    }
+    qc.reset_rate = qc.reset_rate.div_ceil(u32::try_from(crate::stats::NBTHREAD.load(Ordering::Relaxed)).unwrap_or(1).max(1));
     // T525: the transport parameters sent to a client. `max_streams_bidi` is the
     // smaller of `max-concurrent` and `max-total` (`quic_transport_params_init`).
     let g = config.global.as_ref();
@@ -8872,6 +8877,9 @@ impl Engine {
     let _ = crate::statcnt::now_ms();
     configure_maxconn(config);
     configure_rate_limits(config);
+    if let Some(g) = config.global.as_ref() {
+        crate::privileged_ports::configure(g.reject_privileged_tcp, g.reject_privileged_quic);
+    }
     // The `http-hardening` profiles: the implicit `untrusted`, `trusted` and `basic-web`
     // first (so a bind that names one of them has a stable index), then the declared
     // sections in order.

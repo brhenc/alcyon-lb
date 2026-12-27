@@ -734,6 +734,10 @@ impl Listener {
                     .as_ref()
                     .and_then(from_any)
                     .unwrap_or_else(|| SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), 0));
+                // Closed; the listener is still ready for the connections behind this one.
+                if crate::privileged_ports::refused(&peer, crate::privileged_ports::TCP) {
+                    return Ok(None);
+                }
                 // HAProxy sets TCP_NODELAY on every accepted TCP socket (session_accept_fd).
                 // Without it a response written in several segments (anything over the
                 // initial window, e.g. 64 KB) stalls ~40 ms on Nagle + the client's delayed

@@ -1084,6 +1084,11 @@ allowed one short.
 `max-concurrent` above 100 still queues at 100 on the `mux` path (`mux_h3::MAX_CONCURRENT`).
 The `quic_enabled` fetch still answers `false` whatever `tune.quic.listen` says.
 
+Packets of no connection are answered as HAProxy answers them (T759, fused transport): a Version
+Negotiation, a stateless reset (at most `tune.quic.sec.stateless-reset-rate` a second). Only version 1
+is spoken and offered; HAProxy also speaks draft 29 and version 2 (RFC 9369). A stateless reset
+answers 1-RTT packets only.
+
 Refused at load, the message `'<keyword>' is not supported by Alcyon.` (global) or the bind keyword
 refusal (bind): Alcyon has nothing for them to tune (quinn-proto's congestion controller, pacing, GSO
 and socket-per-connection are not exposed).
@@ -1095,7 +1100,7 @@ and socket-per-connection are not exposed).
 | `tune.quic.fe.sock-per-conn` | a UDP socket per connection | one socket per bind and worker |
 | `tune.quic.fe.stream.data-ratio`, `tune.quic.fe.stream.rxbuf` | stream window sizing | the windows come from `tune.bufsize` (T504) |
 | `tune.quic.fe.tx.pacing`, `tune.quic.fe.tx.udp-gso` | pacing, GSO | not switchable |
-| `tune.quic.mem.tx-max`, `tune.quic.sec.stateless-reset-rate`, `tune.quic.zero-copy-fwd-send` | memory cap, reset rate limit, zero copy | not implemented |
+| `tune.quic.mem.tx-max`, `tune.quic.zero-copy-fwd-send` | memory cap, zero copy | not implemented |
 | `tune.quic.be.*` (`cc.*`, `max-idle-timeout`, `sec.glitches-threshold`, `stream.data-ratio`, `stream.max-concurrent`, `stream.rxbuf`, `tx.pacing`, `tx.udp-gso`) | QUIC to servers | no QUIC backend (T461) |
 | bind `quic-cc-algo`, `quic-socket` | congestion algorithm, socket mode | refused as before |
 
