@@ -497,6 +497,7 @@ in HAProxy).
 | `timeout client-fin`, `timeout server-fin` in `mode http` | accepted | **refused at load** (they work in `mode tcp`) | remove them; half-closed clients wait for `timeout client` (T349) |
 | `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | implemented (C0236): a fetch that may still change is a MISS until the delay expires; `req.proto_http` parses a complete buffered head in TCP mode | — |
 | A content `reject` after the inspect delay | FIN after the inspect delay | FIN at the inspect delay (C0236) | — |
+| `tcp-response content` in `mode http`: when a rule that needs no response decides (`reject`, `close`) | as soon as the server connection is made | when the response head has come, with the same verdict; a server that never answers gives a 504 (T760) | — |
 | Upload that stalls behind a server's whole response (HTTP/1) | logged `cL--` at `timeout client`, the connection closed at the end of a second one | logged the same, closed at the end of the first (VV-9) | none needed |
 | A client's FIN while the server has not answered | `timeout server` goes on from where it was | it starts again (the end comes up to the time already waited later) | none needed |
 | HTTP/1 text, a part of the preface's length, on a `proto h2` bind | no answer, closed at the end of the timeout | closed at once (VV-5) | none needed |

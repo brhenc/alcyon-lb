@@ -407,7 +407,7 @@ impl Expr {
         }
 
         let mut patterns: Vec<String> = Vec::new();
-        if match_method == "int" {
+        if matches!(match_method, "int" | "len") {
             // `eq`, `ge`, `gt`, `le`, `lt` before a value make it a range (and stay in force
             // for the values after it), unless the value is a range already.
             let mut op = "eq";
