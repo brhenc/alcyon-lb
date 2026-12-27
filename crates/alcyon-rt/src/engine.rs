@@ -862,9 +862,26 @@ struct Housekeeping {
     /// The last pass did work: the pools' counts it left may not be published yet, and the
     /// poller must not sleep past the publish interval (T659).
     worked: bool,
-    /// A server flagged for purge whose idle-connection close is in flight: the gather it
-    /// answers with the per-worker stream count, and the server it is for.
-    purge_pending: Option<(usize, usize, std::sync::Arc<crate::mailbox::Gather<u64>>)>,
+    /// The deletion in flight of a server flagged for purge.
+    purge_pending: Option<Purge>,
+}
+
+/// Where the deletion of a server flagged for purge is. It holds the change guard throughout,
+/// as `del server` does.
+enum Purge {
+    /// The door is closed; every worker closes its idle connections and counts its streams.
+    Closing {
+        be: usize,
+        srv: usize,
+        prev: u8,
+        counts: std::sync::Arc<crate::mailbox::Gather<u64>>,
+        guard: crate::applet::RetireGuard,
+    },
+    /// The table without it is on its way to every worker.
+    Publishing {
+        published: std::sync::Arc<crate::mailbox::Gather<u64>>,
+        guard: crate::applet::RetireGuard,
+    },
 }
 
 impl Housekeeping {
@@ -2977,9 +2994,27 @@ impl Proxy {
     /// How many queued requests the servers can take now (`usize::MAX`: no limit).
     #[must_use]
     pub fn queue_headroom(&self) -> usize {
-        self.eligible_server_indices().into_iter().fold(0usize, |free, i| {
+        let servers = self.eligible_server_indices();
+        // Not one is left, not even a full one: nobody waits any longer, each is told `503`
+        // (`pendconn_redistribute` with no weight left in the backend).
+        if servers.is_empty() && self.dispatch.is_none() && !crate::lb::any_full(self) {
+            return usize::MAX;
+        }
+        servers.into_iter().fold(0usize, |free, i| {
             free.saturating_add(self.server_headroom(i))
         })
+    }
+
+    /// Whether the requests that wait for server `idx` are to be balanced anew
+    /// (`pendconn_redistribute`): it is in maintenance, or down or drained with `option
+    /// redispatch` and no `option persist`.
+    #[must_use]
+    pub fn server_leaving(&self, idx: usize) -> bool {
+        match self.srv_set().status_at(idx).map(ServerStatus::from) {
+            None | Some(ServerStatus::Maint) => true,
+            Some(ServerStatus::Up) => false,
+            Some(_) => self.redisp && !self.ids.persist,
+        }
     }
 
     /// How many queued requests assigned server `idx` can take now (`usize::MAX`: no limit).
@@ -5378,9 +5413,10 @@ fn stream_log_data_of<'a, S: StreamSlot>(entry: &'a S, cc: &crate::proxy::ColdCo
                 .unwrap_or(0)
         }),
         backend_addr: core.bc_src_active(),
-        server: route.target_server_idx
-            .or_else(|| core.strm.log.server.map(|i| i.get() as usize - 1))
-            .and_then(|i| proxies.get(route.srv_backend_idx)?.srv_set().name_at(i))
+        // One let go of, or waited for without a connection, is one of the stream's backend.
+        server: route.target_server_idx.map(|i| (route.srv_backend_idx, i))
+            .or_else(|| core.strm.log.server.map(|i| (route.backend_idx, i.get() as usize - 1)))
+            .and_then(|(b, i)| proxies.get(b)?.srv_set().name_at(i))
             .or_else(|| core.strm.log.applet.log_name()),
         term_state: term_state(entry),
         // The stream has let go of its backend when the line is made: only the others count.
@@ -10365,7 +10401,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             return;
         }
         let proxies = &self.proxies;
-        let due = crate::proxy::QueueWait::take_due(|be, srv| proxies.get(be).map_or(0, |p| srv.map_or_else(|| p.queue_headroom(), |i| p.server_headroom(i))));
+        let due = crate::proxy::QueueWait::take_due(|be, srv, stays| proxies.get(be).map_or(0, |p| srv.map_or_else(|| p.queue_headroom(), |i| if !stays && p.server_leaving(i) { usize::MAX } else { p.server_headroom(i) })));
         if !due.is_empty() {
             LAST_WAKE.set(Some(self.now));
         }
@@ -10385,23 +10421,30 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
     #[cold]
     #[inline(never)]
     fn purge_flagged_servers(&mut self) {
-        // A pending purge: the idle-connection close is in flight; wait for the gather.
-        if let Some((be, srv, gather)) = self.housekeeping.purge_pending.as_ref() {
-            let be = *be;
-            let srv = *srv;
-            let gather = gather.clone();
-            let Some(counts) = gather.take() else {
+        match self.housekeeping.purge_pending.take() {
+            None => {}
+            Some(Purge::Closing { be, srv, prev, counts, mut guard }) => {
+                let Some(held) = counts.take() else {
+                    self.housekeeping.purge_pending = Some(Purge::Closing { be, srv, prev, counts, guard });
+                    return;
+                };
+                guard.disarm();
+                if !self.proxies[be].srv_set().still_used(srv, &held) {
+                    let published = self.delete_server_now(be, srv);
+                    guard.published(&published);
+                    self.housekeeping.purge_pending = Some(Purge::Publishing { published, guard });
+                } else if let Some(s) = self.proxies[be].srv_set().at(srv) {
+                    // Still attached: it stays flagged for the next pass.
+                    s.store_status(prev);
+                }
                 return;
-            };
-            let held: u64 = counts.iter().sum();
-            self.housekeeping.purge_pending = None;
-            if held == 0 {
-                self.delete_server_now(be, srv);
-            } else {
-                // Still attached: leave it flagged and retry on the next pass.
-                self.proxies[be].srv_set().set_to_purge(srv, true);
             }
-            return;
+            Some(Purge::Publishing { published, guard }) => {
+                if !published.is_complete() {
+                    self.housekeeping.purge_pending = Some(Purge::Publishing { published, guard });
+                    return;
+                }
+            }
         }
         // Find a flagged server that is idle (no active streams on any worker).
         let mut found = None;
@@ -10424,6 +10467,23 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         let Some((be, srv)) = found else {
             return;
         };
+        // One change of the table at a time (`HAProxy`'s `srv_purge_task` isolates the thread):
+        // beside a command of the CLI, one of the two would be lost, or the slot be another
+        // server's by the time this one is deleted.
+        let Some(mut guard) = crate::applet::RetireGuard::try_acquire() else {
+            return;
+        };
+        let set = self.proxies[be].srv_set();
+        let was = set.at(srv).and_then(|s| s.swap_status(crate::check::RETIRING));
+        let Some(prev) = was.filter(|&p| ServerStatus::from(p) == ServerStatus::Maint) else {
+            // Put back in service since it was flagged: the purge is off.
+            if let Some((s, p)) = set.at(srv).zip(was) {
+                s.store_status(p);
+            }
+            set.set_to_purge(srv, false);
+            return;
+        };
+        guard.arm(self.proxies.arc(), be, Some(srv), prev);
         // Close the idle connections and count the streams, as the del server path does.
         let counts = crate::mailbox::Gather::new(&self.mailboxes, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
         self.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
@@ -10431,14 +10491,14 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             srv: Some(srv),
             gather: std::sync::Arc::clone(&counts),
         });
-        self.housekeeping.purge_pending = Some((be, srv, counts));
+        self.housekeeping.purge_pending = Some(Purge::Closing { be, srv, prev, counts, guard });
     }
 
     /// Deletes one server now (the del server commit, minus the CLI reply): removes its checks,
     /// its GUID, and publishes the new table.
     #[cold]
     #[inline(never)]
-    fn delete_server_now(&mut self, be: usize, srv: usize) {
+    fn delete_server_now(&mut self, be: usize, srv: usize) -> std::sync::Arc<crate::mailbox::Gather<u64>> {
         if let Some(ci) = self.check_index.remove(be, srv, &mut self.checks) {
             if let Some(c) = self.checks.get_mut(ci) {
                 c.enabled = false;
@@ -10464,7 +10524,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
         }
         next_px.srv_set_mut().remove(srv);
         let next = std::sync::Arc::new(self.proxies.table().replace(be, next_px));
-        let _ = crate::table::publish(&self.mailboxes, &next, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE]);
+        crate::table::publish(&self.mailboxes, &next, self.mailbox_wid, self.housekeeping.tasks[hk::PURGE])
     }
 
     fn purge_stick_tables(&mut self) {
@@ -13805,7 +13865,7 @@ fn register_new_session(
         .flatten();
     let emit_val = LogEmit { targets: &engine.log_targets, tag: &engine.log_tag, pid: engine.pid, any_connect: engine.any_connect_log, hostname: &engine.log_send_hostname };
     let step_emit = engine.any_step_log.then_some(&emit_val);
-    let Some((mut sess, target_addr, srv_raw_fd)) = init_client_session(
+    let Some((mut sess, target, srv_raw_fd)) = init_client_session(
         &mut engine.proxies,
         proxy_idx,
         crate::proxy::ClientSide::Fd(cli_fd),
@@ -13860,8 +13920,9 @@ fn register_new_session(
 
     let proxy = &engine.proxies[proxy_idx];
 
-    let target_server_idx = target_addr.and_then(|t| proxy.srv_set().slot_of_addr(t));
-    if target_addr.is_some() {
+    // (The server itself, not looked up by its address: two may have one.)
+    let target_server_idx = target.flatten();
+    if target.is_some() {
         count_connect(&engine.proxies, proxy_idx, target_server_idx, false);
     }
     // A balanced pick counted its server when it took the slot (`init_client_session`).
@@ -14093,38 +14154,48 @@ fn set_target<S: StreamSlot>(s: &mut S, target: SocketAddr) {
     s.core_mut().set_bc_idle(false);
 }
 
-fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, target_addr: SocketAddr) {
-    if sess.flags.has(sess_flags::SEND_PROXY_PREPENDED) {
-        return;
+/// The PROXY header of server `srv`, if its line asks for one, put ahead of the request for a
+/// new connection to it. A connect that is tried again finds the header of the server it was
+/// first meant for: that one goes, also when the server is the same (a TLS transport has
+/// taken it along).
+fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, srv: Option<usize>) {
+    if sess.flags.take(sess_flags::SEND_PROXY_PREPENDED) {
+        let old = std::mem::take(&mut sess.send_proxy_header);
+        if !old.is_empty() && sess.req.readable().starts_with(&old) {
+            sess.req.consume(old.len());
+            if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
+                *left = left.saturating_sub(old.len());
+            }
+        }
     }
     let before = sess.req.len();
-    prepend_send_proxy(fe, proxy, proxies, sess, target_addr);
+    prepend_send_proxy(fe, proxy, proxies, sess, srv);
     // The header goes out ahead of the request, so it is counted as part of the request's
     // head. Measured by the scanner it would not be: a v2 header opens with the bytes
     // `\r\n\r\n`, which read as the end of a head four bytes in.
     let added = sess.req.len() - before;
     if added > 0 {
-        if let Some(t) = sess.core.strm.txn.as_mut() {
-            if let MsgState::Head { left: 0, body } = t.req {
-                let head = crate::proxy::find_eoh(&sess.core.req.readable()[added..]).map_or(0, |(h, e)| h + e);
-                t.req = MsgState::Head { left: added + head, body };
+        if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
+            if *left == 0 {
+                *left = crate::proxy::find_eoh(&sess.core.req.readable()[added..]).map_or(0, |(h, e)| h + e);
             }
+            *left += added;
         }
     }
 }
 
-fn prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, target_addr: SocketAddr) {
-    if let Some(hdr) = proxy_header(fe, proxy, proxies, sess, target_addr) {
+fn prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, srv: Option<usize>) {
+    if let Some(hdr) = proxy_header(fe, proxy, proxies, sess, srv) {
         sess.req.replace_prefix(0, &hdr);
         sess.flags.set(sess_flags::SEND_PROXY_PREPENDED);
         sess.send_proxy_header = hdr;
     }
 }
 
-/// The PROXY header this stream sends ahead of its request to `target_addr`, if that
+/// The PROXY header this stream sends ahead of its request to server `srv`, if that
 /// server line asks for one.
-fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, target_addr: SocketAddr) -> Option<Vec<u8>> {
-    let idx = proxy.srv_set().slot_of_addr(target_addr)?;
+fn proxy_header(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, srv: Option<usize>) -> Option<Vec<u8>> {
+    let idx = srv?;
     let send_v2 = proxy.srv_set().send_proxy_v2_at(idx);
     let send_v1 = proxy.srv_set().send_proxy_at(idx);
 
@@ -14347,7 +14418,7 @@ fn init_client_session(
     lb_snap: &mut crate::lb::LbSnapCache,
     step_emit: Option<&LogEmit<'_>>,
     sess_vars: VarStore,
-) -> Option<(TcpSession, Option<SocketAddr>, Option<RawFd>)> {
+) -> Option<(TcpSession, Option<Option<usize>>, Option<RawFd>)> {
     let mode = proxies[proxy_idx].mode;
     let timeouts = proxies[proxy_idx].timeouts;
     // A frontend has no backend yet (`s->si[1].conn_retries = 0` until a backend is assigned).
@@ -14501,6 +14572,7 @@ fn init_client_session(
     }
 
     let mut target_addr = None;
+    let mut target_slot = None;
     let mut srv_raw_fd = None;
 
     if mode == Mode::Health {
@@ -14533,7 +14605,6 @@ fn init_client_session(
         // is counted on (`register_new_session`); `use-server` is counted there. The slot
         // (not just the address) is kept: two servers may share an address with different
         // `tcp-md5sig` keys, and the key is the picked server's.
-        let mut target_slot = None;
         target_addr = match use_server {
             // At its `maxconn`: the stream waits for it (`connect_tcp_backend`).
             Some(i) if proxy.server_headroom(i) == 0 => None,
@@ -14542,10 +14613,7 @@ fn init_client_session(
                 Some(proxy.srv_set().addr_at(i))
             }
             None => proxy
-                .pick_and_take(true, || {
-                    let a = proxy.select_server_with_key(sess.local.client_addr.map(|a| a.ip()), sess.req_uri.as_deref(), lb_snap)?;
-                    Some((proxy.srv_set().slot_of_addr(a), a))
-                })
+                .pick_and_take(true, || proxy.select_server_with_key_idx(sess.local.client_addr.map(|a| a.ip()), sess.req_uri.as_deref(), lb_snap))
                 .map(|((i, a), _)| {
                     target_slot = i;
                     a
@@ -14554,20 +14622,20 @@ fn init_client_session(
         if let Some(target) = target_addr {
             let proxies: &crate::table::Table = proxies;
             let proxy = &proxies[proxy_idx];
-            maybe_prepend_send_proxy(proxy, proxy, proxies, &mut sess, target);
+            maybe_prepend_send_proxy(proxy, proxy, proxies, &mut sess, target_slot);
             arm_res_inspect(proxy, &mut sess);
             sess.set_backend_timeouts(proxy);
 
             sess.target_addr = Some(target);
             let srv_set = proxy.srv_set();
-            let s_idx = srv_set.slot_of_addr(target);
+            let s_idx = target_slot;
             let real = connect_addr_with(target, sess.local.server_addr, || s_idx.map_or(0, |i| srv_set.port_ofst_at(i)));
             let socks4 = socks4_proxy_of(proxies, proxy_idx, s_idx);
             let source = s_idx.and_then(|i| srv_set.source_addr_at(i));
             let connected = crate::socks4::connect_opts(
                 real,
                 socks4,
-                srv_set.tfo_of(target),
+                s_idx.is_some_and(|i| srv_set.tfo_at(i)),
                 target_slot.and_then(|i| srv_set.md5sig_at(i)).map(str::as_bytes),
                 source,
                 target_slot.and_then(|i| srv_set.cc_at(i)),
@@ -14587,7 +14655,7 @@ fn init_client_session(
                 // Out of retries already: `econ` counts this one (`server_connect_failed`
                 // counts the failures of the retries).
                 proxy.counters().failed_conn.fetch_add(1, Ordering::Relaxed);
-                if let Some(i) = proxy.srv_set().slot_of_addr(target) {
+                if let Some(i) = target_slot {
                     proxy.srv_set().bump_retr(i, (0, 0, 1));
                     if proxy.has_observe {
                         crate::check::health_adjust(proxies, proxy_idx, i, crate::check::HanaStatus::L4Err);
@@ -14605,7 +14673,7 @@ fn init_client_session(
         sess.strm.vars.copy_scope_from(&sess_vars, alcyon_sample::vars::Scope::Sess);
     }
     // In Mode::Http (or Mode::Tcp when accept_proxy is true or has_inspect is true), target connect is deferred
-    Some((sess, target_addr, srv_raw_fd))
+    Some((sess, target_addr.map(|_| target_slot), srv_raw_fd))
 }
 
 /// `tcp_persist_rdp_cookie` (`src/backend.c`): the server `persist rdp-cookie` names, from what the
@@ -15023,7 +15091,7 @@ fn server_actconn_add<S: StreamSlot>(entry: &S, proxies: &crate::table::Table, a
         if add {
             a.fetch_add(1, Ordering::Relaxed);
         } else {
-            a.fetch_sub(1, Ordering::Relaxed);
+            crate::srv_set::give_back(a);
         }
     }
 }
@@ -15728,6 +15796,35 @@ fn observe_l4_ok(route: &Route, proxies: &crate::table::Table) {
     }
 }
 
+/// `force-persist` applies to the transaction.
+fn forced_persist(entry: &SessionEntry) -> bool {
+    entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0)
+}
+
+/// The server a request woken in the queue is assigned to. One that waited for a server which
+/// takes no more of them ([`Proxy::server_leaving`]) leaves its queue and is balanced anew, a
+/// redispatch, unless `force`d (`pendconn_redistribute`). (With `option redispatch`, `HAProxy`
+/// keeps the assignment and sends it to that very server, past its `maxconn`: not copied.)
+fn queued_server(entry: &mut SessionEntry, proxies: &crate::table::Table, be_idx: usize, force: bool) -> Option<usize> {
+    let idx = entry.sess.queue.server()?;
+    let be = &proxies[be_idx];
+    if force || !be.server_leaving(idx) {
+        return Some(idx);
+    }
+    entry.sess.queue.leave();
+    entry.sess.strm.log.server = None;
+    entry.sess.flags.set(sess_flags::REDISPATCHED);
+    entry.sess.strm.log.redispatched = true;
+    be.srv_set().bump_retr(idx, (0, 1, 0));
+    be.counters().redispatches.fetch_add(1, Ordering::Relaxed);
+    if let Some(txn) = entry.sess.strm.txn.as_mut() {
+        txn.ck.direct = false;
+        // TX_CK_VALID (3) becomes TX_CK_DOWN (2).
+        txn.ck.ck = if txn.ck.ck == 3 { 2 } else { txn.ck.ck };
+    }
+    None
+}
+
 /// Out of retries, the failure counts in `econ` on the backend and on the server tried
 /// last (once per stream, not per attempt: measured on `HAProxy`, `retries 2` shows
 /// `wretr` 2, `econ` 1) and the stream ends, with a 503 in HTTP.
@@ -15820,7 +15917,7 @@ fn retry_server_connect(
     let old_be = entry.route.srv_backend_idx;
     let give_back_old = || {
         if let Some(a) = old_idx.and_then(|i| proxies.get(old_be)?.srv_set().actconn_cell(i)) {
-            a.fetch_sub(1, Ordering::Relaxed);
+            crate::srv_set::give_back(a);
         }
     };
 
@@ -15863,8 +15960,10 @@ fn retry_server_connect(
             hash,
         )
     };
+    // With the server itself, not only its address: another may have the same one.
+    let same = entry.sess.target_addr.map(|a| (old_idx.filter(|_| be_idx == old_be), a));
     let target = if resuming {
-        entry.sess.target_addr
+        same
     } else if redispatch {
         // A consistent ring walks past the server to avoid; a map-based hash cannot.
         let hash = matches!(proxies[be_idx].balance, BalanceAlgorithm::Source | BalanceAlgorithm::Uri)
@@ -15876,17 +15975,14 @@ fn retry_server_connect(
         let others = proxies[be_idx].eligible_server_indices().len() > 1;
         let be = &proxies[be_idx];
         crate::lb::with_avoided(be, if hash || !others { None } else { old_idx }, || {
-            be.select_server_with_key_abs(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap)
+            be.select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap)
         })
     } else {
-        entry
-            .sess
-            .target_addr
-            .or_else(|| proxies[be_idx].select_server_with_key_abs(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap))
+        same.or_else(|| proxies[be_idx].select_server_with_key_abs_idx(source_ip, entry.sess.req_uri.as_deref(), entry.sess.req_abs(), lb_snap))
     };
     // A different server is a redispatch (`wredis`), the same one a retry (`wretr`); the
     // client's persistence cookie no longer holds (`SF_DIRECT` cleared, `TX_CK_DOWN`).
-    let moved = target.is_some() && entry.sess.target_addr.is_some() && target != entry.sess.target_addr;
+    let moved = target.is_some() && same.is_some() && target != same;
     let stats = &proxies[be_idx].counters();
     let count_on_server = |redispatch: bool| {
         old_idx.into_iter().for_each(|i| {
@@ -15919,13 +16015,13 @@ fn retry_server_connect(
     // The stream leaves the server it held a slot on only for another one (or none); the
     // other one's slot is taken as a pick's (T590). One that another worker filled since the
     // balancer offered it is no server for this attempt, as if none had been offered.
-    let s_idx = target.and_then(|a| proxies[be_idx].srv_set().slot_of_addr(a));
+    let s_idx = target.and_then(|(i, _)| i);
     let moves = target.is_none() || s_idx.is_none() || s_idx != old_idx || be_idx != old_be;
     if moves {
         give_back_old();
     }
     let target = target.filter(|_| !moves || s_idx.is_none_or(|i| proxies[be_idx].take_server_slot(i, true).is_some()));
-    let Some(target_addr) = target else {
+    let Some((_, target_addr)) = target else {
         entry.sess.srv_state = ScState::Error;
         return false;
     };
@@ -15933,7 +16029,7 @@ fn retry_server_connect(
     // The same server again after an asynchronous connect error: wait `MIN(1s, timeout
     // connect)` first (`SC_ST_TAR`, `src/backend.c`). `check_timeouts_and_retry` resumes the
     // connect when it is over. A connect refused at once is retried at once.
-    if wait && !resuming && entry.sess.target_addr == Some(target_addr) {
+    if wait && !resuming && !moved {
         entry.sess.retry_after = now.add(entry.sess.retry_delay_ms());
         // Waiting, the stream keeps its server and the slot on it.
         entry.route.target_server_idx = s_idx;
@@ -15946,7 +16042,7 @@ fn retry_server_connect(
     entry.sess.strm.log.server = s_idx.and_then(crate::txnlog::server_slot);
     count_connect(proxies, be_idx, s_idx, false);
 
-    maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, target_addr);
+    maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, s_idx);
 
     set_target(entry, target_addr);
     let be_srv = proxies[be_idx].srv_set();
@@ -15956,7 +16052,7 @@ fn retry_server_connect(
     if let Ok((srv_fd, immediate)) = crate::socks4::connect_opts(
         real,
         socks4,
-        be_srv.tfo_of(target_addr),
+        s_idx.is_some_and(|i| be_srv.tfo_at(i)),
         s_idx.and_then(|i| be_srv.md5sig_at(i)).map(str::as_bytes),
         source,
         s_idx.and_then(|i| be_srv.cc_at(i)),
@@ -16808,7 +16904,8 @@ impl EngineDispatcher<'_> {
         // A request in the queue goes on when a slot is free, or ends when its time is up;
         // one assigned a server waits for that one.
         if entry.sess.queue.is_some() {
-            let (be_idx, srv) = (entry.route.backend_idx, entry.sess.queue.server());
+            let be_idx = entry.route.backend_idx;
+            let srv = queued_server(entry, proxies, be_idx, forced_persist(entry));
             let was_connected = track_connect && entry.sess.strm.log.connect.is_some();
             admin = Self::route_to_server(entry, proxies, fdtab, poller, idle_pool, now, be_idx, srv, lb_snap, step_emit);
             log_if_newly_connected(track_connect, was_connected, entry, proxies, step_emit);
@@ -17710,7 +17807,7 @@ impl EngineDispatcher<'_> {
                 idle_pool.ensure_sized(proxies);
                 idle_pool.note_used(Some(proxies), (s.route().srv_backend_idx, i), used);
                 if let Some(a) = in_use.filter(|_| !s.actconn_reclaimed()) {
-                    a.fetch_sub(1, Ordering::Relaxed);
+                    crate::srv_set::give_back(a);
                 }
                 idle_pool.count_held(proxies, (s.route().srv_backend_idx, i), Held::parked(s), 1);
             } else {
@@ -17739,6 +17836,7 @@ impl EngineDispatcher<'_> {
         }
         // Connection-only: a child stream returned above, so this is a session.
         if let Some(entry) = s.as_session_entry_mut() {
+            debug_assert!(!entry.sess.queue.is_some(), "a transaction that is over still waits in the queue");
             entry.sess.reset_for_next_request();
             settle_request_sc(proxies, &mut entry.sess);
             // The wait for the next request starts with the response's end
@@ -18342,6 +18440,11 @@ impl EngineDispatcher<'_> {
                     entry.sess.bc_err = None;
                 }
                 server_connect_failed(entry, self.proxies, self.fdtab, self.poller, now, true, self.lb_snap, self.step_emit);
+                // Out of retries, nothing is left to wake the stream: as after a connect that
+                // failed at once below, a pass now closes the client of a TCP stream.
+                if entry.sess.srv_state == ScState::Error {
+                    advance_entry(entry, &self.proxies, now);
+                }
             }
 
             // Steps 3.3 to 3.45, the rare checks of the request's start, behind one bit (T599).
@@ -23169,6 +23272,10 @@ impl EngineDispatcher<'_> {
         }
         let Ok(target) = Self::take_slot_or_queue(entry, proxies, now, be_idx, cookie_server, None, false, lb_snap, step_emit) else { return None };
         let Some(((picked_idx, target_addr), counted)) = target else {
+            // One that waited waits no more: still in the queue at the end of its transaction, it
+            // made the connection's next request a waiting one, given a server before its rules
+            // ran and once more after them.
+            entry.sess.queue.leave();
             proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
             // No server to connect to: `SC`, whatever the stream's progress.
             entry.sess.strm.log.term = Some(*b"SC");
@@ -23217,7 +23324,10 @@ impl EngineDispatcher<'_> {
         if entry.sess.srv.is_some() {
             // A server that maps the destination may have been reached at another
             // address than this request's destination names; it is not kept.
+            // Two servers may have one address: the server itself must be the one picked (as in
+            // the pool's key), or its place is taken on one and given back on the other.
             let same = entry.route.srv_backend_idx == be_idx
+                && entry.route.target_server_idx == picked_idx
                 && entry.sess.target_addr == Some(target_addr)
                 && !maps_destination(target_addr)
                 // A TLS connection carries the name it was opened with; a request whose
@@ -23230,7 +23340,7 @@ impl EngineDispatcher<'_> {
                 // send that same header: HAProxy hashes it into the reuse key, so a
                 // per-request unique-id TLV gets a connection of its own.
                 && (!entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
-                    || proxy_header(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, target_addr)
+                    || proxy_header(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, picked_idx)
                         .is_some_and(|h| h == entry.sess.send_proxy_header));
             // Under `http-reuse` other than `never` the connection goes back to the server's
             // lists after each response and the next request takes one by the mode's rules;
@@ -23296,7 +23406,7 @@ impl EngineDispatcher<'_> {
             apply_send_name_header(entry, proxies, be_idx, s_idx, name);
         }
 
-        maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, target_addr);
+        maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, s_idx);
 
         set_target(entry, target_addr);
         // `socks4 <proxy>`: a new connection goes out to the proxy; the tunnel request
@@ -23397,7 +23507,7 @@ impl EngineDispatcher<'_> {
         } else if let Ok((srv_fd, immediate)) = crate::socks4::connect_opts(
             real,
             socks4,
-            be_srv.tfo_of(target_addr),
+            s_idx.is_some_and(|i| be_srv.tfo_at(i)),
             s_idx.and_then(|i| be_srv.md5sig_at(i)).map(str::as_bytes),
             // A new connection (no reuse): take the next source port now; a reused connection
             // keeps its already-bound socket and must not advance the counter.
@@ -23512,13 +23622,19 @@ impl EngineDispatcher<'_> {
                             queued_counted = !waiting;
                             break;
                         }
+                        // Its queue is full too (`maxqueue`): the hash names no other server,
+                        // and only a persistent request is redispatched (`SRV_STATUS_FULL`).
+                        if be.srv_set().maxqueue_at(i) > 0 {
+                            Self::srv_queue_full(entry, proxies, be_idx, i, step_emit);
+                            return Err(());
+                        }
                     }
                 }
                 full = t_take.is_none() && be.all_servers_full();
                 if t_take.is_some() || full || tries.next().is_none() || !limited() { t = t_take; break; }
             }
             if let Some(i) = queued_srv {
-                Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), queued_counted, step_emit);
+                Self::wait_in_queue(entry, proxies, now, be_idx, Some(i), force, queued_counted, step_emit);
                 return Err(());
             }
             t
@@ -23542,7 +23658,7 @@ impl EngineDispatcher<'_> {
                 if mq > 0 && others >= mq {
                     // `force-persist` disables the redispatch: the request stays on the
                     // forced server, at its `maxconn`.
-                    let force = force.unwrap_or_else(|| entry.sess.strm.txn.as_ref().is_some_and(|t| t.ck.sck & crate::cookie::CK_FORCE_PERSIST != 0));
+                    let force = force.unwrap_or_else(|| forced_persist(entry));
                     if be.redisp && !force {
                         let limited = || (0..be.srv_set().len()).any(|i| be.srv_set().maxconn_at(i).is_some_and(|m| m > 0));
                         let mut tries = 0..3;
@@ -23572,21 +23688,28 @@ impl EngineDispatcher<'_> {
                             txn.ck.ck = if txn.ck.ck == 3 { 2 } else { txn.ck.ck };
                         });
                     } else {
-                        be.counters().failed_conn.fetch_add(1, Ordering::Relaxed);
-                        be.srv_set().bump_retr(idx, (0, 0, 1));
-                        entry.sess.strm.log.term = Some(*b"sQ");
-                        entry.sess.strm.log.queue.get_or_insert_with(crate::txnlog::loop_now);
-                        Self::queue_failed(entry, proxies, step_emit);
+                        Self::srv_queue_full(entry, proxies, be_idx, idx, step_emit);
                         return Err(());
                     }
                 }
             }
         }
         if target.is_none() && full {
-            Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, false, step_emit);
+            Self::wait_in_queue(entry, proxies, now, be_idx, cookie_server, force, false, step_emit);
             return Err(());
         }
         Ok(target)
+    }
+
+    /// The server of the stream is full, and so is its queue (`STRM_ET_QUEUE_ERR`).
+    #[cold]
+    fn srv_queue_full(entry: &mut SessionEntry, proxies: &crate::table::Table, be_idx: usize, idx: usize, step_emit: Option<&LogEmit<'_>>) {
+        let be = &proxies[be_idx];
+        be.counters().failed_conn.fetch_add(1, Ordering::Relaxed);
+        be.srv_set().bump_retr(idx, (0, 0, 1));
+        entry.sess.strm.log.server = crate::txnlog::server_slot(idx);
+        entry.sess.strm.log.term = Some(*b"SQ");
+        Self::queue_failed(entry, proxies, step_emit);
     }
 
     /// A stream whose place in the queue is lost, or that found none: `503`; in `mode tcp` the
@@ -23603,9 +23726,12 @@ impl EngineDispatcher<'_> {
 
     /// The request found every server full: it waits for a slot, or, once there, gives up
     /// when `timeout queue` is over (`503`, `sQ`; `econ` counts it, as for a failed connect).
-    fn wait_in_queue(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, be_idx: usize, srv: Option<usize>, counted: bool, step_emit: Option<&LogEmit<'_>>) {
+    fn wait_in_queue(entry: &mut SessionEntry, proxies: &crate::table::Table, now: Tick, be_idx: usize, srv: Option<usize>, force: Option<bool>, counted: bool, step_emit: Option<&LogEmit<'_>>) {
         if let Some(deadline) = entry.sess.queue.deadline() {
             if deadline.is_expired(now) {
+                if let Some(i) = entry.sess.queue.server() {
+                    proxies[be_idx].srv_set().bump_retr(i, (0, 0, 1));
+                }
                 entry.sess.queue.leave();
                 proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
                 // Unless `timeout client` passed first in the wait (`mode tcp`).
@@ -23620,8 +23746,12 @@ impl EngineDispatcher<'_> {
         // `srv->queueslength`: the request counted on the server it waits for, not only on
         // the backend's queue (`pendconn_add`).
         let srv_q = srv.and_then(|i| proxies[be_idx].srv_set().queue_ref(i));
-        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, deadline, proxies[be_idx].calculate_max_counters);
+        let stays = srv.is_some() && force.unwrap_or_else(|| forced_persist(entry));
+        entry.sess.strm.log.be_queue = entry.sess.queue.enter(entry.task, be_idx, srv, proxies[be_idx].stats.clone(), srv_q, counted, stays, deadline, proxies[be_idx].calculate_max_counters);
         entry.sess.strm.log.queue_is_srv = srv.is_some();
+        // The stream is assigned to it (`s->target`): its log names it, also when the wait ends
+        // without a connection.
+        entry.sess.strm.log.server = srv.and_then(crate::txnlog::server_slot);
     }
 
     /// The backend of a `mode tcp` stream, entered: its counters, timeouts and
@@ -23735,7 +23865,7 @@ impl EngineDispatcher<'_> {
         // picks they change (`ignore-persist` only acts on the HTTP cookie).
         let (force, _) = Self::persist_flags(&entry.sess, be_idx, proxies);
         let direct = if queued {
-            entry.sess.queue.server()
+            queued_server(entry, proxies, be_idx, force)
         } else {
             let chosen = Self::use_server(&entry.sess, be_idx, proxies, force).or_else(|| rdp_cookie_server(&entry.sess, &proxies[be_idx]));
             let assigned = chosen.is_some();
@@ -23763,7 +23893,7 @@ impl EngineDispatcher<'_> {
         entry.route.target_server_idx = s_idx;
         entry.route.srv_backend_idx = be_idx;
 
-        maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, target_addr);
+        maybe_prepend_send_proxy(&proxies[entry.route.proxy_idx], &proxies[be_idx], proxies, &mut entry.sess, s_idx);
 
         // `socks4 <proxy>`: the connection goes to the proxy; the tunnel request carries
         // the real server address and is driven by the stream before any traffic
@@ -23782,7 +23912,7 @@ impl EngineDispatcher<'_> {
         if let Ok((srv_fd, _immediate)) = crate::socks4::connect_opts(
             real,
             socks4,
-            be_srv.tfo_of(target_addr),
+            s_idx.is_some_and(|i| be_srv.tfo_at(i)),
             s_idx.and_then(|i| be_srv.md5sig_at(i)).map(str::as_bytes),
             source,
             s_idx.and_then(|i| be_srv.cc_at(i)),
@@ -26211,6 +26341,7 @@ const BUILTIN_ERROR_PAGES: &[(u16, &str)] = &[
     (407, "HTTP/1.1 407 Unauthorized\r\nContent-length: 112\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>407 Unauthorized</h1>\nYou need a valid user and password to access this content.\n</body></html>\n"),
     (408, "HTTP/1.1 408 Request Time-out\r\nContent-length: 110\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<html><body><h1>408 Request Time-out</h1>\nYour browser didn't send a complete request in time.\n</body></html>\n"),
     (410, "HTTP/1.1 410 Gone\r\nContent-length: 114\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>410 Gone</h1>\nThe resource is no longer available and will not be available again.\n</body></html>\n"),
+    (411, "HTTP/1.1 411 Length Required\r\nContent-length: 115\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>411 Length Required</h1>\nThe request was sent without a required length indication.\n</body></html>\n"),
     (413, "HTTP/1.1 413 Payload Too Large\r\nContent-length: 106\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>413 Payload Too Large</h1>\nThe request entity exceeds the maximum allowed.\n</body></html>\n"),
     (414, "HTTP/1.1 414 URI Too Long\r\nContent-length: 110\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>414 URI Too Long</h1>\nThe URI provided was too long for the server to process.\n</body></html>\n"),
     (421, "HTTP/1.1 421 Misdirected Request\r\nContent-length: 104\r\nCache-Control: no-cache\r\nContent-Type: text/html\r\n\r\n<html><body><h1>421 Misdirected Request</h1>\nRequest sent to a non-authoritative server.\n</body></html>\n"),
@@ -30145,13 +30276,20 @@ mod redir_path_tests {
 mod purge_tests {
     use super::*;
 
+    /// `purge server` on a server in use: in maintenance, and flagged.
+    fn flag(engine: &Engine) {
+        engine.proxies[0].srv_set().at(0).expect("s1").store_status(ServerStatus::Maint as u8);
+        engine.proxies[0].srv_set().set_to_purge(0, true);
+    }
+
     /// `purge_flagged_servers`: a server flagged for purge is deleted once its active stream
     /// count drops to zero.
     #[test]
     fn a_flagged_server_is_deleted_once_its_streams_are_gone() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30168,9 +30306,10 @@ mod purge_tests {
     /// A flagged server that still has streams is left in place and re-flagged.
     #[test]
     fn a_flagged_server_with_streams_is_reflagged_and_kept() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30187,11 +30326,12 @@ mod purge_tests {
     /// removed from the tree, exactly like `del server`.
     #[test]
     fn a_flagged_server_with_a_check_and_a_guid_is_deleted() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 guid g_srv check inter 1s\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         assert!(engine.check_index.get(0, 0, &engine.checks).is_some(), "the check is registered");
         assert!(engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is registered");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30206,12 +30346,61 @@ mod purge_tests {
         assert!(!engine.proxies.table().guids().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains("g_srv"), "the GUID is gone");
     }
 
+    /// The purge is one change among those of the CLI: it waits for the one in flight, and none
+    /// starts, nor is the server put back in service, before its own is over.
+    #[test]
+    fn a_purge_takes_its_turn_among_the_changes_and_closes_the_door() {
+        let _s = crate::applet::serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        flag(&engine);
+        let other = crate::applet::RetireGuard::try_acquire().expect("free");
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_none(), "another change is in flight");
+        assert!(engine.proxies[0].srv_set().to_purge(0), "the server stays flagged");
+        drop(other);
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "its turn");
+        assert!(crate::applet::RetireGuard::try_acquire().is_none(), "no other change starts meanwhile");
+        assert_eq!(engine.proxies[0].srv_set().status_at(0), Some(crate::check::RETIRING), "the door is closed");
+        let mut gather = None;
+        for m in engine.mailboxes.take(0) {
+            if let crate::mailbox::Msg::Retire { gather: g, .. } = m { gather = Some(g); }
+        }
+        let gather = gather.expect("no Retire");
+        for w in 0..engine.mailboxes.len() { gather.reply(w, 0); }
+        engine.purge_flagged_servers();
+        assert!(crate::applet::RetireGuard::try_acquire().is_none(), "not every thread has the new table yet");
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_some(), "and the purge waits for them");
+        engine.serve_mailbox();
+        engine.purge_flagged_servers();
+        assert!(engine.proxies[0].srv_set().live().next().is_none(), "deleted");
+        assert!(crate::applet::RetireGuard::try_acquire().is_some(), "the next change may start");
+    }
+
+    /// A server put back in service after it was flagged is not deleted, and keeps its state.
+    #[test]
+    fn a_flagged_server_back_in_service_is_kept() {
+        let _s = crate::applet::serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut engine = Engine::new(&cfg, 16).expect("engine");
+        flag(&engine);
+        engine.proxies[0].srv_set().at(0).expect("s1").store_status(ServerStatus::Up as u8);
+        engine.purge_flagged_servers();
+        assert!(engine.housekeeping.purge_pending.is_none(), "no purge starts");
+        assert_eq!(engine.proxies[0].srv_set().status_at(0), Some(ServerStatus::Up as u8));
+        assert!(!engine.proxies[0].srv_set().to_purge(0), "the flag is gone");
+        assert!(crate::applet::RetireGuard::try_acquire().is_some(), "and the guard is free");
+    }
+
     /// A purge in flight is re-checked every pass: the gather is not ready yet, so the pass is a no-op.
     #[test]
     fn a_purge_in_flight_is_retried_on_the_next_pass() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         assert!(engine.housekeeping.purge_pending.is_some(), "the purge is pending");
         // The gather has not been replied to: this pass returns without deleting anything.
@@ -30223,12 +30412,13 @@ mod purge_tests {
     /// A check that is in the checks vec but not in the index is still retired by the fallback.
     #[test]
     fn a_check_missing_from_the_index_is_retired_by_the_fallback() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         let orphan = crate::check::ServerCheckState::new(0, 0, std::net::SocketAddr::from(([127, 0, 0, 1], 80)), crate::check::ServerCheckConfig::default(), Tick::ETERNITY);
         engine.checks.push(orphan);
         assert!(engine.check_index.get(0, 0, &engine.checks).is_none(), "the orphan is not in the index");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30244,10 +30434,11 @@ mod purge_tests {
     /// An agent check is retired by a purge, exactly like a regular check.
     #[test]
     fn an_agent_check_is_retired_by_a_purge() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80 agent-check agent-port 1234 agent-inter 1s\n").expect("parse");
         let mut engine = Engine::new(&cfg, 16).expect("engine");
         assert!(!engine.agent_checks.is_empty(), "the agent check is registered");
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.purge_flagged_servers();
         let mut gather = None;
         for m in engine.mailboxes.take(0) {
@@ -30263,11 +30454,12 @@ mod purge_tests {
     /// A worker that is not the CLI worker never runs the purge concern.
     #[test]
     fn a_non_cli_worker_never_purges() {
+        let _s = crate::applet::serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
         let proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
         let mut engine = crate::engine::Engine::new_worker(&cfg, 16, 1, proxies).expect("worker");
         engine.mailbox_wid = 1;
-        engine.proxies[0].srv_set().set_to_purge(0, true);
+        flag(&engine);
         engine.run_housekeeping(1 << hk::PURGE, std::time::Instant::now());
         assert!(engine.housekeeping.purge_pending.is_none(), "no purge was started");
         assert!(engine.proxies[0].srv_set().live().next().is_some(), "the server is still there");
@@ -30283,6 +30475,7 @@ mod config_mentions_tests {
     /// included; a configuration without them is told so.
     #[test]
     fn a_fetch_is_found_wherever_the_configuration_writes_it() {
+        let _s = crate::applet::serial();
         let cfg = |rules: &str| {
             alcyon_config::parse_str(&format!(
                 "defaults\n  mode http\nfrontend fe\n  bind 127.0.0.1:1\n{rules}  default_backend be\nbackend be\n  server s1 127.0.0.1:1\n"

@@ -351,6 +351,12 @@ impl<R> Gather<R> {
         }
     }
 
+    /// Whether every worker has replied.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 == 0
+    }
+
     /// Every worker's reply, in worker order, once all are in.
     #[must_use]
     pub fn take(&self) -> Option<Vec<R>> {

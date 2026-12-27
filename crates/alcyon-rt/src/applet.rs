@@ -123,9 +123,22 @@ struct ChangeState {
     /// The connections to wake when the guard is released: their worker's mailboxes, the
     /// worker and the task.
     waiters: Vec<(Arc<Mailboxes>, usize, TaskRef)>,
+    /// The last table a change posted. Its connection may close, and so release the guard,
+    /// before every worker has it: the next change copies its worker's table, which must be
+    /// that one.
+    last: std::sync::Weak<Gather<u64>>,
 }
 
-static CHANGE: std::sync::Mutex<ChangeState> = std::sync::Mutex::new(ChangeState { busy: false, waiters: Vec::new() });
+impl ChangeState {
+    /// Whether some worker has yet to take the last table posted. The messages own the
+    /// gather, so one that is gone was answered by all.
+    fn spreading(&self) -> bool {
+        self.last.upgrade().is_some_and(|g| !g.is_complete())
+    }
+}
+
+static CHANGE: std::sync::Mutex<ChangeState> =
+    std::sync::Mutex::new(ChangeState { busy: false, waiters: Vec::new(), last: std::sync::Weak::new() });
 
 fn change_state() -> std::sync::MutexGuard<'static, ChangeState> {
     CHANGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -135,12 +148,19 @@ fn change_state() -> std::sync::MutexGuard<'static, ChangeState> {
 /// drop and, if armed and not disarmed before drop (e.g. client disconnected mid-delete),
 /// restores `prev` on the server slot (`srv`) or the backend (`None`) if it is still
 /// retiring.
-struct RetireGuard {
+pub(crate) struct RetireGuard {
     table: Option<Arc<crate::table::Table>>,
     be: usize,
     srv: Option<usize>,
     prev: u8,
     armed: bool,
+}
+
+/// The change guard is process-wide: the tests that take it run one at a time.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl RetireGuard {
@@ -149,10 +169,13 @@ impl RetireGuard {
     }
 
     /// The guard, if no change is in flight.
-    #[cfg(test)]
-    fn try_acquire() -> Option<Self> {
+    pub(crate) fn try_acquire() -> Option<Self> {
         let mut st = change_state();
-        (!std::mem::replace(&mut st.busy, true)).then(Self::held)
+        if st.busy || st.spreading() {
+            return None;
+        }
+        st.busy = true;
+        Some(Self::held())
     }
 
     /// The guard, or, when a change is in flight, `None` with the caller's connection noted
@@ -163,11 +186,21 @@ impl RetireGuard {
             st.waiters.push((Arc::clone(ctx.mailboxes), ctx.worker_id, ctx.task));
             return None;
         }
+        if st.spreading() {
+            // Every worker takes the table on its next pass: look again on this one's.
+            ctx.mailboxes.post(ctx.worker_id, crate::mailbox::Msg::Wake(ctx.task));
+            return None;
+        }
         st.busy = true;
         Some(Self::held())
     }
 
-    fn arm(&mut self, table: Arc<crate::table::Table>, be: usize, srv: Option<usize>, prev: u8) {
+    /// Notes the table this change posted: the next one waits until every worker has it.
+    pub(crate) fn published(&self, g: &Arc<Gather<u64>>) {
+        change_state().last = Arc::downgrade(g);
+    }
+
+    pub(crate) fn arm(&mut self, table: Arc<crate::table::Table>, be: usize, srv: Option<usize>, prev: u8) {
         self.table = Some(table);
         self.be = be;
         self.srv = srv;
@@ -175,7 +208,7 @@ impl RetireGuard {
         self.armed = true;
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -210,6 +243,16 @@ impl Drop for RetireGuard {
     }
 }
 
+/// What `purge all servers` has done and has left to do ([`CliApplet::purge_next`]).
+struct PurgeAll {
+    be: usize,
+    guard: RetireGuard,
+    removed: u64,
+    scheduled: u64,
+    skipped: u64,
+    remaining: Vec<usize>,
+}
+
 /// A command waiting for every worker's answer (`crate::mailbox`). The connection reads no
 /// further command until it is answered.
 enum Pending {
@@ -229,6 +272,8 @@ enum Pending {
         srv: usize,
         prev: u8,
         guard: RetireGuard,
+        /// `purge server`: a server found in use after all is flagged, not refused.
+        purge: bool,
     },
     /// T637 S5b/S5d, `add server`: waiting for every worker to swap to the table carrying the
     /// added/re-used server slot before answering `"New server registered."` and spawning any
@@ -280,6 +325,7 @@ enum Pending {
     /// to swap to the table carrying the recomputed values before answering an empty line.
     DynCookie {
         published: Arc<Gather<u64>>,
+        guard: RetireGuard,
     },
     /// `disable`/`enable`/`shutdown frontend`: every worker has paused, resumed, or stopped
     /// the target proxy's listeners; the reply is a single empty line.
@@ -2007,6 +2053,7 @@ impl CliApplet {
             }
         };
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        guard.published(&published);
         self.pending = Some(Pending::AddBackend { published, guard, notice });
     }
 
@@ -2056,7 +2103,7 @@ impl CliApplet {
             srv: Some(srv_idx),
             gather: std::sync::Arc::clone(&counts),
         });
-        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv_idx, prev, guard });
+        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv_idx, prev, guard, purge: false });
     }
 
     /// `srv_check_for_deletion` (`src/server.c`): the checks a server must pass to be deleted,
@@ -2126,7 +2173,7 @@ impl CliApplet {
             srv: Some(srv.index()),
             gather: std::sync::Arc::clone(&counts),
         });
-        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv.index(), prev, guard });
+        self.pending = Some(Pending::Retire { counts, published: None, be, srv: srv.index(), prev, guard, purge: true });
     }
 
     /// `purge all servers <bk>` (`cli_parse_purge_all_servers`, `src/server.c`): every purgeable
@@ -2174,34 +2221,43 @@ impl CliApplet {
             }
         }
         // Delete the idle servers: the same retire flow as `del server`, one at a time.
-        if let Some(&first) = idle_to_delete.first() {
-            let srv = px.srv_set().at(first).expect("the idle server is still there");
-            let raw = srv.raw_status().unwrap_or(0);
-            let prev = srv.swap_status(crate::check::RETIRING).unwrap_or(raw);
-            guard.arm(ctx.proxies.arc(), be, Some(first), prev);
-            let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
-            ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
-                be,
-                srv: Some(first),
-                gather: std::sync::Arc::clone(&counts),
-            });
-            // The remaining idle servers are deleted by the housekeeping task once the first
-            // is gone; the reply is sent once the first is deleted.
-            self.pending = Some(Pending::PurgeAll {
-                counts,
-                published: None,
-                be,
-                srv: first,
-                prev,
-                guard,
-                removed,
-                scheduled,
-                skipped,
-                remaining: idle_to_delete[1..].to_vec(),
-            });
-            return;
+        self.purge_next(ctx, None, PurgeAll { be, guard, removed, scheduled, skipped, remaining: idle_to_delete });
+    }
+
+    /// `purge all servers`: closes the door on the next idle server and asks every worker what
+    /// it holds of it. With none left, the answer: once every worker has the last table
+    /// (`published`), or now, `true`, when there is none to wait for.
+    fn purge_next(&mut self, ctx: &mut AppletContext, published: Option<Arc<Gather<u64>>>, all: PurgeAll) -> bool {
+        let PurgeAll { be, mut guard, removed, scheduled, skipped, mut remaining } = all;
+        while !remaining.is_empty() {
+            let srv = remaining.remove(0);
+            // The guard keeps every other deletion out: the slot still holds the server.
+            let Some(prev) = ctx.proxies[be].srv_set().at(srv).and_then(|s| s.swap_status(crate::check::RETIRING)) else { continue };
+            guard.arm(ctx.proxies.arc(), be, Some(srv), prev);
+            let counts = Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
+            ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire { be, srv: Some(srv), gather: Arc::clone(&counts) });
+            self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv, prev, guard, removed, scheduled, skipped, remaining });
+            return false;
+        }
+        if let Some(published) = published {
+            let counts = Arc::clone(&published);
+            self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv: 0, prev: 0, guard, removed, scheduled, skipped, remaining });
+            return false;
         }
         self.finish_msg(&format!("Servers backend iteration performed: {removed} removed, {scheduled} scheduled, {skipped} skipped."));
+        true
+    }
+
+    /// Server `srv` of `be`, on which the door was closed, is back as it was, and flagged for
+    /// purge with `purge`.
+    fn reopen(ctx: &AppletContext, be: usize, srv: usize, prev: u8, purge: bool) {
+        let set = ctx.proxies[be].srv_set();
+        if let Some(s) = set.at(srv) {
+            s.store_status(prev);
+        }
+        if purge {
+            set.set_to_purge(srv, true);
+        }
     }
 
     /// `purge backend <bk>` (`cli_parse_purge_backend`, `src/proxy.c`): the same checks as
@@ -2660,6 +2716,7 @@ impl CliApplet {
         // (and its updated ServerSet::len()) on every worker; answered after gather.
         let next = Arc::new(ctx.proxies.table().replace(be, next_px));
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        guard.published(&published);
         self.pending = Some(Pending::AddServer { published, guard, be, srv: slot, resolved_check });
     }
 
@@ -4673,6 +4730,7 @@ impl CliApplet {
         // carries, `Table::route` and `slot_by_name` of every worker miss the backend.
         let next = Arc::new(ctx.proxies.table().remove(be));
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+        guard.published(&published);
         self.pending = Some(Pending::DelBackend { counts, published: Some(published), be, guard });
         false
     }
@@ -4690,9 +4748,9 @@ impl CliApplet {
                 self.finish_err(if by_id && !hit { "No such session (use 'show sess')." } else { "" });
                 true
             }
-            Pending::DynCookie { published } => {
+            Pending::DynCookie { published, guard } => {
                 if published.take().is_none() {
-                    self.pending = Some(Pending::DynCookie { published });
+                    self.pending = Some(Pending::DynCookie { published, guard });
                     return false;
                 }
                 self.finish_msg("");
@@ -4787,8 +4845,7 @@ impl CliApplet {
                     self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv, prev, guard, removed, scheduled, skipped, remaining });
                     return false;
                 };
-                let held: u64 = held.iter().sum();
-                if held == 0 {
+                if !ctx.proxies[be].srv_set().still_used(srv, &held) {
                     if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
                         if let Some(c) = ctx.checks.get_mut(ci) {
                             c.enabled = false;
@@ -4832,39 +4889,20 @@ impl CliApplet {
                     // from it, and the test/worker sees the same state the workers will.
                     *ctx.proxies = crate::engine::Proxies::from_table(Arc::clone(&next));
                     let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
-                    // The remaining idle servers are deleted one at a time, each with the same
-                    // retire flow; the reply is sent once the last one is gone.
-                    if remaining.is_empty() {
-                        self.pending = Some(Pending::PurgeAll { counts, published: Some(published), be, srv, prev, guard, removed, scheduled, skipped, remaining });
-                        return false;
-                    }
-                    let next_srv = remaining[0];
-                    let next_remaining = remaining[1..].to_vec();
-                    // The server is gone from the table; the remaining servers are in the same
-                    // backend, so their indices are still valid in the published table.
-                    let srv_now = ctx.proxies[be].srv_set().at(next_srv).expect("the remaining server is still there");
-                    let raw = srv_now.raw_status().unwrap_or(0);
-                    let prev = srv_now.swap_status(crate::check::RETIRING).unwrap_or(raw);
-                    guard.arm(ctx.proxies.arc(), be, Some(next_srv), prev);
-                    let counts = crate::mailbox::Gather::new(ctx.mailboxes, ctx.worker_id, ctx.task);
-                    ctx.mailboxes.broadcast(|| crate::mailbox::Msg::Retire {
-                        be,
-                        srv: Some(next_srv),
-                        gather: std::sync::Arc::clone(&counts),
-                    });
-                    self.pending = Some(Pending::PurgeAll { counts, published: None, be, srv: next_srv, prev, guard, removed, scheduled, skipped, remaining: next_remaining });
-                    return false;
+                    guard.published(&published);
+                    guard.disarm();
+                    return self.purge_next(ctx, Some(published), PurgeAll { be, guard, removed, scheduled, skipped, remaining });
                 }
-                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
-                s.store_status(prev);
+                // In use after all: `purge` leaves it to the task, as the servers in use from
+                // the start.
+                Self::reopen(ctx, be, srv, prev, true);
                 guard.disarm();
-                self.finish_err("Server still has connections attached to it, cannot remove it.");
-                true
+                self.purge_next(ctx, None, PurgeAll { be, guard, removed: removed.saturating_sub(1), scheduled: scheduled + 1, skipped, remaining })
             }
-            Pending::Retire { counts, published, be, srv, prev, mut guard } => {
+            Pending::Retire { counts, published, be, srv, prev, mut guard, purge } => {
                 if let Some(published) = published {
                     if published.take().is_none() {
-                        self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
+                        self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard, purge });
                         return false;
                     }
                     guard.disarm();
@@ -4872,11 +4910,10 @@ impl CliApplet {
                     return true;
                 }
                 let Some(held) = counts.take() else {
-                    self.pending = Some(Pending::Retire { counts, published: None, be, srv, prev, guard });
+                    self.pending = Some(Pending::Retire { counts, published: None, be, srv, prev, guard, purge });
                     return false;
                 };
-                let held: u64 = held.iter().sum();
-                if held == 0 {
+                if !ctx.proxies[be].srv_set().still_used(srv, &held) {
                     if let Some(ci) = ctx.check_index.remove(be, srv, ctx.checks) {
                         if let Some(c) = ctx.checks.get_mut(ci) {
                             c.enabled = false;
@@ -4920,14 +4957,18 @@ impl CliApplet {
                     // `guard` stays held until the gather replies, keeping slots safe for P1 re-use.
                     guard.disarm();
                     let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
+                    guard.published(&published);
                     ctx.proxies[be].chash.changed();
-                    self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard });
+                    self.pending = Some(Pending::Retire { counts, published: Some(published), be, srv, prev, guard, purge });
                     return false;
                 }
                 // C4: the server is back exactly as it was before the door.
-                let s = ctx.proxies[be].srv_set().at(srv).expect("the server waited for is still there");
-                s.store_status(prev);
+                Self::reopen(ctx, be, srv, prev, purge);
                 guard.disarm();
+                if purge {
+                    self.finish_msg("Server scheduled for purge.");
+                    return true;
+                }
                 self.finish_err("Server still has connections attached to it, cannot remove it.");
                 true
             }
@@ -5482,8 +5523,9 @@ impl CliApplet {
         }
         for (p_idx, s_idx, st) in track_changes {
             // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
-            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
+            // The state goes first: the purge looks at it once it has closed the door.
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
         self.finish_err(if !found_px {
@@ -5526,8 +5568,9 @@ impl CliApplet {
         }
         for (p_idx, s_idx, st) in track_changes {
             // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
-            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
+            // The state goes first: the purge looks at it once it has closed the door.
             crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, st, crate::srvlog::Cause::Cli);
+            ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
         }
         // `HAProxy` ends every answer, an empty one too, with an empty line.
         self.finish_err(if !found_px {
@@ -5806,8 +5849,9 @@ impl CliApplet {
                     return;
                 }
                 // The operator's word on a server cancels a scheduled purge (`wait srv-unknown`).
-                ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
+                // The state goes first: the purge looks at it once it has closed the door.
                 crate::track::apply_admin(ctx.proxies, ctx.checks, p_idx, s_idx, status, crate::srvlog::Cause::Cli);
+                ctx.proxies[p_idx].srv_set().set_to_purge(s_idx, false);
                 self.finish_msg("");
             }
             Some("weight") => self.apply_weight(ctx, loc, parts.get(2).copied()),
@@ -6009,11 +6053,18 @@ impl CliApplet {
             self.finish_err("String value expected.");
             return;
         };
+        // One table change at a time: this one copies the whole backend, and beside an
+        // `add server` one of the two would be lost.
+        let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("set dynamic-cookie-key {rest}")));
+            return;
+        };
         let mut next_px = ctx.proxies[px].clone();
         next_px.set_dynamic_cookie_key(Some(key));
         let next = Arc::new(ctx.proxies.table().replace(px, next_px));
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
-        self.pending = Some(Pending::DynCookie { published });
+        guard.published(&published);
+        self.pending = Some(Pending::DynCookie { published, guard });
     }
 
     /// `enable dynamic-cookie backend <bk>` / `disable dynamic-cookie backend <bk>`
@@ -6031,11 +6082,16 @@ impl CliApplet {
             self.finish_err("No such backend.");
             return;
         };
+        let Some(guard) = RetireGuard::acquire_or_wait(ctx) else {
+            self.pending = Some(Pending::Wait(format!("{} dynamic-cookie {rest}", if enable { "enable" } else { "disable" })));
+            return;
+        };
         let mut next_px = ctx.proxies[px].clone();
         next_px.set_dynamic_cookie_enabled(enable);
         let next = Arc::new(ctx.proxies.table().replace(px, next_px));
         let published = crate::table::publish(ctx.mailboxes, &next, ctx.worker_id, ctx.task);
-        self.pending = Some(Pending::DynCookie { published });
+        guard.published(&published);
+        self.pending = Some(Pending::DynCookie { published, guard });
     }
 
     fn handle_help(&mut self, cmd: &str) {
@@ -6381,12 +6437,6 @@ mod rv_d_tests {
         assert!(CliApplet::is_patref_command("show map"));
     }
 
-    /// The change guard is process-wide: the tests that take it run one at a time.
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn test_ctx<'a>(proxies: &'a mut crate::engine::Proxies, mailboxes: &'a Arc<Mailboxes>) -> AppletContext<'a> {
         AppletContext {
             proxies,
@@ -6423,6 +6473,24 @@ mod rv_d_tests {
         drop(guard);
         assert_eq!(table[0].srv_set().status_at(0), Some(crate::check::ServerStatus::Maint as u8));
         assert!(!change_state().busy);
+    }
+
+    /// A change whose table some worker has yet to take: the next one is not started, its
+    /// connection looks again on the worker's next pass.
+    #[test]
+    fn a_change_waits_until_every_worker_has_the_last_table() {
+        let _s = serial();
+        let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n").expect("parse");
+        let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
+        let boxes = Mailboxes::new(2).expect("mailboxes");
+        let ctx = test_ctx(&mut proxies, &boxes);
+        let gather = Gather::new(&boxes, 0, TaskRef::NONE);
+        RetireGuard::try_acquire().expect("free").published(&gather);
+        gather.reply(0, 1);
+        assert!(RetireGuard::acquire_or_wait(&ctx).is_none(), "one worker has yet to answer");
+        assert!(boxes.take(0).iter().any(|m| matches!(m, crate::mailbox::Msg::Wake(_))), "looks again");
+        gather.reply(1, 1);
+        assert!(RetireGuard::acquire_or_wait(&ctx).is_some(), "every worker has it");
     }
 
     #[test]
@@ -6491,6 +6559,7 @@ mod rv_d_tests {
             srv: 0,
             prev: crate::check::ServerStatus::Maint as u8,
             guard,
+            purge: false,
         };
         let mut checks = Vec::new();
         let mut agent_checks = Vec::new();
@@ -7152,9 +7221,9 @@ mod rv_d_tests {
         assert!(t[0].srv_set().live().next().is_none(), "both servers are gone");
     }
 
-    /// `purge all servers` reports a remaining server that still has connections attached.
+    /// `purge all servers` schedules a server that is in use once its turn comes.
     #[test]
-    fn purge_all_servers_reports_a_remaining_server_with_connections() {
+    fn purge_all_servers_schedules_a_remaining_server_with_connections() {
         let _s = serial();
         let cfg = alcyon_config::parse_str("defaults\n  mode http\nbackend be\n  server s1 127.0.0.1:80\n  server s2 127.0.0.1:81\n").expect("parse");
         let mut proxies = crate::engine::Engine::build_shared_state(&cfg).expect("proxies");
@@ -7175,8 +7244,9 @@ mod rv_d_tests {
         second_gather.reply(0, 1);
         let p = applet.pending.take().expect("counting");
         assert!(applet.resume_pending(p, &mut ctx), "the remaining server is still attached");
-        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Server still has connections attached to it, cannot remove it.\n\n");
+        assert_eq!(std::str::from_utf8(&applet.out_buf).expect("utf8"), "Servers backend iteration performed: 1 removed, 1 scheduled, 0 skipped.\n\n");
         assert_eq!(proxies[0].srv_set().live().count(), 1, "the second server is still there");
+        assert!(proxies[0].srv_set().to_purge(1), "and flagged: HAProxy leaves a server in use to its purge task");
     }
 
     /// `purge backend` with extra words is refused with a usage line.
