@@ -2094,6 +2094,7 @@ mod tests {
 
     crate::declare_pool!(static COLD_TEST: Pool<Box<ColdItem>> = PoolSpec::new("t_cold"););
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn cold_box_is_8_bytes_and_uses_pool() {
         assert_eq!(std::mem::size_of::<ColdBox<ColdItem>>(), 8);

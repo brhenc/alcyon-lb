@@ -823,7 +823,8 @@ pub fn decode_integer(prefix_bits: u8, src: &[u8], offset: &mut usize) -> Result
             if val > (u32::MAX as usize).checked_shr(shift).unwrap_or(0) {
                 return Err(H2Error::CompressionError);
             }
-            result += val << shift;
+            // (`usize` has 32 bits on some systems: the sum can pass them although `val` does not.)
+            result = result.checked_add(val << shift).ok_or(H2Error::CompressionError)?;
         }
         shift = (shift + 7).min(35);
 
@@ -1363,7 +1364,7 @@ mod tests {
         }
         for (src, want) in [
             (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x0f][..], Some(127 + (15 << 28))),
-            (&[0x7f, 0x84, 0xff, 0xff, 0xff, 0x0f], Some((1 << 32) + 3)),
+            (&[0x7f, 0x84, 0xff, 0xff, 0xff, 0x0f], usize::try_from((1u64 << 32) + 3).ok()),
             (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x10], None),
             (&[0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], None),
             (&[0x7f, 0x80, 0x80], None),
