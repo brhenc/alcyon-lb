@@ -22,10 +22,7 @@ struct Kw {
     words: Vec<&'static str>,
 }
 
-/// The keyword table (`cli_usage.txt`, admin level): the words of each command name
-/// (up to `PREFIX_WORDS`), in the order the commands register.
-/// Used by `CliLevel::required_for` to decide whether a command is recognized at all.
-/// The words are the prefix of the usage line, not the full command name.
+/// The commands of `cli_usage.txt`, in the order they register.
 fn table() -> Vec<Kw> {
     include_str!("cli_usage.txt")
         .lines()
@@ -34,7 +31,7 @@ fn table() -> Vec<Kw> {
             // `{..}`, `(..)`) or the `:` that starts the description.
             let words = usage
                 .split_whitespace()
-                .take_while(|w| *w != ":" && !w.starts_with(['[', '<', '{', '(', '@', '{']))
+                .take_while(|w| *w != ":" && !w.starts_with(['[', '<', '{', '(', '@']))
                 .take(PREFIX_WORDS)
                 .collect();
             Kw { usage, words }
@@ -42,27 +39,18 @@ fn table() -> Vec<Kw> {
         .collect()
 }
 
-/// Whether `cmd` is recognized at all by Alcyon' stats socket dispatch: either
-/// matched by one of the explicit operator/user lists in `required_for` (which
-/// short-circuit before this check) or present in the usage list keyword table
-/// (`cli_usage.txt`, admin level). The builtins handled by `applet.rs`''
-/// own dispatch branches (`user`, `operator`, `prompt`, `quit`, `help'
-/// `_getsocks`, `debug dev ...`, `set var ...`, `show events`,'
-/// `set anon`, `set severity-output`, `set timeout`) are already covered by'
-/// those lists; this check covers everything else that appears in the usage list.`
+/// What the socket answers although the usage list has no line for it.
+const UNLISTED: [&str; 9] = [
+    "_getsocks", "expert-mode", "experimental-mode", "mcli-debug-mode", "set var", "debug dev", "shutdown session backend",
+    "set ssl crypto-provider", "show ssl crypto-provider",
+];
+
+/// Whether `cmd` names a command: what a level that may not run it is told, `Permission
+/// denied` or the list of commands. Never asked for a command the level may run.
 pub fn is_recognized(cmd: &str) -> bool {
-    let kws = table();
     let args: Vec<&str> = cmd.split_whitespace().collect();
-    for kw in kws {
-        if args.len() < kw.words.len() {
-            continue;
-        }
-        let matched = kw.words.iter().enumerate().all(|(i, w)| args[i] == *w);
-        if matched {
-            return true;
-        }
-    }
-    false
+    UNLISTED.iter().any(|c| c.split(' ').eq(args.iter().copied().take(c.split(' ').count())))
+        || table().iter().any(|kw| !kw.words.is_empty() && args.starts_with(&kw.words))
 }
 
 /// The heading `help` prints (`cli_gen_usage_msg` with `ishelp` set).

@@ -563,12 +563,12 @@ impl CliLevel {
     /// The level a command needs, measured on `HAProxy` 3.5-dev8 by running each at every
     /// level. Commands not listed here are admin-only, as most of HAProxy's are.
     #[must_use]
-    pub fn required_for(cmd: &str) -> Option<Self> {
+    pub fn required_for(cmd: &str) -> Self {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         // What a ring holds: more than its name and size. (One entry of a table needs the same
         // level, but only after the table and key checks: `show_table_key` asks for it.)
         if is("show events") && cmd.split_whitespace().nth(2).is_some() {
-            return Some(Self::Operator);
+            return Self::Operator;
         }
         for p in [
             "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
@@ -581,7 +581,7 @@ impl CliLevel {
             "debug dev loop", "debug dev write", "debug dev delay", "debug dev log",
         ] {
             if is(p) {
-                return Some(Self::User);
+                return Self::User;
             }
         }
         for p in [
@@ -589,35 +589,13 @@ impl CliLevel {
             "show errors", "operator", "set table", "clear table", "show ssl ca-file", "show ssl crl-file",
         ] {
             if is(p) {
-                return Some(Self::Operator);
+                return Self::Operator;
             }
         }
         if cmd == "clear counters" {
-            return Some(Self::Operator);
+            return Self::Operator;
         }
-        // Anything else is admin-only unless it is one of the known operator/user
-        // commands above; but an unrecognized command must get `None` so that the
-        // dispatch can answer with the usage list instead of `Permission denied`.
-        // HAProxy finds unknown commands via cli_find_kw before checking access level.
-        // The usage list is the source of truth for "recognized"; the builtins
-        // handled by `applet.rs`'s own dispatch branches (`user`, `operator`,
-        // `prompt`, `quit`, `help`, `_getsocks`, `debug dev ...`, `set var ...`,
-        // `show events`, `set anon`, `set severity-output`, `set timeout`) are
-        // already covered by the explicit lists above.
-        // The builtins handled by `applet.rs`'s own dispatch branches that are not in either explicit list:
-        if cmd == "_getsocks" || cmd == "expert-mode" || cmd.starts_with("expert-mode ")
-            || cmd == "experimental-mode on" || cmd == "experimental-mode off"
-            || cmd.starts_with("set var ") || cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")
-            || cmd.starts_with("shutdown sessions backend ") || cmd.starts_with("shutdown session backend ")
-            || cmd == "set ssl crypto-provider" || cmd.starts_with("set ssl crypto-provider ")
-            || cmd == "show ssl crypto-provider"
-            || cmd == "set maxconn backend" || cmd.starts_with("set maxconn backend ") {
-            return Some(Self::Admin);
-        }
-        if crate::cli_unknown::is_recognized(cmd) {
-            return Some(Self::Admin);
-        }
-        None
+        Self::Admin
     }
 }
 
@@ -1242,19 +1220,13 @@ impl CliApplet {
             self.is_done = true;
             return;
         }
-        // Command lookup happens before the access-level check (src/cli.c
-        // `cli_parse_request`): a command that is not recognized answers with the
-        // usage list, whatever the level. `required_for` returns `None` for those.
-        let lvl = CliLevel::required_for(cmd);
-        if lvl.is_none() {
-            self.unknown_command(cmd);
-            return;
-        }
-        let lvl = lvl.unwrap();
         if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
             // The expert check comes before the level check (src/cli.c:907), whatever the level.
             self.finish_err("This command is restricted to expert mode only.");
-        } else if self.level < lvl {
+        } else if self.level < CliLevel::required_for(cmd) && !crate::cli_unknown::is_recognized(cmd) {
+            // The command is looked up before its level is checked (`cli_parse_request`).
+            self.unknown_command(cmd);
+        } else if self.level < CliLevel::required_for(cmd) {
             // `cli_parse_show_cafile` and its CRL twin fail without a word of their own.
             let shows = ["show ssl ca-file", "show ssl crl-file"].iter().any(|c| cmd.starts_with(c));
             self.finish_err(if shows { "Can't allocate memory!" } else { "Permission denied" });

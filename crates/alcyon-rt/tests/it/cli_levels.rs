@@ -213,7 +213,7 @@ fn start_at_level(level: &str) -> Daemon {
 
 /// T281_ORACLE: unknown commands on a `level user` or `level operator` socket answer the
 /// usage list (`Unknown command: ...`), not `Permission denied`, like the oracle. Expected
-/// bytes were measured on the oracle (`HAProxy` 3.6-dev1, 2026-01-17).
+/// bytes were measured on the oracle (`HAProxy` 3.6-dev1, 2026-12-26).
 #[test]
 fn unknown_commands_at_lower_levels() {
     let mut d = start_at_level("user");
@@ -276,4 +276,3 @@ fn unknown_commands_at_operator_level() {
 
     common::stop(&mut d.child);
 }
-
