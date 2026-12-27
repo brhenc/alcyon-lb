@@ -135,3 +135,4 @@ start,method,commit,duration_min,new_findings,note
 2026-12-26 22:25,vv-battery,f543c5933,70,VV-64,"tools/battery/run.sh on devtest7, 60 s per scenario, vs HAProxy 3.6-dev1; the flood scenario repeated 6 x 60 s on both and 8 x 60 s with the fix"
 2026-12-27 00:16,redteam,9db3b524a,8,0,"T622 audit: damaged and random input against a debug build (overflow checks on): 413000 CLI commands (8 seeds x 50 s), 143000 client connections with about 11000 rules (8 x 45 s), 60000 server, check, agent, SPOE and DNS exchanges (8 x 40 s). No panic"
 2026-12-27 00:30,review,6b8c68e5e,12,VV-65;VV-66,"T357: every allocation outside tests whose size is not a constant (318 sites; alcyon-config and alcyon-h1-sys left out), and the places where outside input makes something grow"
+2026-12-27 01:14,vv-probe,f543c5933,10,VV-67,"T745: blocked and half-closed TCP connections under timeout client, server, tunnel, client-fin and server-fin, Alcyon against HAProxy 3.6-dev1"
