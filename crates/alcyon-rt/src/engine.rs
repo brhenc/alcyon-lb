@@ -5700,6 +5700,7 @@ fn account_stream<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table) {
 #[inline(never)]
 fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxies: &'a crate::table::Table, rows: R) {
     use crate::statcnt::Write as _;
+    use crate::txn::Mark;
     let w = rows.w();
     let http = s.facts().mode == Mode::Http;
     // `show info` `CumStreams`: `HAProxy` makes a stream for a TCP session at once, and for
@@ -5713,7 +5714,7 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     let bytes_in = s.parts().cc.conn.bytes_in;
     let l = &s.core().strm.log;
     let term = term_state(s);
-    let routed = !http || (l.request.is_some() && (!matches!(&term, b"PR" | b"LR") || s.core().flags.has(sess_flags::BE_REJECTED)));
+    let routed = !http || (l.request.is_some() && (!matches!(&term, b"PR" | b"LR") || s.core().flags.has(sess_flags::BE_REJECTED) || l.connect.is_some()));
     let status = stream_status(s.core(), s.facts().mode);
     // Classified once for the frontend, backend and server rows.
     let class = crate::statcnt::status_class(status);
@@ -5735,6 +5736,13 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     let tr = if t_data >= 0 { t_data - t_connect } else { -1 };
     let ta = l.ms(Some(crate::txnlog::loop_now()));
     let answered = s.core().strm.log.data.is_some();
+    // The server's row counts what the server answered, whatever the rules made of it
+    // (`http_wait_for_response`).
+    let srv_class = match s.core().strm.log.srv_status {
+        0 => class,
+        st => crate::statcnt::status_class(i64::from(st)),
+    };
+    let mark = s.core().strm.txn.as_ref().map_or(Mark::Plain, |t| t.mark);
     // The request's body was shorter than its rules announced; whether none of it was sent.
     let short = |s: &S| s.core().strm.txn.as_ref().filter(|t| t.req_len_long == crate::txn::LongLen::Short).map(|t| t.req_body_dropped);
     let srv_idx = s.route().target_server_idx.filter(|_| routed);
@@ -5799,17 +5807,23 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
         add_out_diffs(w, c, out);
         if http && (!server || answered) && !keepalive_lost {
             w.add(&c.req_tot, 1);
-            w.add(&c.hrsp[class], 1);
+            w.add(&c.hrsp[if server { srv_class } else { class }], 1);
         }
         // Which side's fault, as `HAProxy`'s termination code counts it (measured on
-        // 3.5-dev8-885761-29: `SH` adds two to `eresp`, `sH` one, `SD` one to `eresp` and
-        // one to `srv_abrt`, `sD` one to `srv_abrt`, `PH` two to `eresp`). A client that
-        // leaves counts one, but for `CC` (T227; 3.6-dev1, T693).
+        // 3.6-dev1: `SH` adds two to `eresp`, `PH` and `sH` one, `SD` one to `eresp` and one
+        // to `srv_abrt`, `sD` one to `srv_abrt`). A client that leaves counts one, but for
+        // `CC` (T227; 3.6-dev1, T693). Where the code does not tell, the
+        // transaction's mark does. A timeout after the head (`wait-for-body`) is no failed response.
         // A request lost on a kept server connection, closed or reset alike: one of each.
         let (abrt_cli, abrt_srv, eresp) = match &term {
             _ if keepalive_lost => (0, 1, 1),
-            b"SH" | b"PH" => (0, 0, 2),
-            b"sH" => (0, 0, 1),
+            b"SH" => (0, 0, if mark == Mark::RspBroken { 1 } else { 2 }),
+            b"PH" | b"PD" => match mark {
+                Mark::RspRefused => (0, 0, 0),
+                Mark::RspCut => (0, 0, 2),
+                _ => (0, 0, u64::from(term == *b"PH" || mark == Mark::RspBroken)),
+            },
+            b"sH" => (0, 0, u64::from(!answered)),
             b"SD" => (0, 1, 1),
             b"sD" => (0, 1, 0),
             b"CC" => (0, 0, 0),
@@ -7300,6 +7314,11 @@ fn open_quic_bind(
     if let Some(n) = config.global.as_ref().and_then(|g| g.quic_retry_threshold) {
         qc.retry_threshold = n;
     }
+    // Every thread gets the same share, rounded up (`quic_stateless_reset_rate_init`).
+    if let Some(n) = config.global.as_ref().and_then(|g| g.quic_reset_rate) {
+        qc.reset_rate = n;
+    }
+    qc.reset_rate = qc.reset_rate.div_ceil(u32::try_from(crate::stats::NBTHREAD.load(Ordering::Relaxed)).unwrap_or(1).max(1));
     // T525: the transport parameters sent to a client. `max_streams_bidi` is the
     // smaller of `max-concurrent` and `max-total` (`quic_transport_params_init`).
     let g = config.global.as_ref();
@@ -8872,6 +8891,9 @@ impl Engine {
     let _ = crate::statcnt::now_ms();
     configure_maxconn(config);
     configure_rate_limits(config);
+    if let Some(g) = config.global.as_ref() {
+        crate::privileged_ports::configure(g.reject_privileged_tcp, g.reject_privileged_quic);
+    }
     // The `http-hardening` profiles: the implicit `untrusted`, `trusted` and `basic-web`
     // first (so a bind that names one of them has a stable index), then the declared
     // sections in order.
@@ -13154,6 +13176,13 @@ fn res_sample_may_change(expr: &Expr, rep: &[u8]) -> bool {
     }
 }
 
+/// Whether a fetch parses the response's head (`smp_prefetch_htx`): in `mode http`, its sample
+/// may still change while there is none.
+fn reads_response_head(fetch: &str) -> bool {
+    !matches!(fetch, "capture.res.hdr" | "res.timer.hdr" | "res.comp" | "res.comp_algo" | "res.cache_hit" | "res.cache_name")
+        && matches!(crate::rule_exprs::response_part(fetch), Some("HTTP response" | "HTTP response headers"))
+}
+
 /// `tcp-response content` rules in TCP mode, as `tcp_inspect_response` (`src/tcp_rules.c`)
 /// runs them over the response received so far. They decide once a rule accepts or
 /// rejects, or all have run; a condition on response data that may still grow and does
@@ -16696,7 +16725,7 @@ impl EngineDispatcher<'_> {
         };
 
         if let Some(status) = txn.error.take() {
-            if txn.quiet {
+            if txn.mark == crate::txn::Mark::Quiet {
                 // Nothing is written back; the empty reply ends the transaction and closes.
                 entry.sess.write_reply_with(b"", false);
                 entry.sess.strm.log.status = Some(status);
@@ -17449,9 +17478,10 @@ impl EngineDispatcher<'_> {
                 txn.srv_reusable = false;
                 txn.close_after = true;
                 txn.aborted = true;
+                txn.mark = crate::txn::Mark::RspBroken;
                 entry.sess.srv_state = ScState::Error;
                 entry.sess.ending.get_or_insert(crate::proxy::Ending::ServerAbort);
-                entry.sess.strm.log.term = Some(*b"PH");
+                entry.sess.strm.log.term = Some(*b"PD");
                 for_tracked(proxies, &entry.sess, |data| data.count_fail());
                 return;
             }
@@ -17518,9 +17548,14 @@ impl EngineDispatcher<'_> {
                     return;
                 }
                 if status == 502 {
-                    // The server ended the connection before its response head: `SH`; an h2
-                    // server's malformed head: `PH`, as `HAProxy` logs it.
-                    entry.sess.strm.log.term = Some(if bad { *b"PH" } else { *b"SH" });
+                    // The server ended the connection before its response head: `SH`; within
+                    // it, or an h2 server's malformed head: `PH`, as `HAProxy` logs it. Each is a
+                    // failed response and a failed connection: two.
+                    let malformed = bad || !entry.sess.core.rep.is_empty();
+                    if malformed {
+                        txn.mark = crate::txn::Mark::RspCut;
+                    }
+                    entry.sess.strm.log.term = Some(if malformed { *b"PH" } else { *b"SH" });
                 }
                 entry.sess.rep.clear();
                 reply_error(entry, proxies, status, step_emit);
@@ -19122,6 +19157,9 @@ impl EngineDispatcher<'_> {
                     },
                 );
                 entry.sess.rep.clear();
+                // A head that does not fit is one that cannot be parsed.
+                entry.sess.strm.log.term.get_or_insert(*b"PH");
+                entry.sess.strm.log.bytes_from_server = 0;
                 reply_error(entry, proxies, 502, step_emit);
             }
             return;
@@ -19889,6 +19927,8 @@ impl EngineDispatcher<'_> {
             cur_max_retries: Some(entry.sess.core.max_retries),
             res_version: Some(&proto_version),
             res_body: has_wait.then_some(res_body.as_slice()),
+            // (The framing of a chunked body counts here, which `HAProxy` has taken out.)
+            res_len: entry.sess.core.strm.txn.as_ref().filter(|t| t.rsp_htx != crate::txn::HTX_NONE).map(|t| t.rsp_htx + body_in_buf as u64),
             unique_id: entry.sess.core.strm.log.unique_id.as_deref(),
             accept_date: Some(entry.sess.core.strm.log.date()),
             stream: Some(stream_facts::<false>(&entry.sess, Some(status), order.iter().any(|&px| proxies[px].rules.res_stream))),
@@ -19960,6 +20000,10 @@ impl EngineDispatcher<'_> {
         let mut rejected = false;
         // The TTL of the RST a `tcp-response content silent-drop rst-ttl <n>` asked for.
         let mut rejected_ttl: Option<u8> = None;
+        // `tcp-response content close` before the response, and whether the rules decided on one.
+        let (mut tcp_closed, mut tcp_seen) = (false, false);
+        // Whether one of their conditions read its head: the transaction has a status then.
+        let head_read = std::cell::Cell::new(false);
         // Where a `wait-for-body` holds the response: the list and the rule, and until when.
         let mut held: Option<crate::txn::RspWait> = None;
         // `use-large-buffer`: the large buffer that takes the response buffer's place, once the
@@ -19972,38 +20016,58 @@ impl EngineDispatcher<'_> {
             RES_LOG_LEVEL.set(entry.sess.core.strm.log.log_level);
         }
         let failed: Option<ResStop> = 'rules: {
-            // 0. Apply be.tcp_res_content_rules. They run before the response is analysed
-            // as HTTP (`AN_RES_INSPECT` ahead of `AN_RES_WAIT_HTTP`), so its status and
-            // headers are not there to fetch until they are done.
-            CURRENT_RES_STATUS.set(0);
+            // 0. Apply be.tcp_res_content_rules, as `tcp_inspect_response` does: first on the
+            // empty response, when the server connection is made (here, once the head is in:
+            // the verdict is the same). With no `inspect-delay` that pass is the last one. With
+            // one, a condition the response can still change makes them start again on what has
+            // come, or on nothing if the delay was over before the head came.
             let tcp_stop = 'tcp: {
             // Copied only for a backend that has the rules (S7: a copy per response).
-            // The headers are out of their fetches' sight while the `tcp-response` rules run.
-            let tcp_ctx = (resume.is_none() && !proxies[be_idx].tcp_res_content_rules.is_empty()).then(|| alcyon_sample::PhaseCtx { res_version: None, res_htx: None, ..ctx.clone() });
-            // `tcp-response inspect-delay` runs from the first pass over the head; with none,
-            // the rules cannot wait (`tcp_inspect_response`).
-            let inspect_exp = inspect_wait.map(|w| w.deadline).or_else(|| {
-                proxies[be_idx].tcp_res_inspect_delay.map(|d| now.add(u32::try_from(d.as_millis()).unwrap_or(u32::MAX)))
-            });
+            let has_tcp_rules = resume.is_none() && !proxies[be_idx].tcp_res_content_rules.is_empty();
+            let delay = proxies[be_idx].tcp_res_inspect_delay.map(|d| u32::try_from(d.as_millis()).unwrap_or(u32::MAX));
+            let waited = tr.map_or(0, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
+            let inspect_exp = inspect_wait.map(|w| w.deadline).or_else(|| delay.map(|d| now.add(d.saturating_sub(waited))));
+            let mut seen = inspect_wait.is_some();
+            let mut over = !seen && delay.is_none();
+            'pass: while has_tcp_rules {
+            tcp_seen = seen;
+            CURRENT_RES_STATUS.set(if seen { status } else { 0 });
+            let tcp_ctx = if seen {
+                ctx.clone()
+            } else {
+                alcyon_sample::PhaseCtx { res_version: None, res_htx: None, res_body: None, res_len: Some(0), ..ctx.clone() }
+            };
+            let tcp_ctx = &tcp_ctx.as_ctx();
             // A server that closed after its response does not end the wait: measured, the
             // response still waits for the whole delay.
-            let inspect_final = rep_full || srv_timed_out || inspect_exp.is_none_or(|exp| exp.is_expired(now));
-            for (rule, rc, tcp_ctx) in tcp_ctx.iter().flat_map(|c| proxies[be_idx].tcp_res_content_rules.iter().zip(&proxies[be_idx].rules.tcp_res_content).map(move |(r, rc)| (r, rc, c))) {
-                let tcp_ctx = &tcp_ctx.as_ctx();
+            let inspect_final = over || (seen && (rep_full || srv_timed_out || inspect_exp.is_none_or(|exp| exp.is_expired(now))));
+            for (rule, rc) in proxies[be_idx].tcp_res_content_rules.iter().zip(&proxies[be_idx].rules.tcp_res_content) {
                 let matches = match &rc.cond {
                     None => true,
                     Some(cond) => {
                         let res = cond.eval_terms(&proxies[be_idx].acls, |expr, negated| {
                             if expr.fetch_name == "wait_end" && !inspect_final {
+                                return crate::proxy::AclEvalResult::MissingData;
+                            }
+                            let matched = expr.eval(registry, tcp_ctx);
+                            let reads_head = reads_response_head(&expr.fetch_name);
+                            head_read.set(head_read.get() || (seen && reads_head));
+                            // `res.len` changes for as long as more can come.
+                            if !matched && !inspect_final && (expr.fetch_name == "res.len" || (reads_head && !seen)) {
                                 crate::proxy::AclEvalResult::MissingData
-                            } else if expr.eval(registry, tcp_ctx) != negated {
+                            } else if matched != negated {
                                 crate::proxy::AclEvalResult::Matched
                             } else {
                                 crate::proxy::AclEvalResult::NotMatched
                             }
                         });
                         if res == crate::proxy::AclEvalResult::MissingData {
-                            // Held until the delay is over: the rules start again then.
+                            if !seen {
+                                over = delay.is_some_and(|d| waited >= d);
+                                seen = !over;
+                                continue 'pass;
+                            }
+                            // Held for more of it, or until the delay is over.
                             held = Some(crate::txn::RspWait { list: 0, rule: 0, deadline: inspect_exp.unwrap_or(Tick::ETERNITY), inspect: true });
                             break 'tcp true;
                         }
@@ -20018,13 +20082,25 @@ impl EngineDispatcher<'_> {
                         entry.sess.core.strm.log.last_rule = rule.line.get();
                         break;
                     }
-                    // `close` is terminal and drops the response like `reject` here (the mode
-                    // that reaches this loop is not the `mode tcp` one, whose close is the
-                    // RST-server / clean-client of Step 3.45); this path does not count a deny.
-                    alcyon_config::TcpResAction::Reject | alcyon_config::TcpResAction::SilentDrop
-                    | alcyon_config::TcpResAction::Close => {
+                    // `close` ends the server connection: before the response there is none
+                    // (502), and one that has come goes on.
+                    alcyon_config::TcpResAction::Close => {
+                        entry.sess.core.strm.log.last_rule = rule.line.get();
+                        if seen {
+                            break;
+                        }
+                        tcp_closed = true;
+                        break 'tcp true;
+                    }
+                    alcyon_config::TcpResAction::Reject => {
                         entry.sess.core.strm.log.last_rule = rule.line.get();
                         rejected = true;
+                        break 'tcp true;
+                    }
+                    alcyon_config::TcpResAction::SilentDrop => {
+                        entry.sess.core.strm.log.last_rule = rule.line.get();
+                        rejected = true;
+                        rejected_ttl = Some(0);
                         break 'tcp true;
                     }
                     // `silent-drop rst-ttl <n>`: the client connection is reset with the TTL.
@@ -20103,6 +20179,8 @@ impl EngineDispatcher<'_> {
                         }
                     }
                 }
+            }
+            break;
             }
             false
             };
@@ -20349,8 +20427,28 @@ impl EngineDispatcher<'_> {
             }
             _ => (Vec::new(), false),
         };
-        if rejected {
+        if rejected || tcp_closed {
             entry.sess.core.rep.clear();
+            // No response for the log and the counters, but for the bytes the rules saw.
+            let strm = &mut entry.sess.core.strm;
+            let status = if head_read.get() { status } else { 0 };
+            (strm.log.status, strm.log.srv_status, strm.log.data) = (Some(status).filter(|&st| st > 0), 0, None);
+            strm.log.bytes_from_server = 0;
+            if let Some(txn) = strm.txn.as_mut() {
+                txn.status = status;
+                if tcp_seen && txn.rsp_htx != crate::txn::HTX_NONE {
+                    txn.rsp_htx += body_in_buf as u64;
+                    strm.log.bytes_from_server = txn.rsp_htx;
+                }
+            }
+            if tcp_closed {
+                entry.sess.strm.log.term.get_or_insert(*b"SH");
+                if let Some(txn) = entry.sess.strm.txn.as_mut() {
+                    txn.mark = crate::txn::Mark::RspBroken;
+                }
+                reply_error(entry, proxies, 502, step_emit);
+                return;
+            }
             if let Some(txn) = entry.sess.core.strm.txn.as_mut() {
                 txn.close_after = true;
                 txn.aborted = true;
@@ -20366,6 +20464,12 @@ impl EngineDispatcher<'_> {
                 proxies[entry.route.backend_idx.min(proxies.len() - 1)].counters().denied_req.fetch_add(1, Ordering::Relaxed);
                 entry.sess.cli_state = ScState::Closed;
                 entry.sess.srv_state = ScState::Closed;
+            } else {
+                entry.sess.strm.log.term.get_or_insert(*b"PD");
+                if let Some(txn) = entry.sess.strm.txn.as_mut() {
+                    txn.mark = crate::txn::Mark::RspRefused;
+                }
+                count_denied_resp(proxies, entry);
             }
             return;
         }
@@ -20402,8 +20506,12 @@ impl EngineDispatcher<'_> {
                     p.emit(entry, proxies, *emit);
                 }
             }
-            // A rule refused or could not rewrite the server's response: `PH`.
+            // A rule refused or could not rewrite the server's response: `PH`, and no failure
+            // of the server's.
             entry.sess.strm.log.term.get_or_insert(*b"PH");
+            if let Some(t) = entry.sess.strm.txn.as_mut().filter(|_| !malformed) {
+                t.mark = crate::txn::Mark::RspRefused;
+            }
             // `%B` stays the server's message as it was received: its head and the body
             // that came with it (measured: 51 for `200`, `content-length: 2`, `ok`), not
             // the reply that replaces it (`HttpTxn::response_sent` skips a local one).
@@ -20542,6 +20650,12 @@ impl EngineDispatcher<'_> {
         note_response_head_write();
         let (out, end) = write_res_head(h, &proto_version, status, &status_msg);
         out.put(&mut entry.sess.rep, total_hdr_len, end);
+        // `set-status` changes what is logged and what the proxies count (`txn->status`); the
+        // server's own is `srv_status`.
+        entry.sess.core.strm.log.status = Some(status);
+        if let Some(t) = entry.sess.core.strm.txn.as_mut() {
+            t.status = status;
+        }
         set_rsp(entry);
     }
 

@@ -652,7 +652,7 @@ pub(crate) fn parse_global_directive(
         // `cfg_parse_quic_tune_setting` (src/cfgparse-quic.c, QUIC oracle 3.5-dev7): one
         // argument, `atoi` into an `unsigned int`, at least 1. So `-1` is 4294967295 and
         // `abc` is refused. Reaches `QuicEndpoint`'s Retry policy through `QuicConfig`.
-        "tune.quic.fe.sec.retry-threshold" => {
+        "tune.quic.fe.sec.retry-threshold" | "tune.quic.sec.stateless-reset-rate" => {
             if let Some(extra) = tokens.get(2) {
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{}' cannot handle unexpected argument '{}'.", kw.text, extra.text)));
             }
@@ -661,7 +661,27 @@ pub(crate) fn parse_global_directive(
             if n < 1 {
                 return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects a positive integer.", kw.text)));
             }
-            global.quic_retry_threshold = Some(u64::from(n));
+            if kw.text == "tune.quic.sec.stateless-reset-rate" {
+                global.quic_reset_rate = Some(n);
+            } else {
+                global.quic_retry_threshold = Some(u64::from(n));
+            }
+            Ok(())
+        }
+        // `cfg_parse_reject_privileged_ports` (src/cfgparse-global.c): what follows the value is
+        // ignored. Reaches `Listener::accept` and `QuicListener::recv_batch` through
+        // `privileged_ports`.
+        "harden.reject-privileged-ports.tcp" | "harden.reject-privileged-ports.quic" => {
+            let on = match tokens.get(1).map(|t| t.text.as_str()) {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return Err(ConfigError::new(kw.line, kw.col, format!("'{}' expects either 'on' or 'off'.", kw.text))),
+            };
+            if kw.text.ends_with(".tcp") {
+                global.reject_privileged_tcp = Some(on);
+            } else {
+                global.reject_privileged_quic = Some(on);
+            }
             Ok(())
         }
         // `cfg_parse_quic_tune_setting`, as above (T525). Reach `QuicConfig` (the transport
@@ -721,7 +741,6 @@ pub(crate) fn parse_global_directive(
         // connection, buffers, the backend side). Alcyon has nothing for them to tune: refused,
         // not parsed and dropped (AGENTS.md section 5). Listed in docs/differences.md.
         "tune.quic.mem.tx-max"
-        | "tune.quic.sec.stateless-reset-rate"
         | "tune.quic.zero-copy-fwd-send"
         | "tune.quic.fe.cc.cubic-min-losses"
         | "tune.quic.fe.cc.hystart"

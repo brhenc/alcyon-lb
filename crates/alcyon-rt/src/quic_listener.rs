@@ -1411,6 +1411,9 @@ impl QuicListener {
                 self.rx_len -= 1;
                 n += 1;
                 let Some(src) = meta.src.filter(|_| !meta.truncated) else { continue };
+                if crate::privileged_ports::refused(&src, crate::privileged_ports::QUIC) {
+                    continue;
+                }
                 #[cfg(target_os = "openbsd")]
                 if let Some((s, me)) = &self.steering {
                     let data = &self.recv_raw_bufs[i][..meta.len];
@@ -1534,17 +1537,16 @@ impl QuicListener {
             // One or two datagrams is the common case (an h3 response and an ACK): build only
             // those, not all BATCH_SIZE messages (H3-A: 1.2-2.2k instructions per h3 request).
             if count <= 2 {
-                let sent = if count == 1 { self.socket.send_batch(&[one(0)])? } else { self.socket.send_batch(&[one(0), one(1)])? };
-                total_sent += sent;
+                total_sent += if count == 1 { send_all(&self.socket, &[one(0)]).0 } else { send_all(&self.socket, &[one(0), one(1)]).0 };
                 break; // a short round, see below
             }
             let send_msgs: [DgramOut; BATCH_SIZE] = std::array::from_fn(one);
 
-            let sent = self.socket.send_batch(&send_msgs[..count])?;
+            let (sent, full) = send_all(&self.socket, &send_msgs[..count]);
             total_sent += sent;
             // A short round means the endpoint had nothing more: another round would only
             // sweep it again to hear `None`.
-            if sent < count || count < BATCH_SIZE {
+            if full || count < BATCH_SIZE {
                 break;
             }
         }
@@ -2373,6 +2375,24 @@ pub struct QuicConnection {
     pub state: alcyon_quic::QuicConnectionState,
 }
 
+/// Sends `msgs`, and says how many went and whether the socket is full. One the kernel refuses
+/// (a firewall rule, no route, port 0) is lost alone, as on a network: `sendmmsg` stops at it, and
+/// those behind it are other clients'.
+fn send_all(socket: &DgramSocket, msgs: &[DgramOut]) -> (usize, bool) {
+    let (mut at, mut sent, mut full) = (0, 0, false);
+    while at < msgs.len() && !full {
+        match socket.send_batch(&msgs[at..]) {
+            Ok(n) => {
+                at += n;
+                sent += n;
+                full = n == 0;
+            }
+            Err(_) => at += 1,
+        }
+    }
+    (sent, full)
+}
+
 #[cfg(test)]
 mod fused_backend_tests {
     use super::*;
@@ -2401,6 +2421,39 @@ mod fused_backend_tests {
                 assert_eq!(ql.recv_raw_bufs[i][..5], [u8::try_from(i).expect("small"); 5], "datagram {i} of {count}");
             }
             ql.rx_len = 0;
+        }
+    }
+
+    /// A datagram the kernel refuses to send (here to port 0) is lost alone: what was queued
+    /// behind it for other clients still goes out, in the same round, whole batches included.
+    #[test]
+    fn a_datagram_the_kernel_refuses_does_not_take_the_others_with_it() {
+        let crt = format!("{}/../../examples/certs/localhost.pem", env!("CARGO_MANIFEST_DIR"));
+        let cfg = alcyon_config::parse_config(&format!("frontend f\n  mode http\n  bind quic4@127.0.0.1:1 ssl crt {crt} alpn h3\n")).expect("parse bind");
+        let bind = alcyon_tls::tcp::from_bind_config(&cfg.frontends[0].binds[0]).expect("bind tls");
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
+        client.set_nonblocking(true).expect("nonblocking");
+        let good = client.local_addr().expect("addr");
+        let bad = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        // A packet of an unknown version is answered at once, by a Version Negotiation.
+        let mut hello = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+        hello.extend([7; 8]);
+        hello.push(8);
+        hello.extend([9; 8]);
+        hello.resize(1200, 0);
+        for mode in [alcyon_config::QuicTransportMode::Quinn, alcyon_config::QuicTransportMode::Fused] {
+            let mut ql = QuicListener::bind_for_worker_with_mode(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)), &bind, None, None, mode).expect("bind");
+            // `x`: refused, `o`: not.
+            for round in ["xo", "ox", "xxo", "oxoxo", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxoo", "x", "o"] {
+                let now = Instant::now();
+                for who in round.chars() {
+                    let _ = ql.endpoint.handle_datagram(now, if who == 'x' { bad } else { good }, None, &hello);
+                }
+                let want = round.matches('o').count();
+                assert_eq!(ql.send_batch(now).expect("the socket is fine"), want, "{round}: sent");
+                let got = std::iter::from_fn(|| client.recv(&mut [0u8; 1500]).ok()).count();
+                assert_eq!(got, want, "{round}: received");
+            }
         }
     }
 

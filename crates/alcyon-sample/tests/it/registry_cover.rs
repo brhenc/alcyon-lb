@@ -363,3 +363,20 @@ fn jwt_verify_secret_check_refuses_non_hmac_and_unknown_algorithms() {
     assert!(refused.as_deref().unwrap().contains("unknown JWT algorithm"), "{refused:?}");
     assert!(alcyon_sample::registry::check_converter_args("jwt_verify_secret", &["HS256".to_string(), "secret".to_string()]).is_none());
 }
+
+/// `res.body_len` is what has come of the body, and the announced length while nothing has.
+#[test]
+fn res_body_len_from_the_buffer_or_the_announced_length() {
+    let reg = Registry::new();
+    let fetch = reg.get_fetch("res.body_len").unwrap();
+    let hdrs = pairs(&[("Content-Length", " 12 ")]);
+    let mut buf = vec![0u8; 4096];
+    let mut slice = HtxSlice::new(&mut buf);
+    slice.push_data(b"hello").unwrap();
+    let with = |htx_slice| {
+        let phase = alcyon_sample::PhaseCtx { htx_slice, res_headers: Some(&hdrs), ..Default::default() };
+        (fetch.func)(&SampleContext { phase: &phase, live: None }, &[])
+    };
+    assert_eq!(with(Some(slice.as_ref())), Some(Sample::Sint(5)));
+    assert_eq!(with(None), Some(Sample::Sint(12)));
+}

@@ -169,6 +169,7 @@ fn stat_col(body: &str, col: &str) -> Option<String> {
         thread::sleep(Duration::from_millis(300));
         let mut s = UnixStream::connect(&sock).expect("connect stats");
         s.write_all(b"show stat\n").expect("write");
+        out.clear();
         let _ = s.read_to_string(&mut out);
         let Some(row) = out
             .lines()
@@ -190,7 +191,8 @@ fn stat_col(body: &str, col: &str) -> Option<String> {
         let Some(v) = vals.get(p) else {
             continue;
         };
-        if !v.is_empty() && *v != "L4CON" && *v != "UNK" && *v != "INI" && *v != "START" && *v != "CHECKED" {
+        // `* L7OK`: the next check runs, and its code is 0 until it ends (as in HAProxy).
+        if !v.is_empty() && !v.starts_with('*') && *v != "L4CON" && *v != "UNK" && *v != "INI" && *v != "START" && *v != "CHECKED" {
             break;
         }
     }

@@ -555,6 +555,8 @@ pub struct PhaseCtx<'a> {
     pub res_htx: Option<&'a dyn ResHead>,
     pub res_status: Option<u16>,
     pub res_body: Option<&'a [u8]>,
+    /// `res.len` in `mode http`: the head as `HAProxy` holds it and the body so far.
+    pub res_len: Option<u64>,
     pub fe_id: Option<u32>,
     pub fe_name: Option<&'a str>,
     pub be_id: Option<u32>,
@@ -733,6 +735,7 @@ impl PhaseCtx<'_> {
         res_htx: None,
         res_status: None,
         res_body: None,
+        res_len: None,
         fe_id: None,
         fe_name: None,
         be_id: None,
@@ -1432,6 +1435,23 @@ pub trait ProxyState: std::fmt::Debug {
 
 /// A sample fetch implementation.
 pub type FetchFn = fn(&SampleContext, &[String]) -> Option<Sample>;
+
+/// `res.body_len` and `res.body_size`.
+fn response_body_len(ctx: &SampleContext, _args: &[String]) -> Option<Sample> {
+    if let Some(h) = ctx.htx_slice() {
+        let bl = h.body_len();
+        if bl > 0 {
+            return Some(Sample::Sint(len_to_sint(bl)));
+        }
+    }
+    if let Some(b) = ctx.res_body {
+        return Some(Sample::Sint(len_to_sint(b.len())));
+    }
+    if let Some(cl) = get_res_header(ctx, "content-length") {
+        return cl.trim().parse::<i64>().ok().map(Sample::Sint);
+    }
+    None
+}
 
 /// A sample converter implementation.
 pub type ConvFn = fn(Sample, &[String]) -> Option<Sample>;
@@ -3895,35 +3915,23 @@ impl Registry {
             },
         });
 
-        let response_body_len_fetch: FetchFn = |ctx, _args| {
-            if let Some(h) = ctx.htx_slice() {
-                let bl = h.body_len();
-                if bl > 0 {
-                    return Some(Sample::Sint(len_to_sint(bl)));
-                }
-            }
-            if let Some(b) = ctx.res_body {
-                return Some(Sample::Sint(len_to_sint(b.len())));
-            }
-            if let Some(cl) = get_res_header(ctx, "content-length") {
-                return cl.trim().parse::<i64>().ok().map(Sample::Sint);
-            }
-            None
-        };
         self.register_fetch(FetchDesc {
             name: "res.len",
             out_type: SampleType::Sint,
-            func: response_body_len_fetch,
+            func: |ctx, args| match ctx.res_len {
+                Some(n) => Some(Sample::Sint(i64::try_from(n).unwrap_or(i64::MAX))),
+                None => response_body_len(ctx, args),
+            },
         });
         self.register_fetch(FetchDesc {
             name: "res.body_size",
             out_type: SampleType::Sint,
-            func: response_body_len_fetch,
+            func: response_body_len,
         });
         self.register_fetch(FetchDesc {
             name: "res.body_len",
             out_type: SampleType::Sint,
-            func: response_body_len_fetch,
+            func: response_body_len,
         });
 
         // The byte counters (`smp_fetch_bytes`, src/sample.c): `bytes_in` and `req.bytes_in`

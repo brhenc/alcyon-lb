@@ -497,6 +497,7 @@ in HAProxy).
 | `timeout client-fin`, `timeout server-fin` in `mode http` | accepted | **refused at load** (they work in `mode tcp`) | remove them; half-closed clients wait for `timeout client` (T349) |
 | `tcp-request inspect-delay` + `tcp-request content accept if { req.proto_http }` (or `req.len`, `req.payload`) when the first segment is short | waits for more data up to the inspect delay | implemented (C0236): a fetch that may still change is a MISS until the delay expires; `req.proto_http` parses a complete buffered head in TCP mode | — |
 | A content `reject` after the inspect delay | FIN after the inspect delay | FIN at the inspect delay (C0236) | — |
+| `tcp-response content` in `mode http`: when a rule that needs no response decides (`reject`, `close`) | as soon as the server connection is made | when the response head has come, with the same verdict; a server that never answers gives a 504 (T760) | — |
 | Upload that stalls behind a server's whole response (HTTP/1) | logged `cL--` at `timeout client`, the connection closed at the end of a second one | logged the same, closed at the end of the first (VV-9) | none needed |
 | A client's FIN while the server has not answered | `timeout server` goes on from where it was | it starts again (the end comes up to the time already waited later) | none needed |
 | HTTP/1 text, a part of the preface's length, on a `proto h2` bind | no answer, closed at the end of the timeout | closed at once (VV-5) | none needed |
@@ -1084,6 +1085,11 @@ allowed one short.
 `max-concurrent` above 100 still queues at 100 on the `mux` path (`mux_h3::MAX_CONCURRENT`).
 The `quic_enabled` fetch still answers `false` whatever `tune.quic.listen` says.
 
+Packets of no connection are answered as HAProxy answers them (T759, fused transport): a Version
+Negotiation, a stateless reset (at most `tune.quic.sec.stateless-reset-rate` a second). Only version 1
+is spoken and offered; HAProxy also speaks draft 29 and version 2 (RFC 9369). A stateless reset
+answers 1-RTT packets only.
+
 Refused at load, the message `'<keyword>' is not supported by Alcyon.` (global) or the bind keyword
 refusal (bind): Alcyon has nothing for them to tune (quinn-proto's congestion controller, pacing, GSO
 and socket-per-connection are not exposed).
@@ -1095,7 +1101,7 @@ and socket-per-connection are not exposed).
 | `tune.quic.fe.sock-per-conn` | a UDP socket per connection | one socket per bind and worker |
 | `tune.quic.fe.stream.data-ratio`, `tune.quic.fe.stream.rxbuf` | stream window sizing | the windows come from `tune.bufsize` (T504) |
 | `tune.quic.fe.tx.pacing`, `tune.quic.fe.tx.udp-gso` | pacing, GSO | not switchable |
-| `tune.quic.mem.tx-max`, `tune.quic.sec.stateless-reset-rate`, `tune.quic.zero-copy-fwd-send` | memory cap, reset rate limit, zero copy | not implemented |
+| `tune.quic.mem.tx-max`, `tune.quic.zero-copy-fwd-send` | memory cap, zero copy | not implemented |
 | `tune.quic.be.*` (`cc.*`, `max-idle-timeout`, `sec.glitches-threshold`, `stream.data-ratio`, `stream.max-concurrent`, `stream.rxbuf`, `tx.pacing`, `tx.udp-gso`) | QUIC to servers | no QUIC backend (T461) |
 | bind `quic-cc-algo`, `quic-socket` | congestion algorithm, socket mode | refused as before |
 

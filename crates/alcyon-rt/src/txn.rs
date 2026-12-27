@@ -2425,6 +2425,24 @@ pub enum LongLen {
     Short,
 }
 
+/// What the end of a transaction needs beyond its status. One byte: a request that is
+/// `Quiet` never had a response to count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Mark {
+    Plain,
+    /// The reply owed ([`HttpTxn::error`]) is not written: the client connection closes with
+    /// nothing sent, and the status is only logged (`HAProxy` on a request trailer section
+    /// past its cap, T281).
+    Quiet,
+    /// The rules refused the response: no failed response (`eresp`) of the server's.
+    RspRefused,
+    /// The response broke after its head had gone to the client: one.
+    RspBroken,
+    /// The response's head never came whole: a failed response and a failed connection, two.
+    RspCut,
+}
+
 /// One request and its response.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2481,9 +2499,7 @@ pub struct HttpTxn {
     /// A reply owed to the client that the byte layer could not produce itself (it has no
     /// access to the error pages): a request that failed to parse.
     pub error: Option<u16>,
-    /// That reply is not written: the client connection closes with nothing sent, and the
-    /// status is only logged (`HAProxy` on a request trailer section past its cap, T281).
-    pub quiet: bool,
+    pub mark: Mark,
     /// The response was cut short (the server went away mid-body, or a tunnel side
     /// closed): what arrived is delivered and the connection closes.
     pub aborted: bool,
@@ -2677,7 +2693,7 @@ impl HttpTxn {
             mux_drains: false,
             client_method: None,
             error: None,
-            quiet: false,
+            mark: Mark::Plain,
             aborted: false,
             ck: crate::cookie::CookieTxn::default(),
             req_htx: HTX_NONE,
@@ -3671,5 +3687,88 @@ mod tests {
             b"0\r\nsum: 2\r\n\r\n"
         );
         assert_eq!(with(0), b"0\r\nx_sum: 42\r\nx-custom: 1\r\nsum: 2\r\n\r\n");
+    }
+}
+
+#[cfg(kani)]
+mod chunk_proofs {
+    use super::{Chunk, Ext, CHUNK_SIZE_LIMIT, MAX_CHUNK_LINE, MAX_TRAILER_FIELDS, MAX_TRAILER_SECTION};
+
+    /// The states `scan` can be left in, whatever came before.
+    fn valid(c: Chunk) -> bool {
+        match c {
+            Chunk::Size { size, .. } | Chunk::SizeLf { size } => size < CHUNK_SIZE_LIMIT,
+            Chunk::Ext { size, len, .. } => size < CHUNK_SIZE_LIMIT && len <= MAX_CHUNK_LINE,
+            Chunk::Data(n) => n > 0 && n < CHUNK_SIZE_LIMIT,
+            Chunk::Trailer { len, fields } => len <= MAX_TRAILER_SECTION && fields <= MAX_TRAILER_FIELDS,
+            Chunk::TrailerName { len, fields, .. } | Chunk::TrailerValue { len, fields } | Chunk::TrailerValueLf { len, fields } => {
+                len <= MAX_TRAILER_SECTION && fields < MAX_TRAILER_FIELDS
+            }
+            Chunk::DataCr | Chunk::DataLf | Chunk::TrailerEndLf => true,
+        }
+    }
+
+    fn any_state() -> Chunk {
+        let (size, len, fields) = (kani::any(), kani::any(), kani::any());
+        let c = match kani::any_where(|k: &u8| *k < 11) {
+            0 => Chunk::Size { size, digits: kani::any() },
+            1 => Chunk::Ext { size, len, at: [Ext::Blank, Ext::BeforeName, Ext::Name][kani::any_where(|k: &usize| *k < 3)] },
+            2 => Chunk::SizeLf { size },
+            3 => Chunk::Data(size),
+            4 => Chunk::DataCr,
+            5 => Chunk::DataLf,
+            6 => Chunk::Trailer { len, fields },
+            7 => Chunk::TrailerName { len, fields, pos: kani::any(), forbidden: kani::any() },
+            8 => Chunk::TrailerValue { len, fields },
+            9 => Chunk::TrailerValueLf { len, fields },
+            _ => Chunk::TrailerEndLf,
+        };
+        kani::assume(valid(c));
+        c
+    }
+
+    /// From any valid state one byte leads to a valid state or a refusal, with no overflow and no
+    /// panic; by induction so does a body of any length. A size is exact or refused.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_byte_keeps_the_state_valid_and_the_size_exact() {
+        let (before, b): (Chunk, u8) = (any_state(), kani::any());
+        let pay0: u64 = kani::any_where(|p| *p < 1 << 62);
+        let mut pay = pay0;
+        let (used, got) = before.scan(&[b], &mut pay, false);
+        assert!(used <= 1);
+        if let Ok(Some(after)) = got {
+            assert!(used == 1 && valid(after));
+            assert!(pay - pay0 == u64::from(matches!(before, Chunk::Data(_))));
+        }
+        if let (Chunk::Size { size, .. }, Some(d)) = (before, char::from(b).to_digit(16)) {
+            let exact = u128::from(size) * 16 + u128::from(d);
+            match got {
+                Ok(Some(Chunk::Size { size: s, .. })) => assert!(u128::from(s) == exact),
+                Err(()) => assert!(exact >= 1 << 52),
+                _ => panic!("a digit goes on with the size"),
+            }
+        }
+        kani::cover!(got.is_err());
+        kani::cover!(matches!(got, Ok(None)));
+    }
+
+    /// Where the body is cut into reads changes nothing.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn a_cut_changes_nothing() {
+        const N: usize = 3;
+        let (before, data): (Chunk, [u8; N]) = (any_state(), kani::any());
+        let cut: usize = kani::any_where(|c| *c <= N);
+        let (mut p1, mut p2) = (0, 0);
+        let (n1, r1) = before.scan(&data, &mut p1, false);
+        let (n2, r2) = match before.scan(&data[..cut], &mut p2, false) {
+            (n, Ok(Some(mid))) => {
+                let (m, r) = mid.scan(&data[cut..], &mut p2, false);
+                (n + m, r)
+            }
+            end => end,
+        };
+        assert!(n1 == n2 && r1 == r2 && p1 == p2);
     }
 }

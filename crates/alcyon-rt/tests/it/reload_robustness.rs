@@ -244,7 +244,8 @@ fn a_log_forward_section_does_not_stop_a_reload() {
         assert!(got2.contains(&format!("udp-{i}\n")), "udp-{i} reached the new target: {got2:?}");
     }
     assert!(got2.contains("over-tcp"), "the tcp bind is the new worker's: {got2:?}");
-    assert_eq!(got1, "", "the stopping worker forwarded with its old configuration");
+    // Only this test's messages count: a late QUIC packet for the port's previous user may come too.
+    assert!(!got1.contains("app: "), "the stopping worker forwarded with its old configuration: {got1:?}");
 }
 
 /// A connection accepted before the stop whose first request comes after it is served,

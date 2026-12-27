@@ -179,8 +179,8 @@ fn run(order: &str, opts: &str, port: u16, feport: u16) -> String {
 }
 
 /// The stderr of a `-c` config check for a config with `hash-key <opts>` on the first
-/// server. The prefix (`'server s1' : ` in Alcyon, `'server b/s1' : ` in HAProxy) may differ,
-/// so the tests check the message text after it with `contains`.
+/// server. The tests check the message text with `contains`; `server_err_prefix` has
+/// the whole line.
 fn config_error(opts: &str) -> String {
     let cfg = config("123", opts, 18000, 18001);
     // Unique per opts: the config checks run concurrently in the same process, so a

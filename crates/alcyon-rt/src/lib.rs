@@ -43,6 +43,7 @@ pub mod cookie;
 pub mod cpu;
 pub mod crypto_provider;
 pub mod globalconn;
+pub mod privileged_ports;
 pub mod ratelimit;
 pub mod dgram;
 pub mod engine;

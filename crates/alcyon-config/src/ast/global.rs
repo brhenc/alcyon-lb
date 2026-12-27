@@ -468,6 +468,14 @@ pub struct GlobalSection {
     /// `tune.quic.fe.sec.retry-threshold`: half-open QUIC connections past which a new one
     /// is answered by a Retry; `None` is the default, 100.
     pub quic_retry_threshold: Option<u64>,
+    /// `tune.quic.sec.stateless-reset-rate`: stateless resets a second, all threads together;
+    /// `None` is the default, 1000.
+    pub quic_reset_rate: Option<u32>,
+    /// `harden.reject-privileged-ports.tcp`: whether a TCP client whose source port is 1 to
+    /// 1023 is refused; `None` is the default, no.
+    pub reject_privileged_tcp: Option<bool>,
+    /// `harden.reject-privileged-ports.quic`: the same for QUIC; `None` is the default, yes.
+    pub reject_privileged_quic: Option<bool>,
     /// `tune.quic.fe.max-idle-timeout`: milliseconds, the transport parameter sent to a QUIC
     /// client and the idle time after which the connection closes; `None` is 30 s. `0`
     /// sends none (no transport idle timeout). T525.
@@ -1084,6 +1092,9 @@ impl Default for GlobalSection {
             cookielen: Default::default(),
             max_http_hdr: Default::default(),
             quic_retry_threshold: Default::default(),
+            quic_reset_rate: Default::default(),
+            reject_privileged_tcp: Default::default(),
+            reject_privileged_quic: Default::default(),
             quic_max_idle_timeout: Default::default(),
             quic_stream_max_concurrent: Default::default(),
             quic_stream_max_total: Default::default(),

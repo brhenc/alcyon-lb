@@ -29,6 +29,8 @@ memchr = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"
+# `cfg(kani)`: the proofs (tools/kani.sh), compiled by Kani only.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 disallowed_macros = "deny"
