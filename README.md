@@ -178,6 +178,10 @@ TLS, HTTP/1 and HTTP/2, HPACK, stats, health-check and stick-table code, and man
 tasks merged in that period. That code came in mixed with the maintainers' review fixes, so it is
 credited here rather than itemised in the ledger.
 
+## Security
+
+Please report a vulnerability privately: see [SECURITY.md](SECURITY.md).
+
 ## Licence
 
 Alcyon is a derivative of HAProxy and carries its licence: GPL-2.0-or-later
