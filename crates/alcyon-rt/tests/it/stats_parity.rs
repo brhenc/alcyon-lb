@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! `show stat` after the same traffic as the reference `HAProxy` (3.5-dev8-885761-29), T165.
+//! `show stat` after the same traffic as the reference `HAProxy` (3.5-dev8-885761-29), T165, T281.
 //!
 //! The traffic, one request at a time against `frontend fe` (a `use_backend dead` for
 //! `/dead`, a redirect for `/red`, a deny for `/deny`, otherwise `backend be` with one
@@ -157,7 +157,7 @@ fn counters_after_the_reference_traffic() {
     );
     let path = std::env::temp_dir().join(format!("alcyon_t165_stat_{}.cfg", std::process::id()));
     std::fs::write(&path, cfg).expect("write config");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    let child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string()))
         .arg("-f")
         .arg(&path)
         .stdout(Stdio::null())
@@ -298,7 +298,7 @@ fn daemon(tag: &str, cfg_for: impl FnOnce(u16, u16, &std::path::Path) -> String)
     let sock = std::env::temp_dir().join(format!("alcyon_t165_{tag}_{}.sock", std::process::id()));
     let path = std::env::temp_dir().join(format!("alcyon_t165_{tag}_{}.cfg", std::process::id()));
     std::fs::write(&path, cfg_for(origin, port, &sock)).expect("write config");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
+    let child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn alcyon");
     let d = Daemon(child, path);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
@@ -344,7 +344,7 @@ fn server_failures_are_counted_as_haproxy_counts_them() {
         cols.map(|c| row[c].parse::<u64>().unwrap_or(0))
     };
     let mut before = read();
-    for (path, want) in [("/ok", [1, 0, 0, 1, 1]), ("/close", [1, 2, 0, 0, 0]), ("/cut", [1, 1, 1, 1, 1]), ("/stall", [1, 0, 1, 1, 1]), ("/garbage", [1, 2, 0, 0, 0])] {
+    for (path, want) in [("/ok", [1, 0, 0, 1, 1]), ("/close", [1, 1, 0, 0, 0]), ("/cut", [1, 1, 1, 1, 1]), ("/stall", [1, 0, 1, 1, 1]), ("/garbage", [1, 1, 0, 0, 0])] {
         exchange(port, &get(path));
         thread::sleep(Duration::from_millis(300));
         let after = read();

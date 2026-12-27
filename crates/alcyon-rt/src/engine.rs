@@ -5683,13 +5683,13 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
             w.add(&c.hrsp[class], 1);
         }
         // Which side's fault, as `HAProxy`'s termination code counts it (measured on
-        // 3.5-dev8-885761-29: `SH` adds two to `eresp`, `sH` one, `SD` one to `eresp` and
-        // one to `srv_abrt`, `sD` one to `srv_abrt`, `PH` two to `eresp`). A client that
-        // leaves counts one, but for `CC` (T227; 3.6-dev1, T693).
+        // 3.6-dev1: `SH` and `PH` add one to `eresp`, `sH` one, `SD` one to
+        // `eresp` and one to `srv_abrt`, `sD` one to `srv_abrt`). A client that
+        // leaves counts one, but for `CC` (T227; 3.6-dev1, T685).
         // A request lost on a kept server connection, closed or reset alike: one of each.
         let (abrt_cli, abrt_srv, eresp) = match &term {
             _ if keepalive_lost => (0, 1, 1),
-            b"SH" | b"PH" => (0, 0, 2),
+            b"SH" | b"PH" => (0, 0, 1),
             b"sH" => (0, 0, 1),
             b"SD" => (0, 1, 1),
             b"sD" => (0, 1, 0),
