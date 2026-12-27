@@ -82,8 +82,6 @@ rustls24-ringalcyon = { package = "rustls-ringalcyon", path = "vendor/rustls-rin
 proptest = "1.5"
 
 [workspace.lints.rust]
-# `cfg(kani)`: the proofs (tools/kani.sh), compiled by Kani only.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 unsafe_code = "warn"
 missing_docs = "allow"
 dead_code = "allow"
