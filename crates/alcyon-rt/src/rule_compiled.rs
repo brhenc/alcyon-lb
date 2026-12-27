@@ -355,6 +355,12 @@ impl Reply {
         reply
     }
 
+    /// Whether the reply is the same for every request: its formats are only text.
+    #[must_use]
+    pub fn is_fixed(&self) -> bool {
+        self.hdrs.iter().map(|(_, f)| f).chain(self.body.iter()).all(|f| f.literal.is_some())
+    }
+
     /// Whether any of the reply's formats reads the stream's measures.
     #[must_use]
     pub fn needs_stream(&self) -> bool {
@@ -395,6 +401,17 @@ impl Reply {
             b.render_into(body, ctx, registry, Some(data));
         }
     }
+}
+
+/// The answer of a `return`, `deny` or `tarpit` whose `string` and `hdr` hold no sample and no
+/// alias: the same bytes for every request, made once when the configuration is loaded (T769).
+#[derive(Debug)]
+pub struct FixedReply {
+    /// The reply as [`crate::engine`] sends one: header names in lower case.
+    pub wire: Vec<u8>,
+    pub facts: crate::txn::ReplyFacts,
+    /// The `tune.bufsize` it needs: one that does not fit is a 500.
+    pub need: usize,
 }
 
 /// The templates of a proxy's `http-error` / `errorfiles` replies, compiled.
@@ -539,6 +556,8 @@ pub struct Rule {
     /// its `error_page` when that is a template.
     pub reply: Option<std::sync::Arc<Reply>>,
     pub page: Option<std::sync::Arc<Reply>>,
+    /// What [`Self::reply`] or [`Self::page`] comes to when it is the same for every request.
+    pub fixed: Option<std::sync::Arc<FixedReply>>,
     /// The variable of a `set-var`, `set-var-fmt` or `unset-var`, resolved to its number at
     /// load (T595): the request path looks up no name.
     pub var: Option<alcyon_sample::vars::VarRef>,
@@ -582,6 +601,7 @@ impl Rule {
             fmt2: None,
             reply: None,
             page: None,
+            fixed: None,
             var: None,
             server: None,
             pat: None,
@@ -623,6 +643,21 @@ impl Rule {
             Some(alcyon_config::ErrorPageSource::Custom { lf_string, .. }) => Some(std::sync::Arc::new(Reply::compile(lf_string.as_deref()))),
             _ => None,
         };
+        self
+    }
+
+    /// The rule (after [`Self::with_reply`]) with the answer it gives with `status` made now, when
+    /// no request changes it.
+    fn with_fixed(mut self, status: u16, content_type: Option<&str>, page: Option<&alcyon_config::ErrorPageSource>) -> Self {
+        let (content_type, reply) = match page {
+            None => (content_type, self.reply.as_deref()),
+            Some(alcyon_config::ErrorPageSource::Custom { content_type, .. }) => (content_type.as_deref(), self.page.as_deref()),
+            // A file's bytes, or a page looked up in the proxy that serves the request.
+            Some(_) => return self,
+        };
+        if reply.is_none_or(Reply::is_fixed) {
+            self.fixed = Some(std::sync::Arc::new(crate::engine::fixed_reply(status, content_type, reply)));
+        }
         self
     }
 
@@ -721,6 +756,9 @@ pub fn http_req(rules: &[alcyon_config::Located<alcyon_config::HttpReqRule>], ac
             };
             let rule = Rule::new(r.cond.as_ref(), acls, expr, fmt).with_fmt2(cookie).with_reply(lf, page);
             match &r.action {
+                HttpReqAction::Return { status, content_type, error_page, .. } => rule.with_fixed(*status, content_type.as_deref(), error_page.as_ref()),
+                HttpReqAction::Deny { deny_status, content_type, error_page, .. } => rule.with_fixed(deny_status.unwrap_or(403), content_type.as_deref(), error_page.as_ref()),
+                HttpReqAction::Tarpit { deny_status, content_type, error_page, .. } => rule.with_fixed(deny_status.unwrap_or(500), content_type.as_deref(), error_page.as_ref()),
                 HttpReqAction::SetVar { var_name, .. } | HttpReqAction::SetVarFmt { var_name, .. } | HttpReqAction::UnsetVar { var_name } => rule.with_var(var_name),
                 HttpReqAction::AddAcl { file, key } => rule.with_pat(pat_op(PatOpKind::AddAcl, file, key, None)),
                 HttpReqAction::DelAcl { file, key } => rule.with_pat(pat_op(PatOpKind::DelAcl, file, key, None)),

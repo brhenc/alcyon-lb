@@ -1177,6 +1177,17 @@ fn http_request_return_allocates_nothing_per_request() {
     assert!(many.0 == few.0 && many.1 <= few.1, "1000 more `return` replies: (allocations, reallocations) {few:?} -> {many:?}");
 }
 
+/// T769: nor does a `deny` whose answer is only text, made once when the configuration is
+/// loaded. It was built in a vector of its own for each request.
+#[test]
+fn http_request_deny_with_a_string_allocates_nothing_per_request() {
+    let _lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let rules = "  http-request deny deny_status 429 content-type text/plain string slow hdr retry-after 5\n";
+    let few = keepalive_allocations_with(rules, PLAIN_RSP, 100, b"HTTP/1.1 429", b"\r\n\r\nslow");
+    let many = keepalive_allocations_with(rules, PLAIN_RSP, 1100, b"HTTP/1.1 429", b"\r\n\r\nslow");
+    assert!(many.0 == few.0 && many.1 <= few.1, "1000 more `deny` replies: (allocations, reallocations) {few:?} -> {many:?}");
+}
+
 /// One request with a `User-Agent` (what a capture reads) on the keep-alive `client`; as
 /// `drive_proxied_request`.
 fn drive_proxied_request_ua(client: &mut TcpStream, engine: &mut Engine) {
