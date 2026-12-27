@@ -350,6 +350,8 @@ pub struct SocketTuning {
     /// `interface <name>`: `SO_BINDTODEVICE = <name>` on the listening socket (before
     /// `bind()`).
     pub interface: Option<String>,
+    /// `thread <set>` and `shards <n>` (T736): which workers listen, on how many sockets.
+    pub threads: Option<Box<crate::threads::BindThreads>>,
 }
 
 /// Maximum OpenSSL `X509_V_ERR_*` code accepted by `HAProxy`'s `crt-ignore-err` and

@@ -18,6 +18,311 @@ pub const MAX_THREADS_PER_GROUP: usize = 64;
 /// The most threads (`MAX_THREADS`).
 pub const MAX_THREADS: usize = 1024;
 
+/// The threads of a `bind` line (`struct thread_set`). `HAProxy` keeps the absolute numbers and
+/// the numbers in each group in the same words, so a line with both kinds in two `thread`
+/// keywords reads the one as the other: thread 66 is the second one of group 2.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThreadSet {
+    words: [u64; MAX_TGROUPS],
+    /// Numbers in groups were given.
+    relative: bool,
+}
+
+const ABS_WORDS: usize = MAX_THREADS / 64;
+
+/// The `n` lowest bits.
+const fn low_bits(n: usize) -> u64 {
+    if n >= 64 {
+        u64::MAX
+    } else {
+        (1 << n) - 1
+    }
+}
+
+impl ThreadSet {
+    /// Adds what a `thread` keyword says (`parse_thread_set`): `all`, `odd`, `even`, `[n][-[m]]`,
+    /// separated by commas, each after `<group>/` or none of them.
+    ///
+    /// # Errors
+    /// `HAProxy`'s message.
+    pub fn add(&mut self, arg: &str) -> Result<(), String> {
+        let relative = arg.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with('/');
+        let max = if relative { MAX_THREADS_PER_GROUP } else { MAX_THREADS };
+        let mut set = arg;
+        while !set.is_empty() {
+            let (digits, rest) = leading_digits(set);
+            if let Some(c) = rest.chars().next().filter(|c| !digits.is_empty() && !"/-,".contains(*c)) {
+                return Err(format!("invalid character '{c}' in thread set specification: '{set}'."));
+            }
+            let mut group = 0;
+            match (relative, rest.strip_prefix('/')) {
+                (false, Some(_)) => {
+                    return Err(format!("group-relative thread specification '{set}' is not permitted after a absolute thread range."));
+                }
+                (false, None) => {}
+                (true, Some(_)) if digits.is_empty() => return Err(format!("thread group number expected before '{set}'.")),
+                (true, None) => {
+                    return Err(format!("absolute thread specification '{set}' is not permitted after a group-relative thread range."));
+                }
+                (true, Some(after)) => {
+                    group = atoi(digits);
+                    if !(1..=MAX_TGROUPS as i32).contains(&group) {
+                        return Err(format!("invalid thread group number '{group}', permitted range is 1..{MAX_TGROUPS} in '{set}'."));
+                    }
+                    set = after;
+                    if set.is_empty() {
+                        // A group alone restricts nothing.
+                        return Ok(());
+                    }
+                }
+            }
+            let (which, next) = one_range(set, group, max)?;
+            self.store(group, &which);
+            set = next;
+        }
+        Ok(())
+    }
+
+    fn store(&mut self, group: i32, which: &Range) {
+        let words = match usize::try_from(group - 1) {
+            Ok(g) => {
+                // A group whose word was used by an absolute number is not a new one.
+                self.relative |= self.words[g] == 0;
+                &mut self.words[g..=g]
+            }
+            Err(_) => &mut self.words[..ABS_WORDS],
+        };
+        match *which {
+            // "all" replaces, as "odd" and "even" do.
+            Range::Every(mask) => words.fill(mask),
+            Range::Span(low, high) => (low - 1..high).for_each(|n| words[n / 64] |= 1 << (n % 64)),
+        }
+    }
+
+    /// The threads it means, from 0, when the groups have these `sizes`
+    /// (`thread_resolve_group_mask`).
+    ///
+    /// # Errors
+    /// `HAProxy`'s message.
+    pub fn resolve(&self, sizes: &[usize]) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        let mut add = |base: usize, size: usize, mask: u64| out.extend((0..size.min(64)).filter(|n| mask & 1 << n != 0).map(|n| base + n));
+        let bases = sizes.iter().scan(0, |next, &n| {
+            let base = *next;
+            *next += n;
+            Some((base, n))
+        });
+        if self.relative {
+            let mut bases = bases;
+            for (g, &mask) in self.words.iter().enumerate() {
+                let group = bases.next();
+                if mask == 0 {
+                    continue;
+                }
+                let Some((base, size)) = group else {
+                    return Err(format!("'thread' directive references non-existing thread group {}", g + 1));
+                };
+                if mask & low_bits(size) == 0 {
+                    return Err(format!("'thread' directive only references threads not belonging to group {}", g + 1));
+                }
+                add(base, size, mask);
+            }
+        } else {
+            let all = self.words == [0; MAX_TGROUPS];
+            for (base, size) in bases {
+                let (word, bit) = (base / 64, base % 64);
+                let mut mask = self.words.get(word).map_or(0, |w| w >> bit);
+                if bit > 0 {
+                    mask |= self.words.get(word + 1).map_or(0, |w| w << (64 - bit));
+                }
+                add(base, size, if all { u64::MAX } else { mask });
+            }
+        }
+        if out.is_empty() {
+            return Err("'thread' directive only references non-existing threads".into());
+        }
+        Ok(out)
+    }
+}
+
+/// What one part of a thread set says.
+enum Range {
+    /// These bits of every word.
+    Every(u64),
+    /// From the first to the last, both from 1.
+    Span(usize, usize),
+}
+
+/// The digits `s` begins with, and the rest.
+fn leading_digits(s: &str) -> (&str, &str) {
+    s.split_at(s.bytes().take_while(u8::is_ascii_digit).count())
+}
+
+/// `atoi` of digits, which wraps as glibc's does.
+fn atoi(digits: &str) -> i32 {
+    #[allow(clippy::cast_possible_truncation)]
+    digits.parse::<i64>().map_or(if digits.is_empty() { 0 } else { -1 }, |n| n as i32)
+}
+
+/// Reads the range `set` begins with, after its group; also what follows its comma.
+fn one_range(set: &str, group: i32, max: usize) -> Result<(Range, &str), String> {
+    let number = |n: i32| usize::try_from(n).ok().filter(|n| (1..=max).contains(n));
+    let (digits, rest) = leading_digits(set);
+    if let Some(c) = rest.chars().next().filter(|c| !digits.is_empty() && !"-,".contains(*c)) {
+        // After a group, a second slash is one too many.
+        return Err(if c == '/' {
+            format!("redundant thread group specification '{set}' for group {group}")
+        } else {
+            format!("invalid character '{c}' in thread set specification: '{set}'.")
+        });
+    }
+    let word = &set[..set.find(['-', ',']).unwrap_or(set.len())];
+    let mut rest = &set[word.len()..];
+    let mut which = match word {
+        "all" => Range::Every(u64::MAX),
+        "odd" => Range::Every(u64::MAX / 3),
+        "even" => Range::Every(u64::MAX / 3 * 2),
+        _ => {
+            let first = if word.is_empty() { Some(1) } else { number(atoi(digits)) };
+            let first = first.ok_or_else(|| format!("invalid first thread number '{set}', permitted range is 1..{max}, or 'all', 'odd', 'even'."))?;
+            Range::Span(first, first)
+        }
+    };
+    if let Some(after) = rest.strip_prefix('-') {
+        let Range::Span(first, _) = which else {
+            return Err(format!("extraneous range after 'all', 'odd' or 'even': '{set}'."));
+        };
+        let (digits, tail) = leading_digits(after);
+        let open = digits.is_empty() && (tail.is_empty() || tail.starts_with(','));
+        let last = if open { Some(max) } else { number(atoi(digits)) };
+        let last = last.ok_or_else(|| format!("invalid last thread number '{after}', permitted range is 1..{max}."))?;
+        if let Some(c) = tail.chars().next().filter(|&c| c != ',') {
+            return Err(format!("invalid character '{c}' after thread set specification: '{after}'."));
+        }
+        which = Range::Span(first.min(last), first.max(last));
+        rest = tail;
+    }
+    Ok((which, rest.strip_prefix(',').unwrap_or(rest)))
+}
+
+/// `shards` of a `bind` line, and `tune.listener.default-shards`: how many sockets it opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shards {
+    Count(usize),
+    ByThread,
+    ByGroup,
+}
+
+/// `thread` and `shards` of a `bind` line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BindThreads {
+    /// What follows `bind`, for the messages.
+    pub arg: String,
+    pub set: ThreadSet,
+    pub shards: Option<Shards>,
+    /// Which of the line's sockets each worker polls, `None` for one that does not listen;
+    /// worked out at start ([`BindThreads::sockets`]).
+    pub socket_of: Vec<Option<usize>>,
+}
+
+impl BindThreads {
+    /// Which socket each thread polls, when the groups have these `sizes`
+    /// (`bind_complete_thread_setup`): the line's threads are dealt out in order, evenly, so a
+    /// socket may span two groups. One socket for all where the address cannot have several
+    /// (`several` is false). A line that says nothing of `shards` has a socket per thread, as
+    /// every other `bind` (`HAProxy`: one per group).
+    ///
+    /// # Errors
+    /// `HAProxy`'s message.
+    pub fn sockets(&self, sizes: &[usize], several: bool) -> Result<Vec<Option<usize>>, String> {
+        let threads = self.set.resolve(sizes)?;
+        let groups = {
+            let mut end = 0;
+            sizes.iter().filter(|&&n| {
+                let from = end;
+                end += n;
+                threads.iter().any(|t| (from..end).contains(t))
+            }).count()
+        };
+        let shards = match self.shards {
+            _ if !several => 1,
+            Some(Shards::Count(n)) => n.min(threads.len()),
+            Some(Shards::ByGroup) => groups,
+            Some(Shards::ByThread) | None => threads.len(),
+        };
+        let mut out = vec![None; sizes.iter().sum()];
+        let mut left = threads.iter();
+        let mut done = 0;
+        for shard in 0..shards {
+            while done < threads.len() {
+                let Some(&t) = left.next() else { break };
+                out[t] = Some(shard);
+                done += shards;
+            }
+            done -= threads.len();
+        }
+        Ok(out)
+    }
+}
+
+/// Works out which worker listens on which `bind` line, with how many sockets, when the thread
+/// groups have these `sizes`: [`BindThreads::socket_of`] of every line that says something of
+/// it, and of every line at all under `tune.listener.default-shards`. Returns the warnings.
+/// Without `reuse_port` (one of several sockets at an address would get every connection, as on
+/// `OpenBSD`) each TCP line has one socket, which its workers share.
+///
+/// # Errors
+/// The alerts: all lines whose `thread` names no thread there is.
+pub fn place_binds(config: &mut crate::Config, sizes: &[usize], reuse_port: bool) -> Result<Vec<PlaceNote>, Vec<PlaceNote>> {
+    let default = config.global.as_ref().and_then(|g| g.threads.default_shards);
+    let (mut warnings, mut alerts) = (Vec::new(), Vec::new());
+    let listens = config.listens.iter_mut().filter(|l| !l.disabled).map(|l| ("proxy", &l.name, &mut l.binds));
+    let frontends = config.frontends.iter_mut().filter(|f| !f.disabled).map(|f| ("frontend", &f.name, &mut f.binds));
+    for (kind, name, binds) in listens.chain(frontends) {
+        for bind in binds {
+            let tcp = bind.unix.is_none() && bind.abstract_bind.is_none();
+            if (default.is_some() || !reuse_port) && tcp && !bind.quic {
+                let threads = bind.sock.get_or_insert_with(Default::default).threads.get_or_insert_with(Default::default);
+                threads.shards = threads.shards.or(default);
+            }
+            let Some(threads) = bind.sock.as_mut().and_then(|s| s.threads.as_mut()) else { continue };
+            let shards = threads.shards;
+            if bind.quic {
+                // Its workers find their connections by the socket each has for itself.
+                threads.shards = Some(Shards::ByThread);
+            }
+            let several = tcp && (reuse_port || bind.quic);
+            match threads.sockets(sizes, several) {
+                Err(e) => alerts.push(PlaceNote { line: bind.line, text: format!("{kind} '{name}': {e} in 'bind {}' at ", threads.arg) }),
+                Ok(sockets) => {
+                    let listening = sockets.iter().flatten().count();
+                    let asked = if let Some(Shards::Count(n)) = shards { n.min(listening) } else { listening };
+                    if bind.quic && asked < listening {
+                        warnings.push(PlaceNote { line: bind.line, text: format!("{kind} '{name}': 'shards' is ignored on a QUIC 'bind': each of its threads has its own socket.") });
+                    } else if !several && asked > 1 && matches!(shards, Some(Shards::Count(_))) {
+                        let proto = match (&bind.unix, &bind.abstract_bind) {
+                            (_, Some(_)) => "abns_stream",
+                            (Some(_), _) => "unix_stream",
+                            _ if bind.addr.is_ipv4() => "tcpv4",
+                            _ => "tcpv6",
+                        };
+                        warnings.push(PlaceNote { line: bind.line, text: format!("Disabling sharding for listener in {kind} '{name}' because SO_REUSEPORT is disabled for {proto} protocol.") });
+                    }
+                    threads.socket_of = sockets;
+                }
+            }
+        }
+    }
+    if alerts.is_empty() { Ok(warnings) } else { Err(alerts) }
+}
+
+/// A message of [`place_binds`] on the `bind` at `line`; an alert is followed by its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceNote {
+    pub line: usize,
+    pub text: String,
+}
+
 /// A set of CPU (or node, cluster, core...) numbers, 0 to 1023 (`struct hap_cpuset`).
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuSet([u64; 16]);
@@ -252,6 +557,8 @@ pub struct ThreadConf {
     pub affinity: CpuAffinity,
     /// `no numa-cpu-mapping`.
     pub no_numa_mapping: bool,
+    /// `tune.listener.default-shards`, for every `bind` without `shards`.
+    pub default_shards: Option<Shards>,
 }
 
 #[cfg(test)]

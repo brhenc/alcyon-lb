@@ -1156,12 +1156,8 @@ fn validate_spoe_args(config: &Config, registry: &Registry) -> Result<(), String
         for filter in &fe.spoe_filters {
             for message in &filter.messages {
                 for arg in &message.args {
-                    let head = arg.fetch.split(['(', ' ', '\t']).next().unwrap_or("");
-                    if Expr::parse_syntax(&arg.fetch).is_err() || !registry.has_fetch(head) {
-                        return Err(format!(
-                            "'args': unknown fetch method '{head}'."
-                        ));
-                    }
+                    check_sample_expr(&arg.fetch, registry)
+                        .map_err(|e| format!("'args': {e}."))?;
                 }
             }
         }

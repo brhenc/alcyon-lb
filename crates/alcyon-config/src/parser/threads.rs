@@ -8,11 +8,11 @@ use super::warn;
 use crate::ast::global::WarnStyle;
 use crate::error::ConfigError;
 use crate::lexer::Token;
-use crate::threads::{CpuSet, KeepDrop, ThreadConf, CPU_POLICIES, MAX_TGROUPS, MAX_THREADS, MAX_THREADS_PER_GROUP};
+use crate::threads::{CpuSet, KeepDrop, Shards, ThreadConf, CPU_POLICIES, MAX_TGROUPS, MAX_THREADS, MAX_THREADS_PER_GROUP};
 use std::collections::BTreeSet;
 
 /// The keywords [`parse`] takes.
-pub(super) const KEYWORDS: [&str; 8] = [
+pub(super) const KEYWORDS: [&str; 9] = [
     "thread-groups",
     "thread-group",
     "max-threads-per-group",
@@ -21,6 +21,7 @@ pub(super) const KEYWORDS: [&str; 8] = [
     "cpu-affinity",
     "cpu-set",
     "numa-cpu-mapping",
+    "tune.listener.default-shards",
 ];
 
 /// `alertif_too_many_args`: at most `max` arguments.
@@ -48,6 +49,23 @@ pub(super) fn number(tokens: &[Token], max: usize, what: &str) -> Result<u32, St
         .ok_or_else(|| format!("'{}' {what} must be between 1 and {max} (was {n})", tokens[0].text))
 }
 
+/// The argument of `shards` (`bind_parse_shards`): `atol`, cut to an `int`.
+pub(super) fn shards(arg: &str) -> Result<Shards, String> {
+    match arg {
+        "" => return Err("missing value".into()),
+        "by-thread" => return Ok(Shards::ByThread),
+        "by-group" => return Ok(Shards::ByGroup),
+        _ => {}
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let n = super::server_keywords::atol(arg) as i32;
+    usize::try_from(n)
+        .ok()
+        .filter(|n| (1..=MAX_THREADS).contains(n))
+        .map(Shards::Count)
+        .ok_or_else(|| format!("invalid value {n}, allowed range is 1..{MAX_THREADS} or 'by-thread'"))
+}
+
 /// Refuses, in a `global` section after another section, the lines the sizes of everything
 /// depend on.
 pub(super) fn check_first(tokens: &[Token]) -> Result<(), ConfigError> {
@@ -71,9 +89,22 @@ pub(super) fn parse(conf: &mut ThreadConf, tokens: &[Token], kw: &Token) -> Resu
         "cpu-policy" => cpu_policy(conf, tokens),
         "cpu-affinity" => cpu_affinity(conf, tokens),
         "cpu-set" => cpu_set(conf, tokens),
+        "tune.listener.default-shards" => default_shards(conf, tokens),
         _ => too_many(tokens, 0).map(|()| conf.no_numa_mapping = false),
     }
     .map_err(|msg| ConfigError::new(kw.line, kw.col, msg))
+}
+
+/// `cfg_parse_tune_listener_shards`.
+fn default_shards(conf: &mut ThreadConf, tokens: &[Token]) -> Result<(), String> {
+    too_many(tokens, 1)?;
+    conf.default_shards = Some(match tokens.get(1).map_or("", |t| t.text.as_str()) {
+        "by-process" => Shards::Count(1),
+        "by-group" => Shards::ByGroup,
+        "by-thread" => Shards::ByThread,
+        other => return Err(format!("'{}' expects either 'by-process', 'by-group', or 'by-thread' but got '{other}'.", tokens[0].text)),
+    });
+    Ok(())
 }
 
 fn thread_groups(conf: &mut ThreadConf, tokens: &[Token]) -> Result<(), String> {

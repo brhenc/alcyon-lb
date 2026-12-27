@@ -158,9 +158,11 @@ fn body_of(resp: &str) -> &str {
     resp[end..].trim()
 }
 
+/// One thread: on several, requests that arrive together can each see room in a queue before the
+/// other is in it, on `HAProxy` too.
 fn test_cfg(fe: SocketAddr, s1: SocketAddr, s2: SocketAddr, mode: &str, extra: &str) -> String {
     format!(
-        "defaults\n  mode http\n  timeout connect 3s\n  timeout client 30s\n  timeout server 30s\n  timeout queue 30s\n{extra}\nfrontend f\n  bind {fe}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  hash-preserve-affinity {mode}\n  server s1 {s1} maxconn 1 maxqueue 1\n  server s2 {s2} maxconn 1 maxqueue 1\n"
+        "global\n  nbthread 1\n\ndefaults\n  mode http\n  timeout connect 3s\n  timeout client 30s\n  timeout server 30s\n  timeout queue 30s\n{extra}\nfrontend f\n  bind {fe}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  hash-preserve-affinity {mode}\n  server s1 {s1} maxconn 1 maxqueue 1\n  server s2 {s2} maxconn 1 maxqueue 1\n"
     )
 }
 
@@ -278,7 +280,7 @@ fn m6_a_backend_does_not_inherit_it_from_defaults() {
     let be2 = held_backend("s2", Arc::clone(&gate));
     let fe = common::reserve_addr();
     let cfg = format!(
-        "defaults\n  mode http\n  timeout connect 3s\n  timeout client 30s\n  timeout server 30s\n  timeout queue 30s\n  hash-preserve-affinity maxqueue\nfrontend f\n  bind {fe}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  server s1 {s1} maxconn 1 maxqueue 1\n  server s2 {s2} maxconn 1 maxqueue 1\n",
+        "global\n  nbthread 1\n\ndefaults\n  mode http\n  timeout connect 3s\n  timeout client 30s\n  timeout server 30s\n  timeout queue 30s\n  hash-preserve-affinity maxqueue\nfrontend f\n  bind {fe}\n  default_backend b\nbackend b\n  balance uri\n  hash-type consistent\n  server s1 {s1} maxconn 1 maxqueue 1\n  server s2 {s2} maxconn 1 maxqueue 1\n",
         s1 = be1.addr, s2 = be2.addr
     );
     let _p = spawn_proxy(&cfg);

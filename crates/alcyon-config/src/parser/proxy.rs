@@ -1874,17 +1874,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 }
                 i += 1;
             }
-            // Threads are not numbered in Alcyon: the kernel spreads connections over the
-            // workers (`SO_REUSEPORT`). `thread all` is what that already does.
+            // T736. Nothing after `thread` restricts nothing, and `thread` may come again.
             "thread" => {
-                let a = arg(i, "expects a thread set")?;
-                if a.text != "all" {
-                    return Err(ConfigError::new(
-                        a.line,
-                        a.col,
-                        format!("{prefix} : 'thread' : only 'thread all' is supported by Alcyon, found '{}'", a.text),
-                    ));
-                }
+                let set = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                let threads = bind.sock.get_or_insert_with(Default::default).threads.get_or_insert_with(Default::default);
+                threads.arg.clone_from(&tokens[1].text);
+                threads.set.add(set).map_err(|e| ConfigError::new(tokens[i].line, tokens[i].col, format!("{prefix} : {e}")))?;
+                i += 1;
+            }
+            "shards" => {
+                let shards = super::threads::shards(tokens.get(i + 1).map_or("", |t| t.text.as_str()))
+                    .map_err(|e| ConfigError::new(tokens[i].line, tokens[i].col, format!("{prefix} : 'shards' : {e}")))?;
+                bind.sock.get_or_insert_with(Default::default).threads.get_or_insert_with(Default::default).shards = Some(shards);
                 i += 1;
             }
             // UNIX-socket permissions and ownership (`bind_parse_mode`/`_uid`/`_gid`/`_user`/

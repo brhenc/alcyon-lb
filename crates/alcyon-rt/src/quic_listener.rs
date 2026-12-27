@@ -51,7 +51,7 @@ const MAX_FRAME_HEADER: usize = 16;
 /// address, each waiting for its worker to take it.
 static PREBOUND: std::sync::Mutex<Vec<(SocketAddr, usize, DgramSocket)>> = std::sync::Mutex::new(Vec::new());
 
-/// Binds every worker's `SO_REUSEPORT` socket on `addr` now, on the calling thread (T210).
+/// Binds the `SO_REUSEPORT` socket of each of `workers` on `addr` now, on the calling thread (T210).
 ///
 /// The kernel hashes a datagram's four-tuple over the sockets in the reuseport group *at the
 /// time it arrives*. Bound one by one from inside the worker threads, while the first workers
@@ -63,14 +63,14 @@ static PREBOUND: std::sync::Mutex<Vec<(SocketAddr, usize, DgramSocket)>> = std::
 ///
 /// # Errors
 /// The first socket that cannot be bound; none of this address's sockets are kept then.
-pub fn prebind(addr: SocketAddr, workers: usize) -> io::Result<()> {
+pub fn prebind(addr: SocketAddr, workers: &[usize]) -> io::Result<()> {
     // The old process's sockets first (`-x`, T558): the reuseport group stays as it was, and
     // the old process stops reading them at its soft stop. More of them than workers (fewer
     // threads now): the rest are closed here, and the old process's copies leave the group
     // when it exits.
     let mut inherited = crate::handover::take_inherited_all(crate::handover::Kind::Quic, addr).into_iter();
-    let mut socks = Vec::with_capacity(workers);
-    for worker in 0..workers {
+    let mut socks = Vec::with_capacity(workers.len());
+    for &worker in workers {
         let sock = match inherited.next() {
             Some(fd) => DgramSocket::from_inherited(fd),
             None => DgramSocket::bind(addr)?,
@@ -80,8 +80,8 @@ pub fn prebind(addr: SocketAddr, workers: usize) -> io::Result<()> {
     }
     // The lanes of all workers, before the first datagram is hashed over them.
     #[cfg(target_os = "openbsd")]
-    if let Some(last) = workers.min(alcyon_quic::fused::path::CidKey::MAX_WORKERS).checked_sub(1) {
-        crate::quic_steer::Steering::join(addr, last, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
+    for &worker in workers.iter().filter(|&&w| w < alcyon_quic::fused::path::CidKey::MAX_WORKERS) {
+        crate::quic_steer::Steering::join(addr, worker, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
     }
     PREBOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(socks);
     Ok(())
