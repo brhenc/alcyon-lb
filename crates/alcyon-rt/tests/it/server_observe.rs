@@ -157,7 +157,8 @@ impl Drop for Sink {
 }
 
 fn spawn_sink() -> Sink {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
+    // Stopped while the proxy still checks it: a reserved port, which no other test gets.
+    let listener = common::reserved_listener();
     let addr = listener.local_addr().expect("sink addr");
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);

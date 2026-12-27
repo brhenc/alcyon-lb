@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 def get_free_port() -> int:
-    """A loopback port below the ephemeral range, locked against other tests (`ports.py`).
+    """A loopback port outside the ephemeral range, locked against other tests (`ports.py`).
     A port bound at `:0` and closed is ephemeral: the kernel can give it to another test's
     outgoing connection before the proxy binds it."""
     return ports.reserve_port()

@@ -11,7 +11,7 @@
 use crate::common;
 
 use std::io::Write;
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -115,7 +115,7 @@ fn wait_reset(fe: SocketAddr, me: &str) {
 
 /// Runs one stream; returns its log line, `<status> <termination state> <retries>`.
 fn line(mode: &str, extra: &str, hold: Hold, sent: &[u8], leave: Leave) -> String {
-    let server = TcpListener::bind("127.0.0.1:0").expect("server");
+    let server = common::reserved_listener();
     let mut kept = Vec::new();
     let mut addr = server.local_addr().expect("addr").to_string();
     let (mut keyword, mut rule) = ("", "");
@@ -310,7 +310,7 @@ fn connect_and_reset(addr: SocketAddr) -> String {
 #[cfg_attr(not(target_os = "linux"), ignore = "places the threads through /proc")]
 fn an_early_reset_whose_first_read_runs_in_a_later_pass_is_still_cr() {
     const BURST: usize = 320;
-    let server = TcpListener::bind("127.0.0.1:0").expect("server");
+    let server = common::reserved_listener();
     rustix::net::listen(&server, 0).expect("listen");
     let addr = server.local_addr().expect("addr");
     let kept: Vec<_> = (0..4).filter_map(|_| TcpStream::connect_timeout(&addr, Duration::from_millis(50)).ok()).collect();

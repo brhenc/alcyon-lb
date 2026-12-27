@@ -16,7 +16,7 @@ use crate::common;
 use std::net::SocketAddr;
 
 /// A UDP socket bound the way alcyon binds a QUIC listener (`SO_REUSEPORT`), on a port from
-/// [`common::reserve_addr`]: below the ephemeral range and locked for this process. A port from
+/// [`common::reserve_addr`]: outside the ephemeral range and locked for this process. A port from
 /// `bind(:0)` is ephemeral, and in the parallel run any other test's `connect()` could take it
 /// between the drop and the check (`a_free_port_is_bindable` failed so, 2026-11-09).
 fn hold_udp_reuseport() -> (rustix::fd::OwnedFd, SocketAddr) {
@@ -103,4 +103,15 @@ fn wait_bound_tells_a_listening_socket_from_a_bound_one() {
     assert!(!common::unix_listens(&path), "bound only");
     rustix::net::listen(&unix, 1).unwrap();
     assert!(common::wait_bound(&[], &[&path]), "listens");
+}
+
+/// T766: a whole run keeps about 11,400 ports until it exits and two runs happen at once. The
+/// ports a process tries are all different, outside the ephemeral range, and enough for both.
+#[test]
+fn the_port_windows_hold_two_whole_runs() {
+    let start = 12_345;
+    let all: std::collections::HashSet<u16> = (0..common::CAPACITY).map(|i| common::candidate(start, i)).collect();
+    assert_eq!(all.len(), common::CAPACITY as usize, "a port is tried twice");
+    assert!(all.iter().all(|&p| common::in_window(p) && !(32768..=60999).contains(&p)));
+    const { assert!(common::CAPACITY >= 2 * 12_500) };
 }

@@ -12,6 +12,9 @@
 //!
 //! Own binaries: `htx_allocation` (reasons in Cargo.toml).
 
+#[path = "../../../alcyon-rt/tests/common/ports.rs"]
+mod ports;
+
 mod h1_encode;
 mod h1_strictness;
 mod h2_srv_codec;

@@ -31,10 +31,6 @@ impl Drop for Server {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
 fn wait_listening(port: u16) {
     let end = Instant::now() + Duration::from_secs(5);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
@@ -62,7 +58,7 @@ fn nghttpd(tag: &str, args: &[&str]) -> Option<(Server, std::path::PathBuf)> {
     }
     let d = dir(tag);
     std::fs::write(d.join("index.html"), b"hello h2\n").unwrap();
-    let port = free_port();
+    let port = crate::ports::reserve_port();
     let log = std::fs::File::create(d.join("nghttpd.log")).unwrap();
     let child = Command::new("nghttpd")
         .args(["--no-tls", "-v", "-d"])
@@ -82,7 +78,7 @@ fn nghttpd(tag: &str, args: &[&str]) -> Option<(Server, std::path::PathBuf)> {
 fn haproxy_server(tag: &str) -> Option<Server> {
     let oracle = crate::reference::reference("haproxy/haproxy")?;
     let d = dir(tag);
-    let port = free_port();
+    let port = crate::ports::reserve_port();
     let cfg = format!(
         "global\n    tune.h2.fe.max-total-streams 3\ndefaults\n    mode http\n    timeout connect 5s\n    timeout client 10s\n    timeout server 10s\n\
          frontend f\n    bind 127.0.0.1:{port} proto h2\n    http-request reject if {{ path_beg /rej }}\n\

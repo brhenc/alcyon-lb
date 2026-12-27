@@ -6,107 +6,11 @@
 //! Each test file that uses this says `mod common;`; not every file uses every helper.
 #![allow(dead_code)]
 
-use std::fs::File;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Mutex;
+use std::net::SocketAddr;
 
-/// Ports handed out by [`reserve_addr`]: below the kernel's ephemeral range
-/// (`/proc/sys/net/ipv4/ip_local_port_range`, 32768-60999 by default).
-const FIRST: u16 = 20000;
-const COUNT: u16 = 12768;
-
-/// Lock files held until the process exits.
-static HELD: Mutex<Vec<File>> = Mutex::new(Vec::new());
-
-/// A loopback address on which the test can start a listener, for example the frontend
-/// of an alcyon it is about to spawn.
-///
-/// Picking a port by binding `:0`, dropping the listener and binding again later loses a
-/// race. Between the drop and the rebind, the kernel can hand the same port to any
-/// `connect()` or `bind(:0)` in the test run, and the proxy then fails to start. And
-/// because alcyon binds with `SO_REUSEPORT`, two proxies given the same port can both
-/// start, so one test's requests reach another test's proxy. Both happened in the suite.
-///
-/// So a port here:
-/// * comes from below the ephemeral range, so the kernel never assigns it to anyone;
-/// * is exclusively `flock`ed under the temp directory, so no other test in this
-///   process or in a concurrently running test process (another worktree, an oracle run)
-///   is given it. The lock is held until the process exits, and the kernel drops it then,
-///   even after a crash;
-/// * was bindable at the moment it was handed out, which skips ports that something
-///   outside the tests is using.
-///
-/// The caller binds later, so a short window remains in which a process outside the tests
-/// could take the port; the lock only excludes other users of this helper.
-pub fn reserve_addr() -> SocketAddr {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Start each process somewhere different so concurrent runs rarely contend for a lock.
-    let start = u16::try_from(std::process::id().wrapping_mul(97) % u32::from(COUNT)).unwrap_or(0);
-    for _ in 0..COUNT {
-        let i = NEXT.fetch_add(1, Ordering::Relaxed) % COUNT;
-        let port = FIRST + (start + i) % COUNT;
-        if reserve_this(port) {
-            return SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-        }
-    }
-    panic!("no free test port in {FIRST}..{}", FIRST + COUNT);
-}
-
-/// Reserves `port` as [`reserve_addr`] does, for a test that needs one at a distance from
-/// another. `false` when some test has it or something outside the tests uses it.
-pub fn reserve_this(port: u16) -> bool {
-    let dir = std::env::temp_dir().join("alcyon-test-ports");
-    std::fs::create_dir_all(&dir).expect("create the port lock directory");
-    let Ok(file) = File::create(dir.join(port.to_string())) else { return false };
-    if rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
-        return false;
-    }
-    let free = bindable(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
-    if free {
-        HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(file);
-    }
-    free
-}
-
-/// Whether `addr` can be bound: for TCP the way alcyon binds (`SO_REUSEADDR`) and without
-/// listening, and for UDP by anyone.
-///
-/// `TcpListener::bind` listens. A test that spawns a process at that moment forks a child
-/// holding a copy of every open descriptor until it execs, so the probe could outlive its
-/// drop by a few hundred microseconds, still listening, and alcyon's bind then failed with
-/// `EADDRINUSE` (traced in `tcp_proxy` under concurrent runs). A socket that is only bound
-/// does not conflict with a later `SO_REUSEADDR` bind, wherever copies of it live.
-pub fn bindable(addr: SocketAddr) -> bool {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
-    let Ok(fd) = rustix::net::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)
-    else {
-        return false;
-    };
-    if !(rustix::net::sockopt::set_socket_reuseaddr(&fd, true).is_ok() && rustix::net::bind(&fd, &addr).is_ok()) {
-        return false;
-    }
-    // The same port for UDP, with no reuse option, so the bind fails if anything holds it. A
-    // QUIC listener holds only UDP, with `SO_REUSEPORT`: an alcyon a failed test left running
-    // kept its port, the TCP probe alone handed it out again, and the next QUIC test's alcyon
-    // joined the orphan's reuseport group and lost datagrams to it (2026-11-09,
-    // tests/it/common_helpers.rs).
-    let Ok(udp) = rustix::net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
-    else {
-        return false;
-    };
-    if rustix::net::bind(&udp, &addr).is_err() {
-        return false;
-    }
-    // A child forked meanwhile has a copy until it execs (see above). With the option set now, the
-    // copy does not stop a QUIC listener from binding the port.
-    rustix::net::sockopt::set_socket_reuseport(&udp, true).is_ok()
-}
-
-/// The port of [`reserve_addr`].
-pub fn reserve_port() -> u16 {
-    reserve_addr().port()
-}
+mod ports;
+#[allow(unused_imports)]
+pub use ports::*;
 
 /// Steps an in-process engine until `done` holds, for up to two seconds.
 ///

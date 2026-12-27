@@ -44,14 +44,6 @@ fn alcyon_bin() -> std::path::PathBuf {
     bin.unwrap()
 }
 
-fn find_free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .expect("bind udp")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
 fn curl_has_http3() -> bool {
     let out = Command::new("curl").arg("--version").output().expect("curl version");
     String::from_utf8_lossy(&out.stdout).contains("HTTP3")
@@ -112,7 +104,7 @@ fn quic4_bind_parses_and_serves_http3() {
 
     let temp_dir = std::env::temp_dir();
     let cert = create_cert(&temp_dir);
-    let quic_port = find_free_port();
+    let quic_port = crate::ports::reserve_port();
     let stop = Arc::new(AtomicBool::new(false));
     let backend_port = spawn_echo_backend(Arc::clone(&stop));
 

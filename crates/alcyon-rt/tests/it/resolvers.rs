@@ -502,7 +502,7 @@ fn t6c_nodata_is_other() {
 /// the first error after it (HAProxy: `hold timeout 30s` -> DOWN at 31.2 s, "(DNS timeout status)").
 #[test]
 fn t7_a_dead_nameserver_is_held_from_the_start() {
-    let dead = UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    let dead = common::reserve_addr();
     let alcyon = start(dead, &format!("{FAST}  hold timeout 1500ms\n"), "  server s1 a1.test:80 resolvers r init-addr 10.9.9.9\n", "");
     let t0 = Instant::now();
     assert_eq!(alcyon.state("s1").0, "10.9.9.9 2 0");
@@ -516,7 +516,7 @@ fn t7_a_dead_nameserver_is_held_from_the_start() {
 /// T510: the same with `init-addr libc` (HAProxy: kept 30 s, "(DNS timeout status)").
 #[test]
 fn t7b_a_dead_nameserver_libc_init_addr_is_held() {
-    let dead = UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    let dead = common::reserve_addr();
     let alcyon = start(dead, &format!("{FAST}  hold timeout 1500ms\n"), "  server s1 localhost:80 resolvers r init-addr libc\n", "");
     let t0 = Instant::now();
     assert!(alcyon.state("s1").0.ends_with(" 2 0"), "{:?}", alcyon.state("s1"));
@@ -1160,7 +1160,7 @@ fn a_tcp_answer_of_4000_records_is_accepted() {
 /// is an error, the resolution gets no answer.
 #[test]
 fn a_tcp_nameserver_that_refuses_connections_is_silent() {
-    let dead = UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    let dead = common::reserve_addr();
     let alcyon = start(format!("tcp@{dead}"), &format!("{FAST}  hold timeout 30s\n"), "  server s1 a1.test:80 resolvers r init-addr 10.9.9.9\n", "");
     wait_counter(&alcyon, "sent", 4, |v| v >= 4);
     let c = counters(&alcyon, "r", "ns1");
@@ -1265,7 +1265,7 @@ fn a_name_is_asked_as_it_is_written() {
 /// 21  snd_error: 0` in 2.2 s); every query counts as sent.
 #[test]
 fn a_dead_nameserver_counts_every_query_sent() {
-    let dead = UdpSocket::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr");
+    let dead = common::reserve_addr();
     let servers = "  server s1 a1.test:80 resolvers r init-addr 10.9.9.9\n  server s2 a2.test:80 resolvers r init-addr 10.9.9.8\n  server s3 a3.test:80 resolvers r init-addr 10.9.9.7\n";
     let alcyon = start(dead, &format!("{FAST}  hold timeout 30s\n"), servers, "");
     wait_counter(&alcyon, "sent", 5, |v| v >= 12);
@@ -1442,7 +1442,7 @@ fn an_answer_with_no_usable_address_takes_the_server_down() {
 /// (measured, `hold nx 500ms`).
 #[test]
 fn a_server_down_by_its_checks_enters_maintenance_when_its_name_goes() {
-    let dead = TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let dead = common::reserve_port();
     let dns = FakeDns::start();
     let alcyon = start(dns.addr, &format!("{FAST}  hold nx 500ms\n"), &format!("  server s1 be.test:{dead} resolvers r check inter 100ms fall 1 rise 1\n"), "");
     alcyon.wait_state("s1", "127.0.0.1 0 0", 3);

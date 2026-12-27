@@ -22,6 +22,8 @@ zeroize = "1"
 nix = { version = "0.31", default-features = false, features = ["user"] }
 
 [dev-dependencies]
+# The port reservation the tests share (alcyon-rt/tests/common/ports.rs, T766).
+rustix = { version = "0.38", features = ["net", "fs"] }
 
 [[test]]
 name = "it"
