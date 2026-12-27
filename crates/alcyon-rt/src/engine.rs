@@ -13522,11 +13522,11 @@ fn arm_res_inspect(proxy: &Proxy, sess: &mut TcpSession) {
 /// the common pass: the caller tests the flag bits, and the proxies are read only here.
 #[cold]
 #[inline(never)]
-fn apply_fin_timeouts<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table, now: Tick) {
+fn apply_fin_timeouts<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table) {
     let cli_fin = proxies[s.route().proxy_idx].ids.fin_ms[0];
     let srv_fin = proxies[s.route().backend_idx].ids.fin_ms[1];
     let mut p = s.parts();
-    p.core.apply_fin_timeouts(p.local, now, cli_fin, srv_fin);
+    p.core.apply_fin_timeouts(p.local, cli_fin, srv_fin);
 }
 
 /// One `tcp-response content` pass: evaluate the armed rules and act on the verdict
@@ -13555,7 +13555,7 @@ fn res_inspect_pass(entry: &mut SessionEntry, proxies: &crate::table::Table, now
             }
             advance_entry(entry, proxies, now);
             if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
-                apply_fin_timeouts(entry, proxies, now);
+                apply_fin_timeouts(entry, proxies);
             }
         }
         // `reject` (src/tcp_rules.c, the `deny` and `reject` labels): it
@@ -17380,10 +17380,11 @@ impl EngineDispatcher<'_> {
         // Both ended, it is over and not cut short.
         if txn.req == MsgState::Tunnel
             && (entry.sess.core.srv_state == ScState::ShutR
-                || (srv_eof && entry.sess.core.ending.is_none() && matches!(entry.sess.core.cli_state, ScState::ShutR | ScState::Closed)))
+                || (srv_eof && !entry.sess.core.ending.is_some_and(crate::proxy::Ending::cuts_short) && matches!(entry.sess.core.cli_state, ScState::ShutR | ScState::Closed)))
         {
             return;
         }
+        let txn_tunnel = txn.req == MsgState::Tunnel;
         match txn.rsp {
             MsgState::Waiting => {
                 // No response, or a partial head: HAProxy answers 502, or 504 when it gave
@@ -17456,7 +17457,10 @@ impl EngineDispatcher<'_> {
                     // `sD` when the server stopped sending and `timeout server` ran out,
                     // `SD` when it closed.
                     let timed_out = entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Server));
-                    entry.sess.strm.log.term = Some(if timed_out { *b"sD" } else { *b"SD" });
+                    // (A tunnel whose client was the first to be silent keeps its `cD`, T745.)
+                    if !(txn_tunnel && entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))) {
+                        entry.sess.strm.log.term = Some(if timed_out { *b"sD" } else { *b"SD" });
+                    }
                     // A response cut short is one failed request (`http_fail_cnt`).
                     for_tracked(proxies, &entry.sess, |data| data.count_fail());
                 }
@@ -18157,7 +18161,7 @@ impl EngineDispatcher<'_> {
                 // `timeout client-fin`/`server-fin` (`mode http` refuses them at load), over
                 // a side the pass re-armed with its write direction shut: one flag test here.
                 if entry.sess.flags.0 & sess_flags::FIN_ARMED != 0 {
-                    apply_fin_timeouts(entry, self.proxies, now);
+                    apply_fin_timeouts(entry, self.proxies);
                 }
                 // The same stamp for a layer that completed in the pass: the PROXY or CIP
                 // header read, the TLS accept.

@@ -282,6 +282,15 @@ pub enum Ending {
     Error,
 }
 
+impl Ending {
+    /// It ended the whole session: a timeout is no cut while the other side of a tunnel goes on
+    /// ([`TcpSession::silent_side_ends`]).
+    #[must_use]
+    pub fn cuts_short(self) -> bool {
+        !matches!(self, Self::Timeout(Which::Client | Which::Server))
+    }
+}
+
 /// Which side a timeout belongs to.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Which {
@@ -1891,6 +1900,9 @@ pub struct StreamLocal {
     pub cli_exp: Tick,
     /// Deadline for `tcp-request content` rules (`Tick::ETERNITY` when unset).
     pub inspect_exp: Tick,
+    /// When a byte last went through a tunnel: what the timers of its two sides count from once
+    /// one of them is half-closed ([`TcpSession::io_since`]). Any pass moves it before that.
+    pub last_io: Tick,
     /// Last `advance` stopped at its pass bound while still making progress.
     pub passes_ran_out: bool,
     /// First request on this connection.
@@ -2532,7 +2544,8 @@ impl StreamCore {
         let set = self.strm.timeouts_set.as_ref().map_or(0, |s| s.ms[alcyon_sample::TimeoutKind::Tunnel as usize]);
         let ms = if set != 0 { set } else { self.be_tunnel_ms };
         let on = match facts.mode {
-            Mode::Tcp => self.srv_state == ScState::Established,
+            // (For good, once in use: a side that ended does not bring the shorter ones back.)
+            Mode::Tcp => matches!(self.srv_state, ScState::Established | ScState::ShutR | ScState::ShutW),
             _ => facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel),
         };
         (ms != 0 && on).then_some(ms)
@@ -2562,6 +2575,7 @@ impl StreamCore {
         }
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        local.last_io = now;
         self.flags.set(sess_flags::CLI_FIN_ARMED);
     }
 
@@ -2592,12 +2606,14 @@ impl StreamCore {
     /// See the engine's `apply_fin_timeouts`.
     #[cold]
     #[inline(never)]
-    pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, now: Tick, cli_fin: u32, srv_fin: u32) {
+    pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, cli_fin: u32, srv_fin: u32) {
+        // From the last byte, as the timeouts they replace (`sc_set_hcto` changes the length of
+        // the wait, not its start): one that is over already ends the side at once (T745).
         if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
-            local.cli_exp = now.add(cli_fin);
+            local.cli_exp = local.last_io.add(cli_fin);
         }
         if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
-            self.srv_exp = now.add(srv_fin);
+            self.srv_exp = local.last_io.add(srv_fin);
         }
         self.flags.clear(sess_flags::FIN_ARMED);
     }
@@ -2632,6 +2648,7 @@ impl StreamCore {
                 self.conn_exp = Tick::ETERNITY;
             }
         }
+        local.last_io = now;
         // The server just connected: not half-closed, so no `timeout server-fin` yet.
         self.arm_server(local, facts, now);
         // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
@@ -2998,6 +3015,12 @@ impl<'a> ColdConn<'a> {
     pub fn proxy_tlvs(&self) -> Option<&'a [u8]> {
         self.conn.proxy_info.map(|p| p.tlv_data.as_slice())
     }
+}
+
+/// A side one of whose directions is over.
+#[inline]
+fn half_closed(s: ScState) -> bool {
+    matches!(s, ScState::ShutR | ScState::ShutW)
 }
 
 impl TcpSession {
@@ -3573,6 +3596,7 @@ impl TcpSession {
                     client_addr: _,
                     server_addr: _,
                     inspect_exp: _,
+                    last_io: _,
                 },
             cli: _,
             cli_xprt: _,
@@ -3793,7 +3817,7 @@ impl TcpSession {
         if self.is_h2() || !self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
             return false;
         }
-        if self.ending.is_some() || matches!(self.srv_state, ScState::Error) {
+        if self.ending.is_some_and(Ending::cuts_short) || matches!(self.srv_state, ScState::Error) || self.cli_state == ScState::Error {
             return false;
         }
         let cli_ended = matches!(self.cli_state, ScState::ShutR | ScState::Closed);
@@ -3940,6 +3964,7 @@ impl TcpSession {
                 timeouts,
                 cli_exp: Tick::ETERNITY,
                 inspect_exp: Tick::ETERNITY,
+                last_io: now,
                 passes_ran_out: false,
                 is_first_req: true,
             },
@@ -6828,6 +6853,7 @@ impl TcpSession {
         // throughput, two 5-7% of it for 1 MB responses and ~2% for 16 KB ones. An HTTP/2
         // connection's bytes are those of all its streams, and keep the 16 passes.
         let moved_at_start = self.bytes_in + self.bytes_out;
+        let held_at_start = self.req.len() + self.rep.len();
         let turn_bytes = if self.is_h2() { u64::MAX } else { 2 * self.facts.bufsize.saturating_sub(self.facts.maxrewrite).max(1) as u64 };
         for pass in 0..16 {
             let a = self.process_cli();
@@ -6847,25 +6873,103 @@ impl TcpSession {
             // moves for it re-arms its timer (`h2_bridge_moves`), its server's bytes do not
             // (`HAProxy` times out a stream whose response the client's window holds while
             // the server still sends, T300).
+            let since = if half_closed(self.cli_state) || half_closed(self.srv_state) {
+                self.io_since(now, moved_at_start, held_at_start)
+            } else {
+                self.local.last_io = now;
+                now
+            };
             if !self.is_h2_child()
                 && matches!(
                     self.cli_state,
                     ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
                 )
             {
-                self.arm_client(now);
+                self.arm_client(since);
             }
             if matches!(
                 self.srv_state,
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
             ) {
-                self.arm_server(now);
+                self.arm_server(since);
             }
             if self.local.passes_ran_out {
                 break;
             }
         }
         self.arm_request(now);
+    }
+
+    /// What a pass that changed something re-arms the timers from when a side is half-closed:
+    /// now if a byte moved in this turn (it began with `moved` counted and `held` in the
+    /// buffers: without a write, what was read adds to these), else the last time one did. A side that closed is no activity of the other's (`HAProxy` times
+    /// both from `sedesc->lra`, which only bytes and the connection's completion move, T745).
+    #[cold]
+    #[inline(never)]
+    fn io_since(&mut self, now: Tick, moved: u64, held: usize) -> Tick {
+        let connecting = self.core.conn_timer_live();
+        if !self.is_tunnel() || connecting || moved != self.bytes_in + self.bytes_out || held != self.req.len() + self.rep.len() {
+            self.local.last_io = now;
+        }
+        self.local.last_io
+    }
+
+    /// Bytes go both ways with no message around them: `mode tcp`, or an HTTP/1 client's
+    /// upgraded connection.
+    fn is_tunnel(&self) -> bool {
+        !self.is_h2()
+            && !self.is_h2_child()
+            && (self.facts.mode != Mode::Http || self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted))
+    }
+
+    /// `timeout client` or `timeout server` (or `tunnel`) is over for a side of a tunnel that
+    /// could have sent: it is taken as done sending, as if its FIN had come, and the other side
+    /// goes on until its own timer is over (`sc_abort` in `stream_handle_timeouts`; measured on
+    /// HAProxy 3.6-dev1, T745). Not for one that does not take what it is sent: that ends both.
+    #[cold]
+    #[inline(never)]
+    fn silent_side_ends(&mut self, side: Which) -> bool {
+        let up = |s| matches!(s, ScState::Ready | ScState::Established);
+        let connected = |s| up(s) || half_closed(s);
+        if !self.is_tunnel()
+            || !connected(self.cli_state)
+            || !connected(self.srv_state)
+            || self.core.conn_timer_live()
+            || self.pending_resp.is_some()
+            || self.res_inspect_pending()
+        {
+            return false;
+        }
+        if side == Which::Client {
+            if !up(self.cli_state) || !self.rep.is_empty() {
+                return false;
+            }
+            self.local.cli_exp = Tick::ETERNITY;
+            // It cannot send more until the server takes what is here (`SC_FL_NEED_ROOM`).
+            if self.req.is_full() {
+                return true;
+            }
+            self.cli.shutdown_read();
+            self.cli_state = ScState::ShutR;
+        } else {
+            if !up(self.srv_state) || !self.req.is_empty() {
+                return false;
+            }
+            self.srv_exp = Tick::ETERNITY;
+            if self.rep.is_full() {
+                return true;
+            }
+            if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
+                raw::shutdown_read(sfd);
+            }
+            self.srv_state = ScState::ShutR;
+        }
+        self.ending.get_or_insert(Ending::Timeout(side));
+        // An HTTP transaction's line is made of how it ends, which may be hours from now.
+        if self.facts.mode == Mode::Http {
+            self.strm.log.term.get_or_insert(if side == Which::Client { *b"cD" } else { *b"sD" });
+        }
+        true
     }
 
     /// [`Self::advance`], for callers written when it returned an error.
@@ -6938,13 +7042,18 @@ impl TcpSession {
                 if self.expire_body_wait(now) || self.expire_silent_client() {
                     return false;
                 }
-                self.core.fail_client_timeout();
-                return true;
+                if !self.silent_side_ends(Which::Client) {
+                    self.core.fail_client_timeout();
+                    return true;
+                }
             }
             self.local.cli_exp = Tick::ETERNITY;
         }
         if self.req_exp.is_expired(now) && self.expire_request(now) {
             return true;
+        }
+        if self.srv_exp.is_expired(now) && self.core.srv_timer_live(&self.facts) && self.silent_side_ends(Which::Server) {
+            return false;
         }
         self.core.expire_server(&self.facts, now)
     }
@@ -8422,7 +8531,7 @@ mod tests {
         let mut f = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY).facts.clone();
         f.fc_src = a(1);
         f.fc_dst = a(2);
-        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), passes_ran_out: false, is_first_req: true };
+        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), last_io: alcyon_sched::Tick(9), passes_ran_out: false, is_first_req: true };
         l.reset_addrs(&f, None);
         assert_eq!((l.client_addr, l.server_addr), (a(1), a(2)));
         let sa = super::SessAddr { src: a(3), dst: None, ..Default::default() };
