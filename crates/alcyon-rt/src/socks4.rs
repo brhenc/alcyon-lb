@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! The `socks4` server keyword: the server's connection goes to the SOCKS4 proxy named
 //! on the line, which is asked to dial the server itself (`src/connection.c`'s
 //! `conn_send_socks4_proxy_request` and `conn_recv_socks4_proxy_response`);

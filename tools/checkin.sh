@@ -289,6 +289,9 @@ stage_harness-tests() {
   # files and data/suite_baseline.json entries) and findings.py --check (~1s total).
   python3 -m unittest harness.test_layout 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
   check "${PIPESTATUS[0]}" "harness layout tests (rule 6 / baseline)"
+  # Every source file's licence is the one LICENSE gives it (T758).
+  python3 -m unittest harness.test_licences 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:|crates/|fuzz/|tools/)"
+  check "${PIPESTATUS[0]}" "licence headers"
   # The findings ledger (T292): a malformed data/findings.csv or verification_runs.csv fails the
   # gate; an open finding does not.
   python3 tools/findings.py --check

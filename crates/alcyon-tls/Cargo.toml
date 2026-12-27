@@ -2,7 +2,7 @@
 name = "alcyon-tls"
 version = "0.1.0"
 edition = "2021"
-authors = ["Willy Tarreau and HAProxy contributors"]
+authors.workspace = true
 license = "GPL-2.0-or-later"
 description = "Pure memory-safe TLS transport and SNI resolver for Project Alcyon"
 autotests = false
