@@ -5700,6 +5700,7 @@ fn account_stream<S: StreamSlot>(s: &mut S, proxies: &crate::table::Table) {
 #[inline(never)]
 fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxies: &'a crate::table::Table, rows: R) {
     use crate::statcnt::Write as _;
+    use crate::txn::Mark;
     let w = rows.w();
     let http = s.facts().mode == Mode::Http;
     // `show info` `CumStreams`: `HAProxy` makes a stream for a TCP session at once, and for
@@ -5735,6 +5736,13 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
     let tr = if t_data >= 0 { t_data - t_connect } else { -1 };
     let ta = l.ms(Some(crate::txnlog::loop_now()));
     let answered = s.core().strm.log.data.is_some();
+    // The server's row counts what the server answered, whatever the rules made of it
+    // (`http_wait_for_response`).
+    let srv_class = match s.core().strm.log.srv_status {
+        0 => class,
+        st => crate::statcnt::status_class(i64::from(st)),
+    };
+    let mark = s.core().strm.txn.as_ref().map_or(Mark::Plain, |t| t.mark);
     // The request's body was shorter than its rules announced; whether none of it was sent.
     let short = |s: &S| s.core().strm.txn.as_ref().filter(|t| t.req_len_long == crate::txn::LongLen::Short).map(|t| t.req_body_dropped);
     let srv_idx = s.route().target_server_idx.filter(|_| routed);
@@ -5799,17 +5807,23 @@ fn account_rows<'a, S: StreamSlot, R: crate::statcnt::Rows<'a>>(s: &mut S, proxi
         add_out_diffs(w, c, out);
         if http && (!server || answered) && !keepalive_lost {
             w.add(&c.req_tot, 1);
-            w.add(&c.hrsp[class], 1);
+            w.add(&c.hrsp[if server { srv_class } else { class }], 1);
         }
         // Which side's fault, as `HAProxy`'s termination code counts it (measured on
-        // 3.5-dev8-885761-29: `SH` adds two to `eresp`, `sH` one, `SD` one to `eresp` and
-        // one to `srv_abrt`, `sD` one to `srv_abrt`, `PH` two to `eresp`). A client that
-        // leaves counts one, but for `CC` (T227; 3.6-dev1, T693).
+        // 3.6-dev1: `SH` adds two to `eresp`, `PH` and `sH` one, `SD` one to `eresp` and one
+        // to `srv_abrt`, `sD` one to `srv_abrt`). A client that leaves counts one, but for
+        // `CC` (T227; 3.6-dev1, T693). Where the code does not tell, the
+        // transaction's mark does. A timeout after the head (`wait-for-body`) is no failed response.
         // A request lost on a kept server connection, closed or reset alike: one of each.
         let (abrt_cli, abrt_srv, eresp) = match &term {
             _ if keepalive_lost => (0, 1, 1),
-            b"SH" | b"PH" => (0, 0, 2),
-            b"sH" => (0, 0, 1),
+            b"SH" => (0, 0, 2),
+            b"PH" | b"PD" => match mark {
+                Mark::RspRefused => (0, 0, 0),
+                Mark::RspCut => (0, 0, 2),
+                _ => (0, 0, u64::from(term == *b"PH" || mark == Mark::RspBroken)),
+            },
+            b"sH" => (0, 0, u64::from(!answered)),
             b"SD" => (0, 1, 1),
             b"sD" => (0, 1, 0),
             b"CC" => (0, 0, 0),
@@ -16704,7 +16718,7 @@ impl EngineDispatcher<'_> {
         };
 
         if let Some(status) = txn.error.take() {
-            if txn.quiet {
+            if txn.mark == crate::txn::Mark::Quiet {
                 // Nothing is written back; the empty reply ends the transaction and closes.
                 entry.sess.write_reply_with(b"", false);
                 entry.sess.strm.log.status = Some(status);
@@ -17457,9 +17471,10 @@ impl EngineDispatcher<'_> {
                 txn.srv_reusable = false;
                 txn.close_after = true;
                 txn.aborted = true;
+                txn.mark = crate::txn::Mark::RspBroken;
                 entry.sess.srv_state = ScState::Error;
                 entry.sess.ending.get_or_insert(crate::proxy::Ending::ServerAbort);
-                entry.sess.strm.log.term = Some(*b"PH");
+                entry.sess.strm.log.term = Some(*b"PD");
                 for_tracked(proxies, &entry.sess, |data| data.count_fail());
                 return;
             }
@@ -17526,9 +17541,14 @@ impl EngineDispatcher<'_> {
                     return;
                 }
                 if status == 502 {
-                    // The server ended the connection before its response head: `SH`; an h2
-                    // server's malformed head: `PH`, as `HAProxy` logs it.
-                    entry.sess.strm.log.term = Some(if bad { *b"PH" } else { *b"SH" });
+                    // The server ended the connection before its response head: `SH`; within
+                    // it, or an h2 server's malformed head: `PH`, as `HAProxy` logs it. Each is a
+                    // failed response and a failed connection: two.
+                    let malformed = bad || !entry.sess.core.rep.is_empty();
+                    if malformed {
+                        txn.mark = crate::txn::Mark::RspCut;
+                    }
+                    entry.sess.strm.log.term = Some(if malformed { *b"PH" } else { *b"SH" });
                 }
                 entry.sess.rep.clear();
                 reply_error(entry, proxies, status, step_emit);
@@ -19130,6 +19150,9 @@ impl EngineDispatcher<'_> {
                     },
                 );
                 entry.sess.rep.clear();
+                // A head that does not fit is one that cannot be parsed.
+                entry.sess.strm.log.term.get_or_insert(*b"PH");
+                entry.sess.strm.log.bytes_from_server = 0;
                 reply_error(entry, proxies, 502, step_emit);
             }
             return;
@@ -20410,8 +20433,12 @@ impl EngineDispatcher<'_> {
                     p.emit(entry, proxies, *emit);
                 }
             }
-            // A rule refused or could not rewrite the server's response: `PH`.
+            // A rule refused or could not rewrite the server's response: `PH`, and no failure
+            // of the server's.
             entry.sess.strm.log.term.get_or_insert(*b"PH");
+            if let Some(t) = entry.sess.strm.txn.as_mut().filter(|_| !malformed) {
+                t.mark = crate::txn::Mark::RspRefused;
+            }
             // `%B` stays the server's message as it was received: its head and the body
             // that came with it (measured: 51 for `200`, `content-length: 2`, `ok`), not
             // the reply that replaces it (`HttpTxn::response_sent` skips a local one).
@@ -20550,6 +20577,12 @@ impl EngineDispatcher<'_> {
         note_response_head_write();
         let (out, end) = write_res_head(h, &proto_version, status, &status_msg);
         out.put(&mut entry.sess.rep, total_hdr_len, end);
+        // `set-status` changes what is logged and what the proxies count (`txn->status`); the
+        // server's own is `srv_status`.
+        entry.sess.core.strm.log.status = Some(status);
+        if let Some(t) = entry.sess.core.strm.txn.as_mut() {
+            t.status = status;
+        }
         set_rsp(entry);
     }
 

@@ -2425,6 +2425,24 @@ pub enum LongLen {
     Short,
 }
 
+/// What the end of a transaction needs beyond its status. One byte: a request that is
+/// `Quiet` never had a response to count.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Mark {
+    Plain,
+    /// The reply owed ([`HttpTxn::error`]) is not written: the client connection closes with
+    /// nothing sent, and the status is only logged (`HAProxy` on a request trailer section
+    /// past its cap, T281).
+    Quiet,
+    /// The rules refused the response: no failed response (`eresp`) of the server's.
+    RspRefused,
+    /// The response broke after its head had gone to the client: one.
+    RspBroken,
+    /// The response's head never came whole: a failed response and a failed connection, two.
+    RspCut,
+}
+
 /// One request and its response.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)]
@@ -2481,9 +2499,7 @@ pub struct HttpTxn {
     /// A reply owed to the client that the byte layer could not produce itself (it has no
     /// access to the error pages): a request that failed to parse.
     pub error: Option<u16>,
-    /// That reply is not written: the client connection closes with nothing sent, and the
-    /// status is only logged (`HAProxy` on a request trailer section past its cap, T281).
-    pub quiet: bool,
+    pub mark: Mark,
     /// The response was cut short (the server went away mid-body, or a tunnel side
     /// closed): what arrived is delivered and the connection closes.
     pub aborted: bool,
@@ -2677,7 +2693,7 @@ impl HttpTxn {
             mux_drains: false,
             client_method: None,
             error: None,
-            quiet: false,
+            mark: Mark::Plain,
             aborted: false,
             ck: crate::cookie::CookieTxn::default(),
             req_htx: HTX_NONE,

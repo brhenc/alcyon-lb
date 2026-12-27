@@ -6175,7 +6175,7 @@ impl TcpSession {
                         txn::BodyCheck::TooLarge { trailer: true } => {
                             self.fail_request(400);
                             if let Some(t) = self.strm.txn.as_mut() {
-                                t.quiet = true;
+                                t.mark = txn::Mark::Quiet;
                             }
                             return Ok(true);
                         }
