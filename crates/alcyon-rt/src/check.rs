@@ -1804,9 +1804,9 @@ pub(crate) struct HttpResp {
     /// The message is complete: its length is reached, its last chunk is in, or it has
     /// no body.
     ended: bool,
-    /// A `Transfer-Encoding` other than a lone `chunked`: `HAProxy`'s HTTP/1 parser marks
-    /// such a reply a parsing error (`HTX_FL_PARSING_ERROR`) and the first `expect` fails
-    /// on it whatever it asks.
+    /// A `Transfer-Encoding` other than a lone `chunked`, or a chunk that breaks the framing:
+    /// `HAProxy`'s HTTP/1 parser marks such a reply a parsing error (`HTX_FL_PARSING_ERROR`) and
+    /// the first `expect` fails on it whatever it asks.
     parse_error: bool,
 }
 
@@ -1857,13 +1857,15 @@ pub(crate) fn parse_http_response(buf: &[u8]) -> Result<Option<HttpResp>, ()> {
     if te.invalid {
         return Err(());
     }
-    let parse_error = te.present && (te.other || !te.chunked_last);
+    let mut parse_error = te.present && (te.other || !te.chunked_last);
     let content_length = if te.present { None } else { reply_content_length(&headers)? };
     let raw_body = &buf[head_end..];
     let (body, ended) = if status < 200 || status == 204 || status == 304 {
         (Vec::new(), true)
     } else if te.present {
-        decode_chunked(raw_body)
+        let (body, end) = decode_chunked(raw_body);
+        parse_error |= end.is_err();
+        (body, end == Ok(true))
     } else if let Some(cl) = content_length {
         let cl = usize::try_from(cl).unwrap_or(usize::MAX);
         let n = raw_body.len().min(cl);
@@ -1911,30 +1913,13 @@ fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp, render
     fail_expect(("L7RSP", "Layer7 invalid response"), resp, &format!("TCPCHK did not match content{kind} at step {}", rule.step), rule, render)
 }
 
-/// The data of the chunks in `raw` and whether the last one is there.
-fn decode_chunked(raw: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let Some(eol) = raw[pos..].windows(2).position(|w| w == b"\r\n") else { return (out, false) };
-        let size_text = String::from_utf8_lossy(&raw[pos..pos + eol]);
-        let Ok(size) = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16) else {
-            return (out, false);
-        };
-        pos += eol + 2;
-        if size == 0 {
-            return (out, true);
-        }
-        let avail = raw.len().saturating_sub(pos).min(size);
-        out.extend_from_slice(&raw[pos..pos + avail]);
-        if avail < size {
-            return (out, false);
-        }
-        pos += size + 2;
-        if pos > raw.len() {
-            return (out, false);
-        }
-    }
+/// The data of the chunks in `raw`, as far as they go, and whether the last one is there; `Err` when
+/// one breaks the framing.
+fn decode_chunked(raw: &[u8]) -> (Vec<u8>, Result<bool, ()>) {
+    let mut out = raw.to_vec();
+    let (n, end) = crate::txn::dechunk(&mut crate::txn::Chunk::START, &mut out);
+    out.truncate(n);
+    (out, end.map(|at| at.is_some()))
 }
 
 /// What the rules say of a response so far.
@@ -5525,13 +5510,13 @@ mod tests {
 
     #[test]
     fn chunked_bodies_are_decoded_as_far_as_they_go() {
-        assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"), (b"abc".to_vec(), true));
-        assert_eq!(decode_chunked(b"3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), (b"abcde".to_vec(), true));
-        assert_eq!(decode_chunked(b"3\r\nab"), (b"ab".to_vec(), false));
-        assert_eq!(decode_chunked(b"3\r\nabc"), (b"abc".to_vec(), false));
-        assert_eq!(decode_chunked(b"3\r\nabc\r\n"), (b"abc".to_vec(), false));
-        assert_eq!(decode_chunked(b"zz\r\n"), (Vec::new(), false));
-        assert_eq!(decode_chunked(b"3"), (Vec::new(), false));
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"), (b"abc".to_vec(), Ok(true)));
+        assert_eq!(decode_chunked(b"3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), (b"abcde".to_vec(), Ok(true)));
+        assert_eq!(decode_chunked(b"3\r\nab"), (b"ab".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"3\r\nabc"), (b"abc".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n"), (b"abc".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"zz\r\n"), (Vec::new(), Err(())));
+        assert_eq!(decode_chunked(b"3"), (Vec::new(), Ok(false)));
     }
 
     #[test]

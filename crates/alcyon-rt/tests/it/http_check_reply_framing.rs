@@ -83,7 +83,7 @@ fn reason(check_lines: &str, reply: Vec<u8>) -> String {
     );
     let path = dir.path().join("alcyon.cfg");
     std::fs::write(&path, &cfg).expect("write cfg");
-    let child = Command::new(env!("CARGO_BIN_EXE_alcyon"))
+    let child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string()))
         .arg("-f")
         .arg(&path)
         .stdout(Stdio::null())
@@ -183,4 +183,40 @@ fn a_bad_coding_fails_the_first_expect_with_its_step() {
             "Layer7 invalid response, info: \"TCPCHK did not match content(status codes) at step 2\"",
         ),
     ]);
+}
+
+/// A body whose chunks break the framing is a parsing error too: any first expect fails, the one on
+/// the status as well (T748, measured on `HAProxy` 3.6-dev1). The check had a chunk reader of its own,
+/// which took the sizes below, looked at no CRLF after the data, and let the server pass.
+#[test]
+fn a_broken_chunk_fails_the_first_expect() {
+    let te = |body: &str| reply("Transfer-Encoding: chunked", body);
+    let status = "  option httpchk GET /\n  http-check expect status 200";
+    let bad_status = "Layer7 invalid response, info: \"TCPCHK did not match content(status codes) at step 1\"";
+    let mut cases = vec![
+        ("extension", EXPECT_HELLO, te("5;x=y\r\nhello\r\n0\r\n\r\n"), PASSED),
+        ("cut after the data", EXPECT_HELLO, te("5\r\nhello\r\n"), PASSED),
+        ("trailer", status, te("5\r\nhello\r\n0\r\nx: y\r\n\r\n"), PASSED),
+        (
+            "negated",
+            "  option httpchk GET /\n  http-check expect ! string hello",
+            te("+5\r\nhello\r\n0\r\n\r\n"),
+            BAD_TE,
+        ),
+    ];
+    for (name, body) in [
+        ("+5", "+5\r\nhello\r\n0\r\n\r\n"),
+        ("blank before the size", " 5\r\nhello\r\n0\r\n\r\n"),
+        ("blank after the size", "5 \r\nhello\r\n0\r\n\r\n"),
+        ("0x5", "0x5\r\nhello\r\n0\r\n\r\n"),
+        ("no size", "\r\nhello\r\n0\r\n\r\n"),
+        ("2^52", "10000000000000\r\nhello"),
+        ("no CRLF after the data", "5\r\nhelloXX0\r\n\r\n"),
+        ("the second chunk", "5\r\nhello\r\nzz\r\n"),
+        ("LF alone", "5\nhello\n0\n\n"),
+    ] {
+        cases.push((name, EXPECT_HELLO, te(body), BAD_TE));
+        cases.push((name, status, te(body), bad_status));
+    }
+    assert_all(&cases);
 }

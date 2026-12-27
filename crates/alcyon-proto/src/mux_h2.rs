@@ -1281,13 +1281,8 @@ impl H2MuxContext {
         let mut sent = 0;
         while sent < data.len() {
             let stream_win = self.streams.get(&stream_id).map_or(0, |s| s.send_window);
-            let win = self.conn_send_window.min(stream_win);
-            if win <= 0 {
-                break;
-            }
-            let n = (data.len() - sent).min(win as usize).min(self.max_frame_size as usize);
+            let n = window::sendable(self.conn_send_window, stream_win, data.len() - sent, self.max_frame_size);
             if n == 0 {
-                // Never true once SETTINGS are validated; a zero-size chunk would spin here.
                 break;
             }
             let last = end_stream && sent + n == data.len();
@@ -1724,17 +1719,9 @@ impl Mux for MuxH2 {
 
         // Flow control check
         let stream_win = ctx.streams.get(&stream_id).map_or(0, |s| s.send_window);
-        let available_win = ctx.conn_send_window.min(stream_win);
-
-        if available_win <= 0 {
-            // Blocked by flow control: cannot transmit DATA frame until WINDOW_UPDATE arrives
-            return Ok(0);
-        }
-
-        let send_len = (input.len())
-            .min(available_win as usize)
-            .min(ctx.max_frame_size as usize);
+        let send_len = window::sendable(ctx.conn_send_window, stream_win, input.len(), ctx.max_frame_size);
         if send_len == 0 {
+            // Nothing to send, or blocked until a WINDOW_UPDATE arrives.
             return Ok(0);
         }
 
@@ -2346,8 +2333,8 @@ impl MuxH2 {
                 // the connection window, a stream error for a stream's. HAProxy sends
                 // GOAWAY / RST_STREAM FLOW_CONTROL_ERROR (measured, T297).
                 if stream_id == 0 {
-                    match ctx.conn_send_window.checked_add(increment as i32) {
-                        Some(w) if increment <= i32::MAX as u32 => ctx.conn_send_window = w,
+                    match window::credit(ctx.conn_send_window, increment) {
+                        Some(w) => ctx.conn_send_window = w,
                         _ => {
                             ctx.send_goaway(
                                 ctx.last_client_stream_id,
@@ -2361,8 +2348,8 @@ impl MuxH2 {
                         }
                     }
                 } else if let Some(stream) = ctx.streams.get_mut(&stream_id) {
-                    match stream.send_window.checked_add(increment as i32) {
-                        Some(w) if increment <= i32::MAX as u32 => stream.send_window = w,
+                    match window::credit(stream.send_window, increment) {
+                        Some(w) => stream.send_window = w,
                         _ => ctx.send_rst_stream(stream_id, H2Error::FlowControlError),
                     }
                 }
@@ -3902,5 +3889,68 @@ mod tests {
         assert!(m.entry(5).or_try_insert_with(|| None).is_none() && !m.contains_key(&5), "a stream that could not be made is not inserted");
         assert_eq!(m.entry(3).or_try_insert_with(|| None).map(|s| s.recv_window), Some(7), "the stream it has");
         assert_eq!(m.entry(5).or_try_insert_with(|| Some(H2StreamCtx::new(5, 8, 8))).map(|s| s.recv_window), Some(8));
+    }
+}
+
+/// The arithmetic of the send windows (RFC 9113 section 6.9), apart from the frames that drive it
+/// so that `window::proofs` can check it for every value.
+mod window {
+    /// How many of `len` bytes may go in one DATA frame now: 0 when a window is used up.
+    pub(super) fn sendable(conn: i32, stream: i32, len: usize, max_frame: u32) -> usize {
+        usize::try_from(conn.min(stream)).unwrap_or(0).min(len).min(max_frame as usize)
+    }
+
+    /// The window after a `WINDOW_UPDATE`; `None` when it would pass 2^31-1.
+    pub(super) fn credit(window: i32, increment: u32) -> Option<i32> {
+        window.checked_add(i32::try_from(increment).ok()?)
+    }
+
+    #[cfg(kani)]
+    mod proofs {
+        use super::{credit, sendable};
+
+        /// One step of any kind from any state that satisfies the invariant leads to one that
+        /// does: the connection window is never negative, a stream's is never below its initial
+        /// window less 2^31-1, so no step overflows and none of the saturating operations
+        /// saturates.
+        #[kani::proof]
+        fn a_step_keeps_the_windows_sound() {
+            let (conn, stream, init): (i32, i32, i32) = (kani::any(), kani::any(), kani::any());
+            let holds = |c: i32, s: i32, i: i32| c >= 0 && i >= 0 && i64::from(s) >= i64::from(i) - i64::from(i32::MAX);
+            kani::assume(holds(conn, stream, init));
+            match kani::any::<u8>() {
+                0 => {
+                    let (len, max): (usize, u32) = (kani::any(), kani::any());
+                    let n = sendable(conn, stream, len, max);
+                    assert!(n <= len && n <= max as usize);
+                    assert!(n > 0 || len == 0 || max == 0 || conn == 0 || stream <= 0);
+                    let (c, s) = (conn - n as i32, stream - n as i32);
+                    assert!(n == 0 || s >= 0);
+                    assert!(holds(c, s, init));
+                    kani::cover!(n > 0 && s == 0);
+                }
+                1 => {
+                    let inc: u32 = kani::any();
+                    match (credit(conn, inc), credit(stream, inc)) {
+                        (Some(c), Some(s)) => assert!(holds(c, s, init)),
+                        (c, s) => {
+                            assert!(c.is_some() || i64::from(conn) + i64::from(inc) > i64::from(i32::MAX));
+                            assert!(s.is_some() || inc > i32::MAX as u32 || i64::from(stream) + i64::from(inc) > i64::from(i32::MAX));
+                        }
+                    }
+                }
+                _ => {
+                    // SETTINGS_INITIAL_WINDOW_SIZE, validated to be at most 2^31-1.
+                    let new: i32 = kani::any();
+                    kani::assume(new >= 0);
+                    let delta = new - init;
+                    if delta <= 0 || stream.checked_add(delta).is_some() {
+                        assert!(stream.saturating_add(delta) == stream + delta);
+                        assert!(holds(conn, stream + delta, new));
+                        kani::cover!(stream + delta < 0);
+                    }
+                }
+            }
+        }
     }
 }
