@@ -458,6 +458,9 @@ pub fn description() -> Option<String> {
 
 pub static NBTHREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+/// Thread groups (`NbThreadGroups`), set with [`NBTHREAD`].
+pub static NBTGROUPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 /// `global maxsslconn <n>`: the cap on concurrent TLS connections (front + back), 0 = unlimited.
 /// Set once at startup from the config; read on the TLS connection path.
 pub static MAX_SSL_CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -886,7 +889,7 @@ fn fill_info_pairs(
     p.put("BlockedTrafficWarnings", format_args!("{}", crate::watchdog::blocked_traffic_warnings()));
     p.put("PatternsAdded", format_args!("{}", "0"));
     p.put("PatternsFreed", format_args!("{}", "0"));
-    p.put("NbThreadGroups", format_args!("{}", "1"));
+    p.put("NbThreadGroups", format_args!("{}", NBTGROUPS.load(std::sync::atomic::Ordering::Relaxed)));
     p.put("Worker_id", format_args!("{}", worker_id()));
     p.put("FipsMode", format_args!("{}", "0"));
 }

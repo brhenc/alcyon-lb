@@ -24,14 +24,9 @@ pub(crate) fn parse_global_directive(
 ) -> Result<(), ConfigError> {
     match kw.text.as_str() {
         "nbthread" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "<nbthread> expects an integer.",
-                ));
-            }
-            let n = parse_u32(&tokens[1], "nbthread")?;
+            let n = super::threads::too_many(tokens, 1)
+                .and_then(|()| super::threads::number(tokens, crate::threads::MAX_THREADS, "value"))
+                .map_err(|msg| ConfigError::new(kw.line, kw.col, msg))?;
             // `HAProxy` cuts `nbthread` to `thread-hard-limit` in `check_config_validity`
             // (`src/cfgparse.c`), so the order of the lines does not matter.
             if let Some(limit) = global.thread_hard_limit {
@@ -1674,39 +1669,10 @@ pub(crate) fn parse_global_directive(
             global.h2_max_rst_at_once = Some(v as u32);
             Ok(())
         }
-        "thread-groups" => {
-            if tokens.len() < 2 {
-                return Err(ConfigError::new(
-                    kw.line,
-                    kw.col,
-                    "'thread-groups' expects an integer argument.",
-                ));
-            }
-            let val = tokens[1].text.parse::<u32>().map_err(|_| {
-                ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!(
-                        "'thread-groups' expects an integer argument, got '{}'",
-                        tokens[1].text
-                    ),
-                )
-            })?;
-            if val == 0 {
-                return Err(ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    "'thread-groups' value must be between 1 and 32 (was 0)",
-                ));
-            }
-            if val > 1 {
-                return Err(ConfigError::new(
-                    tokens[1].line,
-                    tokens[1].col,
-                    format!("'thread-groups' > 1 is not supported (got {val})"),
-                ));
-            }
-            // val == 1: accepted as inert default (Alcyon single thread group runtime model)
+        k if super::threads::KEYWORDS.contains(&k) => super::threads::parse(&mut global.threads, tokens, kw),
+        no @ ("no" | "default") if tokens.get(1).is_some_and(|t| t.text == "numa-cpu-mapping") => {
+            super::threads::too_many(&tokens[1..], 0).map_err(|msg| ConfigError::new(kw.line, kw.col, msg))?;
+            global.threads.no_numa_mapping = no == "no";
             Ok(())
         }
         "external-check" => {
@@ -2961,6 +2927,20 @@ pub(crate) fn parse_global_directive(
                 }
             }
             Ok(())
+        }
+        "no" | "default"
+            if tokens.get(1).is_none_or(|t| {
+                !["option", "log", "busy-polling", "set-dumpable", "strict-limits", "insecure-fork-wanted"].contains(&t.text.as_str())
+            }) =>
+        {
+            Err(ConfigError::alerts(vec![
+                (
+                    kw.line,
+                    "config : parsing {at}: negation/default currently supported only for options, log, busy-polling, set-dumpable, strict-limits, insecure-fork-wanted and numa-cpu-mapping.".into(),
+                ),
+                (kw.line, "config : Error(s) found in configuration file : {file}".into()),
+                (kw.line, "config : Fatal errors found in configuration.".into()),
+            ]))
         }
         _ => Err(ConfigError::new(
             kw.line,

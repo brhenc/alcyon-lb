@@ -1689,3 +1689,30 @@ count, measured on 3.6-dev1. They differ where Alcyon keeps its connections in a
 - The peak in use is noted when a connection is released, not when it is taken: after one of
   three clients aborts, `need_conn_est` may say 2 where HAProxy says 3. Health checks are not in it.
 - Connections held by sessions are published every 10 ms, so a gauge may be some 20 ms old.
+
+## Threads, thread groups and CPUs (T736)
+
+`nbthread`, `thread-groups`, `thread-group`, `max-threads-per-group`, `thread-hard-limit`, `cpu-map`,
+`cpu-policy`, `cpu-affinity`, `cpu-set`, `numa-cpu-mapping` and the option `-dc` do what they do in
+HAProxy 3.6-dev1, down to which CPUs each thread is bound to: compared on 32 machine layouts with
+about 240 configurations each. As in HAProxy, **threads are bound to CPUs by default** (`cpu-policy
+performance`, one thread group per L3 cache), and `cpu-policy none` turns that off. A `bind` line's
+`thread` takes `all` only, and `shards` is refused.
+
+What is different, on purpose:
+
+- **A container with a CPU quota.** HAProxy starts one thread for every CPU it sees, 64 threads for
+  two CPUs' worth of time. Without `nbthread`, Alcyon starts as many threads as the quota is worth and
+  binds none of them; otherwise every container of a host would take the same first CPUs.
+- **`cpu-affinity per-thread`** gives each thread its own CPU, as documented. HAProxy 3.6-dev1 puts all
+  the threads of a group on the group's first CPU.
+- **`cpu-policy first-usable-node`** respects `cpu-affinity`. HAProxy 3.6-dev1 ignores it, loses a CPU
+  with `per-thread` and stops with `per-ccx`.
+- **`threads-per-core 1` with `cpu-affinity per-ccx`** spreads a group's threads over all its caches.
+  HAProxy 3.6-dev1 puts them all on the first one.
+- **CPUs without an L3 next to CPUs with one** are left out of the groups made per cache. HAProxy
+  3.6-dev1 counts them in and starts more threads than it has CPUs for.
+- **A second `thread-group` line for the same group** replaces the first one entirely. HAProxy 3.6-dev1
+  drops the earlier threads starting one too low.
+
+The thread groups only decide where threads run: Alcyon shares nothing per group.

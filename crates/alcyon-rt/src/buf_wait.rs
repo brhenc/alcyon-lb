@@ -257,7 +257,7 @@ thread_local! {
 // through [`ANY_WAITING`].
 
 /// Bit `w % 64` of word `w / 64`: worker `w` has streams waiting for a buffer.
-static WAITING: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static WAITING: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 /// How many workers have streams waiting: the one load a give makes besides [`MAP`].
 static ANY_WAITING: AtomicUsize = AtomicUsize::new(0);
 /// Every worker's mailbox, to signal them.

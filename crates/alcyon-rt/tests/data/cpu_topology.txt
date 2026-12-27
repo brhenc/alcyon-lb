@@ -1,0 +1,1030 @@
+# Thread layouts of HAProxy 3.6-dev1 (`haproxy -dc -c`) on made-up machines, with the two bugs
+# of `cpu-affinity per-thread` and `first-usable-node` fixed. Read by tests/it/cpu_topology.rs:
+# "tree <name>", "conf <line>;<line>...", its messages, "<group>/<threads> <thread ids> <CPUs>".
+tree intel2s
+conf 
+1/1-16 1-16 0-7,32-39
+2/1-16 17-32 8-15,40-47
+3/1-16 33-48 16-23,48-55
+4/1-16 49-64 24-31,56-63
+conf cpu-policy group-by-2-ccx
+1/1-16 1-16 0-3,16-19,32-35,48-51
+2/1-16 17-32 4-7,20-23,36-39,52-55
+3/1-16 33-48 8-11,24-27,40-43,56-59
+4/1-16 49-64 12-15,28-31,44-47,60-63
+conf cpu-policy group-by-ccx
+1/1-16 1-16 0-7,32-39
+2/1-16 17-32 8-15,40-47
+3/1-16 33-48 16-23,48-55
+4/1-16 49-64 24-31,56-63
+conf cpu-policy efficiency
+1/1-16 1-16 0-7,32-39
+2/1-16 17-32 8-15,40-47
+3/1-16 33-48 16-23,48-55
+4/1-16 49-64 24-31,56-63
+conf cpu-policy resource
+1/1-16 1-16 16-23,48-55
+2/1-16 17-32 24-31,56-63
+conf cpu-policy none
+1/1-16 1-16 0-63
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1-2 1-2 0,32
+1/3-4 3-4 1,33
+1/5-6 5-6 2,34
+1/7-8 7-8 3,35
+1/9-10 9-10 4,36
+1/11-12 11-12 5,37
+1/13-14 13-14 6,38
+1/15-16 15-16 7,39
+2/1-2 17-18 8,40
+2/3-4 19-20 9,41
+2/5-6 21-22 10,42
+2/7-8 23-24 11,43
+2/9-10 25-26 12,44
+2/11-12 27-28 13,45
+2/13-14 29-30 14,46
+2/15-16 31-32 15,47
+3/1-2 33-34 16,48
+3/3-4 35-36 17,49
+3/5-6 37-38 18,50
+3/7-8 39-40 19,51
+3/9-10 41-42 20,52
+3/11-12 43-44 21,53
+3/13-14 45-46 22,54
+3/15-16 47-48 23,55
+4/1-2 49-50 24,56
+4/3-4 51-52 25,57
+4/5-6 53-54 26,58
+4/7-8 55-56 27,59
+4/9-10 57-58 28,60
+4/11-12 59-60 29,61
+4/13-14 61-62 30,62
+4/15-16 63-64 31,63
+conf cpu-policy performance threads-per-core 1
+1/1 1 0,32
+1/2 2 1,33
+1/3 3 2,34
+1/4 4 3,35
+1/5 5 4,36
+1/6 6 5,37
+1/7 7 6,38
+1/8 8 7,39
+1/9 9 8,40
+1/10 10 9,41
+1/11 11 10,42
+1/12 12 11,43
+1/13 13 12,44
+1/14 14 13,45
+1/15 15 14,46
+1/16 16 15,47
+2/1 17 16,48
+2/2 18 17,49
+2/3 19 18,50
+2/4 20 19,51
+2/5 21 20,52
+2/6 22 21,53
+2/7 23 22,54
+2/8 24 23,55
+2/9 25 24,56
+2/10 26 25,57
+2/11 27 26,58
+2/12 28 27,59
+2/13 29 28,60
+2/14 30 29,61
+2/15 31 30,62
+2/16 32 31,63
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 4
+1/6 6 5
+1/7 7 6
+1/8 8 7
+1/9 9 8
+1/10 10 9
+1/11 11 10
+1/12 12 11
+1/13 13 12
+1/14 14 13
+1/15 15 14
+1/16 16 15
+2/1 17 32
+2/2 18 33
+2/3 19 34
+2/4 20 35
+2/5 21 36
+2/6 22 37
+2/7 23 38
+2/8 24 39
+2/9 25 40
+2/10 26 41
+2/11 27 42
+2/12 28 43
+2/13 29 44
+2/14 30 45
+2/15 31 46
+2/16 32 47
+3/1 33 16
+3/2 34 17
+3/3 35 18
+3/4 36 19
+3/5 37 20
+3/6 38 21
+3/7 39 22
+3/8 40 23
+3/9 41 24
+3/10 42 25
+3/11 43 26
+3/12 44 27
+3/13 45 28
+3/14 46 29
+3/15 47 30
+3/16 48 31
+4/1 49 48
+4/2 50 49
+4/3 51 50
+4/4 52 51
+4/5 53 52
+4/6 54 53
+4/7 55 54
+4/8 56 55
+4/9 57 56
+4/10 58 57
+4/11 59 58
+4/12 60 59
+4/13 61 60
+4/14 62 61
+4/15 63 62
+4/16 64 63
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-16 1-16 0-15,32-47
+2/1-16 17-32 0-15,32-47
+3/1-16 33-48 16-31,48-63
+4/1-16 49-64 16-31,48-63
+conf cpu-policy first-usable-node
+1/1-16 1-16 0-15,32-47
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-2 1-2 0,32
+1/3-4 3-4 1,33
+1/5-6 5-6 2,34
+1/7-8 7-8 3,35
+1/9-10 9-10 4,36
+1/11-12 11-12 5,37
+1/13-14 13-14 6,38
+1/15-16 15-16 7,39
+conf max-threads-per-group 4
+1/1-4 1-4 0-1,32-33
+2/1-4 5-8 2-3,34-35
+3/1-4 9-12 4-5,36-37
+4/1-4 13-16 6-7,38-39
+5/1-4 17-20 8-9,40-41
+6/1-4 21-24 10-11,42-43
+7/1-4 25-28 12-13,44-45
+8/1-4 29-32 14-15,46-47
+9/1-4 33-36 16-17,48-49
+10/1-4 37-40 18-19,50-51
+11/1-4 41-44 20-21,52-53
+12/1-4 45-48 22-23,54-55
+13/1-4 49-52 24-25,56-57
+14/1-4 53-56 26-27,58-59
+15/1-4 57-60 28-29,60-61
+16/1-4 61-64 30-31,62-63
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-4 1-4 0-15,32-47
+2/1-4 5-8 0-15,32-47
+3/1-4 9-12 0-15,32-47
+4/1-4 13-16 0-15,32-47
+5/1-4 17-20 0-15,32-47
+6/1-4 21-24 0-15,32-47
+7/1-4 25-28 0-15,32-47
+8/1-4 29-32 0-15,32-47
+9/1-4 33-36 16-31,48-63
+10/1-4 37-40 16-31,48-63
+11/1-4 41-44 16-31,48-63
+12/1-4 45-48 16-31,48-63
+13/1-4 49-52 16-31,48-63
+14/1-4 53-56 16-31,48-63
+15/1-4 57-60 16-31,48-63
+16/1-4 61-64 16-31,48-63
+conf cpu-set only-thread 0 drop-cpu 0
+1/1-15 1-15 1-15
+2/1-16 16-31 16-31
+conf cpu-set only-cluster 0
+1/1-16 1-16 0-7,32-39
+2/1-16 17-32 8-15,40-47
+3/1-16 33-48 16-23,48-55
+4/1-16 49-64 24-31,56-63
+conf cpu-set drop-node 0
+1/1-16 1-16 16-23,48-55
+2/1-16 17-32 24-31,56-63
+conf cpu-set drop-core 1-2
+1/1-14 1-14 0,3-8,32,35-40
+2/1-14 15-28 9-15,41-47
+3/1-14 29-42 16,19-24,48,51-56
+4/1-14 43-56 25-31,57-63
+conf thread-hard-limit 5
+1/1-5 1-5 0-4
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-16 1-16 0-63
+tree hybrid
+conf 
+1/1-16 1-16 0-15
+dump
+[keep] cpu=  0 pk=00 no=00 cl=000(000) l3=000 l2=00 l1=00 ts=000 capa=7800 smt=0/2
+[keep] cpu=  1 pk=00 no=00 cl=000(000) l3=000 l2=00 l1=00 ts=000 capa=7800 smt=1/2
+[keep] cpu=  2 pk=00 no=00 cl=000(000) l3=000 l2=01 l1=01 ts=001 capa=7800 smt=0/2
+[keep] cpu=  3 pk=00 no=00 cl=000(000) l3=000 l2=01 l1=01 ts=001 capa=7800 smt=1/2
+[keep] cpu=  4 pk=00 no=00 cl=000(000) l3=000 l2=02 l1=02 ts=002 capa=7800 smt=0/2
+[keep] cpu=  5 pk=00 no=00 cl=000(000) l3=000 l2=02 l1=02 ts=002 capa=7800 smt=1/2
+[keep] cpu=  6 pk=00 no=00 cl=000(000) l3=000 l2=03 l1=03 ts=003 capa=7800 smt=0/2
+[keep] cpu=  7 pk=00 no=00 cl=000(000) l3=000 l2=03 l1=03 ts=003 capa=7800 smt=1/2
+[keep] cpu=  8 pk=00 no=00 cl=000(000) l3=000 l2=04 l1=04 ts=004 capa=7800 smt=0/2
+[keep] cpu=  9 pk=00 no=00 cl=000(000) l3=000 l2=04 l1=04 ts=004 capa=7800 smt=1/2
+[keep] cpu= 10 pk=00 no=00 cl=000(000) l3=000 l2=05 l1=05 ts=005 capa=7800 smt=0/2
+[keep] cpu= 11 pk=00 no=00 cl=000(000) l3=000 l2=05 l1=05 ts=005 capa=7800 smt=1/2
+[keep] cpu= 12 pk=00 no=00 cl=000(000) l3=000 l2=06 l1=06 ts=006 capa=7800 smt=0/2
+[keep] cpu= 13 pk=00 no=00 cl=000(000) l3=000 l2=06 l1=06 ts=006 capa=7800 smt=1/2
+[keep] cpu= 14 pk=00 no=00 cl=000(000) l3=000 l2=07 l1=07 ts=007 capa=7800 smt=0/2
+[keep] cpu= 15 pk=00 no=00 cl=000(000) l3=000 l2=07 l1=07 ts=007 capa=7800 smt=1/2
+[----] cpu= 16 pk=00 no=00 cl=001(001) l3=000 l2=08 l1=08 ts=008 capa=3900 smt=1
+[----] cpu= 17 pk=00 no=00 cl=001(001) l3=000 l2=08 l1=09 ts=009 capa=3900 smt=1
+[----] cpu= 18 pk=00 no=00 cl=001(001) l3=000 l2=08 l1=10 ts=010 capa=3900 smt=1
+[----] cpu= 19 pk=00 no=00 cl=001(001) l3=000 l2=08 l1=11 ts=011 capa=3900 smt=1
+[----] cpu= 20 pk=00 no=00 cl=001(001) l3=000 l2=09 l1=12 ts=012 capa=3900 smt=1
+[----] cpu= 21 pk=00 no=00 cl=001(001) l3=000 l2=09 l1=13 ts=013 capa=3900 smt=1
+[----] cpu= 22 pk=00 no=00 cl=001(001) l3=000 l2=09 l1=14 ts=014 capa=3900 smt=1
+[----] cpu= 23 pk=00 no=00 cl=001(001) l3=000 l2=09 l1=15 ts=015 capa=3900 smt=1
+[----] cpu= 24 pk=00 no=00 cl=001(001) l3=000 l2=10 l1=16 ts=016 capa=3900 smt=1
+[----] cpu= 25 pk=00 no=00 cl=001(001) l3=000 l2=10 l1=17 ts=017 capa=3900 smt=1
+[----] cpu= 26 pk=00 no=00 cl=001(001) l3=000 l2=10 l1=18 ts=018 capa=3900 smt=1
+[----] cpu= 27 pk=00 no=00 cl=001(001) l3=000 l2=10 l1=19 ts=019 capa=3900 smt=1
+[----] cpu= 28 pk=00 no=00 cl=001(001) l3=000 l2=11 l1=20 ts=020 capa=3900 smt=1
+[----] cpu= 29 pk=00 no=00 cl=001(001) l3=000 l2=11 l1=21 ts=021 capa=3900 smt=1
+[----] cpu= 30 pk=00 no=00 cl=001(001) l3=000 l2=11 l1=22 ts=022 capa=3900 smt=1
+[----] cpu= 31 pk=00 no=00 cl=001(001) l3=000 l2=11 l1=23 ts=023 capa=3900 smt=1
+CPU clusters:
+    0  cpus= 16 cores=  8 capa=83200
+    1  cpus= 16 cores= 16 capa=62400
+end
+conf cpu-policy group-by-2-ccx
+1/1-16 1-16 0-15
+2/1-16 17-32 16-31
+conf cpu-policy group-by-ccx
+1/1-16 1-16 0-15
+2/1-16 17-32 16-31
+conf cpu-policy efficiency
+1/1-16 1-16 16-31
+conf cpu-policy resource
+1/1-16 1-16 16-31
+conf cpu-policy none
+1/1-16 1-16 0-31
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1-2 1-2 0-1
+1/3-4 3-4 2-3
+1/5-6 5-6 4-5
+1/7-8 7-8 6-7
+1/9-10 9-10 8-9
+1/11-12 11-12 10-11
+1/13-14 13-14 12-13
+1/15-16 15-16 14-15
+2/1 17 16
+2/2 18 17
+2/3 19 18
+2/4 20 19
+2/5 21 20
+2/6 22 21
+2/7 23 22
+2/8 24 23
+2/9 25 24
+2/10 26 25
+2/11 27 26
+2/12 28 27
+2/13 29 28
+2/14 30 29
+2/15 31 30
+2/16 32 31
+conf cpu-policy performance threads-per-core 1
+1/1 1 0-1
+1/2 2 2-3
+1/3 3 4-5
+1/4 4 6-7
+1/5 5 8-9
+1/6 6 10-11
+1/7 7 12-13
+1/8 8 14-15
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 4
+1/6 6 5
+1/7 7 6
+1/8 8 7
+1/9 9 8
+1/10 10 9
+1/11 11 10
+1/12 12 11
+1/13 13 12
+1/14 14 13
+1/15 15 14
+1/16 16 15
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-16 1-16 0-31
+2/1-16 17-32 0-31
+conf cpu-policy first-usable-node
+1/1-16 1-16 0-31
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-16 1-16 0-31
+conf max-threads-per-group 4
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+3/1-4 9-12 8-11
+4/1-4 13-16 12-15
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-4 1-4 0-15
+2/1-4 5-8 0-15
+3/1-4 9-12 0-15
+4/1-4 13-16 0-15
+conf cpu-set only-thread 0 drop-cpu 0
+1/1-7 1-7 2,4,6,8,10,12,14
+conf cpu-set only-cluster 0
+1/1-16 1-16 0-15
+conf cpu-set drop-node 0
+1/1-16 1-16 <all>
+conf cpu-set drop-core 1-2
+1/1-12 1-12 0-1,6-15
+conf thread-hard-limit 5
+1/1-5 1-5 0-4
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-16 1-16 0-31
+conf nbthread 4;cpu-policy performance
+notice cpu-policy is ignored when nbthreads is set.
+notice 32 usable CPUs detected but 'nbthread' forced to 4 (12%). Remove 'nbthread' for optimal tuning.
+1/1-4 1-4 0-31
+conf cpu-policy performance;thread-groups 2
+notice cpu-policy is ignored when thread-groups is set.
+1/1-16 1-16 0-31
+2/1-16 17-32 0-31
+conf nbthread 4;thread-groups 2;max-threads-per-group 3
+notice max-threads-per-group is used to automatically calculate the optimal number of thread groups. It is ignored when thread-groups is set.
+1/1-2 1-2 0-31
+2/1-2 3-4 0-31
+conf thread-groups 1
+1/1-32 1-32 0-31
+conf nbthread 4;cpu-map 1/1-4 0-3;cpu-policy none
+notice cpu-policy is ignored when cpu-map is set.
+1/1-4 1-4 0-3
+conf nbthread 4;cpu-map 1/1-2 0-1
+warning Found 2 thread(s) mapped to a CPU and 2 thread(s) not mapped to any CPU. This will result in some threads being randomly assigned to the same CPU, which will occasionally cause severe performance degradation. First thread bound is 0 and first thread not bound is 2. Please either bind all threads or none (maybe some cpu-map directives are missing?).
+1/1-2 1-2 0-1
+1/3-4 3-4 <all>
+conf cpu-map auto:1/1-4 0-3
+warning Found 4 thread(s) mapped to a CPU and 12 thread(s) not mapped to any CPU. This will result in some threads being randomly assigned to the same CPU, which will occasionally cause severe performance degradation. First thread bound is 0 and first thread not bound is 4. Please either bind all threads or none (maybe some cpu-map directives are missing?).
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5-16 5-16 <all>
+conf nbthread 4;cpu-map auto:1/1-4 0-3
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+conf nbthread 4;cpu-map all 0-1
+warning This configuration binds 4 threads to a total of 2 CPUs via cpu-map directives. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please fix either the 'cpu-map' directives or set the global 'nbthread' value accordingly.
+1/1-4 1-4 0-1
+conf nbthread 70;thread-groups 2
+warning This configuration binds 70 threads to a total of 32 CPUs via cpu-map directives. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please fix either the 'cpu-map' directives or set the global 'nbthread' value accordingly.
+1/1-35 1-35 0-31
+2/1-35 36-70 0-31
+conf nbthread 80
+warning This configuration binds 80 threads to a total of 32 CPUs via cpu-map directives. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please fix either the 'cpu-map' directives or set the global 'nbthread' value accordingly.
+1/1-16 1-16 0-31
+2/1-16 17-32 0-31
+3/1-16 33-48 0-31
+4/1-16 49-64 0-31
+5/1-16 65-80 0-31
+conf nbthread 6;thread-groups 2;thread-group 1 1-4
+1/1-4 1-4 0-31
+2/1-2 5-6 0-31
+conf nbthread 6;thread-groups 2;thread-group 2 1-2
+1/1-4 3-6 0-31
+2/1-2 1-2 0-31
+conf nbthread 6;thread-groups 3;thread-group 2 3-4
+1/1-2 1-2 0-31
+2/1-2 3-4 0-31
+3/1-2 5-6 0-31
+conf nbthread 4;thread-groups 2;thread-group 1 3-9
+warning Reducing thread-group 1 to 2 threads (requested 3-9, using 3-4)
+1/1-2 3-4 0-31
+2/1-2 1-2 0-31
+conf nbthread 4;thread-groups 2;thread-group 1 8-9
+alert Thread-group 1 only references non-existing threads (max=4, requested 8-9)
+conf nbthread 100;thread-groups 2;thread-group 1 1-70
+alert thread-group 0 assigned too many threads (70, max=64)
+conf nbthread 4;thread-groups 5
+alert More unassigned thread-groups (5) than threads (4). Please reduce thread-groups
+conf nbthread 100;thread-groups 2;thread-group 1 1-10
+alert Too many remaining unassigned threads (90) for thread groups (1). Please increase thread-groups or make sure to keep thread numbers contiguous
+conf nbthread 4;thread-groups 1;thread-group 1 2-4
+alert Remaining unassigned threads found (1) because all groups are in use. Please increase 'thread-groups', reduce 'nbthreads' or remove or extend 'thread-group' enumerations.
+conf nbthread 5;thread-groups 2;thread-group 1 1;thread-group 2 3
+alert Remaining unassigned threads found (3) because all groups are in use. Please increase 'thread-groups', reduce 'nbthreads' or remove or extend 'thread-group' enumerations.
+tree arm_biglittle
+conf 
+1/1 1 7
+dump
+[----] cpu=  0 pk=00 no=00 cl=001(001) l3=000 l2=00 l1=00 ts=000 capa=290
+[----] cpu=  1 pk=00 no=00 cl=001(001) l3=000 l2=01 l1=01 ts=001 capa=290
+[----] cpu=  2 pk=00 no=00 cl=001(001) l3=000 l2=02 l1=02 ts=002 capa=290
+[----] cpu=  3 pk=00 no=00 cl=001(001) l3=000 l2=03 l1=03 ts=003 capa=290
+[----] cpu=  4 pk=00 no=00 cl=002(002) l3=000 l2=04 l1=04 ts=004 capa=760
+[----] cpu=  5 pk=00 no=00 cl=002(002) l3=000 l2=05 l1=05 ts=005 capa=760
+[----] cpu=  6 pk=00 no=00 cl=002(002) l3=000 l2=06 l1=06 ts=006 capa=760
+[keep] cpu=  7 pk=00 no=00 cl=000(000) l3=000 l2=07 l1=07 ts=007 capa=1024
+CPU clusters:
+    0  cpus=  1 cores=  1 capa=1024
+    1  cpus=  4 cores=  4 capa=1160
+    2  cpus=  3 cores=  3 capa=2280
+end
+conf cpu-policy group-by-2-ccx
+1/1-8 1-8 0-7
+conf cpu-policy group-by-ccx
+1/1-8 1-8 0-7
+conf cpu-policy efficiency
+1/1-4 1-4 0-3
+conf cpu-policy resource
+1/1 1 7
+conf cpu-policy none
+1/1-8 1-8 0-7
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+2/1 5 4
+2/2 6 5
+2/3 7 6
+3/1 8 7
+conf cpu-policy performance threads-per-core 1
+1/1 1 7
+conf cpu-affinity per-thread
+1/1 1 7
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-5 1-5 0-3,7
+2/1-3 6-8 4-6
+conf cpu-policy first-usable-node
+1/1-8 1-8 0-7
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-8 1-8 0-7
+conf max-threads-per-group 4
+1/1 1 7
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1 1 7
+conf cpu-set only-thread 0 drop-cpu 0
+1/1 1 7
+conf cpu-set only-cluster 0
+1/1 1 7
+conf cpu-set drop-node 0
+1/1-8 1-8 <all>
+conf cpu-set drop-core 1-2
+1/1 1 7
+conf thread-hard-limit 5
+1/1 1 7
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-8 1-8 0-7
+tree epyc2s_nps1
+conf 
+1/1-8 1-8 0-3,32-35
+2/1-8 9-16 4-7,36-39
+3/1-8 17-24 8-11,40-43
+4/1-8 25-32 12-15,44-47
+5/1-8 33-40 16-19,48-51
+6/1-8 41-48 20-23,52-55
+7/1-8 49-56 24-27,56-59
+8/1-8 57-64 28-31,60-63
+conf cpu-policy group-by-2-ccx
+1/1-16 1-16 0-7,32-39
+2/1-16 17-32 8-15,40-47
+3/1-16 33-48 16-23,48-55
+4/1-16 49-64 24-31,56-63
+conf cpu-policy group-by-ccx
+1/1-8 1-8 0-3,32-35
+2/1-8 9-16 4-7,36-39
+3/1-8 17-24 8-11,40-43
+4/1-8 25-32 12-15,44-47
+5/1-8 33-40 16-19,48-51
+6/1-8 41-48 20-23,52-55
+7/1-8 49-56 24-27,56-59
+8/1-8 57-64 28-31,60-63
+conf cpu-policy efficiency
+1/1-8 1-8 0-3,32-35
+2/1-8 9-16 4-7,36-39
+3/1-8 17-24 8-11,40-43
+4/1-8 25-32 12-15,44-47
+5/1-8 33-40 16-19,48-51
+6/1-8 41-48 20-23,52-55
+7/1-8 49-56 24-27,56-59
+8/1-8 57-64 28-31,60-63
+conf cpu-policy resource
+1/1-8 1-8 28-31,60-63
+conf cpu-policy none
+1/1-16 1-16 0-63
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1-2 1-2 0,32
+1/3-4 3-4 1,33
+1/5-6 5-6 2,34
+1/7-8 7-8 3,35
+2/1-2 9-10 4,36
+2/3-4 11-12 5,37
+2/5-6 13-14 6,38
+2/7-8 15-16 7,39
+3/1-2 17-18 8,40
+3/3-4 19-20 9,41
+3/5-6 21-22 10,42
+3/7-8 23-24 11,43
+4/1-2 25-26 12,44
+4/3-4 27-28 13,45
+4/5-6 29-30 14,46
+4/7-8 31-32 15,47
+5/1-2 33-34 16,48
+5/3-4 35-36 17,49
+5/5-6 37-38 18,50
+5/7-8 39-40 19,51
+6/1-2 41-42 20,52
+6/3-4 43-44 21,53
+6/5-6 45-46 22,54
+6/7-8 47-48 23,55
+7/1-2 49-50 24,56
+7/3-4 51-52 25,57
+7/5-6 53-54 26,58
+7/7-8 55-56 27,59
+8/1-2 57-58 28,60
+8/3-4 59-60 29,61
+8/5-6 61-62 30,62
+8/7-8 63-64 31,63
+conf cpu-policy performance threads-per-core 1
+1/1 1 0,32
+1/2 2 1,33
+1/3 3 2,34
+1/4 4 3,35
+2/1 5 4,36
+2/2 6 5,37
+2/3 7 6,38
+2/4 8 7,39
+3/1 9 8,40
+3/2 10 9,41
+3/3 11 10,42
+3/4 12 11,43
+4/1 13 12,44
+4/2 14 13,45
+4/3 15 14,46
+4/4 16 15,47
+5/1 17 16,48
+5/2 18 17,49
+5/3 19 18,50
+5/4 20 19,51
+6/1 21 20,52
+6/2 22 21,53
+6/3 23 22,54
+6/4 24 23,55
+7/1 25 24,56
+7/2 26 25,57
+7/3 27 26,58
+7/4 28 27,59
+8/1 29 28,60
+8/2 30 29,61
+8/3 31 30,62
+8/4 32 31,63
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 32
+1/6 6 33
+1/7 7 34
+1/8 8 35
+2/1 9 4
+2/2 10 5
+2/3 11 6
+2/4 12 7
+2/5 13 36
+2/6 14 37
+2/7 15 38
+2/8 16 39
+3/1 17 8
+3/2 18 9
+3/3 19 10
+3/4 20 11
+3/5 21 40
+3/6 22 41
+3/7 23 42
+3/8 24 43
+4/1 25 12
+4/2 26 13
+4/3 27 14
+4/4 28 15
+4/5 29 44
+4/6 30 45
+4/7 31 46
+4/8 32 47
+5/1 33 16
+5/2 34 17
+5/3 35 18
+5/4 36 19
+5/5 37 48
+5/6 38 49
+5/7 39 50
+5/8 40 51
+6/1 41 20
+6/2 42 21
+6/3 43 22
+6/4 44 23
+6/5 45 52
+6/6 46 53
+6/7 47 54
+6/8 48 55
+7/1 49 24
+7/2 50 25
+7/3 51 26
+7/4 52 27
+7/5 53 56
+7/6 54 57
+7/7 55 58
+7/8 56 59
+8/1 57 28
+8/2 58 29
+8/3 59 30
+8/4 60 31
+8/5 61 60
+8/6 62 61
+8/7 63 62
+8/8 64 63
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-8 1-8 0-3,32-35
+1/9-16 9-16 4-7,36-39
+2/1-8 17-24 8-11,40-43
+2/9-16 25-32 12-15,44-47
+3/1-8 33-40 16-19,48-51
+3/9-16 41-48 20-23,52-55
+4/1-8 49-56 24-27,56-59
+4/9-16 57-64 28-31,60-63
+conf cpu-policy first-usable-node
+1/1-16 1-16 0-15,32-47
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-2 1-2 0,32
+1/3-4 3-4 1,33
+1/5-6 5-6 2,34
+1/7-8 7-8 3,35
+1/9-10 9-10 4,36
+1/11-12 11-12 5,37
+1/13-14 13-14 6,38
+1/15-16 15-16 7,39
+conf max-threads-per-group 4
+1/1-4 1-4 0-1,32-33
+2/1-4 5-8 2-3,34-35
+3/1-4 9-12 4-5,36-37
+4/1-4 13-16 6-7,38-39
+5/1-4 17-20 8-9,40-41
+6/1-4 21-24 10-11,42-43
+7/1-4 25-28 12-13,44-45
+8/1-4 29-32 14-15,46-47
+9/1-4 33-36 16-17,48-49
+10/1-4 37-40 18-19,50-51
+11/1-4 41-44 20-21,52-53
+12/1-4 45-48 22-23,54-55
+13/1-4 49-52 24-25,56-57
+14/1-4 53-56 26-27,58-59
+15/1-4 57-60 28-29,60-61
+16/1-4 61-64 30-31,62-63
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-4 1-4 0-3,32-35
+2/1-4 5-8 0-3,32-35
+3/1-4 9-12 4-7,36-39
+4/1-4 13-16 4-7,36-39
+5/1-4 17-20 8-11,40-43
+6/1-4 21-24 8-11,40-43
+7/1-4 25-28 12-15,44-47
+8/1-4 29-32 12-15,44-47
+9/1-4 33-36 16-19,48-51
+10/1-4 37-40 16-19,48-51
+11/1-4 41-44 20-23,52-55
+12/1-4 45-48 20-23,52-55
+13/1-4 49-52 24-27,56-59
+14/1-4 53-56 24-27,56-59
+15/1-4 57-60 28-31,60-63
+16/1-4 61-64 28-31,60-63
+conf cpu-set only-thread 0 drop-cpu 0
+1/1-3 1-3 1-3
+2/1-4 4-7 4-7
+3/1-4 8-11 8-11
+4/1-4 12-15 12-15
+5/1-4 16-19 16-19
+6/1-4 20-23 20-23
+7/1-4 24-27 24-27
+8/1-4 28-31 28-31
+conf cpu-set only-cluster 0
+1/1-8 1-8 0-3,32-35
+2/1-8 9-16 16-19,48-51
+conf cpu-set drop-node 0
+1/1-8 1-8 16-19,48-51
+2/1-8 9-16 20-23,52-55
+3/1-8 17-24 24-27,56-59
+4/1-8 25-32 28-31,60-63
+conf cpu-set drop-core 1-2
+1/1-4 1-4 0,3,32,35
+2/1-8 5-12 4-7,36-39
+3/1-8 13-20 8-11,40-43
+4/1-8 21-28 12-15,44-47
+5/1-4 29-32 16,19,48,51
+6/1-8 33-40 20-23,52-55
+7/1-8 41-48 24-27,56-59
+8/1-8 49-56 28-31,60-63
+conf thread-hard-limit 5
+1/1-5 1-5 0-3,32
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-16 1-16 0-63
+tree holes
+conf 
+1/1-4 1-4 0,2,12,14
+2/1-4 5-8 3-4,15-16
+3/1-4 9-12 6-7,18-19
+4/1-6 13-18 9-11,21-23
+dump
+[keep] cpu=  0 pk=00 no=00 cl=000(000) l3=000 l2=00 l1=00 ts=000 capa=4500 smt=0/2
+[keep] cpu=  2 pk=00 no=00 cl=000(000) l3=000 l2=01 l1=01 ts=001 capa=4500 smt=0/2
+[keep] cpu=  3 pk=00 no=00 cl=001(001) l3=001 l2=02 l1=02 ts=002 capa=4500 smt=0/2
+[keep] cpu=  4 pk=00 no=00 cl=001(001) l3=001 l2=03 l1=03 ts=003 capa=4500 smt=0/2
+[keep] cpu=  6 pk=00 no=01 cl=003(000) l3=002 l2=04 l1=04 ts=000 capa=4500 smt=0/2
+[keep] cpu=  7 pk=00 no=01 cl=003(000) l3=002 l2=05 l1=05 ts=001 capa=4500 smt=0/2
+[----] cpu=  8 pk=00 no=01 cl=004(001) l3=002 l2=06 l1=06 ts=002 capa=3000 smt=1
+[keep] cpu=  9 pk=00 no=01 cl=005(002) l3=003 l2=07 l1=07 ts=003 capa=4500 smt=0/2
+[keep] cpu= 10 pk=00 no=01 cl=005(002) l3=003 l2=08 l1=08 ts=004 capa=4500 smt=0/2
+[keep] cpu= 11 pk=00 no=01 cl=005(002) l3=003 l2=09 l1=09 ts=005 capa=4500 smt=0/2
+[keep] cpu= 12 pk=00 no=00 cl=000(000) l3=000 l2=00 l1=00 ts=000 capa=4500 smt=1/2
+[keep] cpu= 14 pk=00 no=00 cl=000(000) l3=000 l2=01 l1=01 ts=001 capa=4500 smt=1/2
+[keep] cpu= 15 pk=00 no=00 cl=001(001) l3=001 l2=02 l1=02 ts=002 capa=4500 smt=1/2
+[keep] cpu= 16 pk=00 no=00 cl=001(001) l3=001 l2=03 l1=03 ts=003 capa=4500 smt=1/2
+[----] cpu= 17 pk=00 no=00 cl=002(002) l3=001 l2=10 l1=10 ts=004 capa=3000 smt=1
+[keep] cpu= 18 pk=00 no=01 cl=003(000) l3=002 l2=04 l1=04 ts=000 capa=4500 smt=1/2
+[keep] cpu= 19 pk=00 no=01 cl=003(000) l3=002 l2=05 l1=05 ts=001 capa=4500 smt=1/2
+[keep] cpu= 21 pk=00 no=01 cl=005(002) l3=003 l2=07 l1=07 ts=003 capa=4500 smt=1/2
+[keep] cpu= 22 pk=00 no=01 cl=005(002) l3=003 l2=08 l1=08 ts=004 capa=4500 smt=1/2
+[keep] cpu= 23 pk=00 no=01 cl=005(002) l3=003 l2=09 l1=09 ts=005 capa=4500 smt=1/2
+CPU clusters:
+    0  cpus=  4 cores=  2 capa=12000
+    1  cpus=  4 cores=  2 capa=12000
+    2  cpus=  1 cores=  1 capa=3000
+    3  cpus=  4 cores=  2 capa=12000
+    4  cpus=  1 cores=  1 capa=3000
+    5  cpus=  6 cores=  3 capa=18000
+end
+conf cpu-policy group-by-2-ccx
+1/1-9 1-9 0,2-4,12,14-17
+2/1-11 10-20 6-11,18-19,21-23
+conf cpu-policy group-by-ccx
+1/1-4 1-4 0,2,12,14
+2/1-5 5-9 3-4,15-17
+3/1-5 10-14 6-8,18-19
+4/1-6 15-20 9-11,21-23
+conf cpu-policy efficiency
+1/1 1 8
+2/1 2 17
+conf cpu-policy resource
+1/1 1 8
+conf cpu-policy none
+1/1-16 1-16 0,2-4,6-12,14-19,21-23
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1-2 1-2 0,12
+1/3-4 3-4 2,14
+2/1-2 5-6 3,15
+2/3-4 7-8 4,16
+3/1-2 9-10 6,18
+3/3-4 11-12 7,19
+4/1 13 8
+5/1-2 14-15 9,21
+5/3-4 16-17 10,22
+5/5-6 18-19 11,23
+6/1 20 17
+conf cpu-policy performance threads-per-core 1
+1/1 1 0,12
+1/2 2 2,14
+2/1 3 3,15
+2/2 4 4,16
+3/1 5 6,18
+3/2 6 7,19
+4/1 7 9,21
+4/2 8 10,22
+4/3 9 11,23
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 2
+1/3 3 12
+1/4 4 14
+2/1 5 3
+2/2 6 4
+2/3 7 15
+2/4 8 16
+3/1 9 6
+3/2 10 7
+3/3 11 18
+3/4 12 19
+4/1 13 9
+4/2 14 10
+4/3 15 11
+4/4 16 21
+4/5 17 22
+4/6 18 23
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-4 1-4 0,2,12,14
+1/5-8 5-8 3-4,15-16
+2/1 9 17
+2/2-5 10-13 6-7,18-19
+3/1 14 8
+3/2-7 15-20 9-11,21-23
+conf cpu-policy first-usable-node
+1/1-9 1-9 0,2-4,12,14-17
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-2 1-2 0,12
+1/3-4 3-4 2,14
+1/5-6 5-6 3,15
+1/7-8 7-8 4,16
+1/9 9 17
+conf max-threads-per-group 4
+1/1-4 1-4 0,2,12,14
+2/1-4 5-8 3-4,15-16
+3/1-4 9-12 6-7,18-19
+4/1-3 13-15 9-10,21
+5/1-3 16-18 11,22-23
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-4 1-4 0,2,12,14
+2/1-4 5-8 3-4,15-16
+3/1-4 9-12 6-7,18-19
+4/1-3 13-15 9-11,21-23
+5/1-3 16-18 9-11,21-23
+conf cpu-set only-thread 0 drop-cpu 0
+1/1 1 2
+2/1-2 2-3 3-4
+3/1-2 4-5 6-7
+4/1-3 6-8 9-11
+conf cpu-set only-cluster 0
+1/1-4 1-4 0,2,12,14
+2/1-4 5-8 6-7,18-19
+conf cpu-set drop-node 0
+1/1-4 1-4 6-7,18-19
+2/1-6 5-10 9-11,21-23
+conf cpu-set drop-core 1-2
+1/1-2 1-2 0,12
+2/1-2 3-4 4,16
+3/1-2 5-6 6,18
+4/1-6 7-12 9-11,21-23
+conf thread-hard-limit 5
+1/1-4 1-4 0,2,12,14
+2/1 5 3
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-16 1-16 0,2-4,6-12,14-19,21-23
+tree vm_nocache
+conf 
+1/1-6 1-6 0-5
+conf cpu-policy group-by-2-ccx
+1/1-6 1-6 0-5
+conf cpu-policy group-by-ccx
+1/1-6 1-6 0-5
+conf cpu-policy efficiency
+1/1-6 1-6 0-5
+conf cpu-policy resource
+1/1-6 1-6 0-5
+conf cpu-policy none
+1/1-6 1-6 0-5
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 4
+1/6 6 5
+conf cpu-policy performance threads-per-core 1
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 4
+1/6 6 5
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+1/5 5 4
+1/6 6 5
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-6 1-6 0-5
+conf cpu-policy first-usable-node
+1/1-6 1-6 0-5
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-6 1-6 0-5
+conf max-threads-per-group 4
+1/1-3 1-3 0-2
+2/1-3 4-6 3-5
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-3 1-3 0-5
+2/1-3 4-6 0-5
+conf cpu-set only-thread 0 drop-cpu 0
+1/1-5 1-5 1-5
+conf cpu-set only-cluster 0
+1/1-6 1-6 0-5
+conf cpu-set drop-node 0
+1/1-6 1-6 <all>
+conf cpu-set drop-core 1-2
+1/1-4 1-4 0,3-5
+conf thread-hard-limit 5
+1/1-5 1-5 0-4
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-6 1-6 0-5
+tree odd
+conf 
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+conf cpu-policy group-by-2-ccx
+1/1-8 1-8 0-7
+2/1-8 9-16 8-15
+conf cpu-policy group-by-ccx
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+3/1-4 9-12 8-11
+4/1-4 13-16 12-15
+conf cpu-policy efficiency
+1/1-4 1-4 8-11
+2/1-4 5-8 12-15
+conf cpu-policy resource
+1/1-8 1-8 8-15
+conf cpu-policy none
+1/1-16 1-16 0-15
+conf cpu-policy group-by-cluster;cpu-affinity per-core
+1/1-2 1-2 0-1
+1/3-4 3-4 2-3
+1/5-6 5-6 4-5
+1/7-8 7-8 6-7
+2/1-2 9-10 8-9
+2/3-4 11-12 10-11
+2/5-6 13-14 12-13
+2/7-8 15-16 14-15
+conf cpu-policy performance threads-per-core 1
+1/1 1 0-1
+1/2 2 2-3
+2/1 3 4-5
+2/2 4 6-7
+conf cpu-affinity per-thread
+1/1 1 0
+1/2 2 1
+1/3 3 2
+1/4 4 3
+2/1 5 4
+2/2 6 5
+2/3 7 6
+2/4 8 7
+conf cpu-policy group-by-2-clusters;cpu-affinity per-ccx
+1/1-4 1-4 0-3
+1/5-8 5-8 4-7
+1/9-12 9-12 8-11
+1/13-16 13-16 12-15
+conf cpu-policy first-usable-node
+1/1-8 1-8 0-7
+conf cpu-policy first-usable-node;cpu-affinity per-core
+1/1-2 1-2 0-1
+1/3-4 3-4 2-3
+1/5-6 5-6 4-5
+1/7-8 7-8 6-7
+conf max-threads-per-group 4
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+conf max-threads-per-group 4;cpu-affinity per-group loose
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+conf cpu-set only-thread 0 drop-cpu 0
+1/1 1 2
+2/1-2 2-3 4,6
+conf cpu-set only-cluster 0
+1/1-4 1-4 0-3
+2/1-4 5-8 4-7
+conf cpu-set drop-node 0
+1/1-16 1-16 <all>
+conf cpu-set drop-core 1-2
+1/1-2 1-2 0-1
+2/1-2 3-4 6-7
+conf thread-hard-limit 5
+1/1-4 1-4 0-3
+2/1 5 4
+conf no numa-cpu-mapping;cpu-policy first-usable-node
+notice cpu-policy is ignored when numa-cpu-mapping is set.
+1/1-16 1-16 0-15

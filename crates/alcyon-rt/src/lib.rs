@@ -41,6 +41,7 @@ pub mod check_reply;
 pub use alcyon_config::cond;
 pub mod cookie;
 pub mod cpu;
+pub mod cpu_topo;
 pub mod crypto_provider;
 pub mod globalconn;
 pub mod ratelimit;
