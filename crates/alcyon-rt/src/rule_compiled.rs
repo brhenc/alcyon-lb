@@ -556,7 +556,7 @@ pub struct Rule {
     /// its `error_page` when that is a template.
     pub reply: Option<std::sync::Arc<Reply>>,
     pub page: Option<std::sync::Arc<Reply>>,
-    /// What [`Self::reply`] or [`Self::page`] comes to when it is the same for every request.
+    /// What [`Self::reply`] comes to when it is the same for every request.
     pub fixed: Option<std::sync::Arc<FixedReply>>,
     /// The variable of a `set-var`, `set-var-fmt` or `unset-var`, resolved to its number at
     /// load (T595): the request path looks up no name.
@@ -649,13 +649,9 @@ impl Rule {
     /// The rule (after [`Self::with_reply`]) with the answer it gives with `status` made now, when
     /// no request changes it.
     fn with_fixed(mut self, status: u16, content_type: Option<&str>, page: Option<&alcyon_config::ErrorPageSource>) -> Self {
-        let (content_type, reply) = match page {
-            None => (content_type, self.reply.as_deref()),
-            Some(alcyon_config::ErrorPageSource::Custom { content_type, .. }) => (content_type.as_deref(), self.page.as_deref()),
-            // A file's bytes, or a page looked up in the proxy that serves the request.
-            Some(_) => return self,
-        };
-        if reply.is_none_or(Reply::is_fixed) {
+        // A page is a file's bytes, or is looked up in the proxy that serves the request.
+        let reply = self.reply.as_deref();
+        if page.is_none() && reply.is_none_or(Reply::is_fixed) {
             self.fixed = Some(std::sync::Arc::new(crate::engine::fixed_reply(status, content_type, reply)));
         }
         self

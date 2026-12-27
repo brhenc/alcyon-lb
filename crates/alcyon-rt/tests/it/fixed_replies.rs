@@ -218,3 +218,25 @@ fn the_expected_answers_are_the_reference_binarys() {
     }
     compare("haproxy", &got, &[]);
 }
+
+/// An answer that fits the buffer, but not behind the `103` waiting there for an HTTP/2 client:
+/// what is left of it follows as the client reads. (`HAProxy` answers 500: the hint has taken
+/// the room in its message. Alcyon sent the whole answer before T769 too.)
+#[test]
+fn an_answer_as_long_as_the_buffer_follows_an_early_hint_whole() {
+    let dir = tempfile::tempdir().expect("dir");
+    let fe = common::reserve_addr();
+    let cfg = dir.path().join("run.cfg");
+    let body = "a".repeat(16229);
+    let text = format!(
+        "global\n  nbthread 1\ndefaults\n  mode http\n  timeout client 5s\nfrontend f\n  bind {fe} proto h2\n  \
+         http-request early-hint link \"</{}>\"\n  http-request return status 200 content-type text/plain string {body}\n",
+        "s".repeat(200)
+    );
+    std::fs::write(&cfg, text).expect("cfg");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&cfg).stdout(Stdio::null()).stderr(Stdio::inherit()).spawn().map(common::Alcyon).expect("spawn");
+    assert!(common::wait_listening(fe), "never listened");
+    let got = Command::new("curl").args(["-s", "-m", "10", "--http2-prior-knowledge", "-w", "<%{http_code}>", &format!("http://{fe}/")]).output().expect("curl");
+    common::stop(&mut child);
+    assert_eq!(shown(&got.stdout), "<a*16229><200>");
+}
