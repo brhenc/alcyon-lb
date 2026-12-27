@@ -64,6 +64,48 @@ class Unreached(unittest.TestCase):
         self.assertEqual(bad, [], "test files no test target compiles (declare them in tests/it/main.rs)")
 
 
+class FreedPorts(unittest.TestCase):
+    """T766: no test takes a port by binding :0 and then closes the socket."""
+
+    def test_a_temporary_socket(self):
+        self.assertEqual(layout.freed_ports('fn p() -> u16 {\n TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()\n}'), [2])
+        self.assertEqual(layout.freed_ports('let d = UdpSocket::bind("127.0.0.1:0")\n    .expect("bind")\n    .local_addr();'), [1])
+        self.assertEqual(layout.freed_ports('let p = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();'), [1])
+
+    def test_a_listener_dropped_after_its_port_was_read(self):
+        src = 'fn t() {\n let l = TcpListener::bind("127.0.0.1:0").expect("bind");\n let a = l.local_addr();\n drop(l);\n}'
+        self.assertEqual(layout.freed_ports(src), [2])
+        self.assertEqual(layout.freed_ports(src.replace("drop(l)", "drop((kept, l))")), [2])
+
+    def test_a_block_or_function_that_yields_only_the_address(self):
+        block = 'fn t() {\n let v6 = {\n let l = std::net::TcpListener::bind("[::1]:0").expect("{");\n l.local_addr().expect("}")\n };\n}'
+        self.assertEqual(layout.freed_ports(block), [3])
+        function = 'fn free() -> u16 {\n let l = TcpListener::bind("127.0.0.1:0").unwrap();\n l.local_addr().unwrap().port()\n}'
+        self.assertEqual(layout.freed_ports(function), [2])
+
+    def test_a_socket_that_stays_open_is_not_named(self):
+        served = 'fn t() -> u16 {\n let l = TcpListener::bind("127.0.0.1:0").unwrap();\n let p = l.local_addr().unwrap().port();\n spawn(move || l.accept());\n p\n}'
+        held = 'fn t() {\n let l = TcpListener::bind("127.0.0.1:0").unwrap();\n let p = l.local_addr().unwrap().port();\n run(p);\n}'
+        client = 'UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"x", server.local_addr().unwrap());'
+        comment = '// TcpListener::bind("127.0.0.1:0").unwrap().local_addr()'
+        for src in (served, held, client, comment):
+            self.assertEqual(layout.freed_ports(src), [], src)
+
+    def test_no_test_of_the_workspace_frees_a_port_it_goes_on_using(self):
+        self.assertEqual(layout.freed_port_sites(), [], "take the port from common::reserve_addr()")
+
+
+class PortWindows(unittest.TestCase):
+    def test_the_harness_hands_out_the_same_ports_as_the_tests(self):
+        import re
+        import ports
+        rust = open(os.path.join(layout.REPO, "crates", "alcyon-rt", "tests", "common", "ports.rs")).read()
+        windows = re.search(r"const WINDOWS[^=]*= \[(.*)\];", rust).group(1)
+        self.assertEqual(ports.WINDOWS, tuple((int(a), int(b)) for a, b in re.findall(r"\((\d+), (\d+)\)", windows)))
+        every = {ports.candidate(7, i) for i in range(ports.CAPACITY)}
+        self.assertEqual(len(every), ports.CAPACITY)
+
+
 # data/suite_baseline.json on main before T260 (07b7634), and what each entry is now. The
 # table is the migration: every old entry is here, and every entry here is in the baseline.
 OLD_TO_NEW = {

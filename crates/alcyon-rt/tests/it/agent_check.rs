@@ -180,7 +180,6 @@ backend be1
         Some("0")
     );
     drop(handle);
-    drop(srv_listener);
 }
 
 #[test]
@@ -319,7 +318,6 @@ backend be1
         server_state_fields(&sock, "be1", "srv").get(5).map(String::as_str) == Some("0")
     });
 
-    drop(srv_listener);
 }
 
 #[test]
@@ -376,7 +374,6 @@ backend be1
         try_stat_col(&sock2, "be1", "agent_status").as_deref() == Some("L7TOUT")
     });
     assert_eq!(server_state_fields(&sock2, "be1", "srv").get(5).map(String::as_str), Some("2"));
-    drop(srv_listener);
 }
 
 /// An agent's "up" does not bring up a server whose regular health check is failing: the

@@ -252,10 +252,15 @@ fn add_server_validation_keywords_and_algorithms() {
             assert!(r.contains(&format!("'{k}'")), "must refuse {kw}: {r:?}");
         }
         // Other refused HAProxy dynamic_ok keywords not implemented or not silently dropped.
-        for kw in ["guid g1", "idle-ping 1s", "minconn 2", "shard 1", "slowstart 1s", "strict-maxconn", "ciphers AES"] {
+        for kw in ["guid g1", "idle-ping 1s", "minconn 2", "shard 1", "slowstart 1s", "strict-maxconn", "ciphers AES:DES-CBC3-SHA"] {
             let r = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} {kw}"));
             let k = kw.split_whitespace().next().unwrap();
             assert!(r.contains(&format!("'{k}'")), "must refuse {kw}: {r:?}");
+        }
+        // A list with nothing Alcyon has.
+        for (kw, list) in [("ciphers foo", "foo"), ("curves P-521", "P-521")] {
+            let r = cli(&sock, &format!("add server be/bad 127.0.0.1:{o1} {kw}"));
+            assert!(r.contains("unable to set SSL") && r.contains(&format!("'{list}'")), "must refuse {kw}: {r:?}");
         }
     }
 

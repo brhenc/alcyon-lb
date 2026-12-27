@@ -7,8 +7,8 @@
 //! `sample_parse_expr`, `parse_logformat_string`); Alcyon looked each one up by its text, in a
 //! per-thread map, on every request (S7, `docs/design/memory-2026-10-24.md` §1.3).
 //!
-//! What they render and evaluate to is what the text forms do ([`crate::engine`]'s
-//! `eval_condition` and `render_sample_format_into`); only the lookups are gone.
+//! What they render and evaluate to is what the text forms do (`eval_condition` in the tests
+//! below and [`crate::engine`]'s `render_sample_format_into`); only the lookups are gone.
 
 use alcyon_config::{AclCondition, HttpAfterResAction, HttpReqAction, HttpResAction, TcpReqConnAction, TcpReqContentAction, TcpReqSessionAction, TcpResAction};
 use alcyon_sample::acls::AclRef;
@@ -55,15 +55,21 @@ impl Term {
 }
 
 impl Cond {
-    /// `cond` with its names looked up in `acls` now, as `eval_condition` looks them up per
+    /// `cond` with its names looked up in `acls` now, not at each
     /// request: `always_true`, `always_false`, then the ACL of that name, then the name as an
     /// expression.
     #[must_use]
     pub fn compile(cond: &AclCondition, acls: &Acls) -> Self {
-        let term = |name: &str| match name {
+        let mut braces = 0;
+        let mut term = |name: &str| match name {
             "always_true" => Term::Const(true),
             "always_false" => Term::Const(false),
-            name => acls.resolve(name).map_or_else(|| Expr::parse(name).map_or(Term::Const(false), |e| Term::Expr(Box::new(e))), Term::Acl),
+            name => {
+                // The n-th `{ ... }` of the line is the n-th reference written there.
+                let origin = cond.origin.filter(|_| name.starts_with('{')).map(|o| alcyon_config::AclOrigin { nth: braces, ..o });
+                braces += usize::from(origin.is_some());
+                acls.resolve(name).map_or_else(|| Expr::parse_at(name, origin).map_or(Term::Const(false), |e| Term::Expr(Box::new(e))), Term::Acl)
+            }
         };
         let suites = cond.suites().map(|s| s.iter().map(|t| (t.negated, term(&t.name))).collect()).collect();
         Self { is_if: cond.is_if, suites }
@@ -436,6 +442,9 @@ pub struct Rules {
     pub force_be: Vec<Cond>,
     /// `force-persist` / `ignore-persist` rules, in order (the first matching rule wins).
     pub persist_rules: Vec<CompiledPersistRule>,
+    /// `stats http-request` rules (`StatsConfig::http_req_rules`) and `stats admin` conditions.
+    pub stats_http: Vec<Rule>,
+    pub stats_admin: Vec<Option<Cond>>,
     /// The `http-error` / `errorfiles` templates of `Proxy::error_replies`, by status.
     pub reply_pages: std::collections::HashMap<u16, std::sync::Arc<Reply>>,
     /// Some response rule's format reads the stream's measures: the response context then
@@ -869,9 +878,9 @@ pub fn use_server(
     Ok(out)
 }
 
-/// The `force-be-switch` conditions, compiled.
+/// The `force-be-switch` or `monitor fail` conditions, compiled.
 #[must_use]
-pub fn force_be(conds: &[AclCondition], acls: &Acls) -> Vec<Cond> {
+pub fn conds(conds: &[AclCondition], acls: &Acls) -> Vec<Cond> {
     conds.iter().map(|c| Cond::compile(c, acls)).collect()
 }
 
@@ -1020,13 +1029,39 @@ pub fn tcp_res_content(rules: &[alcyon_config::Located<alcyon_config::TcpResCont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A condition evaluated from its text, each name looked up when it is reached.
+    fn eval_condition(
+        cond: &alcyon_config::AclCondition,
+        ctx: &SampleContext,
+        acls: &alcyon_sample::Acls,
+        registry: &Registry,
+    ) -> bool {
+        crate::proxy::combine_suites(cond.is_if, cond.suites(), |term| {
+            let term_res = if term.name == "always_true" {
+                true
+            } else if term.name == "always_false" {
+                false
+            } else if let Some(expr) = acls.get(&term.name) {
+                expr.eval(registry, ctx)
+            } else {
+                Expr::cached(&term.name).is_ok_and(|expr| expr.eval(registry, ctx))
+            };
+            if term.negated ^ term_res {
+                crate::proxy::AclEvalResult::Matched
+            } else {
+                crate::proxy::AclEvalResult::NotMatched
+            }
+        }) == crate::proxy::AclEvalResult::Matched
+    }
+
     use alcyon_config::AclTerm;
 
     #[test]
     fn a_condition_says_whether_it_reads_the_request() {
         let acls = Acls::compile([("p", "path /u"), ("s", "src 127.0.0.1")]);
         for (name, reads) in [("always_true", false), ("p", true), ("s", false), ("{ path /u }", true), ("{ src 127.0.0.1 }", false)] {
-            let cond = AclCondition { is_if: true, terms: vec![AclTerm { negated: false, name: name.to_string() }] };
+            let cond = AclCondition { origin: None, is_if: true, terms: vec![AclTerm { negated: false, name: name.to_string() }] };
             assert_eq!(Cond::compile(&cond, &acls).reads_http_head(&acls), reads, "{name}");
         }
     }
@@ -1054,8 +1089,8 @@ mod tests {
         ];
         for is_if in [true, false] {
             for terms in cases {
-                let cond = AclCondition { is_if, terms: terms.iter().map(|&(negated, name)| AclTerm { negated, name: name.to_string() }).collect() };
-                let text = crate::engine::eval_condition(&cond, &ctx, &acls, registry);
+                let cond = AclCondition { origin: None, is_if, terms: terms.iter().map(|&(negated, name)| AclTerm { negated, name: name.to_string() }).collect() };
+                let text = eval_condition(&cond, &ctx, &acls, registry);
                 assert_eq!(Cond::compile(&cond, &acls).eval(&ctx, &acls, registry), text, "{cond:?}");
             }
         }
@@ -1073,11 +1108,11 @@ mod tests {
             (&[(true, "always_false")], AclEvalResult::Matched),
         ];
         for &(terms, want) in cases {
-            let cond = AclCondition { is_if: true, terms: terms.iter().map(|&(negated, name)| AclTerm { negated, name: name.to_string() }).collect() };
+            let cond = AclCondition { origin: None, is_if: true, terms: terms.iter().map(|&(negated, name)| AclTerm { negated, name: name.to_string() }).collect() };
             let got = Cond::compile(&cond, &acls).eval_terms(&acls, |_, _| panic!("a constant needs no judge"));
             assert_eq!(got, want, "{terms:?}");
         }
-        let cond = AclCondition { is_if: true, terms: vec![AclTerm { negated: true, name: "src 1.2.3.4".to_string() }] };
+        let cond = AclCondition { origin: None, is_if: true, terms: vec![AclTerm { negated: true, name: "src 1.2.3.4".to_string() }] };
         let mut seen = None;
         let got = Cond::compile(&cond, &acls).eval_terms(&acls, |_, negated| {
             seen = Some(negated);

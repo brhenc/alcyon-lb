@@ -17,6 +17,7 @@ Usage:  python3 harness/layout.py          # list unreached test files, exit 1 i
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import sys
@@ -185,3 +186,69 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# T766: a test that binds port 0, reads the port and closes the socket has a port "where
+# nobody listens" that the kernel is free to give to the next `bind(:0)` of another test,
+# whose fake server then receives this test's health checks and retries.
+_BIND0 = re.compile(r"\b(?:TcpListener|UdpSocket)::bind\s*\(")
+_PORT0 = re.compile(r':0"|,\s*0(?:u16)?\s*\)')
+_CHAIN = re.compile(r"(?:\s*\?|\s*\.\s*(?:expect|unwrap)\s*\([^()]*\))*\s*\.\s*local_addr\b")
+_LITERALS = re.compile(r'//[^\n]*|/\*.*?\*/|r(#*)".*?"\1|"(?:\\.|[^"\\])*"|\'(?:\\.[^\']*|[^\\\'])\'', re.S)
+
+
+def _close(code: str, i: int, opening: str, closing: str) -> int:
+    """The index of the bracket closing the one `i` is inside of."""
+    depth = 0
+    for j in range(i, len(code)):
+        if code[j] == opening:
+            depth += 1
+        elif code[j] == closing:
+            if depth == 0:
+                return j
+            depth -= 1
+    return len(code)
+
+
+def freed_ports(text: str) -> list[int]:
+    """The lines of `text` (a Rust test source) that bind port 0, take the port and close the
+    socket: as a temporary, by `drop`, or at the end of a block that yields the address."""
+    # The same text with comments, strings and char literals blanked, to match brackets.
+    code = _LITERALS.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    found = []
+    for m in _BIND0.finditer(code):
+        end = _close(code, m.end(), "(", ")")
+        if not _PORT0.search(text[m.end():end + 1]):
+            continue
+        freed = bool(_CHAIN.match(code, end + 1))
+        statement = max(code.rfind(c, 0, m.start()) for c in ";{}") + 1
+        let = re.match(r"\s*let\s+(?:mut\s+)?(\w+)\s*(?::[^=]*)?=", code[statement:m.start()])
+        if not freed and let:
+            name = let.group(1)
+            close = _close(code, end, "{", "}")
+            rest = code[end:close]
+            uses = len(re.findall(rf"\b{name}\b", rest))
+            reads = len(re.findall(rf"\b{name}\s*\.\s*local_addr\b", rest))
+            if reads:
+                dropped = re.search(rf"\bdrop\s*\((?:\s*\([^;]*)?\s*\b{name}\b\s*[,)]", rest)
+                depth, opening = 0, statement - 1
+                while opening >= 0 and (code[opening] != "{" or depth):
+                    depth += {"}": 1, "{": -1}.get(code[opening], 0)
+                    opening -= 1
+                head = code[max(code.rfind(c, 0, opening) for c in ";{}") + 1:opening].rstrip()
+                yields = head.endswith(("=", "|")) or "->" in head
+                freed = bool(dropped) or (yields and uses == reads)
+        if freed:
+            found.append(text.count("\n", 0, m.start()) + 1)
+    return found
+
+
+def freed_port_sites() -> list[str]:
+    """`file:line` for every [`freed_ports`] site in the tests of every crate, unit tests too."""
+    sites = []
+    for c in crates():
+        for f in sorted(glob.glob(os.path.join(c, "tests", "**", "*.rs"), recursive=True)
+                        + glob.glob(os.path.join(c, "src", "**", "*.rs"), recursive=True)):
+            with open(f) as fh:
+                sites += [f"{os.path.relpath(f, REPO)}:{n}" for n in freed_ports(fh.read())]
+    return sites

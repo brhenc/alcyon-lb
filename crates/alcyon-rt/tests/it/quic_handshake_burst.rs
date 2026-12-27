@@ -159,6 +159,7 @@ fn new_connections_past_one_pass_are_accepted_without_waiting() {
 /// review/haproxy-quic-reload-report.md) is a connection read before the stop and never
 /// served.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "the burst does not fit the default UDP receive buffer of a BSD")]
 fn a_connection_deferred_across_a_soft_stop_is_accepted_and_pinned() {
     const N: usize = 40;
     let _ = rustls::crypto::ring::default_provider().install_default();

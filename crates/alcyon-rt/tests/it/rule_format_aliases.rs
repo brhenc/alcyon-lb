@@ -162,7 +162,7 @@ fn response_rules_render_the_request_line_the_process_and_the_counters() {
         ),
         "GET /p/a?x=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
     );
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let host = common::hostname();
     let want = format!("h={} pid={} hm=GET hp=/p/a hpo=/p/a hq=?x=1 hu=/p/a?x=1 hv=HTTP/1.1 fc=1 bc=1 sc=1 rc=0 st=201", host.trim(), std::process::id());
     for name in ["x-res", "x-var", "x-after"] {
         assert_eq!(header(&r, name), Some(want.as_str()), "{name}: {r}");
@@ -180,7 +180,7 @@ fn a_path_rewrite_renders_the_host_name() {
         &format!("{DEFAULTS}frontend f\n  bind ADDR accept-proxy\n  http-request replace-path (.*) /%H/%HM\n  http-request return status 200 hdr x-p %[path]\n"),
         GET,
     );
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let host = common::hostname();
     assert_eq!(header(&r, "x-p"), Some(format!("/{}/GET", host.trim()).as_str()), "{r}");
 }
 

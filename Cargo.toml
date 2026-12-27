@@ -45,10 +45,10 @@ quinn-proto = { path = "vendor/quinn-proto" }
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = ["Willy Tarreau and HAProxy contributors"]
+authors = ["Bruno Henc"]
 license = "GPL-2.0-or-later"
 repository = "https://github.com/brhenc/alcyon-lb"
-rust-version = "1.80.0"
+rust-version = "1.95.0"
 
 [workspace.dependencies]
 alcyon-peers = { path = "crates/alcyon-peers" }
@@ -113,6 +113,16 @@ debug = true
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+# Names and lines for backtraces and `perf`; no variables or types, which were 157 of 248 MB
+# (2026-12-26). For a debugger: CARGO_PROFILE_RELEASE_PERF_DEBUG=true.
+debug = "line-tables-only"
+
+# Read a configuration, never a request: compiled for size, 400 KB less code (3.2 %) for the same
+# instructions per request; 67,000 lines load in 0.57 s, not 0.48 s (2026-12-26).
+[profile.release-perf.package.alcyon-config]
+opt-level = "s"
+[profile.release-perf.package.regex-syntax]
+opt-level = "s"
 
 # Debug builds (and the tests) keep line tables only: backtraces still name the function and
 # the line, but the ~350 test binaries are half the size and link several times faster

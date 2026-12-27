@@ -213,6 +213,7 @@ fn m8_with_200_keepalive_connections_does_not_abort() {
 /// `-m N` sets `RLIMIT_DATA`, soft and hard, to N MiB, as `HAProxy` 3.5-dev8 does (measured:
 /// `Max data size 67108864 67108864 bytes` for `-m 64`, 8388608 for `-m 8`; T465).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the limits of the process in /proc")]
 fn m_sets_rlimit_data_soft_and_hard() {
     for (megs, bytes) in [("64", "67108864"), ("8", "8388608")] {
         let port = common::reserve_port();
@@ -229,6 +230,7 @@ fn m_sets_rlimit_data_soft_and_hard() {
 /// exits 1 with `[ALERT] ... : [haproxy.main()] Cannot fix MEM limit to 300 megs.` (measured
 /// under `prlimit --data=200000000`; T465).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "starts the program under prlimit")]
 fn m_above_the_hard_data_limit_is_refused() {
     let port = common::reserve_port();
     let (cfg, _sock) = config("mhard", port, false, "");
@@ -266,7 +268,7 @@ fn a_tiny_m_serves_or_refuses_cleanly() {
             if let Some(st) = run.child.try_wait().unwrap() {
                 break Some(st);
             }
-            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() || start.elapsed().as_secs() > 10 {
+            if crate::common::accepts(addr, std::time::Duration::from_millis(100)) || start.elapsed().as_secs() > 10 {
                 break None;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -309,7 +311,7 @@ fn many_threads_under_m_serve_or_refuse_cleanly() {
                     if let Some(st) = run.child.try_wait().unwrap() {
                         break (Some(st), false);
                     }
-                    if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100)).is_ok() {
+                    if crate::common::accepts(addr, std::time::Duration::from_millis(100)) {
                         break (None, true);
                     }
                     if start.elapsed().as_secs() > 20 {
@@ -352,6 +354,7 @@ fn many_threads_start_under_a_budget_that_holds_them() {
 /// one task, so every `clone` fails with EAGAIN, whatever the host's memory) fails the start
 /// with the alert and exit 1, never a panic (T508; the path `-m` only reaches by chance).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "the limit of processes of a BSD does not count threads")]
 fn a_thread_that_cannot_be_created_fails_the_start_cleanly() {
     let port = common::reserve_port();
     let (cfg, _sock) = config("nproc", port, false, "");
@@ -454,43 +457,63 @@ fn many_h2_streams_under_a_small_m_do_not_abort() {
 /// running process, so the state lasts as long as the test needs it: the load of
 /// `many_h2_streams_under_a_small_m_do_not_abort` meets it only now and then.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "changes the limit of a running process with prlimit")]
 fn a_connection_waits_in_the_backlog_while_memory_is_short() {
     fn limit(pid: u32, soft: &str) {
         let st = Command::new("prlimit").args(["--pid", &pid.to_string(), &format!("--data={soft}:67108864")]).status().expect("prlimit");
         assert!(st.success(), "prlimit: {st:?}");
     }
-    /// The start of the answer, or nothing within `wait`.
-    fn answer(c: &mut std::net::TcpStream, wait: std::time::Duration) -> Vec<u8> {
+    /// The start of the answer, empty if the proxy closed; `None` when the connection is still
+    /// open and nothing came within `wait`.
+    fn answer(c: &mut std::net::TcpStream, wait: std::time::Duration) -> Option<Vec<u8>> {
         c.set_read_timeout(Some(wait)).unwrap();
         let mut buf = [0u8; 512];
-        let n = c.read(&mut buf).unwrap_or(0);
-        buf[..n].to_vec()
+        match c.read(&mut buf) {
+            Ok(n) => Some(buf[..n].to_vec()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => None,
+            Err(_) => Some(Vec::new()),
+        }
     }
     let port = common::reserve_port();
     let (cfg, sock) = config("mshort", port, false, "");
     let text = std::fs::read_to_string(&cfg).unwrap().replace("timeout client 5s", "timeout client 60s");
     std::fs::write(&cfg, text).unwrap();
     let mut run = spawn("64", &cfg, sock, port);
+    // The port listens before the worker takes its reserve of memory (`reserve::arm`), and a
+    // worker that serves has it: without one, connections are closed and none waits.
+    let mut first = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    first.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    assert!(answer(&mut first, std::time::Duration::from_secs(10)).is_some_and(|a| a.starts_with(b"HTTP/1.1 200")), "not served at first");
     // Not 0, which Linux takes for no limit. What the process has it keeps; it gets no more.
     limit(run.child.id(), "4096");
-    // Each connection keeps a request's unfinished head, until one is not taken.
+    // Each connection keeps a request's unfinished head, until one is not taken. One
+    // before it may be closed: taken while there was memory, and the first refused a buffer.
     let mut held = Vec::new();
+    let mut closed = 0;
     let mut waiting = None;
     for _ in 0..1500 {
         let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        if answer(&mut c, std::time::Duration::from_secs(1)).is_empty() {
-            waiting = Some(c);
-            break;
+        match answer(&mut c, std::time::Duration::from_secs(1)) {
+            None => {
+                waiting = Some(c);
+                break;
+            }
+            Some(a) if a.is_empty() => {
+                closed += 1;
+                assert_eq!(closed, 1, "a second connection was closed instead of left waiting");
+                continue;
+            }
+            Some(_) => {}
         }
         c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Unfinished: ").unwrap();
         held.push(c);
     }
     let mut waiting = waiting.expect("memory never became short");
     assert!(run.child.try_wait().unwrap().is_none(), "alcyon exited after {} connections", held.len());
-    assert!(answer(&mut waiting, std::time::Duration::from_millis(500)).is_empty(), "served while memory was short");
+    assert_eq!(answer(&mut waiting, std::time::Duration::from_millis(500)), None, "served or closed while memory was short");
     limit(run.child.id(), "67108864");
-    let got = answer(&mut waiting, std::time::Duration::from_secs(5));
+    let got = answer(&mut waiting, std::time::Duration::from_secs(5)).expect("still waiting once there was memory");
     assert!(got.starts_with(b"HTTP/1.1 200"), "not served once there was memory: {:?}", String::from_utf8_lossy(&got));
     drop((held, waiting));
     std::thread::sleep(std::time::Duration::from_millis(300));

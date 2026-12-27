@@ -37,13 +37,16 @@ use super::{
 use crate::entry::KeyBytes;
 use crate::rate::SlidingRate;
 use crate::server_key::KeyId;
+#[cfg(loom)]
+use crate::sync_types::Poison as _;
+use crate::sync_types::{AtomicBool, AtomicU32, AtomicU64, Mutex, MutexGuard};
 use alcyon_peers::data::{DataType, DictRef, Rate, Value, TYPES};
 use alcyon_peers::table::{Key, KeyType as WireKeyType, Stored};
 use alcyon_peers::wire::Malformed;
 use ebtree::Eb32Tree;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The entry changed here since it was last read for a peer.
@@ -138,8 +141,14 @@ impl SyncState {
         Self { values, shards: (0..SHARDS).map(|_| shard()).collect(), wake: OnceLock::new() }
     }
 
+    /// Whether a panic unwound through a change of a log: a change may be missing from it.
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.shards.iter().any(|s| s.log.is_poisoned())
+    }
+
     fn log(&self, shard: usize) -> MutexGuard<'_, Log> {
-        // A log is whole between two statements: a panic elsewhere under its lock leaves it usable.
+        // After a panic under the lock the process aborts ([`Self::is_poisoned`]); until it
+        // does, others may still read the log.
         self.shards[shard].log.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -625,7 +634,7 @@ impl SharedEntry<'_> {
 /// The counters are 32 bits wide on the wire, but those of bytes.
 #[allow(clippy::cast_possible_truncation)]
 fn load(slot: &StickSlot, fine: Option<&EntryFine>, now: Instant, data: DataType, i: usize) -> Value<'static> {
-    let count = |a: &std::sync::atomic::AtomicU64| Value::Unsigned(a.load(Ordering::Relaxed) as u32);
+    let count = |a: &AtomicU64| Value::Unsigned(a.load(Ordering::Relaxed) as u32);
     let rate = |of: fn(&EntryFine) -> Option<&SlidingRate>| Value::Rate(fine.and_then(of).map_or_else(Rate::default, |r| r.to_wire(now)));
     match data {
         DataType::ServerId => {

@@ -547,8 +547,8 @@ fn a_refused_head_counts_a_response_error() {
     assert!(got.starts_with(b"HTTP/1.1 502 "), "got {}", esc(&got));
     let _ = log_of(&p, 0);
     let csv = show_stat(&p);
-    assert_eq!(stat(&csv, "b,s,", "eresp"), "2", "server eresp\n{csv}");
-    assert_eq!(stat(&csv, "b,BACKEND,", "eresp"), "2", "backend eresp\n{csv}");
+    assert_eq!(stat(&csv, "b,s,", "eresp"), "1", "server eresp\n{csv}");
+    assert_eq!(stat(&csv, "b,BACKEND,", "eresp"), "1", "backend eresp\n{csv}");
     assert_eq!(stat(&csv, "b,BACKEND,", "hrsp_5xx"), "1", "backend 5xx\n{csv}");
     assert_eq!(stat(&csv, "b,s,", "hrsp_5xx"), "0", "server 5xx\n{csv}");
 }

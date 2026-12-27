@@ -23,19 +23,9 @@ fn bin() -> String {
     std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())
 }
 
-/// The uid/gid of the user running the test, read from `/proc/self/status`.
+/// The uid/gid of the user running the test.
 fn current_uid_gid() -> (u32, u32) {
-    let mut uid = 0u32;
-    let mut gid = 0u32;
-    for line in std::fs::read_to_string("/proc/self/status").expect("status").lines() {
-        if let Some(v) = line.strip_prefix("Uid:") {
-            uid = v.split_whitespace().next().unwrap().parse().unwrap();
-        }
-        if let Some(v) = line.strip_prefix("Gid:") {
-            gid = v.split_whitespace().next().unwrap().parse().unwrap();
-        }
-    }
-    (uid, gid)
+    (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw())
 }
 
 /// The login name of the current uid, from `/etc/passwd`.
@@ -84,6 +74,7 @@ fn start_waiting(cfg_text: &str, dir: &std::path::Path, sock: &std::path::Path) 
 #[test]
 fn u1_stats_socket_mode() {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let mut child = start_waiting(
         &format!("global\n  stats socket {} mode 600\n", sock.display()),
@@ -98,6 +89,7 @@ fn u1_stats_socket_mode() {
 #[test]
 fn u2_stats_socket_uid_gid_mode() {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let (uid, gid) = current_uid_gid();
     let mut child = start_waiting(
@@ -117,6 +109,7 @@ fn u2_stats_socket_uid_gid_mode() {
 #[test]
 fn u3_stats_socket_user_mode() {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let mut child = start_waiting(
         &format!(
@@ -137,6 +130,7 @@ fn u3_stats_socket_user_mode() {
 #[test]
 fn u4_unix_bind_defaults_do_not_reach_stats_socket() {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let mut child = start_waiting(
         &format!("global\n  unix-bind mode 600\n  stats socket {}\n", sock.display()),
@@ -147,12 +141,7 @@ fn u4_unix_bind_defaults_do_not_reach_stats_socket() {
     common::stop(&mut child);
     assert_ne!(got, 0o600, "the stats socket took the unix-bind default");
     // The child inherits this process's umask; read it rather than assume 022.
-    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
-    let umask = status
-        .lines()
-        .find_map(|l| l.strip_prefix("Umask:"))
-        .map(|v| u32::from_str_radix(v.trim(), 8).expect("umask"))
-        .expect("Umask line");
+    let umask = common::umask();
     let want = 0o777 & !umask;
     assert_eq!(got, want, "the stats socket mode is {got:o}, expected {want:o} under umask {umask:03o}");
 }
@@ -166,6 +155,7 @@ fn u5_stats_socket_bad_gid_refuses_start() {
         return;
     }
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let cfg = dir.path().join("c.cfg");
     std::fs::write(
@@ -196,6 +186,7 @@ fn u5_stats_socket_bad_gid_refuses_start() {
 #[test]
 fn u6_log_forward_bind_mode() {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let lf = dir.path().join("l");
     let stats = dir.path().join("s");
     let text = format!(
@@ -239,6 +230,7 @@ fn start_master(dir: &std::path::Path, opts: &str) -> common::Alcyon {
 /// Starts with `-S <dir>/m,<opts>` and returns the socket's owner and mode while it runs.
 fn master_socket(opts: &str) -> ((u32, u32), u32) {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let mut child = start_master(dir.path(), opts);
     let sock = dir.path().join("m");
     let end = Instant::now() + Duration::from_secs(30);
@@ -281,6 +273,7 @@ fn u8_master_cli_uid_gid_are_atol() {
 /// The alerts of a `-S <dir>/m,<opts>` that must exit 1, less the PID; `{m}` is the socket.
 fn master_refused(opts: &str) -> Vec<String> {
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let mut child = start_master(dir.path(), opts);
     let status = child.wait().expect("wait");
     let err = std::fs::read_to_string(dir.path().join("err")).expect("stderr");
@@ -326,6 +319,7 @@ fn u10_master_cli_uid_needs_a_value() {
 fn u11_stats_socket_uid_is_atol() {
     let me = current_uid_gid();
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let sock = dir.path().join("s");
     let mut child = start_waiting(
         &format!(
@@ -350,6 +344,7 @@ fn u12_master_without_its_private_directory() {
         return;
     }
     let dir = TempDir::new().expect("temp dir");
+    crate::common::own_group(dir.path());
     let cfg = dir.path().join("c.cfg");
     std::fs::write(&cfg, format!("defaults\n  mode http\nfrontend f\n  bind {}/fe.sock\n", dir.path().display())).expect("write cfg");
     let out = Command::new(bin())

@@ -55,6 +55,7 @@ fn send_q(line: &str) -> u32 {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the socket with ss")]
 fn bind_backlog_is_the_listen_backlog() {
     let (a, b) = (common::reserve_addr(), common::reserve_addr());
     let cfg = format!("{DEFAULTS}frontend fe\n  bind {a} backlog 7\n  bind {b}\n  default_backend be\nbackend be\n  server s 127.0.0.1:9\n");
@@ -67,6 +68,7 @@ fn bind_backlog_is_the_listen_backlog() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the socket with ss")]
 fn v6only_and_v4v6_set_ipv6_v6only() {
     let (p6, p46) = (common::reserve_port(), common::reserve_port());
     let cfg = format!(
@@ -95,6 +97,7 @@ fn cc_sets_the_congestion_control() {
     assert!(!l.is_empty() && l.iter().all(|l| l.contains("reno")), "{l:?}");
 }
 
+#[cfg(target_os = "linux")]
 /// `tcp-ut` is not shown by `ss`: read it back from the socket `Listener` opens, the one
 /// the engine opens for a bind line.
 #[test]
@@ -110,6 +113,7 @@ fn tcp_ut_reaches_the_listening_socket() {
 /// T209: `mss` is `TCP_MAXSEG` on the listening socket (HAProxy: `setsockopt(TCP_MAXSEG, [1200])`).
 /// Read back from the socket `Listener` opens for a bind line.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD refuses an MSS above 536 before a connection exists, and HAProxy warns there too")]
 fn mss_reaches_the_listening_socket() {
     use nix::sys::socket::{getsockopt, sockopt::TcpMaxSeg};
     let tuning = SocketTuning { mss: Some(1200), ..SocketTuning::default() };
@@ -190,6 +194,7 @@ fn server_tfo_sets_fastopen_on_the_connecting_socket() {
 
 /// HAProxy (`cc no_such_algo`): a warning per listener, and the listener still serves.
 #[test]
+#[cfg_attr(target_os = "openbsd", ignore = "no congestion control option there: `cc` is refused")]
 fn a_refused_socket_option_warns_and_the_listener_still_serves() {
     let a = common::reserve_addr();
     let mut f = NamedTempFile::new().expect("tmp");
@@ -231,7 +236,7 @@ fn standalone_accept_proxy_is_refused_like_haproxy() {
 #[test]
 fn bind_keywords_without_a_safe_implementation_are_refused() {
     for kw in [
-        "process 1", "thread 1", "nbconn 1", "shards 2",
+        "process 1", "nbconn 1",
         "idle-ping 1s", "label foo",
     ] {
         let (ok, msg) = check(&format!("{DEFAULTS}frontend x\n  bind 127.0.0.1:1 {kw}\n"));

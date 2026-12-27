@@ -44,14 +44,6 @@ fn alcyon_bin() -> std::path::PathBuf {
     bin.unwrap()
 }
 
-fn find_free_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0")
-        .expect("bind udp")
-        .local_addr()
-        .expect("local_addr")
-        .port()
-}
-
 fn curl_has_http3() -> bool {
     let out = Command::new("curl").arg("--version").output().expect("curl version");
     String::from_utf8_lossy(&out.stdout).contains("HTTP3")
@@ -88,7 +80,7 @@ fn spawn_echo_backend(stop: Arc<AtomicBool>) -> u16 {
 }
 
 fn create_cert(dir: &std::path::Path) -> PathBuf {
-    let path = dir.join("test.pem");
+    let path = dir.join(format!("alcyon-quic-bind-{}.pem", std::process::id()));
     let out = Command::new("openssl")
         .args([
             "req", "-newkey", "rsa:2048", "-new", "-nodes", "-x509",
@@ -112,7 +104,7 @@ fn quic4_bind_parses_and_serves_http3() {
 
     let temp_dir = std::env::temp_dir();
     let cert = create_cert(&temp_dir);
-    let quic_port = find_free_port();
+    let quic_port = crate::ports::reserve_port();
     let stop = Arc::new(AtomicBool::new(false));
     let backend_port = spawn_echo_backend(Arc::clone(&stop));
 
@@ -183,6 +175,7 @@ backend default
         stdout.contains("hello-from-alcyon-h3"),
         "the response body must reach the client.\nstdout: {stdout}"
     );
+    let _ = std::fs::remove_file(&cert);
 }
 
 #[test]

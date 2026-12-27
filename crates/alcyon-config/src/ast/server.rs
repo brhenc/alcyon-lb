@@ -388,7 +388,11 @@ pub struct ServerSsl {
     pub check_sni: Option<String>,
     /// `curves <list>`: the key-exchange groups this server offers, as canonical IANA
     /// names, in the order the list gave them. `None` when the server line names none.
-    pub curves: Option<Vec<&'static str>>,
+    pub curves: Option<String>,
+    /// `ciphers <list>`: the TLS 1.2 suites this server is offered.
+    pub ciphers: Option<String>,
+    /// `ciphersuites <list>`: the TLS 1.3 suites this server is offered.
+    pub ciphersuites: Option<String>,
     /// `check-alpn <protos>`.
     pub check_alpn: Vec<String>,
     /// `no-check-sni-auto`: without `check-sni`, do not send the `http-check` Host header.

@@ -17,7 +17,8 @@
 
 use alcyon_sched::task::TaskRef;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::waker::Waker;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -37,6 +38,9 @@ pub enum Msg {
     /// `be` and reply how many of its streams and queued requests it still has. T637 S6a,
     /// `del backend`: `srv` is `None`, and the count is the backend's (`beconn` and its queue).
     Retire { be: usize, srv: Option<usize>, gather: Arc<Gather<u64>> },
+    /// Server `srv` of backend `be` went into maintenance or has a new address: close this
+    /// worker's idle connections to it (`srv_cleanup_connections`, T764).
+    CloseIdle { be: usize, srv: usize },
     /// To worker 0: a `do-resolve` question its sections answer (T489).
     DoResolve(alcyon_alloc::PoolBox<Box<crate::resolvers::DrMsg>>),
     /// Back to the worker that asked: the answer, for its cache and the waiting stream.
@@ -62,7 +66,7 @@ impl Msg {
             Msg::ResumeFrontend(_, g) => g.reply(wid, ()),
             Msg::StopFrontend(_, g) => g.reply(wid, ()),
             // The stream that asked gives up at its deadline.
-            Msg::Wake(_) | Msg::DoResolve(_) | Msg::DoResolved(_) => {}
+            Msg::Wake(_) | Msg::CloseIdle { .. } | Msg::DoResolve(_) | Msg::DoResolved(_) => {}
         }
     }
 }
@@ -156,7 +160,7 @@ struct Inbox {
 
 struct Mailbox {
     inbox: Mutex<Inbox>,
-    efd: OwnedFd,
+    efd: Waker,
     /// The worker is stopping and has nothing left to serve, or is gone ([`Mailboxes::all_done`]).
     done: AtomicBool,
     /// [`Signal`]s posted without a message (no allocation): bits, cleared by [`Mailboxes::take_signals`].
@@ -173,6 +177,8 @@ pub enum Signal {
     BuffersShelved = 2,
     /// Another thread read datagrams of this one's QUIC connections (T687).
     QuicSteered = 4,
+    /// Errors seen by another thread changed the state of this one's health checks.
+    CheckOps = 8,
 }
 
 /// One mailbox per worker.
@@ -194,7 +200,7 @@ impl Mailboxes {
     pub fn new(workers: usize) -> io::Result<Arc<Self>> {
         let boxes = (0..workers.max(1))
             .map(|_| {
-                let efd = rustix::event::eventfd(0, rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK)?;
+                let efd = Waker::new()?;
                 Ok(Mailbox { inbox: Mutex::new(Inbox::default()), efd, done: AtomicBool::new(false), signals: AtomicU8::new(0) })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -232,14 +238,14 @@ impl Mailboxes {
         }
         inbox.msgs.push(msg);
         drop(inbox);
-        let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+        b.efd.wake();
     }
 
     /// Tells worker `wid` `sig` and wakes it: one atomic and an eventfd write, nothing allocated.
     pub fn signal(&self, wid: usize, sig: Signal) {
         if let Some(b) = self.boxes.get(wid) {
             b.signals.fetch_or(sig as u8, Ordering::Release);
-            let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+            b.efd.wake();
         }
     }
 
@@ -262,7 +268,7 @@ impl Mailboxes {
     /// without a timeout while it has no deadline.
     pub fn kick_all(&self) {
         for b in &self.boxes {
-            let _ = rustix::io::write(&b.efd, &1u64.to_ne_bytes());
+            b.efd.wake();
         }
     }
 
@@ -272,8 +278,7 @@ impl Mailboxes {
         let Some(b) = self.boxes.get(wid) else {
             return Vec::new();
         };
-        let mut buf = [0u8; 8];
-        let _ = rustix::io::read(&b.efd, &mut buf);
+        b.efd.drain();
         std::mem::take(&mut b.inbox.lock().unwrap_or_else(PoisonError::into_inner).msgs)
     }
 
@@ -347,6 +352,12 @@ impl<R> Gather<R> {
         if done {
             self.boxes.post(self.waiter.0, Msg::Wake(self.waiter.1));
         }
+    }
+
+    /// Whether every worker has replied.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1 == 0
     }
 
     /// Every worker's reply, in worker order, once all are in.

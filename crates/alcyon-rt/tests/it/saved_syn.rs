@@ -65,6 +65,7 @@ fn hex_byte(h: &str, n: usize) -> u8 {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "tcp-ss is of Linux and refused elsewhere")]
 fn saved_syn_per_mode() {
     let fe1 = common::reserve_port();
     let fe2 = common::reserve_port();

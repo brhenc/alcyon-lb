@@ -237,6 +237,18 @@ fi
 note_fail() { echo "$1" >> "$FAIL_FILE"; echo "!! FAILED: $1"; }
 check() { [ "$1" -eq 0 ] || note_fail "$2"; }
 note_skip() { echo "$1" > "$RUN_DIR/skipped"; }
+# build_for_stage STAGE CARGO_ARGS...: the build a stage runs its binary from. A failed build
+# fails the stage and shows cargo's last lines; the stage must return, or it would judge the
+# binary an earlier build left there. Warnings of a good build are the lint stage's business.
+build_for_stage() {
+  local stage="$1" out rc
+  shift
+  out=$(cargo build -q "$@" 2>&1)
+  rc=$?
+  [ "$rc" -eq 0 ] || printf '%s\n' "$out" | tail -n 30
+  check "$rc" "$stage build"
+  return "$rc"
+}
 
 # tcp_request_rules.rs, tcp_request_tracking.rs and stick_table.rs were unprotected on
 # 2026-10-02 by the user (no agent owns them any more) so their racy port helpers could be
@@ -277,6 +289,9 @@ stage_harness-tests() {
   # files and data/suite_baseline.json entries) and findings.py --check (~1s total).
   python3 -m unittest harness.test_layout 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:)"
   check "${PIPESTATUS[0]}" "harness layout tests (rule 6 / baseline)"
+  # Every source file's licence is the one LICENSE gives it (T758).
+  python3 -m unittest harness.test_licences 2>&1 | grep -E "^(Ran |OK|FAILED|FAIL:|ERROR:|crates/|fuzz/|tools/)"
+  check "${PIPESTATUS[0]}" "licence headers"
   # The findings ledger (T292): a malformed data/findings.csv or verification_runs.csv fails the
   # gate; an open finding does not.
   python3 tools/findings.py --check
@@ -388,7 +403,7 @@ stage_smoke() {
   # Its profiles go to a directory of their own, removed after: the
   # smoke run is not a test, and what it executes must not count as tested.
   # Run alone (--only smoke), this build is what makes the alcyon it needs.
-  cargo build -q --bin alcyon 2>/dev/null
+  build_for_stage smoke --bin alcyon || return
   local SMOKE_PROFILES
   SMOKE_PROFILES=$(mktemp -d /tmp/alcyon-smoke-profiles.XXXXXX)
   LLVM_PROFILE_FILE="$SMOKE_PROFILES/smoke-%4m.profraw" python3 harness/smoke.py 2>&1 | grep -vE "^$"
@@ -406,7 +421,7 @@ stage_regtests() {
     check "${PIPESTATUS[0]}" "regtests"
     return
   fi
-  cargo build -q --bin alcyon 2>/dev/null
+  build_for_stage regtests --bin alcyon || return
   local PROF
   PROF=$(mktemp -d /tmp/alcyon-regtests-profiles.XXXXXX)
   LLVM_PROFILE_FILE="$PROF/regtests-%4m.profraw" python3 harness/regtests.py --skip-file "$RUN_DIR/skipped" 2>&1 | grep -vE "^$"
@@ -425,8 +440,8 @@ stage_diff-fuzz() {
   # Run alone (--only diff-fuzz), this builds the alcyon and the generator it needs.
   # Instrumented-build profiles of the alcyon it runs go to a directory of their own, removed
   # after, like smoke's.
-  cargo build -q --bin alcyon 2>/dev/null
-  cargo build -q --manifest-path fuzz/Cargo.toml --bin alcyon-fuzz 2>/dev/null
+  build_for_stage diff-fuzz --bin alcyon || return
+  build_for_stage diff-fuzz --manifest-path fuzz/Cargo.toml --bin alcyon-fuzz || return
   local PROF
   PROF=$(mktemp -d /tmp/alcyon-difffuzz-profiles.XXXXXX)
   LLVM_PROFILE_FILE="$PROF/difffuzz-%4m.profraw" python3 fuzz/difffuzz.py gate --base-port $((18400 + 200 * (${ALCYON_GATE_SLOT:-1} - 1))) 2>&1 | grep -vE "^$"
@@ -459,10 +474,13 @@ stage_lint() {
   local FUZZ_RC=$?
   cargo check -q --manifest-path fuzz/Cargo.toml --bins >> /tmp/alcyon-fuzz-check.$$ 2>&1
   [ $? -ne 0 ] && FUZZ_RC=1
+  # The allocation profiler too: only the measure stage builds it, and most gates skip that.
+  cargo check -q --manifest-path tools/allocprofile/Cargo.toml --bins >> /tmp/alcyon-fuzz-check.$$ 2>&1
+  [ $? -ne 0 ] && FUZZ_RC=1
   grep -E "^error" /tmp/alcyon-fuzz-check.$$ | head -20
   rm -f /tmp/alcyon-fuzz-check.$$
-  echo "fuzz/libfuzzer + fuzz/ check exit: $FUZZ_RC"
-  check "$FUZZ_RC" "fuzz targets compile"
+  echo "fuzz/libfuzzer + fuzz/ + tools/allocprofile check exit: $FUZZ_RC"
+  check "$FUZZ_RC" "fuzz targets and allocprofile compile"
 }
 
 stage_measure() {

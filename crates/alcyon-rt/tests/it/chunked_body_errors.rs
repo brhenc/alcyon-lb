@@ -337,6 +337,13 @@ fn body_of(got: &[u8]) -> &[u8] {
     got.windows(4).position(|w| w == b"\r\n\r\n").map_or(&[][..], |i| &got[i + 4..])
 }
 
+/// The loopback of OpenBSD delivers a write of more than a segment in pieces, and what goes on
+/// before a trailer section past its cap is refused depends on them: `HAProxy` 3.2 there answers
+/// `data_2k_trailer_20k` with a 502 or with the data and a close, from one run to the next.
+fn arrives_in_pieces(name: &str) -> bool {
+    cfg!(target_os = "openbsd") && matches!(name, "trailer_20k" | "trailer_16400" | "data_2k_trailer_20k")
+}
+
 #[derive(Clone, Copy)]
 enum Rsp {
     /// A 502 and nothing of the server's response, logged 502 `PH--`.
@@ -399,6 +406,9 @@ fn a_malformed_response_body_is_refused_or_cut_as_haproxy_does() {
     let p = start(cases.iter().map(|c| c.1.clone()).collect(), Arc::default(), "5s", false);
     let mut wrong = Vec::new();
     for (n, (name, _, want)) in cases.iter().enumerate() {
+        if arrives_in_pieces(name) {
+            continue;
+        }
         let (got, took) = exchange(&p, &[Bytes(format!("GET /{n} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").into_bytes())]);
         let log = log_of(&p, n);
         let ok200 = got.starts_with(b"HTTP/1.1 200 OK\r\n");
@@ -462,6 +472,9 @@ fn a_request_trailer_section_too_large_or_refused_never_half_reaches_the_server(
     let oracle = std::env::var_os("T281_ORACLE").is_some();
     let mut wrong = Vec::new();
     for (n, (name, parts, want)) in cases.iter().enumerate() {
+        if arrives_in_pieces(name) {
+            continue;
+        }
         seen.lock().unwrap().clear();
         let mut sent = parts.clone();
         match &mut sent[0] {
@@ -500,6 +513,55 @@ fn a_request_trailer_section_too_large_or_refused_never_half_reaches_the_server(
         }
     }
     assert!(wrong.is_empty(), "{} of {} cases differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+/// The head and the start of the trailer section, less than a buffer, then the rest of it
+/// before the request has gone anywhere (here it waits for the server's only slot; a server
+/// still being connected to does the same). The full buffer was held for a section nothing
+/// made room for, and the request stood still until a timeout. Found on OpenBSD, whose
+/// loopback cuts one write into such pieces (T737); `HAProxy` sends the request whole.
+#[test]
+fn a_trailer_section_that_fills_the_buffer_while_the_request_waits_is_sent() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let q = format!(
+        "  default_backend q\nbackend q\n  timeout queue 5s\n  server q {} maxconn 1\nfrontend x\n  bind {}\n",
+        l.local_addr().expect("addr"),
+        common::reserve_addr()
+    );
+    let p = start_with(&q, Vec::new(), Arc::default(), "5s", false, Duration::ZERO);
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let mut first = TcpStream::connect(p.fe).expect("connect");
+    first.write_all(b"GET /first HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("send");
+    let (mut busy, _) = l.accept().expect("accept");
+    let mut b = [0u8; 65536];
+    assert!(busy.read(&mut b).expect("read") > 0);
+
+    let body = data_then_trailer();
+    let all = cat(&[&post_head(1), REQ_HEAD, &body]);
+    let mut c = TcpStream::connect(p.fe).expect("connect");
+    c.write_all(&all[..16300]).expect("send");
+    thread::sleep(PAUSE);
+    c.write_all(&all[16300..]).expect("send");
+    thread::sleep(PAUSE);
+    busy.write_all(ok).expect("answer");
+    drop(busy);
+
+    let (mut srv, _) = l.accept().expect("accept");
+    srv.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+    let mut got = Vec::new();
+    while !got.ends_with(b"a\r\n\r\n") {
+        match srv.read(&mut b) {
+            Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
+            _ => break,
+        }
+    }
+    assert_eq!(body_of(&got).len(), body.len(), "the server got {}", esc(&got));
+    srv.write_all(ok).expect("answer");
+    drop(srv);
+    c.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+    let mut answer = Vec::new();
+    let _ = c.read_to_end(&mut answer);
+    assert!(answer.starts_with(b"HTTP/1.1 200 "), "{}", esc(&answer));
 }
 
 /// A chunked request body that is malformed in the bytes that arrived with its head is

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! Stats-socket CLI privilege levels (HAProxy reg-test `cli/levels.vtc`).
 //!
 //! A worker socket opened at `level admin` must: start as `admin`; `operator` and `user`

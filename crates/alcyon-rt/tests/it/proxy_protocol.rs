@@ -1003,6 +1003,9 @@ fn test_accept_proxy_first_read_waits_for_the_poller() {
     // then empty.
     let _ = client.write_all(&tail);
     let _ = client.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    if cfg!(not(target_os = "linux")) {
+        thread::sleep(Duration::from_millis(50)); // a BSD's loopback delivers a moment later
+    }
 
     let response = read_head(&mut engine, &mut client);
     assert!(response.starts_with("http/1.1 200"), "{response:?}");

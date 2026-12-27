@@ -52,12 +52,6 @@ fn start(global_extra: &str) -> Alcyon {
     Alcyon { child, sock, cfg }
 }
 
-fn rss_kb(pid: u32) -> u64 {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
-    let l = s.lines().find(|l| l.starts_with("VmRSS:")).expect("VmRSS");
-    l.split_whitespace().nth(1).expect("value").parse().expect("number")
-}
-
 fn connect(i: &Alcyon) -> UnixStream {
     let c = UnixStream::connect(&i.sock).expect("connect cli");
     c.set_read_timeout(Some(Duration::from_millis(700))).expect("timeout");
@@ -84,10 +78,10 @@ fn a_command_line_longer_than_the_buffer_is_refused_and_not_stored() {
     let mut w = connect(&alcyon);
     w.write_all(b"show info\n").expect("send");
     while read_some(&mut w).is_some_and(|b| !b.is_empty()) {}
-    let mut before = rss_kb(pid);
+    let mut before = common::rss_kb(pid);
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(50));
-        let now = rss_kb(pid);
+        let now = common::rss_kb(pid);
         if now == before {
             break;
         }
@@ -111,7 +105,7 @@ fn a_command_line_longer_than_the_buffer_is_refused_and_not_stored() {
     let end = c.read(&mut b);
     let closed = matches!(&end, Ok(0)) || matches!(&end, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset);
     assert!(closed, "the connection stays open: {end:?}");
-    let grew = rss_kb(pid).saturating_sub(before);
+    let grew = common::rss_kb(pid).saturating_sub(before);
     assert!(grew < 4096, "RSS grew by {grew} kB");
 }
 

@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use alcyon_alloc::CountingAllocator;
 use alcyon_rt::engine::Engine;
 
+mod common;
+
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator::new();
 
@@ -23,11 +25,7 @@ static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const BACKENDS: usize = 10_000;
 
 fn config_text(backends: usize) -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind free port")
-        .local_addr()
-        .expect("local addr")
-        .port();
+    let port = common::reserve_port();
     let mut cfg = format!(
         "global\n    maxconn 1000\ndefaults\n    mode http\n    timeout connect 5s\n    timeout client 5s\n    timeout server 5s\n\
          frontend fe\n    bind 127.0.0.1:{port}\n    default_backend b0\n",

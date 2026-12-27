@@ -199,6 +199,7 @@ pub(crate) fn parse_listen_header(
         description: None,
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         clitimeout: timeouts.client,
         srvtimeout: timeouts.server,
@@ -212,6 +213,7 @@ pub(crate) fn parse_listen_header(
         redisp_after: defaults.map_or(-1, |d| if d.redisp { d.redisp_after } else { -1 }),
         maxconn: defaults.and_then(|d| d.maxconn).unwrap_or(0),
         fullconn: defaults.and_then(|d| d.fullconn),
+        max_session_srv_conns: defaults.and_then(|d| d.max_session_srv_conns),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         dispatch: None,
         default_server: defaults.and_then(|d| d.default_server.clone()),
@@ -351,6 +353,7 @@ pub(crate) fn parse_frontend_header(
         rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         inherited_rate_limit_sessions: defaults.and_then(|d| d.rate_limit_sessions),
         spoe_filters: Vec::new(),
+        max_session_srv_conns: defaults.and_then(|d| d.max_session_srv_conns),
         backlog: defaults.and_then(|d| d.backlog).unwrap_or(0),
         default_backend: defaults.and_then(|d| d.default_backend.clone()),
         use_backends: Vec::new(),
@@ -521,6 +524,7 @@ fn backend_from_parts(
         fullconn: defaults.and_then(|d| d.fullconn),
         cookie: defaults.and_then(|d| d.cookie.clone()),
         persist_rules: Vec::new(),
+        rdp_cookie_name: defaults.and_then(|d| d.rdp_cookie_name.clone()),
         contimeout: timeouts.connect,
         srvtimeout: timeouts.server,
         timeouts,
@@ -663,6 +667,10 @@ pub(crate) fn parse_listen_directive(
         "cookie" => parse_cookie(&mut proxy.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut proxy.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut proxy.persist_rules, false, tokens, kw),
+        "persist" => {
+            proxy.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -692,6 +700,7 @@ pub(crate) fn parse_listen_directive(
         "redisp" => parse_redisp(kw),
         "maxconn" => parse_maxconn(&mut proxy.maxconn, tokens, kw),
         "backlog" => super::parse_backlog(&mut proxy.backlog, tokens, kw),
+        "max-session-srv-conns" => super::parse_max_session_srv_conns(&mut proxy.max_session_srv_conns, tokens, kw),
         // `fullconn` is the dynamic connection limit of the listen's own servers.
         "fullconn" => {
             let mut fc = 0;
@@ -1042,6 +1051,7 @@ pub(crate) fn parse_frontend_directive(
             Ok(())
         }
         "backlog" => super::parse_backlog(&mut fe.backlog, tokens, kw),
+        "max-session-srv-conns" => super::parse_max_session_srv_conns(&mut fe.max_session_srv_conns, tokens, kw),
         "log" => parse_log(&mut fe.logs, tokens, kw).map(|g| fe.log_global |= g),
         "log-tag" => parse_log_tag(tokens, kw).map(|t| fe.log_tag = Some(t)),
         "log-steps" => parse_log_steps(&mut fe.log_steps, tokens, kw),
@@ -1069,6 +1079,8 @@ pub(crate) fn parse_frontend_directive(
             warn::push(kw.line, WarnStyle::Spaced, &format!("'stick' ignored because frontend '{}' has no backend capability.", fe.name));
             Ok(())
         }
+        // Checked and without effect: a frontend has no server to choose (`HAProxy` says nothing).
+        "persist" => parse_persist_rdp_cookie(tokens, kw).map(|_| ()),
         _ if kw.text.starts_with("track-sc") => {
             parse_track_rule(&mut fe.stick_rules, tokens, kw)
         }
@@ -1197,6 +1209,10 @@ pub(crate) fn parse_backend_directive(
         "cookie" => parse_cookie(&mut be.cookie, tokens, kw),
         "force-persist" => parse_persist_rule(&mut be.persist_rules, true, tokens, kw),
         "ignore-persist" => parse_persist_rule(&mut be.persist_rules, false, tokens, kw),
+        "persist" => {
+            be.rdp_cookie_name = Some(parse_persist_rdp_cookie(tokens, kw)?);
+            Ok(())
+        }
         "contimeout" => parse_contimeout(kw),
         "clitimeout" => parse_clitimeout(kw),
         "srvtimeout" => parse_srvtimeout(kw),
@@ -1371,6 +1387,11 @@ pub(crate) fn parse_backend_directive(
             let mut cookie = None;
             parse_capture(&mut Vec::new(), &mut Vec::new(), &mut cookie, 0, tokens, kw, "backend", cookie_len)
         }
+        "max-session-srv-conns" => {
+            super::parse_max_session_srv_conns(&mut None, tokens, kw)?;
+            warn::push(kw.line, WarnStyle::Spaced, &format!("'{}' ignored because backend '{}' has no frontend capability.", kw.text, be.name));
+            Ok(())
+        }
         // `HAProxy`: "'monitor' ignored because backend has no frontend capability" (a warning);
         // the line is checked, then dropped.
         "monitor" | "monitor-uri" => {
@@ -1543,6 +1564,8 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
         http_hardening: None,
         ciphers: None,
         ciphersuites: None,
+        curves: None,
+        ecdhe: None,
         prefer_client_ciphers: false,
     };
     let mut guid_prefix: Option<String> = None;
@@ -1560,6 +1583,7 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
             i = last + 1;
             continue;
         }
+        super::platform::bind_keyword(&tokens[i])?;
         match tokens[i].text.as_str() {
             "ssl" => {
                 bind.ssl = true;
@@ -1850,17 +1874,18 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 }
                 i += 1;
             }
-            // Threads are not numbered in Alcyon: the kernel spreads connections over the
-            // workers (`SO_REUSEPORT`). `thread all` is what that already does.
+            // T736. Nothing after `thread` restricts nothing, and `thread` may come again.
             "thread" => {
-                let a = arg(i, "expects a thread set")?;
-                if a.text != "all" {
-                    return Err(ConfigError::new(
-                        a.line,
-                        a.col,
-                        format!("{prefix} : 'thread' : only 'thread all' is supported by Alcyon, found '{}'", a.text),
-                    ));
-                }
+                let set = tokens.get(i + 1).map_or("", |t| t.text.as_str());
+                let threads = bind.sock.get_or_insert_with(Default::default).threads.get_or_insert_with(Default::default);
+                threads.arg.clone_from(&tokens[1].text);
+                threads.set.add(set).map_err(|e| ConfigError::new(tokens[i].line, tokens[i].col, format!("{prefix} : {e}")))?;
+                i += 1;
+            }
+            "shards" => {
+                let shards = super::threads::shards(tokens.get(i + 1).map_or("", |t| t.text.as_str()))
+                    .map_err(|e| ConfigError::new(tokens[i].line, tokens[i].col, format!("{prefix} : 'shards' : {e}")))?;
+                bind.sock.get_or_insert_with(Default::default).threads.get_or_insert_with(Default::default).shards = Some(shards);
                 i += 1;
             }
             // UNIX-socket permissions and ownership (`bind_parse_mode`/`_uid`/`_gid`/`_user`/
@@ -1934,6 +1959,14 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
                 bind.ciphersuites = Some(a.text.clone());
                 i += 1;
             }
+            "curves" => {
+                bind.curves = Some(arg(i, "missing curve suite")?.text.clone());
+                i += 1;
+            }
+            "ecdhe" => {
+                bind.ecdhe = Some(arg(i, "missing named curve")?.text.clone());
+                i += 1;
+            }
             "prefer-client-ciphers" => {
                 bind.prefer_client_ciphers = true;
             }
@@ -1950,6 +1983,9 @@ pub(crate) fn parse_bind(tokens: &[Token], kw: &Token, section: &str, prefix: &s
     // `BindConfig` per element, a range's ports in increasing order. They are pushed onto the
     // proxy's `binds` by the caller, so `listener_ids` (`alcyon_config::ast`) numbers them one
     // after the other and the next `bind` line goes on from the last of these.
+    if bind.ssl {
+        super::default_bind_lists(&mut bind);
+    }
     let mut binds = Vec::new();
     let mut idx = 0usize;
     for el in &elements {
@@ -2479,6 +2515,7 @@ pub(crate) fn parse_tcpka_cnt(
     needed: TcpkaCap,
     name: &str,
 ) -> Result<(), ConfigError> {
+    super::platform::keepalive_keyword(kw)?;
     let cnt = parse_tcpka_cnt_value(tokens, kw)?;
     tcpka_cap_warning(kw, section, needed, name);
     if let Some(t) = target {
@@ -2498,6 +2535,7 @@ pub(crate) fn parse_tcpka_time(
     needed: TcpkaCap,
     name: &str,
 ) -> Result<(), ConfigError> {
+    super::platform::keepalive_keyword(kw)?;
     let secs = parse_tcpka_time_value(tokens, kw)?;
     tcpka_cap_warning(kw, section, needed, name);
     if let Some(t) = target {

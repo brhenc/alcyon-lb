@@ -137,18 +137,16 @@ fn a_full_server_s_keys_walk_round_the_ring_under_maxconn_affinity() {
     assert_choices(&e, &S3_FULL, &mut cache);
 }
 
-/// HAProxy's default, `always`, would queue the request on the full server. Alcyon has no
-/// server queue, and every algorithm here treats a server at `maxconn` as unavailable
-/// rather than send it one connection more, so `always` walks the ring like `maxconn`
-/// once the server is full -- and only then.
+/// The default, `always`: a full server keeps its keys, whose requests wait in its queue
+/// (`queue_of_a_server` has the wait itself).
 #[test]
-fn without_a_server_queue_always_walks_off_a_full_server_rather_than_exceed_maxconn() {
+fn always_stays_on_a_full_server() {
     let servers = SERVERS.replace("27103", "27103 maxconn 1");
     let mut e = engine("", &servers);
     let mut cache = alcyon_rt::lb::LbSnapCache::new();
     assert_eq!(pick(&e, "/test-url", &mut cache).as_deref(), Some("s3"));
     e.proxies[0].srv_set().actconn_cell(2).expect("actconn").store(1, Ordering::Relaxed);
-    assert_eq!(pick(&e, "/test-url", &mut cache).as_deref(), Some("s1"));
+    assert_eq!(pick(&e, "/test-url", &mut cache).as_deref(), Some("s3"));
 }
 
 #[test]

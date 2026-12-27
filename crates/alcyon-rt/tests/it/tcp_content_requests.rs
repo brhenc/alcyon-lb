@@ -158,6 +158,37 @@ fn a_key_is_shown_on_one_line_and_in_one_word() {
     leaves(sections, &["a b=\\\t\r\n\x1b\x01é"], &[(r"a\ b\=\\\t\r\n\e\x01\xC3\xA9", 1)]);
 }
 
+/// A client that connects and sends nothing at first: a key that may still change is waited
+/// for, be there one already (`req.hdr_cnt` of nothing is 0) or not.
+#[test]
+fn a_key_that_may_still_come_is_waited_for() {
+    for (expr, value) in [("req.payload(0,3)", "abc"), ("req.len", "6"), ("req.payload(0,0)", "abcdef")] {
+        leaves(&tracks(expr, ""), &["", "abcdef"], &[(value, 1)]);
+    }
+    leaves(&tracks("req.hdr_cnt(host)", ""), &["", REQUEST], &[("1", 1)]);
+}
+
+#[test]
+fn a_capture_waits_for_what_it_captures() {
+    let sections = tracks("capture.req.hdr(0)", "").replace("  tcp-request content track", "  tcp-request content capture req.payload(0,3) len 8\n  tcp-request content track");
+    leaves(&sections, &["", "abcdef"], &[("abc", 1)]);
+}
+
+/// A rule with nothing to do does not wait: its slot is taken.
+#[test]
+fn a_rule_with_nothing_to_do_does_not_wait() {
+    let sections = "frontend f\n  mode tcp\n  bind @ADDR@\n  tcp-request inspect-delay 4s\n  \
+        tcp-request content track-sc0 str(k) table t\n  tcp-request content track-sc0 req.payload(0,9) table t\n  \
+        tcp-request content sc-inc-gpc0(0)\n  default_backend b\nbackend b\n  mode tcp\n  tcp-request content reject\n";
+    let haproxy = common::reference("haproxy/haproxy");
+    for binary in haproxy.iter().map(std::path::PathBuf::as_path).chain([Path::new(env!("CARGO_BIN_EXE_alcyon"))]) {
+        let proxy = Proxy::start(binary, sections);
+        let took = proxy.send(&["abc"]);
+        assert!(took < Duration::from_secs(2), "{} waited {took:?}", binary.display());
+        assert_eq!(proxy.counted(), [("k".to_string(), 1)], "{}", binary.display());
+    }
+}
+
 #[test]
 fn a_tcp_proxy_waits_for_the_whole_head() {
     let parts = ["GE", "T /u?x=1 HT", "TP/1.1\r\nHost: h.exa", "mple\r\n", "\r\n"];

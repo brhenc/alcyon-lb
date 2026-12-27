@@ -228,6 +228,14 @@ fn propagate(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: usi
     }
 }
 
+/// `srv_cleanup_connections`: server `s` of proxy `p` went into maintenance or has a new
+/// address, and every worker closes the idle connections it has to it. Not waited for.
+pub fn close_idle(p: usize, s: usize) {
+    if let Some(boxes) = marked_mailboxes() {
+        boxes.broadcast(|| mailbox::Msg::CloseIdle { be: p, srv: s });
+    }
+}
+
 fn record_state_change(
     proxies: &(impl crate::table::ProxyList + ?Sized),
     p: usize,
@@ -239,6 +247,9 @@ fn record_state_change(
 ) {
     if before == after {
         return;
+    }
+    if ServerStatus::from(after) == ServerStatus::Maint {
+        close_idle(p, s);
     }
     let px = &proxies[p];
     let down_of = |v: u8| ServerStatus::from(v) == ServerStatus::Down;
@@ -283,7 +294,9 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
         tr.own.store(st as u8, Ordering::Relaxed);
         let (tp, ts) = tr.target;
         let eff = combine(st, load(proxies, tp, ts));
-        proxies[p].srv_set().at(s).expect("tracking server").store_status_unless_retiring(eff as u8);
+        if let Some(me) = proxies[p].srv_set().at(s) {
+            me.store_status_unless_retiring(eff as u8);
+        }
         proxies[p].fwrr.changed();
         proxies[p].chash.changed();
     } else if let Some(v) = proxies.get(p).and_then(|px| px.srv_set().at(s)) {
@@ -586,6 +599,15 @@ fn lock_ops(px: &Proxy) -> std::sync::MutexGuard<'_, Vec<(u32, CheckOp)>> {
     px.txn_counters().check_ops.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Observed errors changed a check since [`take_owner_wake`] was last asked.
+static OWNER_WAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the worker that has the checks must be woken: it may be waiting for a check that is
+/// due in a minute, and the errors another worker saw count now.
+pub fn take_owner_wake() -> bool {
+    OWNER_WAKE.load(Ordering::Relaxed) && OWNER_WAKE.swap(false, Ordering::AcqRel)
+}
+
 /// Queues `op` for server `s` when it has a check (held by another worker); a server with
 /// no check has nothing but `Proxy::server_statuses`.
 fn queue(ops: &mut Vec<(u32, CheckOp)>, px: &Proxy, s: usize, op: CheckOp) {
@@ -634,7 +656,14 @@ pub fn adopt_for(proxies: &(impl crate::table::ProxyList + ?Sized), check: &mut 
 
 /// The owner of the checks takes the changes the other workers made (once per loop pass,
 /// only when some wait), so `show stat` on its CLI reads them before the next check step.
-pub fn adopt_pending(proxies: &(impl crate::table::ProxyList + ?Sized), checks: &mut [crate::check::ServerCheckState]) {
+///
+/// A check that observed errors bring forward gets its new time in `timers`.
+pub fn adopt_pending(
+    proxies: &(impl crate::table::ProxyList + ?Sized),
+    checks: &mut [crate::check::ServerCheckState],
+    now: alcyon_sched::Tick,
+    timers: &mut Vec<(alcyon_sched::TaskRef, alcyon_sched::Tick)>,
+) {
     if checks.is_empty() || OPS_PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -644,6 +673,11 @@ pub fn adopt_pending(proxies: &(impl crate::table::ProxyList + ?Sized), checks: 
             let had = !ops.is_empty();
             adopt(&mut ops, p, checks);
             if had {
+                for c in checks.iter_mut().filter(|c| c.proxy() == p && c.fastinter_due) {
+                    if let Some(next) = c.bring_forward(now) {
+                        timers.push((c.task, next));
+                    }
+                }
                 for c in checks.iter().filter(|c| c.proxy() == p && c.last_status_code != "RETIRED") {
                     publish_view(px, c);
                     if c.enabled && px.srv_set().at(c.server()).is_some() {
@@ -746,6 +780,7 @@ pub fn apply_health_adjust(
     let Some(px) = proxies.get(p) else { return };
     let mut ops = lock_ops(px);
     queue(&mut ops, px, s, CheckOp::HealthAdjust { on_error, status, consecutive });
+    OWNER_WAKE.store(true, Ordering::Release);
     if on_error == alcyon_config::OnErrorMode::MarkDown {
         if let Some(cur) = px.srv_set().at(s).and_then(|v| v.raw_status()) {
             set_raw(proxies, p, s, crate::check::health_transition(cur, false), Kind::Op, Cause::Cli);

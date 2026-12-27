@@ -174,7 +174,12 @@ pub fn send_uncounted(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
 #[cold]
 pub fn send_more(fd: BorrowedFd<'_>, buf: &[u8]) -> io::Result<Io> {
     WRITES.with(|c| c.set(c.get() + 1));
-    let r = sent(rustix::net::send(fd, buf, rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL));
+    // The BSDs have no `MSG_MORE` (`HAProxy` passes 0 there).
+    #[cfg(target_os = "linux")]
+    let more = rustix::net::SendFlags::MORE | rustix::net::SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let more = rustix::net::SendFlags::NOSIGNAL;
+    let r = sent(rustix::net::send(fd, buf, more));
     if let Ok(Io::Done(n)) = r {
         count_out(n);
     }
@@ -291,6 +296,9 @@ pub fn connect_opts(
     // `tune.{rcvbuf,sndbuf,notsent-lowat}.server`: socket options set on every connection to a
     // server, before `connect()` (`proto_tcp.c`, `tcp_connect`). No-op when none are set.
     crate::tune::apply_server_tuning(&fd);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (tfo, tcp_ut); // Both refused by the parser there.
+    #[cfg(target_os = "linux")]
     if tfo {
         // Best effort, like HAProxy: without kernel support the connect is a plain one.
         let _ = nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpFastOpenConnect, &true);
@@ -307,12 +315,16 @@ pub fn connect_opts(
         net::sockopt::set_socket_reuseaddr(&fd, true)?;
         net::bind(&fd, &src)?;
     }
+    #[cfg(target_os = "openbsd")]
+    let _ = cc; // Refused by the parser there.
+    #[cfg(not(target_os = "openbsd"))]
     if let Some(name) = cc {
         // Best effort, like `HAProxy` (`proto_tcp.c`): the kernel checks the algorithm at
         // connect time and refuses a name it does not allow; the connection is still made
         // with the default and no line is logged per connection.
         let _ = net::sockopt::set_tcp_congestion(&fd, name);
     }
+    #[cfg(target_os = "linux")]
     if let Some(ms) = tcp_ut {
         // Best effort, like `HAProxy` (`proto_tcp.c`): a refused user timeout is minor.
         let _ = net::sockopt::set_tcp_user_timeout(&fd, ms);
@@ -330,11 +342,57 @@ pub fn connect_opts(
 /// connection, what `%bi` and `%bp` print. `None` for a socket that is not an IP one.
 #[must_use]
 pub fn local_addr(fd: BorrowedFd<'_>) -> Option<SocketAddr> {
-    match net::getsockname(fd).ok()? {
-        SocketAddrAny::V4(a) => Some(SocketAddr::V4(a)),
-        SocketAddrAny::V6(a) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0))),
-        _ => None,
+    match sock_addr(fd, false).ok()?? {
+        SocketAddr::V4(a) => Some(SocketAddr::V4(a)),
+        SocketAddr::V6(a) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*a.ip(), a.port(), 0, 0))),
     }
+}
+
+/// The local (`peer`: the remote) address of an IP socket; `None` for one that is not IP.
+///
+/// # Errors
+/// The `getsockname`/`getpeername` failure.
+#[cfg(target_os = "linux")]
+pub fn sock_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<Option<SocketAddr>> {
+    let any = if peer { net::getpeername(fd)? } else { Some(net::getsockname(fd)?) };
+    Ok(match any {
+        Some(SocketAddrAny::V4(a)) => Some(SocketAddr::V4(a)),
+        Some(SocketAddrAny::V6(a)) => Some(SocketAddr::V6(a)),
+        _ => None,
+    })
+}
+
+/// As on Linux, through `nix`: `rustix` 0.38 panics on a `UNIX` address that FreeBSD gives
+/// back (the path's length without its NUL).
+///
+/// # Errors
+/// The `getsockname`/`getpeername` failure.
+#[cfg(not(target_os = "linux"))]
+pub fn sock_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<Option<SocketAddr>> {
+    let a = nix_addr(fd, peer)?;
+    Ok(match (a.as_sockaddr_in(), a.as_sockaddr_in6()) {
+        (Some(v4), _) => Some(SocketAddr::V4((*v4).into())),
+        (_, Some(v6)) => Some(SocketAddr::V6((*v6).into())),
+        _ => None,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn nix_addr(fd: BorrowedFd<'_>, peer: bool) -> io::Result<nix::sys::socket::SockaddrStorage> {
+    use nix::sys::socket::{getpeername, getsockname};
+    let raw = fd.as_raw_fd();
+    Ok(if peer { getpeername(raw)? } else { getsockname(raw)? })
+}
+
+/// Whether `fd` is a `UNIX` socket.
+///
+/// # Errors
+/// The `getsockname` failure.
+pub fn is_unix(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    return Ok(matches!(net::getsockname(fd)?, SocketAddrAny::Unix(_)));
+    #[cfg(not(target_os = "linux"))]
+    return Ok(nix::sys::socket::SockaddrLike::family(&nix_addr(fd, false)?) == Some(nix::sys::socket::AddressFamily::Unix));
 }
 
 /// Checks the connection status of a non-blocking connecting socket.
@@ -354,6 +412,11 @@ pub fn check_connect_error(fd: BorrowedFd<'_>) -> io::Result<Option<io::Error>> 
 /// Resets the connection immediately with an active TCP RST by configuring `SO_LINGER` 0.
 pub fn abort_with_rst(fd: BorrowedFd<'_>) {
     let _ = net::sockopt::set_socket_linger(fd, Some(std::time::Duration::ZERO));
+}
+
+/// Undoes [`abort_with_rst`]: an ordinary close.
+pub fn close_with_fin(fd: BorrowedFd<'_>) {
+    let _ = net::sockopt::set_socket_linger(fd, None);
 }
 
 /// One value of `getsockopt(fd, IPPROTO_TCP, TCP_INFO)`: what the `fc_*`/`bc_*` fetches
@@ -399,11 +462,16 @@ pub fn saved_syn(fd: BorrowedFd<'_>) -> Option<Box<[u8]>> {
 /// scratch socket, since the answer is the process's and does not change.
 #[must_use]
 pub fn can_tcp_repair() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    return false;
+    #[cfg(target_os = "linux")]
+    {
     static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CAN.get_or_init(|| {
         net::socket(AddressFamily::INET, SocketType::STREAM, None)
             .is_ok_and(|fd| nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpRepair, &1u32).is_ok())
     })
+    }
 }
 
 /// Discards the connection quietly. `ttl` 0 is plain `silent-drop`: as `HAProxy` (`tcp_exec_action_silent_drop`)
@@ -412,6 +480,7 @@ pub fn can_tcp_repair() -> bool {
 /// set to `ttl` and linger to 0, so the reset the close emits expires `ttl` hops away.
 pub fn silent_drop(fd: BorrowedFd<'_>, is_ipv6: bool, ttl: u8) {
     let ttl = if ttl == 0 {
+        #[cfg(target_os = "linux")]
         if nix::sys::socket::setsockopt(&fd, nix::sys::socket::sockopt::TcpRepair, &1u32).is_ok() {
             return;
         }

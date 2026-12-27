@@ -379,6 +379,20 @@ fn an_h2_clients_tunnel_goes_both_ways_and_its_halves_end_apart() {
     }
 }
 
+/// The client's last data and its end in one write: the server gets both (T737).
+#[test]
+fn an_h2_clients_last_data_and_end_together_both_reach_the_server() {
+    let (srv, seen) = h2_server(Does::Echo);
+    let p = proxy(srv, "proto h2");
+    let mut c = p.h2(H2_CONNECT);
+    assert_eq!(c.read(), "HEADERS 1 :status=200;");
+    assert!(told(&seen).starts_with("HEADERS"));
+    c.s.write_all(&[frame(0, 0, 1, b"ping"), frame(0, 1, 1, b"")].concat()).expect("send");
+    assert_eq!([told(&seen), told(&seen)], ["DATA 1 ping", "DATA 1  ES"]);
+    // (The server's `late` may come with it.)
+    assert!(c.read().starts_with("DATA 1 ping"));
+}
+
 /// The server's `END_STREAM` is the client's end; what the client still sends arrives.
 #[test]
 fn a_server_that_ends_first_is_still_sent_what_the_client_says() {
@@ -404,8 +418,8 @@ fn a_server_that_ends_first_is_still_sent_what_the_client_says() {
     c.send(0, 0, 1, b"bye");
     let last = c.read();
     assert!(last == "DATA 1 last ES" || (last == "DATA 1 last" && c.read() == "DATA 1  ES"), "{last}");
-    c.send(0, 0, 1, b"more");
-    c.send(0, 1, 1, b"");
+    // In one write: the end was lost when both came in one read (T737).
+    c.s.write_all(&[frame(0, 0, 1, b"more"), frame(0, 1, 1, b"")].concat()).expect("send");
     assert!(told(&seen).starts_with("HEADERS"));
     assert_eq!([told(&seen), told(&seen), told(&seen)], ["DATA 1 bye", "DATA 1 more", "DATA 1  ES"]);
     assert_eq!(p.log(), "LOG 200 36 53 --");

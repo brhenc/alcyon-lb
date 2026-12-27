@@ -169,7 +169,7 @@ fn s2_live_store_response_sticks() {
     let cfg = format!(
         "global\n  stats socket {sock} level admin\ndefaults\n  mode tcp\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
          frontend f\n  bind {fe}\n  default_backend b\n\
-         backend b\n  stick-table type string len 16 size 100\n  tcp-request inspect-delay 1s\n  tcp-response inspect-delay 1s\n  tcp-request content accept if {{ req.len ge 4 }}\n  tcp-response content accept if {{ res.len ge 4 }}\n  stick match req.payload(0,4)\n  stick store-response res.payload(0,4)\n  server s1 {s1}\n  server s2 {s2}\n",
+         backend b\n  balance roundrobin\n  stick-table type string len 16 size 100\n  tcp-request inspect-delay 1s\n  tcp-response inspect-delay 1s\n  tcp-request content accept if {{ req.len ge 4 }}\n  tcp-response content accept if {{ res.len ge 4 }}\n  stick match req.payload(0,4)\n  stick store-response res.payload(0,4)\n  server s1 {s1}\n  server s2 {s2}\n",
         sock = sock.display()
     );
     let _proc = start(&cfg, &sock);
@@ -218,7 +218,7 @@ fn s3_conditional_store_is_skipped() {
     let cfg = format!(
         "global\n  stats socket {sock} level admin\ndefaults\n  mode tcp\n  timeout connect 1s\n  timeout client 5s\n  timeout server 5s\n\
          frontend f\n  bind {fe}\n  default_backend b\n\
-         backend b\n  stick-table type string len 16 size 100\n  tcp-request inspect-delay 1s\n  tcp-response inspect-delay 1s\n  tcp-request content accept if {{ req.len ge 4 }}\n  tcp-response content accept if {{ res.len ge 4 }}\n  stick match req.payload(0,4)\n  stick store-response res.payload(0,4) if {{ res.payload(0,3) -m str KEY }}\n  server s1 {s1}\n  server s2 {s2}\n",
+         backend b\n  balance roundrobin\n  stick-table type string len 16 size 100\n  tcp-request inspect-delay 1s\n  tcp-response inspect-delay 1s\n  tcp-request content accept if {{ req.len ge 4 }}\n  tcp-response content accept if {{ res.len ge 4 }}\n  stick match req.payload(0,4)\n  stick store-response res.payload(0,4) if {{ res.payload(0,3) -m str KEY }}\n  server s1 {s1}\n  server s2 {s2}\n",
         sock = sock.display()
     );
     let _proc = start(&cfg, &sock);

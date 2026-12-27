@@ -675,7 +675,8 @@ mod tests {
         let cids = t.cids();
         assert_eq!(cids.len(), LOCAL_CIDS);
         t.send("10.0.0.1:1000", cids[1], &[Frame::RetireConnectionId(0)], 60);
-        assert_eq!(t.raw("10.0.0.1:1000", cids[0], 900, &[Frame::Ping], 60), DatagramOutcome::Ignored, "the ID is gone");
+        assert_eq!(t.raw("10.0.0.1:1000", cids[0], 900, &[Frame::Ping], 60), DatagramOutcome::StatelessResponse, "the ID is gone");
+        assert_eq!(t.s.poll_transmit(t.now, &mut [0; 2048]).map(|tx| tx.size), Some(21), "a stateless reset");
         let new = t.cids().into_iter().find(|c| !cids.contains(c)).expect("a new ID");
         let sent = |got: &[Got]| {
             got.iter().any(|g| {
@@ -732,8 +733,8 @@ mod tests {
             pkt[1..9].copy_from_slice(&cid.to_be_bytes());
             s.handle_datagram(Instant::now(), addr("10.0.0.1:1"), None, &pkt).expect("handled")
         };
-        assert_eq!(to(key.seal(2, 77)), DatagramOutcome::Ignored, "ours, and gone: sent on to nobody");
-        assert!((0..1000u64).filter(|i| to(i.wrapping_mul(0x1234_5678_9abc_def1)) != DatagramOutcome::Ignored).count() <= 1);
+        assert_eq!(to(key.seal(2, 77)), DatagramOutcome::StatelessResponse, "ours, and gone: sent on to nobody");
+        assert!((0..1000u64).filter(|i| to(i.wrapping_mul(0x1234_5678_9abc_def1)) != DatagramOutcome::StatelessResponse).count() <= 1);
     }
 
     #[test]

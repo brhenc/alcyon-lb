@@ -32,7 +32,6 @@ use crate::config::{
     spoken_versions, unix_now, versions_between, wrong_tag, BackendTlsOptions, BindPlan, CrtStoreMap, PlanCert,
     SESSION_CACHE_SIZE, SESSION_LIFETIME,
 };
-use crate::cipher_names::openssl_cipher_id_by_name;
 use crate::provider;
 use crate::resolver::{AlcyonCertResolver, Verifies};
 use crate::TlsCryptoProvider;
@@ -65,30 +64,6 @@ fn provider_between(
 ) -> Option<Arc<CryptoProvider>> {
     let v = versions_between(min, max);
     (!v.is_empty()).then(|| provider::of(kind, v.tls12, v.tls13))
-}
-
-/// The provider `p` with its `kx_groups` filtered to the named groups, in the order the
-/// list gave them. The groups are load-time configuration, so this runs once per
-/// configuration build, never per connection.
-fn filtered_provider(
-    p: Arc<CryptoProvider>,
-    names: &[&'static str],
-) -> Result<Arc<CryptoProvider>, String> {
-    let mut groups: Vec<&'static dyn rustls24::crypto::kx::SupportedKxGroup> = Vec::with_capacity(names.len());
-    for name in names {
-        // The names are validated by `parse_curves_list`, so this is a defensive fallback.
-        let Some(id) = alcyon_config::curve::iana_id_by_name(name) else {
-            return Err(format!("unable to set SSL curves list to '{name}'"));
-        };
-        let group = rustls24::crypto::kx::NamedGroup(id as u16);
-        let Some(g) = p.kx_groups.iter().find(|g| g.name() == group) else {
-            return Err(format!("unable to set SSL curves list to '{name}'"));
-        };
-        groups.push(*g);
-    }
-    let mut filtered = (*p).clone();
-    filtered.kx_groups = groups.into();
-    Ok(Arc::new(filtered))
 }
 
 #[derive(Debug)]
@@ -592,47 +567,31 @@ impl BindTls {
     }
 }
 
-/// The provider for this bind: the provider's own suite lists, restricted to the names the
-/// bind asked for (`ciphers` for TLS 1.2, `ciphersuites` for TLS 1.3), in the bind's order.
-/// Names are validated against the provider at load, so the lookups here cannot fail.
-fn provider_with_ciphers(kind: TlsCryptoProvider, tls12: bool, tls13: bool, plan: &BindPlan) -> Result<Arc<CryptoProvider>, String> {
-    let prov = provider::of(kind, tls12, tls13);
-    if plan.ciphers.is_none() && plan.ciphersuites.is_none() {
+/// The members of `have` that `chosen` names, in the order of `chosen`. Both providers have all a
+/// list can choose (`alcyon_config::tls_lists`), unless the versions leave none of the kind.
+fn pick<T: Clone, K: PartialEq>(have: &[T], chosen: &[K], is: impl Fn(&T) -> K) -> Vec<T> {
+    chosen.iter().filter_map(|c| have.iter().find(|h| is(h) == *c).cloned()).collect()
+}
+
+/// `prov` with only the suites and groups the lists of a line choose (`ciphers`, `ciphersuites`,
+/// `curves`), in their order; `prov` itself when the line has none. QUIC's Initial packets do not
+/// depend on it (`provider::quic_initial_suite`).
+fn with_lists(prov: Arc<CryptoProvider>, ciphers: Option<&str>, ciphersuites: Option<&str>, curves: Option<&str>) -> Result<Arc<CryptoProvider>, String> {
+    use alcyon_config::tls_lists as lists;
+    if ciphers.is_none() && ciphersuites.is_none() && curves.is_none() {
         return Ok(prov);
     }
     let mut p = (*prov).clone();
-    if let Some(raw) = &plan.ciphers {
-        let names: Vec<&str> = raw.split([',', ':']).map(str::trim).filter(|t| !t.is_empty()).collect();
-        if names.is_empty() {
-            return Err(format!("unable to set SSL cipher list to '{raw}'"));
-        }
-        let mut v: Vec<&'static rustls24::Tls12CipherSuite> = Vec::with_capacity(names.len());
-        for name in names {
-            // OpenSSL also takes cipher strings (`HIGH`, `!aNULL`, `ECDHE+AESGCM`, ...): Alcyon
-            // does not, and says so.
-            let id = openssl_cipher_id_by_name(name).ok_or_else(|| {
-                format!("unable to set SSL cipher list to '{raw}' (Alcyon takes suite names only, and '{name}' is none; OpenSSL cipher strings such as 'HIGH' or '!aNULL' are not supported)")
-            })?;
-            let suite = p.tls12_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
-                .ok_or_else(|| format!("unable to set SSL cipher list to '{raw}'"))?;
-            v.push(suite);
-        }
-        p.tls12_cipher_suites = Cow::Owned(v);
+    if let Some(text) = ciphers {
+        p.tls12_cipher_suites = Cow::Owned(pick(&p.tls12_cipher_suites, &lists::ciphers(text)?.chosen, |s| s.common.suite.0));
     }
-    if let Some(raw) = &plan.ciphersuites {
-        let names: Vec<&str> = raw.split(':').map(str::trim).filter(|t| !t.is_empty()).collect();
-        if names.is_empty() {
-            return Err(format!("unable to set TLS 1.3 cipher suites to '{raw}'"));
-        }
-        let mut v: Vec<&'static rustls24::Tls13CipherSuite> = Vec::with_capacity(names.len());
-        for name in names {
-            let id = openssl_cipher_id_by_name(name)
-                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
-            let suite = p.tls13_cipher_suites.iter().find(|s| s.common.suite.0 == id).cloned()
-                .ok_or_else(|| format!("unable to set TLS 1.3 cipher suites to '{raw}'"))?;
-            v.push(suite);
-        }
-        p.tls13_cipher_suites = Cow::Owned(v);
+    if let Some(text) = ciphersuites {
+        p.tls13_cipher_suites = Cow::Owned(pick(&p.tls13_cipher_suites, &lists::ciphersuites(text)?.chosen, |s| s.common.suite.0));
+    }
+    if let Some(text) = curves {
+        let names = lists::groups(text).map_err(|e| format!("unable to set SSL curves list to '{text}'{e}"))?.chosen;
+        let ids: Vec<_> = names.iter().filter_map(|n| alcyon_config::curve::iana_id_by_name(n)).collect();
+        p.kx_groups = Cow::Owned(pick(&p.kx_groups, &ids, |g| u32::from(g.name().0)));
     }
     Ok(Arc::new(p))
 }
@@ -651,7 +610,7 @@ fn build(plan: &BindPlan, kind: TlsCryptoProvider, tls12: bool, tls13: bool) -> 
         })
         .collect::<Result<Vec<_>, String>>()?;
     let resolver = Arc::new(renew::resolver(&certs, plan.strict_sni));
-    let prov = provider_with_ciphers(kind, tls12, tls13, plan)?;
+    let prov = with_lists(provider::of(kind, tls12, tls13), plan.ciphers.as_deref(), plan.ciphersuites.as_deref(), plan.curves.as_deref())?;
     let system = |p: &&Path| p.as_os_str() != "@system-ca";
     let files = [(&plan.ca_file, Kind::Ca), (&plan.ca_verify_file, Kind::Ca), (&plan.crl_file, Kind::Crl)].map(|(f, k)| (f.as_deref().filter(system), k));
     let (builder_with_auth, client_verifier) = match plan.verify {
@@ -922,10 +881,7 @@ pub fn build_backend_client_config_with(options: &BackendTlsOptions, kind: TlsCr
             spoken_versions()
         ));
     };
-    let provider = match options.curves.as_deref() {
-        Some(names) => filtered_provider(provider, names)?,
-        None => provider,
-    };
+    let provider = with_lists(provider, options.ciphers.as_deref(), options.ciphersuites.as_deref(), options.curves.as_deref())?;
     let verifier: Arc<dyn rustls24::client::danger::ServerVerifier> = if options.verify_required {
         ServerVerifier::from_options(options, &provider)?
     } else {
@@ -1032,7 +988,7 @@ mod tests {
                 })))
             }
         }
-        let opts = BackendTlsOptions { verify_required: false, curves: Some(vec!["secp384r1"]), ..Default::default() };
+        let opts = BackendTlsOptions { verify_required: false, curves: Some("secp384r1".to_string()), ..Default::default() };
         let home = build_backend_client_config_with(&opts, TlsCryptoProvider::Ring).expect("home");
         assert_eq!(home.provider().kx_groups.len(), 1, "the home build carries secp384r1");
         let holder = Arc::new(Holder { opts, built: std::sync::OnceLock::new() });
@@ -1047,17 +1003,6 @@ mod tests {
         assert_eq!(rebuilt.provider().kx_groups.len(), 1, "the rebuilt config keeps its groups");
         assert_eq!(rebuilt.provider().kx_groups[0].name(), rustls24::crypto::kx::NamedGroup(24), "secp384r1");
         provider::set_active(was);
-    }
-
-    #[test]
-    fn filtered_provider_refuses_a_name_it_cannot_resolve_and_a_group_the_provider_lacks() {
-        let provider = provider::of(TlsCryptoProvider::Ring, true, true);
-        // A name the table cannot resolve (defensive: `parse_curves_list` refuses these earlier).
-        let err = filtered_provider(std::sync::Arc::clone(&provider), &["not-a-curve"]).unwrap_err();
-        assert_eq!(err, "unable to set SSL curves list to 'not-a-curve'");
-        // A group the provider does not offer (secp521r1 is OpenSSL-only).
-        let err = filtered_provider(provider, &["secp521r1"]).unwrap_err();
-        assert_eq!(err, "unable to set SSL curves list to 'secp521r1'");
     }
 
     #[test]

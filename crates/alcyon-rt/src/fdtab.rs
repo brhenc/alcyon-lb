@@ -76,6 +76,9 @@ pub enum FdState {
     /// still registered for reads: an event on it is its server closing it, or sending
     /// what nobody asked for (T434). Not counted in [`used`]: the lists count their own.
     Idle,
+    /// An idle server connection that belongs to one client, in this slot of the worker's
+    /// `crate::own_conns::OwnConns`, registered for reads as [`Self::Idle`] is. Counted.
+    Own { slot: u32 },
 }
 
 impl FdState {
@@ -203,6 +206,13 @@ impl FdTab {
             USED.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         *self.slot(fd) = Entry { state: FdState::Idle, interest: Interest::READ, ready: Interest::NONE };
+    }
+
+    /// A server connection of this worker's goes idle into slot `slot` of its clients' own
+    /// ([`FdState::Own`]).
+    pub fn set_own(&mut self, fd: RawFd, slot: u32) {
+        let e = self.slot(fd);
+        (e.state, e.interest, e.ready) = (FdState::Own { slot }, Interest::READ, Interest::NONE);
     }
 
     #[must_use]

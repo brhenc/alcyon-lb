@@ -179,19 +179,10 @@ fn udp_sink() -> Result<UdpSocket, String> {
     Err("udp bind: 8 reserved ports in use".to_string())
 }
 
-/// Whether something is `LISTEN`ing on `addr`'s port, from `/proc/net/tcp`: no probe
+/// Whether something is `LISTEN`ing on `addr`'s port, as the system lists it: no probe
 /// connection (an empty one is a session to the proxy, and `mode http` would log it).
 fn waiting_on(addr: SocketAddr) -> bool {
-    let want = format!(":{:04x}", addr.port());
-    if let Ok(s) = std::fs::read_to_string("/proc/net/tcp") {
-        for line in s.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() > 3 && f[1].to_ascii_lowercase().ends_with(&want) && f[3] == "0A" {
-                return true;
-            }
-        }
-    }
-    false
+    common::tcp_listens(addr)
 }
 
 fn wait_listened(fe: SocketAddr) -> bool {

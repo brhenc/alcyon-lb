@@ -27,7 +27,7 @@ fn reserve_pair() -> (u16, u16) {
     static PAIR_LOCKS: Mutex<Vec<File>> = Mutex::new(Vec::new());
     loop {
         let c = common::reserve_port();
-        let Some(c2) = u16::try_from(c as u32 + 1).ok().filter(|&c2| c2 <= 32767) else {
+        let Some(c2) = c.checked_add(1).filter(|&c2| common::in_window(c2)) else {
             continue;
         };
         let c2_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, c2));

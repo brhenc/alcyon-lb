@@ -131,6 +131,18 @@ fn is_server_up(proxy: &Proxy, idx: usize) -> bool {
     proxy.srv_set().status_at(idx) == Some(ServerStatus::Up as u8)
 }
 
+/// Whether a hash may name the server at `idx`: it takes balanced traffic, full or not, and is
+/// not the one a redispatch leaves.
+#[inline]
+fn is_hash_target(proxy: &Proxy, idx: usize) -> bool {
+    is_server_up(proxy, idx) && !avoided(proxy, idx) && proxy.srv_set().effective_weight_at(idx).unwrap_or(1) > 0
+}
+
+/// The backup a hash falls back to: [`first_backup`], full or not.
+fn first_hash_backup(proxy: &Proxy) -> Option<usize> {
+    (0..proxy.srv_set().len()).find(|&idx| proxy.srv_set().backup_at(idx) && is_hash_target(proxy, idx))
+}
+
 /// Whether some server is UP, not avoided and taking balanced traffic, but at its `maxconn`.
 #[must_use]
 pub fn any_full(proxy: &Proxy) -> bool {
@@ -758,7 +770,7 @@ pub fn balance_uri_with_abs(proxy: &Proxy, uri: &str, abs: Option<&str>, cache: 
     }
 
     // Backup failover: the first usable backup alone.
-    first_backup(proxy)
+    first_hash_backup(proxy)
 }
 
 /// The key `balance uri` selections are made with, as `gen_hash` (`src/backend.c`) computes
@@ -970,7 +982,7 @@ pub fn balance_source(proxy: &Proxy, ip: std::net::IpAddr, cache: &mut LbSnapCac
     }
 
     // Backup failover: the first usable backup alone.
-    first_backup(proxy)
+    first_hash_backup(proxy)
 }
 
 /// The key `balance source` selections are made with, as `get_server_sh` (`src/backend.c`)
@@ -1012,7 +1024,7 @@ fn consistent_pick(proxy: &Proxy, hash: impl FnOnce(usize) -> u32, cache: &mut L
     let points = match &ring.members {
         RingMembers::Active => &ring.points,
         RingMembers::FirstBackup(idx) => {
-            return is_server_available(proxy, *idx).then_some(*idx);
+            return is_hash_target(proxy, *idx).then_some(*idx);
         }
         RingMembers::None => return None,
     };
@@ -1027,14 +1039,17 @@ fn consistent_pick(proxy: &Proxy, hash: impl FnOnce(usize) -> u32, cache: &mut L
     let start = if dp <= dn { prev } else { next };
 
     match proxy.hash_preserve_affinity {
-        HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always => {
+        affinity @ (HashPreserveAffinity::MaxConn | HashPreserveAffinity::Always) => {
+            // `always` (the default) keeps the key on its server, whose queue the request joins
+            // when it is full; `maxconn` goes on to the next one.
+            let full_too = affinity == HashPreserveAffinity::Always;
             // At factor 0 (the default) every server is eligible: the walk is the plain
             // available-only one, no count is read.
             let factor = proxy.hash_balance_factor;
             (0..points.len())
                 .map(|step| points[(start + step) % points.len()].1 as usize)
                 .find(|&idx| {
-                    is_server_available(proxy, idx) && (factor == 0 || chash_server_is_eligible(ring, proxy, idx))
+                    (if full_too { is_hash_target(proxy, idx) } else { is_server_available(proxy, idx) }) && (factor == 0 || chash_server_is_eligible(ring, proxy, idx))
                 })
         }
         HashPreserveAffinity::MaxQueue => {
@@ -1537,8 +1552,9 @@ impl ChashRing {
         // The worker's first pick on this backend: make the slot. In the engine's
         // pre-sized cache the push grows nothing.
         let snap = self.build_if_changed(proxy, gen);
+        let at = cache.slots.len();
         cache.slots.push(LbSnapSlot { key, generation: gen, snap });
-        cache.slots.last().map(|s| s.snap.as_ref()).expect("the slot above is pushed")
+        &cache.slots[at].snap
     }
 
     /// The snapshot at generation `gen`, under the builder's lock: rebuilt only when no
@@ -1547,7 +1563,9 @@ impl ChashRing {
     fn build_if_changed(&self, proxy: &Proxy, gen: u32) -> Arc<ChashSnap> {
         count_hash_pick_lock();
         let mut pub_ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pub_.snap.is_none() || pub_.generation != gen {
+        if let Some(snap) = pub_.snap.as_ref().filter(|_| pub_.generation == gen) {
+            Arc::clone(snap)
+        } else {
             count_hash_pick_scan();
             // By state and weight only: a server at its `maxconn`, or the one this worker's
             // redispatch avoids, moves no generation, so leaving it out here would keep it out
@@ -1562,10 +1580,11 @@ impl ChashRing {
             let mut snap = ChashSnap::default();
             snap.map.rebuild(proxy, in_map);
             snap.ring.rebuild(proxy);
-            pub_.snap = Some(Arc::new(snap));
+            let snap = Arc::new(snap);
+            pub_.snap = Some(Arc::clone(&snap));
             pub_.generation = gen;
+            snap
         }
-        pub_.snap.clone().expect("the build above published a snapshot")
     }
 
     /// The server `balance uri` or `balance source` (map-based) picks for `hash`, from the
@@ -1575,15 +1594,14 @@ impl ChashRing {
     /// when a server's state or weight moves the generation.
     fn map_pick(&self, proxy: &Proxy, hash: u32, cache: &mut LbSnapCache) -> Option<usize> {
         let map = &self.sync(proxy, cache).map;
-        // The snapshot cannot shed a slot whose server stopped being selectable since the
-        // build: a `maxconn` saturation (and this worker's redispatch-avoided server)
-        // moves no generation. The walk passes the slot over, the way the ring's
-        // `hash-preserve-affinity` walks, so a full server is not sent one connection
-        // more; the steady state (every slot's server selectable) reads one slot.
+        // The slot's server has the key, full or not: the request waits in that server's queue
+        // (`map_get_server_hash` looks at no load), as another one would have to fetch what
+        // this one holds. Passed over: the server a redispatch leaves, and one whose state
+        // has changed since the map was built.
         let len = u32::try_from(map.slots.len()).ok()?;
         (0..len).find_map(|off| {
             let idx = map.slots[(hash.wrapping_add(off) % len) as usize] as usize;
-            is_selectable(proxy, idx).then_some(idx)
+            is_hash_target(proxy, idx).then_some(idx)
         })
     }
 }

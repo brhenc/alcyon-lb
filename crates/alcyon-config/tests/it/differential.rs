@@ -258,6 +258,7 @@ backend be
     assert_eq!(
         fe_rules[13].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -271,6 +272,7 @@ backend be
     assert_eq!(
         fe_rules[14].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -284,6 +286,7 @@ backend be
     assert_eq!(
         fe_rules[15].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![
                 AclTerm {
@@ -311,6 +314,7 @@ backend be
     assert_eq!(
         be_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -434,6 +438,7 @@ listen li
     assert_eq!(
         fe_rules[8].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -446,6 +451,7 @@ listen li
     assert_eq!(
         fe_rules[9].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -458,6 +464,7 @@ listen li
     assert_eq!(
         fe_rules[10].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -479,6 +486,7 @@ listen li
     assert_eq!(
         li_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -569,6 +577,7 @@ listen li
     assert_eq!(
         fe_rules[5].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -581,6 +590,7 @@ listen li
     assert_eq!(
         fe_rules[6].cond,
         Some(AclCondition {
+            origin: None,
             is_if: false,
             terms: vec![AclTerm {
                 negated: false,
@@ -593,6 +603,7 @@ listen li
     assert_eq!(
         fe_rules[7].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -614,6 +625,7 @@ listen li
     assert_eq!(
         li_rules[0].cond,
         Some(AclCondition {
+            origin: None,
             is_if: true,
             terms: vec![AclTerm {
                 negated: false,
@@ -896,7 +908,7 @@ fn test_thread_groups_semantics() {
     let ok_tg = "global\n\tthread-groups 1\n";
     assert!(
         parse_config(ok_tg).is_ok(),
-        "thread-groups 1 must be accepted as inert (Alcyon single-group runtime)"
+        "thread-groups 1 must be accepted"
     );
 
     let err_zero = parse_config("global\n\tthread-groups 0\n").unwrap_err();
@@ -906,12 +918,8 @@ fn test_thread_groups_semantics() {
         err_zero.message
     );
 
-    let err_multi = parse_config("global\n\tthread-groups 2\n").unwrap_err();
-    assert!(
-        err_multi.message.contains("thread-groups") && (err_multi.message.contains("> 1 is not supported") || err_multi.message.contains("not supported")),
-        "expected refusal for thread-groups > 1, got: {}",
-        err_multi.message
-    );
+    let two = parse_config("global\n\tthread-groups 2\n").expect("two groups").global.expect("global");
+    assert_eq!(two.threads.groups, Some(2));
 
     let err_missing = parse_config("global\n\tthread-groups\n").unwrap_err();
     assert!(

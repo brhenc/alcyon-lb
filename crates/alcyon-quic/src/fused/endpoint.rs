@@ -48,6 +48,7 @@ use crate::fused::retry::build_retry_packet;
 use crate::fused::streams::StreamTable;
 use crate::transport::{DatagramOutcome, QuicTransport, TransportEvent, Transmit};
 
+mod closed;
 #[path = "early.rs"]
 mod early;
 mod migrate;
@@ -88,6 +89,31 @@ impl Default for PacketSpace {
             discarded: false,
         }
     }
+}
+
+/// The size of a stateless reset that answers more than 43 bytes, and the smallest packet
+/// `HAProxy` answers with one.
+const MIN_RESET_LEN: usize = 21;
+const MIN_RESET_TRIGGER_LEN: usize = 25;
+
+/// The connection IDs (destination, source) of a long-header packet whose version is neither ours
+/// nor 0, a Version Negotiation: all that can be read of it (RFC 8999 5.1).
+#[inline]
+fn unknown_version(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&[first, a, b, c, d], rest) = data.split_first_chunk::<5>()?;
+    let version = u32::from_be_bytes([a, b, c, d]);
+    // Both the form and the fixed bit, as `HAProxy`.
+    if first & 0xc0 != 0xc0 || version == QUIC_VERSION_1 || version == 0 {
+        return None;
+    }
+    let cid = |from: &'_ [u8]| -> Option<(usize, usize)> {
+        let n = usize::from(*from.first()?);
+        (n <= 20 && from.len() > n).then_some((1, 1 + n))
+    };
+    let (s, e) = cid(rest)?;
+    let (dcid, rest) = (&rest[s..e], &rest[e..]);
+    let (s, e) = cid(rest)?;
+    Some((dcid, &rest[s..e]))
 }
 
 /// Immediate outbound datagram queued by the endpoint (e.g. stateless Retry).
@@ -280,6 +306,10 @@ pub struct FusedEndpoint {
     active_handles: Vec<u32>,
     /// Immediate outbound datagrams (e.g. Retry).
     pending_transmits: VecDeque<PendingDatagram>,
+    /// Connections closed a moment ago.
+    closed: closed::ClosedConns,
+    /// Stateless resets sent since the instant: at most `QuicConfig::reset_rate` a second.
+    resets: (Instant, u32),
     /// Queued transport events for `QuicListener`.
     event_queue: VecDeque<TransportEvent>,
     /// Shared half-open connection counter (unvalidated peer addresses).
@@ -342,6 +372,8 @@ impl FusedEndpoint {
             initial_dcids: HashMap::new(),
             active_handles: Vec::new(),
             pending_transmits: VecDeque::new(),
+            closed: closed::ClosedConns::default(),
+            resets: (Instant::now(), 0),
             event_queue: VecDeque::new(),
             half_open,
             local_half_open: 0,
@@ -555,6 +587,63 @@ impl FusedEndpoint {
 
     fn now_secs(&self, now: Instant) -> u64 {
         now.saturating_duration_since(self.epoch).as_secs()
+    }
+
+    /// Answers a packet of a version we do not speak with the one we do (RFC 9000 6.1), as
+    /// `HAProxy`'s `send_version_negotiation`, which also lists draft 29 and version 2.
+    #[cold]
+    fn send_version_negotiation(&mut self, remote: SocketAddr, local_ip: Option<IpAddr>, dcid: &[u8], scid: &[u8]) {
+        let mut first = [0u8; 1];
+        let random = provider::fill_random(provider::active(), &mut first);
+        let mut data = vec![first[0] | 0x80, 0, 0, 0, 0];
+        for cid in [scid, dcid] {
+            data.push(u8::try_from(cid.len()).unwrap_or(0));
+            data.extend_from_slice(cid);
+        }
+        data.extend_from_slice(&QUIC_VERSION_1.to_be_bytes());
+        if random.is_ok() {
+            self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
+        }
+    }
+
+    /// What became of a datagram whose connection was closed a moment ago, if it was.
+    #[cold]
+    fn late(&mut self, now: Instant, dcid: &[u8], len: usize) -> Option<DatagramOutcome> {
+        match self.on_late_packet(now, dcid, len) {
+            closed::Late::Unknown => None,
+            closed::Late::Quiet => Some(DatagramOutcome::Ignored),
+            closed::Late::Told => Some(DatagramOutcome::StatelessResponse),
+        }
+    }
+
+    /// Tells the sender of a 1-RTT packet of `len` bytes that its connection is no more
+    /// (RFC 9000 10.3): the client that kept it leaves it now, not at its idle timeout. The
+    /// token convinces only the client of a connection this endpoint had. Sizes and rate are
+    /// those of `HAProxy`'s `send_stateless_reset`: smaller than what it answers, so two
+    /// endpoints cannot go on answering each other.
+    #[cold]
+    fn send_stateless_reset(&mut self, now: Instant, remote: SocketAddr, local_ip: Option<IpAddr>, dcid: [u8; SCID_LEN], len: usize) {
+        if len < MIN_RESET_TRIGGER_LEN {
+            return;
+        }
+        let limit = self.config.reset_rate;
+        if limit != 0 {
+            if now.saturating_duration_since(self.resets.0) >= Duration::from_secs(1) {
+                self.resets = (now, 0);
+            }
+            if self.resets.1 >= limit {
+                return;
+            }
+            self.resets.1 += 1;
+        }
+        let size = if len <= 43 { len - 1 } else { MIN_RESET_LEN };
+        let mut data = vec![0u8; size];
+        let random = size - 16;
+        if provider::fill_random(provider::active(), &mut data[..random]).is_ok() {
+            data[0] = (data[0] & 0x3f) | 0x40;
+            data[random..].copy_from_slice(&self.reset_key.reset_token(&dcid));
+            self.pending_transmits.push_back(PendingDatagram { destination: remote, src_ip: local_ip, data });
+        }
     }
 
     fn send_retry(
@@ -801,6 +890,7 @@ impl FusedEndpoint {
         }
 
         if let Some((code, reason)) = peer_closed {
+            self.remember_closed(now, handle, &[]);
             self.remove_connection(handle, code, reason);
             return true;
         }
@@ -1050,6 +1140,7 @@ impl FusedEndpoint {
                     segment_size: None,
                     ecn: None,
                 };
+                self.remember_closed(now, handle, &buf[..n]);
                 self.remove_connection(handle, close.error_code, close.reason);
                 return Some(tx);
             }
@@ -1841,6 +1932,10 @@ impl QuicTransport for FusedEndpoint {
         if data.is_empty() {
             return Ok(DatagramOutcome::Ignored);
         }
+        if let Some((dcid, scid)) = unknown_version(data) {
+            self.send_version_negotiation(remote, local_ip, dcid, scid);
+            return Ok(DatagramOutcome::StatelessResponse);
+        }
         self.rx_scratch.clear();
         self.rx_scratch.extend_from_slice(data);
 
@@ -1875,6 +1970,8 @@ impl QuicTransport for FusedEndpoint {
                             } else if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
                                 // The rest of a handshake whose client a NAT gave another address.
                                 return Ok(DatagramOutcome::Elsewhere(w));
+                            } else if let Some(done) = self.late(now, dcid.as_bytes(), total_dgram_len) {
+                                return Ok(done);
                             } else {
                                 if total_dgram_len < MIN_INITIAL_DGRAM_LEN {
                                     offset = pkt_end;
@@ -1977,6 +2074,9 @@ impl QuicTransport for FusedEndpoint {
                                 if let Some(w) = self.elsewhere(dcid.as_bytes()).filter(|_| !any_accepted) {
                                     return Ok(DatagramOutcome::Elsewhere(w));
                                 }
+                                if let Some(done) = self.late(now, dcid.as_bytes(), total_dgram_len) {
+                                    return Ok(done);
+                                }
                                 offset = pkt_end;
                                 continue;
                             };
@@ -2057,6 +2157,15 @@ impl QuicTransport for FusedEndpoint {
                         // Another worker's: the client's new address hashes to this socket.
                         if let Some(w) = self.elsewhere(sh.dcid) {
                             return Ok(DatagramOutcome::Elsewhere(w));
+                        }
+                        let mut dcid = [0u8; SCID_LEN];
+                        if sh.dcid.len() == SCID_LEN {
+                            dcid.copy_from_slice(sh.dcid);
+                            if let Some(done) = self.late(now, &dcid, total_dgram_len) {
+                                return Ok(done);
+                            }
+                            self.send_stateless_reset(now, remote, local_ip, dcid, pkt_end - offset);
+                            return Ok(DatagramOutcome::StatelessResponse);
                         }
                     }
                     if let Some(handle) = known {
@@ -2520,6 +2629,37 @@ mod tests {
         assert_eq!(got, sent);
     }
 
+    /// A client whose connection the server no longer has is told so by the first packet it
+    /// sends, up to `reset_rate` times a second.
+    #[test]
+    fn a_client_of_a_forgotten_connection_gets_a_stateless_reset() {
+        for (rate, told) in [(1000, true), (1, false), (0, true)] {
+            let now = Instant::now();
+            let (server_addr, client_addr): (SocketAddr, SocketAddr) = ("127.0.0.1:4433".parse().expect("addr"), "127.0.0.1:50001".parse().expect("addr"));
+            let cfg = QuicConfig { reset_rate: rate, ..QuicConfig::default() };
+            let mut server = FusedEndpoint::new(cfg, test_bind(), None).expect("server");
+            let (mut cep, ch, mut cconn) = make_client(server_addr, now);
+            pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+            assert!(!cconn.is_handshaking() && server.connection_count() == 1);
+            let handle = server.slots.iter().find_map(|s| s.live.as_ref()).expect("live").handle;
+            server.drop_connection(handle);
+            assert_eq!(server.connection_count(), 0);
+            // One packet of someone else's takes the whole rate of 1.
+            let mut other = [5u8; 60];
+            other[0] = 0x40;
+            let _ = server.handle_datagram(now, "127.0.0.1:9".parse().expect("addr"), None, &other);
+            cconn.ping();
+            pump(now, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+            assert_eq!(cconn.is_closed(), told, "rate {rate}");
+            if !told {
+                let later = now + Duration::from_secs(2);
+                cconn.ping();
+                pump(later, &mut server, &mut cep, ch, &mut cconn, client_addr, server_addr);
+                assert!(cconn.is_closed(), "in a later second");
+            }
+        }
+    }
+
     #[test]
     fn fused_endpoint_in_process_handshake_streams_timeouts_and_closes() {
         let now = Instant::now();
@@ -2551,7 +2691,7 @@ mod tests {
 
         // Short / malformed datagrams are ignored.
         assert_eq!(server.handle_datagram(now, client_addr, None, &[0x00, 0x01]).expect("ign"), DatagramOutcome::Ignored);
-        assert_eq!(server.handle_datagram(now, client_addr, None, &[0x40; 16]).expect("ign"), DatagramOutcome::Ignored);
+        assert_eq!(server.handle_datagram(now, client_addr, None, &[0x40; 16]).expect("ign"), DatagramOutcome::StatelessResponse);
 
         // Complete handshake in-process with quinn-proto client.
         let (mut cep, ch, mut cconn) = make_client(server_addr, now);
@@ -2943,10 +3083,10 @@ mod tests {
         let (mhl, mpo) = encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"87654321", scid, &rtok[..rlen], 0, 1, 1100, &mut mm_init).expect("mm");
         let _ = (mhl, mpo);
         assert_eq!(s3.handle_datagram(now, client_addr, None, &mm_init).expect("mm"), DatagramOutcome::Ignored);
-        // Non-v1 long header -> ignored (version != QUIC_VERSION_1).
+        // Non-v1 long header -> answered by a Version Negotiation.
         let mut non_v1 = [0u8; 64];
         let (nvl, _) = encode_long_header(LongPacketType::Initial, 2, dcid, scid, &[], 0, 1, 20, &mut non_v1).expect("nv1");
-        assert_eq!(s3.handle_datagram(now, client_addr, None, &non_v1[..nvl + 20]).expect("nv1"), DatagramOutcome::Ignored);
+        assert_eq!(s3.handle_datagram(now, client_addr, None, &non_v1[..nvl + 20]).expect("nv1"), DatagramOutcome::StatelessResponse);
         // Valid 1200-byte Initial with invalid Retry token -> hits open_retry_token == None continue!
         let mut bad_tok_1200 = vec![0u8; 1200];
         let (btl, _) = encode_long_header(LongPacketType::Initial, QUIC_VERSION_1, b"87654321", scid, b"badtok", 0, 1, 1150, &mut bad_tok_1200).expect("bt");
@@ -2988,10 +3128,11 @@ mod tests {
         let mut hs_nokey = [0u8; 64];
         let (hnl, _) = encode_long_header(LongPacketType::Handshake, QUIC_VERSION_1, &scid3, scid, &[], 0, 1, 20, &mut hs_nokey).expect("hn");
         assert_eq!(s3.handle_datagram(now, client_addr, None, &hs_nokey[..hnl + 20]).expect("hn"), DatagramOutcome::Ignored);
-        // Short packet with unknown SCID (non-matching generation) -> breaks cleanly.
+        // Short packet with unknown SCID -> a stateless reset.
         let mut bad_short = [0u8; 64];
         let _ = encode_short_header(false, false, b"nosuchid", 1, 1, &mut bad_short);
-        assert_eq!(s3.handle_datagram(now, client_addr, None, &bad_short).expect("bs"), DatagramOutcome::Ignored);
+        assert_eq!(s3.handle_datagram(now, client_addr, None, &bad_short).expect("bs"), DatagramOutcome::StatelessResponse);
+        s3.pending_transmits.clear();
         // build_conn_datagram with ack_needed=true on empty AckTracker -> pos==0 -> None.
         let c3 = s3.conn_mut(h3).expect("c");
         c3.initial.discarded = true;

@@ -14,7 +14,7 @@
 //! `haproxy -dKall` lists the other keywords; Alcyon refuses those it does not implement
 //! when running without them would change security or who may connect. T207: the rest
 //! are refused too, unless they reach the socket (`backlog`, `v6only`, `v4v6`, `tcp-ut`,
-//! `cc`) or are a no-op (`thread all`).
+//! `cc`) or say which threads listen (`thread`, `shards`: `bind_threads`).
 
 use alcyon_config::{parse_str, Config, ConfigError};
 
@@ -128,7 +128,7 @@ fn bind_keywords_missing_their_argument_are_refused() {
 #[test]
 fn unimplemented_security_keywords_are_refused_in_both_sections() {
     let refused = [
-        "ssl curves P-384",
+        "ssl sigalgs RSA-PSS+SHA256",
     ];
     for b in refused {
         for f in [in_listen, in_frontend] {
@@ -555,7 +555,7 @@ fn frontend_quic_bind_defaults_its_alpn_to_h3() {
 #[test]
 fn bind_keywords_that_would_be_dropped_are_refused() {
     for kw in [
-        "process 1", "thread 1", "nbconn 1", "shards 2",
+        "process 1", "nbconn 1",
         "idle-ping 1s", "label foo",
     ] {
         let name = kw.split(' ').next().unwrap();

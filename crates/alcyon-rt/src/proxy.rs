@@ -282,6 +282,15 @@ pub enum Ending {
     Error,
 }
 
+impl Ending {
+    /// It ended the whole session: a timeout is no cut while the other side of a tunnel goes on
+    /// ([`TcpSession::silent_side_ends`]).
+    #[must_use]
+    pub fn cuts_short(self) -> bool {
+        !matches!(self, Self::Timeout(Which::Client | Which::Server))
+    }
+}
+
 /// Which side a timeout belongs to.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Which {
@@ -357,7 +366,7 @@ impl alcyon_alloc::Poolable for Box<QueueWait> {
             if let Some(q) = self.srv_q.take() {
                 q.dec();
             }
-            let _ = QUEUED.try_with(|q| q.borrow_mut().retain(|&(t, b, _)| !(t == task && b == be)));
+            let _ = QUEUED.try_with(|q| q.borrow_mut().retain(|&(t, b, ..)| !(t == task && b == be)));
         }
     }
 
@@ -399,9 +408,10 @@ impl QueueSlot {
     /// Puts the request of `task` in the queue of backend `be_idx` (`stats` are the
     /// backend's, where `qcur` and `qmax` are kept), waiting for server `srv` if it is
     /// assigned one (`srv_q` its queue counter, so it is counted there too, unless `counted`: the
-    /// caller reserved its place already); returns its
+    /// caller reserved its place already; `stays`: `force-persist`, it waits for that server
+    /// whatever becomes of it); returns its
     /// place in it, for `%bq`.
-    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, counted: bool, deadline: Tick, calculate_max: bool) -> u32 {
+    pub fn enter(&mut self, task: alcyon_sched::TaskRef, be_idx: usize, srv: Option<usize>, stats: Arc<Vec<crate::engine::ProxyStats>>, srv_q: Option<crate::srv_set::SrvQueue>, counted: bool, stays: bool, deadline: Tick, calculate_max: bool) -> u32 {
         self.leave();
         let mut q = PENDCONN.take_raw(<Box<QueueWait> as alcyon_alloc::Poolable>::try_new).unwrap_or_else(QueueWait::blank);
         let st = &stats[0];
@@ -409,7 +419,7 @@ impl QueueSlot {
         if calculate_max {
             st.queue_max.fetch_max(pos, std::sync::atomic::Ordering::Relaxed);
         }
-        QUEUED.with(|l| l.borrow_mut().push((task, be_idx, srv)));
+        QUEUED.with(|l| l.borrow_mut().push((task, be_idx, srv, stays)));
         if let (Some(q), false) = (srv_q.as_ref(), counted) {
             q.inc();
         }
@@ -429,7 +439,7 @@ thread_local! {
     /// The requests queued on this thread, oldest first, with the backend each waits for:
     /// what `Engine::wake_queued` hands slots to. (A session never leaves its thread.) Live
     /// state, not a cache: the boxes behind it are the `pendconn` pool.
-    static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static QUEUED: std::cell::RefCell<Vec<(alcyon_sched::TaskRef, usize, Option<usize>, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 thread_local! {
@@ -454,14 +464,14 @@ pub fn set_socks4_port_ofst(ofst: i32) {
 /// part of `del server`'s `srv_in_use`).
 #[must_use]
 pub fn queued_on(be: usize, srv: usize) -> usize {
-    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, s)| *b == be && *s == Some(srv)).count())
+    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, s, _)| *b == be && *s == Some(srv)).count())
 }
 
 /// The requests this thread queued on backend `be`, for any server or none (T637 S6a: one
 /// worker's part of `del backend`'s `beconn`).
 #[must_use]
 pub fn queued_on_backend(be: usize) -> usize {
-    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, _)| *b == be).count())
+    QUEUED.with(|q| q.borrow().iter().filter(|(_, b, ..)| *b == be).count())
 }
 
 impl QueueWait {
@@ -478,17 +488,18 @@ impl QueueWait {
 
     /// The tasks to wake: for each backend, the oldest `free(be, None)` of those waiting on
     /// it for any server, and for each server assigned, the oldest `free(be, Some(srv))` of
-    /// those waiting for that one.
-    pub fn take_due(mut free: impl FnMut(usize, Option<usize>) -> usize) -> Vec<alcyon_sched::TaskRef> {
+    /// those waiting for that one (`free`'s last argument: those that stay with it, whatever
+    /// becomes of it).
+    pub fn take_due(mut free: impl FnMut(usize, Option<usize>, bool) -> usize) -> Vec<alcyon_sched::TaskRef> {
         QUEUED.with(|q| {
             let q = q.borrow();
-            let mut left: Vec<((usize, Option<usize>), usize)> = Vec::new();
+            let mut left: Vec<((usize, Option<usize>, bool), usize)> = Vec::new();
             let mut due = Vec::new();
-            for &(task, be, srv) in q.iter() {
-                let slot = if let Some(i) = left.iter().position(|(b, _)| *b == (be, srv)) {
+            for &(task, be, srv, stays) in q.iter() {
+                let slot = if let Some(i) = left.iter().position(|(b, _)| *b == (be, srv, stays)) {
                     i
                 } else {
-                    left.push(((be, srv), free(be, srv)));
+                    left.push(((be, srv, stays), free(be, srv, stays)));
                     left.len() - 1
                 };
                 if left[slot].1 > 0 {
@@ -1673,6 +1684,15 @@ impl TrackedScInner {
 pub const NOLINGER_CLI: u8 = 4;
 /// Bit 3 of `TcpSession::bc_flags`: the server side closes with RST (`option nolinger`).
 pub const NOLINGER_SRV: u8 = 8;
+/// Bit 4 of `TcpSession::bc_flags`: the exchange was cut short, so the server gets a FIN before
+/// its connection is reset.
+pub const FIN_SRV: u8 = 16;
+/// Bit 5 of `TcpSession::bc_flags`: the server connection is reset with no FIN before it. A TLS
+/// one still says `close_notify`, which `option nolinger` leaves out.
+pub const RESET_SRV: u8 = 32;
+/// Bit 6 of `TcpSession::bc_flags`: the server authenticated the connection (`401` with `NTLM` or
+/// `Negotiate`, `conn_set_private`): it speaks for this client and never carries another's request.
+pub const PRIVATE_SRV: u8 = 64;
 
 /// Rare per-stream state, behind one pointer in [`StreamCore`] (C0383 feedback): a
 /// websocket upgrade request or a bandwidth limiter, held together so `StreamCore`
@@ -1795,6 +1815,10 @@ pub struct StreamCore {
     pub req_head_pending: bool,
     /// Server socket is drained (`fd_cant_recv`).
     pub srv_cant_recv: bool,
+    /// Last `advance` stopped at its pass bound while still making progress.
+    pub passes_ran_out: bool,
+    /// First request on this connection.
+    pub is_first_req: bool,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
     /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
@@ -1885,10 +1909,9 @@ pub struct StreamLocal {
     pub cli_exp: Tick,
     /// Deadline for `tcp-request content` rules (`Tick::ETERNITY` when unset).
     pub inspect_exp: Tick,
-    /// Last `advance` stopped at its pass bound while still making progress.
-    pub passes_ran_out: bool,
-    /// First request on this connection.
-    pub is_first_req: bool,
+    /// When a byte last went through a tunnel: what the timers of its two sides count from once
+    /// one of them is half-closed ([`TcpSession::io_since`]). Any pass moves it before that.
+    pub last_io: Tick,
 }
 
 impl ConnFacts {
@@ -1946,8 +1969,7 @@ impl StreamLocal {
     /// stream's to credit (with its request) and the connection's accounting moves past them
     /// (`owner_bytes_in_at_start`: the owner's log's), so a stream served beside it does not
     /// credit them again; the `tcp-request content` deadline the owner armed for its next
-    /// request is the stream's; the first-request mark is copied. The addresses are
-    /// [`Self::reset_addrs`]'s.
+    /// request is the stream's. The addresses are [`Self::reset_addrs`]'s.
     #[inline]
     pub fn take_from_owner(&mut self, owner: &mut StreamLocal, owner_bytes_in_at_start: u64) {
         self.stick_acct_in = owner.stick_acct_in;
@@ -1955,7 +1977,6 @@ impl StreamLocal {
         owner.stick_acct_in = owner.stick_acct_in.max(owner_bytes_in_at_start);
         self.created_at = crate::txnlog::created_at_ns();
         self.inspect_exp = std::mem::replace(&mut owner.inspect_exp, Tick::ETERNITY);
-        self.is_first_req = owner.is_first_req;
     }
 
     /// The client's deadline for the pre-request handshake that is about to run (see
@@ -2125,7 +2146,7 @@ macro_rules! conn_ref_of {
             accept_unsafe_request: $s.facts.accept_unsafe_request,
             http_hardening_profile: $s.facts.http_hardening_profile,
             use_proxy_header: $s.use_proxy_header,
-            is_first_req: $s.local.is_first_req,
+            is_first_req: $s.core.is_first_req,
             req_index: $s.req_index,
             bytes_in: $s.bytes_in,
             bytes_out: $s.bytes_out,
@@ -2498,7 +2519,8 @@ impl StreamCore {
     #[inline(never)]
     fn rep_window_of(&self, data: &[u8], facts: &ConnFacts) -> usize {
         match &self.strm.txn {
-            Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) => 0,
+            // (A full buffer is not held, as in [`Self::req_window`].)
+            Some(t) if facts.mode == Mode::Http && t.rsp.holds_trailer(data, facts.bufsize) && !self.rep.is_full() => 0,
             Some(t) if facts.mode == Mode::Http => t.client_window(data),
             _ => data.len(),
         }
@@ -2526,7 +2548,8 @@ impl StreamCore {
         let set = self.strm.timeouts_set.as_ref().map_or(0, |s| s.ms[alcyon_sample::TimeoutKind::Tunnel as usize]);
         let ms = if set != 0 { set } else { self.be_tunnel_ms };
         let on = match facts.mode {
-            Mode::Tcp => self.srv_state == ScState::Established,
+            // (For good, once in use: a side that ended does not bring the shorter ones back.)
+            Mode::Tcp => matches!(self.srv_state, ScState::Established | ScState::ShutR | ScState::ShutW),
             _ => facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel),
         };
         (ms != 0 && on).then_some(ms)
@@ -2556,6 +2579,7 @@ impl StreamCore {
         }
         let ms = self.tunnel_ms(facts).unwrap_or(local.timeouts.client);
         local.cli_exp = if ms == 0 { Tick::ETERNITY } else { now.add(ms) };
+        local.last_io = now;
         self.flags.set(sess_flags::CLI_FIN_ARMED);
     }
 
@@ -2586,12 +2610,14 @@ impl StreamCore {
     /// See the engine's `apply_fin_timeouts`.
     #[cold]
     #[inline(never)]
-    pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, now: Tick, cli_fin: u32, srv_fin: u32) {
+    pub fn apply_fin_timeouts(&mut self, local: &mut StreamLocal, cli_fin: u32, srv_fin: u32) {
+        // From the last byte, as the timeouts they replace (`sc_set_hcto` changes the length of
+        // the wait, not its start): one that is over already ends the side at once (T745).
         if self.flags.has(sess_flags::CLI_FIN_ARMED) && cli_fin != 0 {
-            local.cli_exp = now.add(cli_fin);
+            local.cli_exp = local.last_io.add(cli_fin);
         }
         if self.flags.has(sess_flags::SRV_FIN_ARMED) && srv_fin != 0 {
-            self.srv_exp = now.add(srv_fin);
+            self.srv_exp = local.last_io.add(srv_fin);
         }
         self.flags.clear(sess_flags::FIN_ARMED);
     }
@@ -2621,11 +2647,14 @@ impl StreamCore {
         // refused or timed-out handshake reports `SC`/`sC` and its `CO_ER_SOCKS4_*`.
         if !self.socks4_active() {
             self.bc_err = Some(&BC_CONNECTED);
-            self.strm.log.connect = Some(crate::txnlog::loop_now());
+            // A TLS server is connected once its handshake is done (`%Tc` covers it, and one
+            // that failed is `SC` with `%Tc` -1): `process_srv_io` sets the stamp then.
             if self.srv_xprt.is_ready() {
+                self.strm.log.connect = Some(crate::txnlog::loop_now());
                 self.conn_exp = Tick::ETERNITY;
             }
         }
+        local.last_io = now;
         // The server just connected: not half-closed, so no `timeout server-fin` yet.
         self.arm_server(local, facts, now);
         // A TCP stream is a tunnel from here: the client's timer, armed at accept, restarts.
@@ -2994,6 +3023,12 @@ impl<'a> ColdConn<'a> {
     }
 }
 
+/// A side one of whose directions is over.
+#[inline]
+fn half_closed(s: ScState) -> bool {
+    matches!(s, ScState::ShutR | ScState::ShutW)
+}
+
 impl TcpSession {
     /// Read-only view of this session's connection-only fields (zero copy, zero allocation).
     #[must_use]
@@ -3046,7 +3081,7 @@ impl TcpSession {
     /// a PROXY header or `tcp-request session set-src` made it, else the connection's.
     #[must_use]
     pub fn request_hardening(&self) -> u32 {
-        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_src().or(self.facts.fc_src))
+        crate::http_hardening::request_mask(self.facts.http_hardening_profile, self.sess_addr.as_deref().and_then(|a| a.src.as_ref()).or(self.facts.fc_src.as_ref()))
     }
 
     /// The session's source address (`sess->src`), `None` when not set at session level.
@@ -3398,6 +3433,7 @@ impl TcpSession {
         // credit them again.
         let at_start = owner.strm.log.bytes_in_at_start;
         c.local.take_from_owner(&mut owner.local, at_start);
+        c.core.is_first_req = owner.core.is_first_req;
         // The `tcp-request content` rules the owner armed for the next request run on this
         // one (`end_txn` armed them for the next request of the connection).
         let tcp_done = owner.flags.replace(sess_flags::TCP_INSPECT_DONE, true);
@@ -3528,6 +3564,8 @@ impl TcpSession {
                     htx_modified,
                     req_head_pending,
                     srv_cant_recv,
+                    passes_ran_out,
+                    is_first_req: _,
                     drop_req_trailers,
                     bc_flags,
                     send_proxy_header,
@@ -3561,12 +3599,11 @@ impl TcpSession {
                     cli_exp,
                     stick_acct_in: _,
                     stick_out_pending,
-                    passes_ran_out,
-                    is_first_req: _,
                     created_at: _,
                     client_addr: _,
                     server_addr: _,
                     inspect_exp: _,
+                    last_io: _,
                 },
             cli: _,
             cli_xprt: _,
@@ -3700,7 +3737,7 @@ impl TcpSession {
             }
             sp.role = child.h2_role.take();
         }
-        self.local.is_first_req = false;
+        self.core.is_first_req = false;
         self.ending = None;
         if let Some(exp) = inspect {
             self.flags.clear(sess_flags::TCP_INSPECT_DONE);
@@ -3714,7 +3751,11 @@ impl TcpSession {
         let (Some(H2Role::Owner(o)), Some(h2)) = (self.h2_role.as_deref(), self.h2_ctx.as_mut()) else { return };
         // Their memory, the context and the room of its HTX, goes back to the `h2s` pool
         // for the next streams (T437, H2-S).
-        h2.streams.retain(|id, s| o.children.iter().any(|l| l.stream_id == *id) || !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_)));
+        h2.streams.retain(|id, s| {
+            !matches!(s.state, alcyon_proto::H2StreamState::Closed | alcyon_proto::H2StreamState::Reset(_))
+                || !s.dispatched
+                || o.children.iter().any(|l| l.stream_id == *id)
+        });
         if h2.streams.is_empty() {
             h2.trim_idle();
         }
@@ -3783,7 +3824,7 @@ impl TcpSession {
         if self.is_h2() || !self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
             return false;
         }
-        if self.ending.is_some() || matches!(self.srv_state, ScState::Error) {
+        if self.ending.is_some_and(Ending::cuts_short) || matches!(self.srv_state, ScState::Error) || self.cli_state == ScState::Error {
             return false;
         }
         let cli_ended = matches!(self.cli_state, ScState::ShutR | ScState::Closed);
@@ -3805,6 +3846,21 @@ impl TcpSession {
             }
         }
         true
+    }
+
+    /// The end of an HTTP/2 client's side of a tunnel that came in one read with its last data:
+    /// it goes once the data has. `h2_bridge_moves` saw the end while the data was still here,
+    /// and the stream does not always go through it again before it is over (T737).
+    #[cold]
+    pub fn end_h2_tunnel_request(&mut self) {
+        let ended = matches!(self.h2_role.as_deref(), Some(H2Role::Child(ch)) if ch.stream.body.done && !ch.reset);
+        if !ended || !self.core.req.is_empty() || !self.core.srv_state.can_write() || self.core.srv.is_none() {
+            return;
+        }
+        if let Some(t) = self.core.strm.txn.as_mut().filter(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted) {
+            t.close_after = true;
+            self.core.end_tunnel_request();
+        }
     }
 
     /// A finished tunnel's stream on an h2 server's connection is closed on both sides: the
@@ -3898,6 +3954,8 @@ impl TcpSession {
                 htx_modified: false,
                 req_head_pending: false,
                 srv_cant_recv: false,
+                passes_ran_out: false,
+                is_first_req: true,
                 drop_req_trailers: false,
                 bc_flags: 0,
                 send_proxy_header: Vec::new(),
@@ -3930,8 +3988,7 @@ impl TcpSession {
                 timeouts,
                 cli_exp: Tick::ETERNITY,
                 inspect_exp: Tick::ETERNITY,
-                passes_ran_out: false,
-                is_first_req: true,
+                last_io: now,
             },
             cli,
             cli_xprt: ClientXprt::Plain,
@@ -4004,7 +4061,7 @@ impl TcpSession {
     /// `timeout connect`.
     #[must_use]
     pub fn wants_rerun(&self) -> bool {
-        self.local.passes_ran_out
+        self.core.passes_ran_out
             || self.has_undispatched_h2_streams()
             || (self.srv_state == ScState::Error && (self.srv_xprt.handshake_failed() || self.socks4_failed()))
             || self.h2_ctx.as_ref().is_some_and(|h| h.rst_yielded() || h.frames_yielded())
@@ -4036,12 +4093,17 @@ impl TcpSession {
             h2.streams.values().any(|st| {
                 !st.dispatched
                     && st.state != alcyon_proto::H2StreamState::Closed
-                    && !matches!(st.state, alcyon_proto::H2StreamState::Reset(_))
                     && st.rx_htx.blocks().iter().any(|b| matches!(b, HtxBlock::Eoh))
             })
         } else {
             false
         }
+    }
+
+    /// Whether the client reset a stream that still waits for its turn: its rules are to run.
+    #[must_use]
+    pub fn h2_resets_waiting(&self) -> bool {
+        self.h2_ctx.as_ref().is_some_and(|h2| h2.undispatched_resets != 0)
     }
 
     pub fn enable_accept_proxy(&mut self, require_v2: bool) {
@@ -4141,7 +4203,7 @@ impl TcpSession {
     fn head_pending(&self) -> bool {
         self.facts.mode == Mode::Http
             && self.strm.txn.is_none()
-            && (self.local.is_first_req || !self.req.is_empty())
+            && (self.core.is_first_req || !self.req.is_empty())
             // An HTTP/2 connection serving a stream has its request head (T280).
             && self.h2_owner().is_none_or(|o| o.children.is_empty())
     }
@@ -4149,7 +4211,7 @@ impl TcpSession {
     /// Whether the connection waits for the first byte of its next request: a response has
     /// gone, nothing has come.
     fn idle_wait(&self) -> bool {
-        self.facts.mode == Mode::Http && !self.is_h2() && self.strm.txn.is_none() && !self.local.is_first_req && self.req.is_empty()
+        self.facts.mode == Mode::Http && !self.is_h2() && self.strm.txn.is_none() && !self.core.is_first_req && self.req.is_empty()
     }
 
     /// Starts `timeout http-request` when a request head starts, and ends it when the head
@@ -4332,11 +4394,17 @@ impl TcpSession {
     /// before any of it is: each trailer line ended by a lone LF ends by CRLF
     /// ([`txn::MsgState::trailer_bare_lf`]), each chunk-size line loses its extension
     /// ([`txn::MsgState::canonical_chunk_lines`]).
+    #[inline]
     fn rewrite_req_chunk_framing(&mut self) {
-        self.end_req_trailer_lines_with_crlf();
-        if self.facts.mode != Mode::Http {
-            return;
+        if self.facts.mode == Mode::Http && self.strm.txn.as_ref().is_some_and(|t| self.req_msg(t).is_chunked()) {
+            self.rewrite_chunked_req();
         }
+    }
+
+    /// [`Self::rewrite_req_chunk_framing`] of a request that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_req(&mut self) {
+        self.end_req_trailer_lines_with_crlf();
         let Some(t) = &self.strm.txn else { return };
         // The frontend's `http-hardening` mask (rows 6/8/9 cut trailers from the forwarded
         // section), resolved as for the H1 parser.
@@ -4350,12 +4418,22 @@ impl TcpSession {
 
     /// [`Self::rewrite_req_chunk_framing`] for a chunked response body in `rep`, once its
     /// head has been processed: each chunk-size line loses its extension.
+    #[inline]
     pub fn rewrite_rep_chunk_framing(&mut self, hardening: u32) {
         if self.facts.mode != Mode::Http {
             return;
         }
         let Some(t) = &mut self.core.strm.txn else { return };
         t.rsp_hardening = hardening;
+        if t.rsp.is_chunked() {
+            self.rewrite_chunked_rep(hardening);
+        }
+    }
+
+    /// [`Self::rewrite_rep_chunk_framing`] of a response that is chunked.
+    #[inline(never)]
+    fn rewrite_chunked_rep(&mut self, hardening: u32) {
+        let Some(t) = &self.core.strm.txn else { return };
         t.rsp.refuse_trailers(self.core.rep.readable_mut(), hardening);
         let n = t
             .rsp
@@ -4474,9 +4552,6 @@ impl TcpSession {
     /// Rewrites each trailer line of the request in `req` ended by a lone LF to end by
     /// CRLF, before any of it is forwarded (see [`txn::MsgState::trailer_bare_lf`]).
     fn end_req_trailer_lines_with_crlf(&mut self) {
-        if self.facts.mode != Mode::Http {
-            return;
-        }
         let Some(t) = &self.core.strm.txn else { return };
         while let Some(at) = self.req_msg(t).trailer_bare_lf(self.core.req.readable()) {
             let mut fixed = Vec::with_capacity(at + 2);
@@ -4502,7 +4577,9 @@ impl TcpSession {
             // Not before its rules have run: a server connection kept from the last
             // transaction is ready to take bytes the moment a head is parsed, and the
             // request would reach it unfiltered and unrewritten.
-            Some(t) if self.req_msg(t).holds_trailer(data, self.facts.bufsize) => 0,
+            // A full buffer is not held: nothing more would be read into it. It is one the head
+            // was checked in before it filled, and that was not made larger.
+            Some(t) if self.req_msg(t).holds_trailer(data, self.facts.bufsize) && !self.req.is_full() => 0,
             // A body the rules left without framing goes nowhere: the head alone (T442).
             Some(t) if t.req_rules_done && !t.local && t.error.is_none() && t.req_body_dropped => t.req.head_window(data),
             Some(t) if t.req_rules_done && !t.local && t.error.is_none() => t.req.window(data),
@@ -4779,7 +4856,7 @@ impl TcpSession {
         // The stream is running, so its variables are in the thread's map
         // (`engine::with_stream_vars`): the transaction's go from there too.
         alcyon_sample::vars::with_current_mut(alcyon_sample::VarStore::clear_txn);
-        self.local.is_first_req = false;
+        self.core.is_first_req = false;
         self.req_index += 1;
         // How the last transaction ended is not how the next one will: a 503 after refused
         // connects left `ConnectFailed`, and the next request's client leaving was then
@@ -5218,7 +5295,15 @@ impl TcpSession {
     /// connection when they had to be and are not. A PROXY or NetScaler header still to come
     /// is not the preface: the bytes are looked at once the header is taken off them, and
     /// that may be the only time, everything having come in one read.
+    #[inline]
     fn detect_h2_preface(&mut self) -> bool {
+        (self.req.readable().first() == Some(&H2_CONN_PREFACE[0]) || self.h2_preface_pending()) && self.start_h2_on_preface()
+    }
+
+    /// [`Self::detect_h2_preface`] of a request whose first byte is the preface's, or on a
+    /// connection that owes one.
+    #[inline(never)]
+    fn start_h2_on_preface(&mut self) -> bool {
         if self.req.readable().starts_with(H2_CONN_PREFACE) && !self.handshake_pending() {
             // `option disable-h2-upgrade` on an HTTP/1 listener (not a `proto h2` bind,
             // not an ALPN `h2` connection) forbids the implicit h2c upgrade: the
@@ -5600,7 +5685,7 @@ impl TcpSession {
                 Ok((true, 0))
             }
             Io::Done(n) if n > 0 => {
-                let h2 = self.h2_ctx.as_mut().unwrap();
+                let Some(h2) = self.h2_ctx.as_mut() else { return Err(io::ErrorKind::NotConnected.into()) };
                 // A connection error leaves its GOAWAY queued; it is flushed and the
                 // connection closed below, as HAProxy does, not dropped unsent.
                 let _ = MuxH2.parse(h2, &raw_buf[..n]).map_err(|_| h2.ensure_goaway());
@@ -5770,9 +5855,8 @@ impl TcpSession {
         // A NetScaler Client IP header the bind requires, or the rule expects, precedes
         // the request, and a PROXY header, if one is expected too: `HAProxy` reads it in
         // `conn_recv_netscaler_cip` ahead of `conn_recv_proxy`.
-        if self.cip_state().is_some_and(|c| !c.done && c.err.is_none()) {
+        if let Some(magic) = self.cip_state().filter(|c| !c.done && c.err.is_none()).map(|c| c.magic) {
             if !self.req.is_empty() {
-                let magic = self.cip_state().unwrap().magic;
                 match parse_netscaler_cip(magic, self.req.readable()) {
                     Ok((src, dst, consumed)) => {
                         self.apply_cip_header(src, dst);
@@ -6097,7 +6181,7 @@ impl TcpSession {
                         txn::BodyCheck::TooLarge { trailer: true } => {
                             self.fail_request(400);
                             if let Some(t) = self.strm.txn.as_mut() {
-                                t.quiet = true;
+                                t.mark = txn::Mark::Quiet;
                             }
                             return Ok(true);
                         }
@@ -6395,7 +6479,7 @@ impl TcpSession {
         let htx = alcyon_proto::htx::HtxSliceRef::new(self.core.htx_buf.raw_slice(), self.core.htx_blocks);
         // The key the proxy made for an HTTP/2 client's websocket stays out of an extended CONNECT.
         let made_key = self.core.req_ws().is_some_and(|w| w.sent_key.is_some());
-        let h2 = self.core.srv_xprt.h2_mut().expect("an h2 layer, checked above");
+        let Some(h2) = self.core.srv_xprt.h2_mut() else { return Ok(None) };
         h2.set_made_key(made_key);
         let r = h2.send_head(sfd, htx, chunked)?;
         if matches!(r, Io::Done(_)) {
@@ -6664,6 +6748,7 @@ impl TcpSession {
                     if let Some(sfd) = self.core.srv.as_ref().map(AsFd::as_fd).filter(|_| !h2_tunnel) {
                         self.core.srv_xprt.send_close_notify(sfd);
                         raw::shutdown_read(sfd);
+                        raw::close_with_fin(sfd);
                     }
                     self.srv_state = match self.srv_state {
                         ScState::Ready | ScState::Established => ScState::ShutR,
@@ -6783,7 +6868,7 @@ impl TcpSession {
         if self.core.rare.is_some() {
             self.core.bwlim_stamp(now);
         }
-        self.local.passes_ran_out = false;
+        self.core.passes_ran_out = false;
         // The turn ends once two buffers have moved, and the session runs again after the
         // others that are ready: they wait for the whole turn, and 16 passes of a large
         // response held every small request next to it (p99 2.2 ms, 0.8 ms with this limit;
@@ -6791,6 +6876,7 @@ impl TcpSession {
         // throughput, two 5-7% of it for 1 MB responses and ~2% for 16 KB ones. An HTTP/2
         // connection's bytes are those of all its streams, and keep the 16 passes.
         let moved_at_start = self.bytes_in + self.bytes_out;
+        let held_at_start = self.req.len() + self.rep.len();
         let turn_bytes = if self.is_h2() { u64::MAX } else { 2 * self.facts.bufsize.saturating_sub(self.facts.maxrewrite).max(1) as u64 };
         for pass in 0..16 {
             let a = self.process_cli();
@@ -6805,30 +6891,108 @@ impl TcpSession {
             if !a && !b {
                 break;
             }
-            self.local.passes_ran_out = pass == 15 || self.bytes_in + self.bytes_out - moved_at_start >= turn_bytes;
+            self.core.passes_ran_out = pass == 15 || self.bytes_in + self.bytes_out - moved_at_start >= turn_bytes;
             // A stream of an HTTP/2 connection waits on its client alone: what its owner
             // moves for it re-arms its timer (`h2_bridge_moves`), its server's bytes do not
             // (`HAProxy` times out a stream whose response the client's window holds while
             // the server still sends, T300).
+            let since = if half_closed(self.cli_state) || half_closed(self.srv_state) {
+                self.io_since(now, moved_at_start, held_at_start)
+            } else {
+                self.local.last_io = now;
+                now
+            };
             if !self.is_h2_child()
                 && matches!(
                     self.cli_state,
                     ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
                 )
             {
-                self.arm_client(now);
+                self.arm_client(since);
             }
             if matches!(
                 self.srv_state,
                 ScState::Ready | ScState::Established | ScState::ShutR | ScState::ShutW
             ) {
-                self.arm_server(now);
+                self.arm_server(since);
             }
-            if self.local.passes_ran_out {
+            if self.core.passes_ran_out {
                 break;
             }
         }
         self.arm_request(now);
+    }
+
+    /// What a pass that changed something re-arms the timers from when a side is half-closed:
+    /// now if a byte moved in this turn (it began with `moved` counted and `held` in the
+    /// buffers: without a write, what was read adds to these), else the last time one did. A side that closed is no activity of the other's (`HAProxy` times
+    /// both from `sedesc->lra`, which only bytes and the connection's completion move, T745).
+    #[cold]
+    #[inline(never)]
+    fn io_since(&mut self, now: Tick, moved: u64, held: usize) -> Tick {
+        let connecting = self.core.conn_timer_live();
+        if !self.is_tunnel() || connecting || moved != self.bytes_in + self.bytes_out || held != self.req.len() + self.rep.len() {
+            self.local.last_io = now;
+        }
+        self.local.last_io
+    }
+
+    /// Bytes go both ways with no message around them: `mode tcp`, or an HTTP/1 client's
+    /// upgraded connection.
+    fn is_tunnel(&self) -> bool {
+        !self.is_h2()
+            && !self.is_h2_child()
+            && (self.facts.mode != Mode::Http || self.strm.txn.as_ref().is_some_and(|t| t.req == txn::MsgState::Tunnel && !t.local && !t.aborted))
+    }
+
+    /// `timeout client` or `timeout server` (or `tunnel`) is over for a side of a tunnel that
+    /// could have sent: it is taken as done sending, as if its FIN had come, and the other side
+    /// goes on until its own timer is over (`sc_abort` in `stream_handle_timeouts`; measured on
+    /// HAProxy 3.6-dev1, T745). Not for one that does not take what it is sent: that ends both.
+    #[cold]
+    #[inline(never)]
+    fn silent_side_ends(&mut self, side: Which) -> bool {
+        let up = |s| matches!(s, ScState::Ready | ScState::Established);
+        let connected = |s| up(s) || half_closed(s);
+        if !self.is_tunnel()
+            || !connected(self.cli_state)
+            || !connected(self.srv_state)
+            || self.core.conn_timer_live()
+            || self.pending_resp.is_some()
+            || self.res_inspect_pending()
+        {
+            return false;
+        }
+        if side == Which::Client {
+            if !up(self.cli_state) || !self.rep.is_empty() {
+                return false;
+            }
+            self.local.cli_exp = Tick::ETERNITY;
+            // It cannot send more until the server takes what is here (`SC_FL_NEED_ROOM`).
+            if self.req.is_full() {
+                return true;
+            }
+            self.cli.shutdown_read();
+            self.cli_state = ScState::ShutR;
+        } else {
+            if !up(self.srv_state) || !self.req.is_empty() {
+                return false;
+            }
+            self.srv_exp = Tick::ETERNITY;
+            if self.rep.is_full() {
+                return true;
+            }
+            if let Some(sfd) = self.srv.as_ref().map(AsFd::as_fd) {
+                raw::shutdown_read(sfd);
+            }
+            self.srv_state = ScState::ShutR;
+        }
+        self.ending.get_or_insert(Ending::Timeout(side));
+        // An HTTP transaction's line is made of how it ends, which may be hours from now.
+        if self.facts.mode == Mode::Http {
+            self.strm.log.term.get_or_insert(if side == Which::Client { *b"cD" } else { *b"sD" });
+        }
+        true
     }
 
     /// [`Self::advance`], for callers written when it returned an error.
@@ -6901,13 +7065,18 @@ impl TcpSession {
                 if self.expire_body_wait(now) || self.expire_silent_client() {
                     return false;
                 }
-                self.core.fail_client_timeout();
-                return true;
+                if !self.silent_side_ends(Which::Client) {
+                    self.core.fail_client_timeout();
+                    return true;
+                }
             }
             self.local.cli_exp = Tick::ETERNITY;
         }
         if self.req_exp.is_expired(now) && self.expire_request(now) {
             return true;
+        }
+        if self.srv_exp.is_expired(now) && self.core.srv_timer_live(&self.facts) && self.silent_side_ends(Which::Server) {
+            return false;
         }
         self.core.expire_server(&self.facts, now)
     }
@@ -7313,27 +7482,6 @@ pub fn apply_del_header(hdr_str: &str, name: &str) -> String {
     })
 }
 
-#[must_use]
-pub fn eval_acl_term(
-    term: &alcyon_config::AclTerm,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    let res = if let Some(expr) = acls.get(&term.name) {
-        expr.eval(registry, ctx)
-    } else if let Ok(expr) = Expr::cached(&term.name) {
-        expr.eval(registry, ctx)
-    } else {
-        false
-    };
-    if term.negated {
-        !res
-    } else {
-        res
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclEvalResult {
     Matched,
@@ -7352,9 +7500,9 @@ pub(crate) fn waits_for_http_head(expr: &Expr, req_bytes: &[u8]) -> bool {
     reads_http_head(expr) && alcyon_sample::raw_http_head_may_come(req_bytes)
 }
 
-/// Whether `expr`, which has not matched yet, may still match when more data comes: its sample is
-/// one `HAProxy` flags `SMP_F_MAY_CHANGE`, or is missing for want of data.
-fn may_match_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
+/// Whether the sample of `expr` may be another when more data comes: it is one `HAProxy` flags
+/// `SMP_F_MAY_CHANGE`, or is missing for want of data.
+pub(crate) fn may_change_with_more(expr: &Expr, ctx: &SampleContext, req_bytes: &[u8]) -> bool {
     match expr.fetch_name.as_str() {
         // No sample until the rules cannot wait any longer; `smp_fetch_len` always sets the flag.
         "wait_end" | "req.len" | "req_len" => true,
@@ -7400,7 +7548,7 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
             hit = true;
             break;
         }
-        miss |= can_wait && may_match_with_more(line, ctx, req_bytes);
+        miss |= can_wait && may_change_with_more(line, ctx, req_bytes);
     }
     if !hit && miss {
         AclEvalResult::MissingData
@@ -7412,17 +7560,10 @@ pub(crate) fn eval_expr_extended(expr: &Expr, negated: bool, registry: &Registry
 }
 
 /// `acl_exec_cond` (src/acl.c): within an alternative the first term that fails or is missing
-/// data decides, and the terms after it are not looked at; across alternatives a passing one passes and a miss
-/// leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
-pub fn combine_condition(
-    cond: &alcyon_config::AclCondition,
-    term: impl FnMut(&alcyon_config::AclTerm) -> AclEvalResult,
-) -> AclEvalResult {
-    combine_suites(cond.is_if, cond.suites(), term)
-}
-
-/// [`combine_condition`] of the alternatives `suites` (an `if` when `is_if`, else an
-/// `unless`), for a condition compiled at load ([`crate::rule_compiled::Cond`]) as well.
+/// data decides, and the terms after it are not looked at; across alternatives a passing one
+/// passes and a miss leaves the condition a miss. `unless` inverts pass and fail; a miss stays a miss.
+///
+/// The alternatives are `suites`; the condition is an `if` when `is_if`, else an `unless`.
 pub(crate) fn combine_suites<'t, T: 't>(
     is_if: bool,
     suites: impl Iterator<Item = &'t [T]>,
@@ -7468,22 +7609,6 @@ pub(crate) fn combine_suites<'t, T: 't>(
     }
 }
 
-#[must_use]
-pub fn eval_acl_condition(
-    cond: &alcyon_config::AclCondition,
-    acls: &alcyon_sample::Acls,
-    registry: &Registry,
-    ctx: &SampleContext,
-) -> bool {
-    combine_condition(cond, |term| {
-        if eval_acl_term(term, acls, registry, ctx) {
-            AclEvalResult::Matched
-        } else {
-            AclEvalResult::NotMatched
-        }
-    }) == AclEvalResult::Matched
-}
-
 /// The request line an HTTP/3 request is logged with: `HAProxy` keeps the absolute URI the
 /// `:scheme` and `:authority` pseudo-headers make, and the version `HTTP/3.0`
 /// (`"GET https://localhost:8443/ HTTP/3.0"`). The relay hands the engine an origin-form
@@ -7509,13 +7634,13 @@ fn h3_log_line(line: &str, host: Option<&str>) -> String {
         let stats = Arc::new(vec![crate::engine::ProxyStats::default()]);
         let mut slot = QueueSlot::default();
         assert!(!slot.leave() && slot.deadline().is_none() && !QueueWait::any());
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1);
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(1), 0, None, stats.clone(), None, false, false, Tick::ETERNITY, true), 1);
         assert!(slot.is_some() && QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 0);
         assert!(slot.leave());
         assert!(!QueueWait::any());
         assert_eq!(PENDCONN.local_count(), 1, "the box went back to the pool");
-        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, false, Tick::ETERNITY, true), 1, "the queue length went down with the first");
+        assert_eq!(slot.enter(alcyon_sched::TaskRef(2), 0, None, stats.clone(), None, false, false, Tick::ETERNITY, true), 1, "the queue length went down with the first");
         assert_eq!(PENDCONN.local_count(), 0, "the box came from the pool");
         drop(slot);
         assert!(!QueueWait::any());
@@ -7712,6 +7837,11 @@ mod tests {
             let (srv, mut server) = UnixStream::pair().expect("pair");
             for s in [&cli, &srv, &client] {
                 s.set_nonblocking(true).expect("nonblocking");
+            }
+            // A UNIX socket's default buffer holds less than the response on a BSD.
+            for s in [&cli, &client, &srv, &server] {
+                rustix::net::sockopt::set_socket_send_buffer_size(s, 200_000).expect("SO_SNDBUF");
+                rustix::net::sockopt::set_socket_recv_buffer_size(s, 200_000).expect("SO_RCVBUF");
             }
             let mut s = super::TcpSession::new_with_mode(super::ClientSide::Fd(cli.into()), super::Mode::Tcp, Vec::new(), Vec::new(), super::Timeouts::default(), 0, now);
             s.attach_server(srv.into(), now);
@@ -8429,7 +8559,7 @@ mod tests {
         let mut f = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY).facts.clone();
         f.fc_src = a(1);
         f.fc_dst = a(2);
-        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), passes_ran_out: false, is_first_req: true };
+        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), last_io: alcyon_sched::Tick(9) };
         l.reset_addrs(&f, None);
         assert_eq!((l.client_addr, l.server_addr), (a(1), a(2)));
         let sa = super::SessAddr { src: a(3), dst: None, ..Default::default() };
@@ -8437,9 +8567,8 @@ mod tests {
         assert_eq!((l.client_addr, l.server_addr), (a(3), a(2)));
         let mut cs = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY);
         let c = &mut cs.local;
-        c.is_first_req = false;
         c.take_from_owner(&mut l, 50);
-        assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp, c.is_first_req), (5, 7, alcyon_sched::Tick(9), true));
+        assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp), (5, 7, alcyon_sched::Tick(9)));
         assert_eq!((l.stick_acct_in, l.stick_out_pending, l.inspect_exp), (50, 0, alcyon_sched::Tick::ETERNITY));
     }
 

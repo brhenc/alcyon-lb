@@ -51,7 +51,9 @@ fn backend(events: mpsc::Sender<Event>) -> SocketAddr {
                 let mut chunk = [0u8; 4096];
                 loop {
                     let n = match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => {
+                        r @ (Ok(0) | Err(_)) => {
+                            // Shown when the test fails.
+                            eprintln!("backend connection {id} ended: {r:?}");
                             let _ = events.send(Event::PeerClosed(id));
                             return;
                         }
@@ -119,7 +121,9 @@ fn exchange(c: &mut TcpStream, req: &str) -> (u16, usize) {
     let mut buf = [0u8; 4096];
     while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
         match c.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("reading the answer to {req:?}: {e}"),
             Ok(n) => resp.extend_from_slice(&buf[..n]),
         }
     }

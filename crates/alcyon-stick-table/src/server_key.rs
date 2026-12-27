@@ -10,8 +10,10 @@
 //! uses it: the servers of a cluster come and go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use crate::sync_types::{fence, AtomicU32};
 
 /// What `srvkey` has an entry keep of its server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,12 @@ fn read() -> RwLockReadGuard<'static, Dict> {
 
 fn write() -> RwLockWriteGuard<'static, Dict> {
     DICT.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a panic unwound through a change of the names: the two maps may disagree (T622).
+#[must_use]
+pub fn poisoned() -> bool {
+    DICT.is_poisoned()
 }
 
 impl Dict {
@@ -181,6 +189,25 @@ impl KeyCell {
         }
     }
 
+    /// Holds what `text` says, unless that changes meanwhile.
+    pub fn fill(&self, mut text: impl FnMut() -> Option<String>) -> Option<KeyId> {
+        let now = text()?;
+        self.put(ServerKey::intern(&now));
+        fence(Ordering::SeqCst);
+        // One that changes meanwhile is written first and forgotten next: either it is seen here,
+        // or it is forgotten after this.
+        if text().as_ref() != Some(&now) {
+            self.forget();
+        }
+        self.load()
+    }
+
+    /// Between the writing of a new text and [`Self::forget`]: also where the cell is looked
+    /// for only then, and may not be there yet.
+    pub fn before_forget() {
+        fence(Ordering::SeqCst);
+    }
+
     /// Uses none, for certain: whoever reads or changes this after sees what was written before,
     /// also when it already used none.
     pub fn forget(&self) {
@@ -221,6 +248,21 @@ mod tests {
         assert_eq!(number_after(7, |id| id < 10), 10);
         assert_eq!(number_after(u32::MAX, |_| false), 1);
         assert_eq!(number_after(u32::MAX - 1, |id| id == u32::MAX || id < 3), 3);
+    }
+
+    /// A panic while the names change may leave one map without what the other has: the
+    /// process must not go on with them (T622).
+    #[test]
+    fn a_panic_inside_a_change_of_the_names_is_seen() {
+        assert!(!poisoned());
+        let r = std::panic::catch_unwind(|| {
+            let _dict = write();
+            panic!("half-updated");
+        });
+        assert!(r.is_err());
+        let seen = poisoned();
+        DICT.clear_poison();
+        assert!(seen);
     }
 
     /// Two threads that both did not find it.

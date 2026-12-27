@@ -5,6 +5,7 @@
 //! Alcyon main executable binary with `HAProxy` 3.5 command-line interface compatibility.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 #![allow(clippy::struct_excessive_bools)]
 
 #[path = "alcyon/daemon.rs"]
@@ -67,6 +68,7 @@ struct CliOptions {
     disable_epoll: bool,
     disable_poll: bool,
     dump_libs: bool,
+    dump_cpus: bool,
 }
 
 fn print_help(program: &str) {
@@ -92,6 +94,7 @@ fn print_help(program: &str) {
     println!("        -dp disables poll() usage even when available");
     println!("        -dr ignores server address resolution failures");
     println!("        -dL dumps loaded object files after config checks");
+    println!("        -dc dumps the list of selected and evicted CPUs");
     println!("        -sf/-st [pid ]* finishes/terminates old pids.");
     println!("        -S <bind>[,<bind options>...] master CLI / stats socket");
     println!("        -h, --help show this help message");
@@ -438,6 +441,9 @@ fn parse_cli_args(args: &[String]) -> (String, CliOptions) {
             "-dp" => {
                 opts.disable_poll = true;
             }
+            "-dc" => {
+                opts.dump_cpus = true;
+            }
             "-dL" => {
                 opts.dump_libs = true;
             }
@@ -777,6 +783,7 @@ fn main() {
         std::env::current_dir().ok(),
     );
     let parsed = alcyon_config::parse_str(&combined_config);
+    alcyon_sample::patref::set_file_paths(alcyon_config::take_named_files());
     for name in ["HAPROXY_HTTP_LOG_FMT", "HAPROXY_HTTP_CLF_LOG_FMT", "HAPROXY_HTTPS_LOG_FMT", "HAPROXY_TCP_LOG_FMT", "HAPROXY_TCP_CLF_LOG_FMT"] {
         std::env::remove_var(name);
     }
@@ -801,6 +808,13 @@ fn main() {
                 let text = err.message.replace("{defaults_at}", &format!("{dfile}:{dline}"));
                 config_alert(&format!("parsing [{file}:{line}]: {text}"));
                 config_alert(&format!("Error(s) found in configuration file : {file}"));
+                process::exit(1);
+            }
+            if err.placed {
+                let (file, line) = locate(&config_starts, err.line);
+                config_alert(&format!("[{file}:{line}] : {}", name_places(&config_starts, &err.message)));
+                config_alert(&format!("Error(s) found in configuration file : {file}"));
+                config_alert("Fatal errors found in configuration.");
                 process::exit(1);
             }
             config_failed(&config_starts, Some(err.line), &err.message);
@@ -889,6 +903,58 @@ fn main() {
     for text in config.check_warnings() {
         alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
+    }
+
+    // The threads, their groups and their CPUs (T736).
+    let (boot_cpus, quota) = alcyon_rt::cpu_topo::started_on();
+    let no_threads = alcyon_config::threads::ThreadConf::default();
+    let asked = config.global.as_ref();
+    let threads_plan = alcyon_rt::cpu_topo::plan(&alcyon_rt::cpu_topo::Ask {
+        conf: asked.map_or(&no_threads, |g| &g.threads),
+        nbthread: asked.and_then(|g| g.nbthread).map(|n| n as usize),
+        limit: asked.and_then(|g| g.thread_hard_limit).map(|n| n as usize),
+        bound: boot_cpus,
+        quota,
+        sys: Path::new("/sys/devices/system"),
+    });
+    let notices = threads_plan.as_ref().map_or_else(|(n, _)| n, |p| &p.notices);
+    for text in notices {
+        alcyon_rt::startup_line!(quiet, "[NOTICE]   ({}) : {text}", process::id());
+    }
+    let threads_plan = match threads_plan {
+        Ok(plan) => plan,
+        Err((_, alert)) => {
+            config_alert_plain(&alert);
+            process::exit(1);
+        }
+    };
+    for text in &threads_plan.warnings {
+        alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
+        warned = true;
+    }
+    // Which of them listen on each `bind` line (`thread`, `shards`).
+    let mut sizes = vec![0; threads_plan.groups];
+    for t in &threads_plan.threads {
+        sizes[t.group] += 1;
+    }
+    match alcyon_config::threads::place_binds(&mut config, &sizes, !cfg!(target_os = "openbsd")) {
+        Ok(warnings) => {
+            for w in warnings {
+                let (file, line) = locate(&config_starts, w.line);
+                alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : [{file}:{line}]: {}", process::id(), w.text);
+                warned = true;
+            }
+        }
+        Err(alerts) => {
+            for a in alerts {
+                let (file, line) = locate(&config_starts, a.line);
+                config_alert_plain(&format!("{}[{file}:{line}].", a.text));
+            }
+            process::exit(1);
+        }
+    }
+    if opts.dump_cpus {
+        println!("{}", threads_plan.dump);
     }
 
     // `zero-warning`: any warning at load is fatal. Decided here, after the whole file is
@@ -998,10 +1064,13 @@ fn main() {
         // Certificates are loaded here, not just parsed. Reporting a config valid and
         // then failing to start on it moves the discovery from CI to production.
         if let Err(e) = alcyon_rt::validate_tls(&config) {
-            for line in name_places(&config_starts, &e.to_string()).lines() {
-                config_alert(line);
+            let text = name_places(&config_starts, &e.to_string());
+            if alcyon_rt::NoCertificate::is(&e) {
+                text.lines().for_each(config_alert_plain);
+            } else {
+                text.lines().for_each(config_alert);
+                config_alert("Fatal errors found in configuration.");
             }
-            config_alert("Fatal errors found in configuration.");
             process::exit(1);
         }
         if warned {
@@ -1130,19 +1199,7 @@ fn main() {
     // 12. Initialize Alcyon soft-realtime engine
     
     let capacity = opts.maxconn.unwrap_or(65536) as usize;
-    // HAProxy: without `nbthread`, one thread per CPU in the affinity mask, capped at
-    // MAX_THREADS_DEFAULT (64); an explicit value is taken as is. `available_parallelism`
-    // reads sched_getaffinity on Linux (also cgroup quotas). `thread-hard-limit` cuts both
-    // (an explicit `nbthread` higher than the limit was already cut at load, with a
-    // warning; the automatic count here).
-    let auto_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 64);
-    let nbthread = config
-        .global
-        .as_ref()
-        .and_then(|g| g.nbthread)
-        .map(|n| n as usize)
-        .unwrap_or(auto_threads)
-        .min(config.global.as_ref().and_then(|g| g.thread_hard_limit).map_or(usize::MAX, |l| l as usize));
+    let nbthread = threads_plan.threads.len();
     alcyon_rt::stats::set_identity(
         config.global.as_ref().and_then(|g| g.node.as_deref()),
         config.global.as_ref().and_then(|g| g.description.as_deref()),
@@ -1154,6 +1211,7 @@ fn main() {
         alcyon_rt::stats::set_reported_name(n);
     }
     alcyon_rt::stats::NBTHREAD.store(nbthread as u32, std::sync::atomic::Ordering::Relaxed);
+    alcyon_rt::stats::NBTGROUPS.store(threads_plan.groups as u32, std::sync::atomic::Ordering::Relaxed);
     alcyon_rt::stats::set_max_ssl_conns(config.global.as_ref().and_then(|g| g.maxsslconn).unwrap_or(0));
 
     // The soft limit on open files goes up to `maxsock` before any socket is opened;
@@ -1263,7 +1321,7 @@ fn main() {
                             old.display()
                         );
                     }
-                    alcyon_rt::handover::distribute_fetched(socks, nbthread);
+                    alcyon_rt::handover::distribute_fetched(socks, nbthread, &alcyon_rt::engine::workers_by_address(&config));
                 }
                 Err(e) => {
                     // HAProxy's behaviour exactly (src/haproxy.c:2069): refuse to start. The
@@ -1297,15 +1355,6 @@ fn main() {
     alcyon_sample::patref::scan_config(&combined_config, &|line| {
         let (file, l) = locate(&config_starts, line);
         (file.to_string(), l)
-    }, &|path, line| {
-        // Resolve the ACL/map file path against the parsed `default-path` base, using the file
-        // the line came from. Alcyon does not `chdir()`, so the rest of the process only ever
-        // sees the resolved path.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let (file, _) = locate(&config_starts, line);
-        config.global.as_ref()
-            .map(|g| g.default_path.resolve(path, &file, &cwd))
-            .unwrap_or_else(|| path.to_string())
     });
 
     // The `-m` limit (`RLIMIT_DATA`) is set once the startup state is built, the proxies'
@@ -1508,7 +1557,8 @@ fn main() {
     // What the first worker cost under `-m` (`VmData` growth while it started), the measure of
     // what each later one needs (T557).
     let mut worker_cost: Option<usize> = None;
-    for worker_id in 0..nbthread {
+    for (worker_id, on) in threads_plan.threads.iter().enumerate() {
+        let cpus = on.cpus;
         let config_clone = std::sync::Arc::clone(&config);
         let starts = config_starts.clone();
         let proxies_clone = shared_proxies.clone();
@@ -1537,6 +1587,8 @@ fn main() {
         let spawned = fits.and_then(|()| std::thread::Builder::new().name(format!("alcyon-w{worker_id}")).spawn(move || {
             // Wakes the supervising thread when this worker ends (T659).
             let _exit = lifecycle_clone.exit_guard();
+            // First, so that what this worker allocates is on its own memory node.
+            alcyon_rt::cpu_topo::bind_thread(&cpus, &boot_cpus);
             // Before the ready message, so before the chroot: it opens this thread's
             // /proc/thread-self/schedstat.
             alcyon_rt::watchdog::register(worker_id);
@@ -1551,7 +1603,14 @@ fn main() {
             let mut engine = match started {
                 Ok(eng) => eng,
                 Err(err) => {
-                    alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
+                    if alcyon_rt::NoCertificate::is(&err) {
+                        // Every worker fails on the first such bind: one of them reports them all.
+                        if let (0, Err(all)) = (worker_id, alcyon_rt::validate_tls(&config_clone)) {
+                            name_places(&starts, &all.to_string()).lines().for_each(config_alert_plain);
+                        }
+                    } else {
+                        alcyon_rt::stderr_line!("Failed to initialize Alcyon engine (worker {worker_id}): {}", name_places(&starts, &err.to_string()));
+                    }
                     let _ = ready_tx.send(Err(()));
                     return;
                 }

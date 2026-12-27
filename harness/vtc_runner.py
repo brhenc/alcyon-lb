@@ -88,7 +88,7 @@ def vtest_hex(text):
     return bytes.fromhex(digits)
 
 def get_free_port() -> int:
-    """A loopback port below the ephemeral range, locked against other tests (`ports.py`).
+    """A loopback port outside the ephemeral range, locked against other tests (`ports.py`).
     A port bound at `:0` and closed is ephemeral: the kernel can give it to another test's
     outgoing connection before the proxy binds it."""
     return ports.reserve_port()
@@ -3382,6 +3382,39 @@ def quic_roles(conf: str, env: Optional[Dict[str, str]] = None) -> Tuple[bool, b
     return needs, serves
 
 
+QUIC_CLIENT_ID = "-quic-client"  # suffix of the id of the client half of a split block
+_SECTION = re.compile(r"\s*(global|defaults|listen|frontend|backend|crt-store|userlist|resolvers|peers"
+                      r"|http-errors|cache|ring|log-forward|program)\b\s*(\S*)")
+
+
+def split_quic_block(conf: str, env: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+    """A block that is both QUIC client and server, as (what Alcyon runs, what the QUIC client runs)
+    (T732). The proxies with a QUIC `server`, and the frontends that send to them, are the client's.
+    `global` and `defaults` go to both, `stats socket` to Alcyon alone: the CLI commands of the test
+    are for the proxy under test."""
+    sections: List[Tuple[str, str, str]] = []  # (keyword, name, text)
+    for line in conf.splitlines(keepends=True):
+        m = _SECTION.match(line)
+        if m:
+            sections.append((m.group(1), m.group(2), line))
+        elif sections:
+            kw, name, text = sections[-1]
+            sections[-1] = (kw, name, text + line)
+        elif line.strip():
+            sections.append(("global", "", line))
+    clients = {name for kw, name, text in sections if quic_roles(text, env)[0]}
+    server, client = "", ""
+    for kw, name, text in sections:
+        if kw not in ("listen", "frontend", "backend"):
+            server += text
+            client += "".join(l for l in text.splitlines(keepends=True) if not re.match(r"\s*stats\s+socket\b", l))
+        elif name in clients or clients & set(re.findall(r"^\s*(?:default|use)_backend\s+(\S+)", text, re.M)):
+            client += text
+        else:
+            server += text
+    return server, client
+
+
 @dataclasses.dataclass
 class PendingStart:
     """A `haproxy` block that was read and whose process does not run yet."""
@@ -3452,7 +3485,7 @@ class VtcExecutor:
             return None
         needs_client = False
         env = dict(os.environ)
-        for d in self.parser.directives:
+        for d in list(self.parser.directives):
             if d.cmd == "setenv" and len(d.args) >= 2:
                 env[d.args[0]] = d.args[1]
             if d.cmd != "haproxy" or d.block_content is None:
@@ -3461,6 +3494,16 @@ class VtcExecutor:
                 continue
             needs, serves = quic_roles(d.block_content, env)
             if needs and serves:
+                server, client = split_quic_block(d.block_content, env)
+                if {"-start", "-conf-OK"} & set(d.args) and quic_roles(server, env) == (False, True) \
+                        and quic_roles(client, env) == (True, False):
+                    at = self.parser.directives.index(d)
+                    self.parser.directives[at:at + 1] = [
+                        dataclasses.replace(d, block_content=server),
+                        dataclasses.replace(d, args=[d.args[0] + QUIC_CLIENT_ID, *d.args[1:]], block_content=client),
+                    ]
+                    needs_client = True
+                    continue
                 return TestResult(
                     test_name=title, file_path=self.parser.filepath, status="OUT_OF_SCOPE",
                     elapsed_sec=time.monotonic() - start_time,
@@ -3734,6 +3777,10 @@ class VtcExecutor:
 
     async def _start_proxy(self, haproxy_id: str) -> None:
         """Runs the process of a `haproxy` block, whose configuration is on disk already."""
+        if haproxy_id.endswith(QUIC_CLIENT_ID):  # the test names its listeners after the whole block
+            for k, v in list(self.macro_engine.macros.items()):
+                if k.startswith(haproxy_id + "_") and k.endswith(("_addr", "_port", "_sock")):
+                    self.macro_engine.macros.setdefault(haproxy_id[:-len(QUIC_CLIENT_ID)] + k[len(haproxy_id):], v)
         start = self.pending_starts.pop(haproxy_id, None)
         if start is None:
             raise RuntimeError(f"haproxy {haproxy_id} -start: no configuration to start, or started already")

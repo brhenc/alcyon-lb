@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! CLI anonymized mode: `anonkey`, `set anon on|off`, `set anon global-key`, `show anon`,
 //! `debug dev hash`, and the anonymized `show servers state` (HAProxy reg-test `cli/anon.vtc`).
 //!
