@@ -110,5 +110,8 @@ pub(crate) fn fault_point(at_response: bool, uri: Option<&str>) {
         .map(|f| f.under_lock);
     let Some(under_lock) = fault else { return };
     let _held = under_lock.then(|| FAULT.write().unwrap_or_else(std::sync::PoisonError::into_inner));
-    panic!("alcyon.debug.panic: deliberate panic in the stream of {uri}");
+    #[expect(clippy::panic, reason = "the panic a debug build is asked for, to test its containment")]
+    {
+        panic!("alcyon.debug.panic: deliberate panic in the stream of {uri}");
+    }
 }

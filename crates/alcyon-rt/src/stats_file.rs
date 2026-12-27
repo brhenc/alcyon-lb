@@ -173,7 +173,7 @@ fn parse_header<'a>(
     cols: &mut Vec<Option<&'a str>>,
 ) -> Result<(), ()> {
     // `line` is non-empty (the caller skips blank lines).
-    let last = line.chars().last().unwrap();
+    let last = line.chars().last().ok_or(())?;
     let mut parts = line.splitn(2, ' ');
     let token = parts.next().unwrap_or("");
     let after_space = parts.next().unwrap_or("");

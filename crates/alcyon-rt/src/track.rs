@@ -294,7 +294,9 @@ pub fn set_raw(proxies: &(impl crate::table::ProxyList + ?Sized), p: usize, s: u
         tr.own.store(st as u8, Ordering::Relaxed);
         let (tp, ts) = tr.target;
         let eff = combine(st, load(proxies, tp, ts));
-        proxies[p].srv_set().at(s).expect("tracking server").store_status_unless_retiring(eff as u8);
+        if let Some(me) = proxies[p].srv_set().at(s) {
+            me.store_status_unless_retiring(eff as u8);
+        }
         proxies[p].fwrr.changed();
         proxies[p].chash.changed();
     } else if let Some(v) = proxies.get(p).and_then(|px| px.srv_set().at(s)) {

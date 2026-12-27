@@ -268,7 +268,9 @@ impl Configs {
             // `verifyhost` (`ssl_sock_srv_verifycbk`; measured on 3.5-dev8: 503 for
             // `Host: 10.9.9.9` and `Host: a_b`, `verifyhost` or not). rustls cannot be opened
             // with it, so it is a name no certificate carries, and nothing goes on the wire.
-            return (false, ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name"));
+            #[expect(clippy::expect_used, reason = "a constant, valid DNS name")]
+            let none = ServerName::try_from("name-not-in-any-certificate.invalid".to_string()).expect("a DNS name");
+            return (false, none);
         }
         if let Some(name) = self.verifyhost.as_deref().and_then(dns) {
             return (false, name);

@@ -5,6 +5,7 @@
 //! Alcyon main executable binary with `HAProxy` 3.5 command-line interface compatibility.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 #![allow(clippy::struct_excessive_bools)]
 
 #[path = "alcyon/daemon.rs"]

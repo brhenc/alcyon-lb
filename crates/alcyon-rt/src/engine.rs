@@ -5525,7 +5525,7 @@ fn apply_pat_op(op: &crate::rule_compiled::PatOp, render: impl Fn(&crate::rule_c
             }
             crate::rule_compiled::PatOpKind::SetMap => {
                 // `pat_op` compiles the value of every `set-map` rule, so it is always here.
-                let value = op.value.as_ref().expect("set-map compiles with its value");
+                let Some(value) = op.value.as_ref() else { return };
                 crate::reuse::with_string2(|val| {
                     render(value, val);
                     let _ = op.ref_.set_map(k, val);
@@ -6723,9 +6723,7 @@ fn emit_step_log_with(
     data: &crate::logfmt::LogData<'_>,
     sc: &SampleContext<'_>,
 ) {
-    if proxy.log_target_idx.is_empty() || level.is_none() {
-        return;
-    }
+    let Some(level) = level.filter(|_| !proxy.log_target_idx.is_empty()) else { return };
     if !proxy.any_log_profile {
         let Some(fmt) = proxy.log_format.as_deref() else {
             return;
@@ -6733,7 +6731,7 @@ fn emit_step_log_with(
         let (line, sd) = with_sd(proxy.log_format_sd(), fmt, data, sc);
         let (sd_slice, msg_slice) = line.split_at(usize::try_from(sd).unwrap_or(0).min(line.len()));
         if !msg_slice.is_empty() {
-            send_log_targets(proxy, emit, level.unwrap(), sd_slice, msg_slice);
+            send_log_targets(proxy, emit, level, sd_slice, msg_slice);
         }
         crate::logfmt::recycle_line(line);
         return;
@@ -6755,8 +6753,7 @@ fn emit_step_log_with(
     } else {
         (Vec::new(), 0)
     };
-    // `level` is `Some` here: the guard above returned on `None` (a silenced stream).
-    send_stream_log_profiled_ctx(proxy, emit, origin, level.unwrap(), &line, sd, Some((data, sc)));
+    send_stream_log_profiled_ctx(proxy, emit, origin, level, &line, sd, Some((data, sc)));
     if !line.is_empty() {
         crate::logfmt::recycle_line(line);
     }
@@ -7956,6 +7953,7 @@ fn init_proxy_from_listen(proxy_idx: usize, ids: alcyon_config::ast::ProxyId, li
 
 /// A proxy with no frontend, no backend and no servers: what an unused slot of a
 /// [`crate::table::Table`] holds, so a stale number reads nothing (T637 S2).
+#[expect(clippy::expect_used, reason = "constant input: a default section has no use_backend rule")]
 pub(crate) fn empty_proxy() -> Proxy {
     // A default section has no `use_backend` rule, the only line that can fail.
     init_proxy_from_frontend(0, alcyon_config::ast::ProxyId::default(), &alcyon_config::FrontendSection::default())
@@ -9313,7 +9311,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             };
             for (bind_idx, b) in binds.iter().enumerate() {
                 if b.quic {
-                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&listen.name, b, &stores, config)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a QUIC bind needs TLS"))?;
                     let hs_timeout = listen.timeouts.client_hs.or(listen.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                     continue;
@@ -9378,7 +9376,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
                     if config.global.as_ref().and_then(|g| g.quic_listen) == Some(false) {
                         continue;
                     }
-                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.expect("QUIC requires TLS");
+                    let tls = bind_tls_for(&frontend.name, b, &stores, config)?.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a QUIC bind needs TLS"))?;
                     let hs_timeout = frontend.timeouts.client_hs.or(frontend.timeouts.client);
                     open_quic_bind(config, worker_id, bufsize, hs_timeout, b, &tls, proxy_idx, &mut quic_listeners, &mut fdtab, &poller)?;
                 } else {
@@ -16783,7 +16781,8 @@ impl EngineDispatcher<'_> {
                         None => return None,
                     }
                 }
-                None => rc.server.expect("a static use-server rule resolves its server at load"),
+                // Resolved at load; without a server, as for a name that is none.
+                None => rc.server?,
             };
             let st = be.srv_set().status_cell(i).map_or(ServerStatus::Down, |s| ServerStatus::from(s.load(Ordering::Relaxed)));
             if force || !matches!(st, ServerStatus::Down | ServerStatus::Maint) {
@@ -21183,7 +21182,7 @@ impl EngineDispatcher<'_> {
             return "";
         }
         // The allowed set is ASCII, so the kept bytes are valid UTF-8.
-        std::str::from_utf8(bytes).unwrap()
+        std::str::from_utf8(bytes).unwrap_or_default()
     }
 
     /// `stats_send_http_redirect`: the answer to an admin POST, whatever came of it.

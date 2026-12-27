@@ -201,6 +201,10 @@ impl<'a> Cursor<'a> {
         self.bytes(len)
     }
 
+    fn array<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        self.bytes(N)?.try_into().map_err(|_| io::ErrorKind::UnexpectedEof.into())
+    }
+
     fn data(&mut self) -> io::Result<SpoeData> {
         let ty = self.byte()?;
         match ty & 0x0F {
@@ -210,12 +214,10 @@ impl<'a> Cursor<'a> {
                 Ok(SpoeData::Int64(self.varint()? as i64))
             }
             DATA_IPV4 => {
-                let b = self.bytes(4)?;
-                Ok(SpoeData::Ipv4(b.try_into().unwrap()))
+                Ok(SpoeData::Ipv4(self.array()?))
             }
             DATA_IPV6 => {
-                let b = self.bytes(16)?;
-                Ok(SpoeData::Ipv6(b.try_into().unwrap()))
+                Ok(SpoeData::Ipv6(self.array()?))
             }
             DATA_STR => {
                 let b = self.buffer()?;

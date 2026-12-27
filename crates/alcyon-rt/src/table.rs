@@ -132,6 +132,12 @@ pub enum Routed {
     Miss,
 }
 
+/// Slot `i` as the name maps and lists keep it.
+#[expect(clippy::expect_used, reason = "a table of 2^32 proxies does not fit in memory; `push` refuses far below")]
+fn slot32_of(i: usize) -> u32 {
+    u32::try_from(i).expect("fewer than 2^32 proxies")
+}
+
 /// The backends, published as one immutable value.
 #[derive(Debug)]
 pub struct Table {
@@ -267,7 +273,7 @@ impl Table {
         let mut max_decl = 0u32;
         let (mut observe_count, mut set_nice_count, mut hash_proxies) = (0u32, 0u32, 0u32);
         for (i, p) in proxies.iter().enumerate().filter(|(_, p)| !p.is_table()) {
-            let slot32 = u32::try_from(i).expect("fewer than 2^32 proxies");
+            let slot32 = slot32_of(i);
             let shard = raw_shards[name_shard(&p.name)].get_or_insert_with(HashMap::new);
             shard.entry(Arc::from(p.name.as_str())).or_insert(slot32);
             if let Some(ref g) = p.ids.guid {
@@ -305,7 +311,7 @@ impl Table {
             resolve_routes(p, &by_name);
         }
         let items: Vec<Arc<Proxy>> = proxies.into_iter().map(Arc::new).collect();
-        let live = (0..u32::try_from(len).expect("fewer than 2^32 proxies")).collect();
+        let live = (0..slot32_of(len)).collect();
         Self::build(
             1,
             len,
@@ -373,7 +379,7 @@ impl Table {
     #[must_use]
     pub fn remove(&self, slot: usize) -> Self {
         let gone = &self[slot];
-        let slot32 = u32::try_from(slot).expect("fewer than 2^32 proxies");
+        let slot32 = slot32_of(slot);
         if let Some(ref g) = gone.ids.guid {
             self.guids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(g);
         }

@@ -366,12 +366,11 @@ impl SyslogTarget {
                     Sink::Discard
                 }
             },
-            LogTarget::Backend(name) => match table.as_ref().and_then(|t| t.slot_by_name(name)) {
-                Some(slot) => {
+            LogTarget::Backend(name) => match table.and_then(|t| t.slot_by_name(name).map(|slot| (t, slot))) {
+                Some((table, slot)) => {
                     let sock = UdpSocket::bind("0.0.0.0:0")
                         .ok()
                         .and_then(|s| s.set_nonblocking(true).ok().map(|()| s));
-                    let table = table.unwrap();
                     let n = table.get(slot).map_or(0, |p| p.srv_set().len());
                     let stream = |i| table.get(slot).is_some_and(|p| !p.srv_set().log_server_at(i).dgram);
                     let rings = (0..n).map(|i| stream(i).then(|| crate::ring::log_server(&table, slot, i)).flatten()).collect();

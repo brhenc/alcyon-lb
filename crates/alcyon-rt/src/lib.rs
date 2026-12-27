@@ -10,6 +10,7 @@
 //! no locks. See `design/002-threading-and-affinity.md`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 /// What `alcyon -v` and `show info` call this build, from git at build time (`build.rs`).
 pub mod version {

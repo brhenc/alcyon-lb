@@ -1552,8 +1552,9 @@ impl ChashRing {
         // The worker's first pick on this backend: make the slot. In the engine's
         // pre-sized cache the push grows nothing.
         let snap = self.build_if_changed(proxy, gen);
+        let at = cache.slots.len();
         cache.slots.push(LbSnapSlot { key, generation: gen, snap });
-        cache.slots.last().map(|s| s.snap.as_ref()).expect("the slot above is pushed")
+        &cache.slots[at].snap
     }
 
     /// The snapshot at generation `gen`, under the builder's lock: rebuilt only when no
@@ -1562,7 +1563,9 @@ impl ChashRing {
     fn build_if_changed(&self, proxy: &Proxy, gen: u32) -> Arc<ChashSnap> {
         count_hash_pick_lock();
         let mut pub_ = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pub_.snap.is_none() || pub_.generation != gen {
+        if let Some(snap) = pub_.snap.as_ref().filter(|_| pub_.generation == gen) {
+            Arc::clone(snap)
+        } else {
             count_hash_pick_scan();
             // By state and weight only: a server at its `maxconn`, or the one this worker's
             // redispatch avoids, moves no generation, so leaving it out here would keep it out
@@ -1577,10 +1580,11 @@ impl ChashRing {
             let mut snap = ChashSnap::default();
             snap.map.rebuild(proxy, in_map);
             snap.ring.rebuild(proxy);
-            pub_.snap = Some(Arc::new(snap));
+            let snap = Arc::new(snap);
+            pub_.snap = Some(Arc::clone(&snap));
             pub_.generation = gen;
+            snap
         }
-        pub_.snap.clone().expect("the build above published a snapshot")
     }
 
     /// The server `balance uri` or `balance source` (map-based) picks for `hash`, from the

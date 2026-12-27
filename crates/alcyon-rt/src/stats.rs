@@ -1158,7 +1158,7 @@ pub(crate) fn write_server_row(
 ) {
     let srv = proxy.srv_set().at(s_idx);
     let srv_name = srv.map_or("srv", |s| s.name());
-    let srv_addr = srv.and_then(|s| s.addr()).expect("address of a listed server");
+    let Some(srv_addr) = srv.and_then(|s| s.addr()) else { return };
     // Everything below is written into the row's strings as it is read: a `show stat` row of
     // a scrape allocates nothing (T369).
     struct Word<'a>(Option<&'a crate::check::CheckView<'a>>, &'static str, &'a str);
