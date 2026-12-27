@@ -1028,3 +1028,20 @@ conf thread-hard-limit 5
 conf no numa-cpu-mapping;cpu-policy first-usable-node
 notice cpu-policy is ignored when numa-cpu-mapping is set.
 1/1-16 1-16 0-15
+tree clus2
+conf 
+1/1-16 1-16 0-15
+conf cpu-policy group-by-cluster
+1/1-16 1-16 0-15
+conf max-threads-per-group 4;thread-groups 2
+notice max-threads-per-group is used to automatically calculate the optimal number of thread groups. It is ignored when thread-groups is set.
+1/1-8 1-8 0-15
+2/1-8 9-16 0-15
+conf nbthread 4;cpu-map 1/1-4 0-1
+warning This configuration binds 4 threads to a total of 2 CPUs via cpu-map directives. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please fix either the 'cpu-map' directives or set the global 'nbthread' value accordingly.
+1/1-4 1-4 0-1
+conf nbthread 4;cpu-map 1/1 0;cpu-map 1/2 1;cpu-map 1/3-4 0
+warning This configuration binds 4 threads to a total of 2 CPUs via cpu-map directives. This means that some threads will compete for the same CPU, which will cause severe performance degradation. Please fix either the 'cpu-map' directives or set the global 'nbthread' value accordingly.
+1/1 1 0
+1/2 2 1
+1/3-4 3-4 0

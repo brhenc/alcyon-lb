@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use alcyon_config::threads::{CpuSet, ThreadConf};
-use alcyon_rt::cpu_topo::{Ask, Plan, bind_thread, plan, started_on};
+use alcyon_rt::cpu_topo::{Ask, Plan, bind_thread, boot_cpus, plan, started_on};
 
 /// One CPU of a made-up machine: numbers of the core, the caches and so on it belongs to.
 #[derive(Clone, Copy, Default)]
@@ -63,6 +63,10 @@ fn machine(name: &str) -> (Vec<Cpu>, &'static [usize]) {
                 let (cluster, capacity) = [(0, 290), (1, 760), (2, 1024)][usize::from(i > 3) + usize::from(i > 6)];
                 Cpu { core: i, cache: [Some(i), Some(i), Some(0), None], cluster: Some(cluster), speed: Some((CAPACITY, capacity)), ..Cpu::default() }
             }),
+            &[],
+        ),
+        "clus2" => (
+            all(16, |i| Cpu { core: i, cache: [Some(i), Some(i / 2), Some(0), None], cluster: Some(i / 2), speed: Some((CAPACITY, 1024)), ..Cpu::default() }),
             &[],
         ),
         "vm_nocache" => (all(6, |i| Cpu { core: i, ..Cpu::default() }), &[]),
@@ -229,6 +233,23 @@ fn a_machine_that_says_nothing_about_its_cpus() {
     let none = tempfile::tempdir().expect("dir");
     let p = planned(none.path(), "", first(3), None).expect("plan");
     assert_eq!(bindings(&p), ["1/1-3 1-3 0-2"]);
+}
+
+/// `thread-groups` alone caps the threads at 64 a group. Not in the data file: `HAProxy` says so
+/// only on a real machine with more CPUs than that (`src/thread.c`, "capped at").
+#[test]
+fn forced_groups_cap_the_threads_of_a_large_machine() {
+    let none = tempfile::tempdir().expect("dir");
+    let p = planned(none.path(), "thread-groups 1", first(128), None).expect("plan");
+    assert_eq!((p.threads.len(), p.groups), (64, 1));
+    assert_eq!(p.notices, ["128 usable CPUs detected but 'nbthread' capped at 64 (50%) due to forced 'thread-groups' (1). Remove 'thread-groups' for optimal tuning, or set 'nbthread' to force the value, or 'thread-hard-limit' if the goal was to enforce an arbitrary limitation."]);
+}
+
+#[test]
+fn the_first_cpus_where_the_system_tells_no_mask() {
+    assert_eq!(boot_cpus(CpuSet::default(), 3), (first(3), None));
+    assert_eq!(boot_cpus(first(4), 4), (first(4), None));
+    assert_eq!(boot_cpus(first(4), 2), (first(4), Some(2)));
 }
 
 /// `threads-per-core 1` with `per-ccx`: `HAProxy` puts every thread on the first cache.

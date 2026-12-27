@@ -679,18 +679,24 @@ fn closest(topo: &Topology, free: &CpuSet, n: usize) -> CpuSet {
 /// (`available_parallelism` answers the lower of both).
 #[must_use]
 pub fn started_on() -> (CpuSet, Option<usize>) {
-    let n = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut set = CpuSet::default();
+    let mut mask = CpuSet::default();
     #[cfg(target_os = "linux")]
-    if let Ok(mask) = rustix::process::sched_getaffinity(None) {
-        (0..CpuSet::SIZE.min(rustix::process::CpuSet::MAX_CPU)).filter(|&c| mask.is_set(c)).for_each(|c| set.set(c));
+    if let Ok(m) = rustix::process::sched_getaffinity(None) {
+        (0..CpuSet::SIZE.min(rustix::process::CpuSet::MAX_CPU)).filter(|&c| m.is_set(c)).for_each(|c| mask.set(c));
     }
-    if set.is_empty() {
-        (0..n).for_each(|c| set.set(c));
-        return (set, None);
+    boot_cpus(mask, std::thread::available_parallelism().map_or(1, usize::from))
+}
+
+/// The CPUs of an affinity mask and the quota, from the number of threads worth starting. Where
+/// the system tells no mask, it is the first `n` CPUs.
+#[must_use]
+pub fn boot_cpus(mask: CpuSet, n: usize) -> (CpuSet, Option<usize>) {
+    if !mask.is_empty() {
+        return (mask, (n < mask.count()).then_some(n));
     }
-    let quota = (n < set.count()).then_some(n);
-    (set, quota)
+    let mut set = CpuSet::default();
+    (0..n).for_each(|c| set.set(c));
+    (set, None)
 }
 
 /// Binds the calling thread to `cpus`; nothing when that is no restriction to `boot`, the CPUs

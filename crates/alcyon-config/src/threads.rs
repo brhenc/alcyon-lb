@@ -272,6 +272,9 @@ mod tests {
         ] {
             assert_eq!(CpuSet::parse(args.iter().copied()).unwrap().to_string(), want, "{args:?}");
         }
+        // An empty one ends the list: the `cpulist` of a memory-only node is an empty line.
+        assert_eq!(CpuSet::parse(["1", "", "3"]).unwrap().to_string(), "1");
+        assert!(CpuSet::parse([""]).unwrap().is_empty());
         assert_eq!(CpuSet::parse(["x"]).unwrap_err(), "'x' is not a CPU range.");
         assert_eq!(CpuSet::parse(["1", "-2"]).unwrap_err(), "'-2' is not a CPU range.");
         assert_eq!(CpuSet::parse(["1024"]).unwrap_err(), "supports CPU numbers from 0 to 1023.");
