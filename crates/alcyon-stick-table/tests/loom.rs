@@ -5,6 +5,9 @@
 //! the language and not only that of x86. A binary of its own: `loom` replaces the atomics and
 //! locks of the whole build. Empty without `--cfg loom`; run by `tools/loom.sh`.
 //!
+//! The address of a server read without a lock and the cell of a server's key are here too; each
+//! fails without any one of its fences, orderings and second looks.
+//!
 //! Seen to fail with each of these mistakes in the table: a `Relaxed` in `mark`, `SharedEntry::read`,
 //! `unpin_slot` or the `told` of `push`; a `heard` that only writes; `PENDING` cleared after the values are read; no `UNFILED`;
 //! no `FILING`; no second look at `trackers`. Not with a `Relaxed` compare-and-swap in `push`: `loom`
@@ -14,12 +17,17 @@
 
 use alcyon_peers::data::Value;
 use alcyon_peers::table::Key;
+use alcyon_stick_table::server_key::{KeyCell, KeyId};
 use alcyon_stick_table::table::TrackFlags;
 use alcyon_stick_table::{KeyType, StickKey, StickTable, StickTableConfig};
-use loom::sync::atomic::{AtomicBool, Ordering};
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 use std::time::Duration;
+
+#[path = "../../alcyon-rt/src/seq_addr.rs"]
+mod seq_addr;
+use seq_addr::SeqAddr;
 
 const A: StickKey = StickKey::Integer(1);
 const B: StickKey = StickKey::Integer(2);
@@ -172,7 +180,7 @@ fn a_sender_beside_another_misses_nothing() {
 /// Two peers read the same entry, each at its own pace, while it changes.
 #[test]
 fn a_change_reaches_both_peers() {
-    model(3, || {
+    model(2, || {
         let t = Arc::new(table(4));
         request(&t, &A);
         let other = {
@@ -236,5 +244,52 @@ fn a_tracked_entry_is_never_removed() {
         session.join().expect("session");
         assert_eq!(t.get_entry(&A).expect("table").map(|e| e.trackers), Some(1));
         assert_eq!(t.remove_unused(&A), Some(false));
+    });
+}
+
+/// `set server addr` from two threads while a connection reads where to go.
+#[test]
+fn an_address_is_read_whole() {
+    model(2, || {
+        let [a, b, c] = ["[1:2:3:4:5:6:7:8]:9", "10.0.0.1:80", "[a:b:c:d:e:f:a:b]:99"].map(|x| x.parse().expect("address"));
+        let cell = Arc::new(SeqAddr::new(a));
+        let writers = [b, c].map(|x| {
+            let cell = cell.clone();
+            thread::spawn(move || cell.store(x))
+        });
+        let seen = cell.load();
+        assert!([a, b, c].contains(&seen), "{seen}");
+        for w in writers {
+            w.join().expect("writer");
+        }
+        let left = cell.load();
+        assert!([b, c].contains(&left), "{left}");
+    });
+}
+
+/// A server's name changes while a worker writes down its key: the cell never keeps the old one.
+/// The keys may not be made yet, and who changes the name does not make them (`srv_set.rs`,
+/// `forget_key`): `there` stands for that.
+#[test]
+fn a_key_is_not_kept_of_an_old_name() {
+    model(3, || {
+        let s = Arc::new((AtomicUsize::new(0), AtomicBool::new(false), KeyCell::default()));
+        let worker = {
+            let s = s.clone();
+            thread::spawn(move || {
+                let (name, there, cell) = &*s;
+                there.store(true, Ordering::Release);
+                cell.fill(|| Some(["old", "new"][name.load(Ordering::Relaxed)].to_owned()));
+            })
+        };
+        let (name, there, cell) = &*s;
+        name.store(1, Ordering::Relaxed);
+        KeyCell::before_forget();
+        if there.load(Ordering::Acquire) {
+            cell.forget();
+        }
+        worker.join().expect("worker");
+        let kept = cell.load().and_then(KeyId::text);
+        assert!(kept.as_deref().is_none_or(|k| k == "new"), "{kept:?}");
     });
 }

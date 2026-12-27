@@ -10,8 +10,10 @@
 //! uses it: the servers of a cluster come and go.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use crate::sync_types::{fence, AtomicU32};
 
 /// What `srvkey` has an entry keep of its server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +187,25 @@ impl KeyCell {
         if self.load().is_some() {
             self.swap(0);
         }
+    }
+
+    /// Holds what `text` says, unless that changes meanwhile.
+    pub fn fill(&self, mut text: impl FnMut() -> Option<String>) -> Option<KeyId> {
+        let now = text()?;
+        self.put(ServerKey::intern(&now));
+        fence(Ordering::SeqCst);
+        // One that changes meanwhile is written first and forgotten next: either it is seen here,
+        // or it is forgotten after this.
+        if text().as_ref() != Some(&now) {
+            self.forget();
+        }
+        self.load()
+    }
+
+    /// Between the writing of a new text and [`Self::forget`]: also where the cell is looked
+    /// for only then, and may not be there yet.
+    pub fn before_forget() {
+        fence(Ordering::SeqCst);
     }
 
     /// Uses none, for certain: whoever reads or changes this after sees what was written before,
