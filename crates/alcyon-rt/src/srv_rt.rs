@@ -648,6 +648,7 @@ mod dyn_cookie_tests {
         assert!(last.ends_with(&format!("-{RECOMPUTES}")), "the last recompute of some writer wins: {last}");
     }
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_slot_is_two_words() {
         assert_eq!(std::mem::size_of::<DynCookieSlot>(), 32);
@@ -705,6 +706,7 @@ mod name_tests {
 
     /// The 60,000-server memory bound (`request_allocations.rs`) has 0.4 MB of headroom: a
     /// slot is two words of name and two of link, and a third field would not fit.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn a_slot_is_four_words() {
         assert_eq!(std::mem::size_of::<NameSlot>(), 32);

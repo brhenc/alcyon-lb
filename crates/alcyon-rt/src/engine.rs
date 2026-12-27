@@ -25775,7 +25775,7 @@ fn wait_for_request_body<S: StreamSlot>(
         let avail = data.len() - head;
         let have = usize::try_from(n).unwrap_or(usize::MAX).min(avail);
         in_place = Some(have);
-        if n as usize <= avail || n == 0 { crate::txn::BodyProgress::Complete } else { crate::txn::BodyProgress::Partial }
+        if n <= avail as u64 { crate::txn::BodyProgress::Complete } else { crate::txn::BodyProgress::Partial }
     } else {
         note_request_body_copy();
         crate::txn::read_body(framing, &data[head..], &mut body)

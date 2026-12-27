@@ -171,7 +171,7 @@ mod tests {
     fn the_workers_share_a_sixteenth_of_the_budget() {
         assert_eq!(blocks_for(64 << 20, 1), 256);
         assert_eq!(blocks_for(64 << 20, 16), 16);
-        assert_eq!(blocks_for(4 << 30, 4), 256);
+        assert_eq!(blocks_for(3 << 30, 4), 256);
         assert_eq!(blocks_for(100, 0), 0);
     }
 }
