@@ -1213,9 +1213,19 @@ impl CliApplet {
             normalized = cli_words(cmd).join(" ");
             &normalized
         };
+        // HAProxy refuses a line whose only word is a payload start marker
+        // (`<<`) before any command lookup, whatever the level.
+        if Self::payload_without_command(cmd) {
+            self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
+            self.is_done = true;
+            return;
+        }
         if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
             // The expert check comes before the level check (src/cli.c:907), whatever the level.
             self.finish_err("This command is restricted to expert mode only.");
+        } else if self.level < CliLevel::required_for(cmd) && !crate::cli_unknown::is_recognized(cmd) {
+            // The command is looked up before its level is checked (`cli_parse_request`).
+            self.unknown_command(cmd);
         } else if self.level < CliLevel::required_for(cmd) {
             // `cli_parse_show_cafile` and its CRL twin fail without a word of their own.
             let shows = ["show ssl ca-file", "show ssl crl-file"].iter().any(|c| cmd.starts_with(c));
@@ -1764,11 +1774,6 @@ impl CliApplet {
             } else {
                 self.run_patref(cmd, None);
             }
-        } else if Self::payload_without_command(cmd) {
-            // The marker line has no command before it. `HAProxy` prints the error and
-            // closes without the trailing empty line, interactive mode or not (measured, T281).
-            self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
-            self.is_done = true;
         } else {
             self.unknown_command(cmd);
         }
