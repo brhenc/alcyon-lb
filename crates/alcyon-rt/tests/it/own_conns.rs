@@ -196,6 +196,21 @@ fn the_limit_is_max_session_srv_conns() {
     assert_eq!(made_and_open("max2", 3, "  max-session-srv-conns 2\n"), (16, 2));
     assert_eq!(made_and_open("max1", 1, "  max-session-srv-conns 1\n"), (1, 1));
     assert_eq!(made_and_open("max0", 1, "  max-session-srv-conns 0\n"), (42, 0));
+    // Taken from `defaults`, and a `listen`'s own.
+    for (name, defaults, section) in [("defaults", "  max-session-srv-conns 2\n", "frontend g\n"), ("listen", "", "listen g\n  max-session-srv-conns 2\n")] {
+        let (at, seen) = servers(3, false);
+        let bind = common::reserve_addr();
+        let front = format!(
+            "  default_backend b\ndefaults\n  mode http\n  timeout connect 5s\n  timeout client 9s\n  timeout server 9s\n{defaults}\
+             {section}  bind {bind}\n"
+        );
+        let mut p = start(name, &at, &front, NEVER);
+        p.2 = bind;
+        let mut c = Client::new(&p);
+        c.rounds(42);
+        wait_for("two are kept", || seen.open() == 2);
+        assert_eq!(seen.made(), 16, "{name}");
+    }
 }
 
 /// They are its own: another client opens its own, and they go when it goes.
@@ -225,6 +240,23 @@ fn one_the_server_closed_is_not_used() {
     let mut c = Client::new(&p);
     c.rounds(3);
     seen.close(0);
+    wait_for("it is gone", || p.private() == 2);
+    c.rounds(3);
+    assert_eq!(seen.made(), 4);
+}
+
+/// Nor is one the server wrote on without a request.
+#[test]
+fn one_the_server_wrote_on_is_not_used() {
+    let (at, seen) = servers(3, false);
+    let p = start("wrote", &at, "", NEVER);
+    let mut c = Client::new(&p);
+    c.rounds(3);
+    for (s, conn) in seen.open.lock().expect("lock").iter_mut() {
+        if *s == 0 {
+            conn.write_all(b"HTTP/1.1 408 Timeout\r\n\r\n").expect("write");
+        }
+    }
     wait_for("it is gone", || p.private() == 2);
     c.rounds(3);
     assert_eq!(seen.made(), 4);

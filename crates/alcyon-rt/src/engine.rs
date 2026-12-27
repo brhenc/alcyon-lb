@@ -1452,6 +1452,29 @@ mod shared_pool_tests {
         assert_eq!(idle_counts(idle_units(2, 0).wrapping_sub(idle_unit(true))), (1, 0));
     }
 
+    /// An event with nothing to read (a TLS session ticket) leaves a client's own idle
+    /// connection where it is; one with data ends it.
+    #[test]
+    fn an_event_on_an_own_connection_ends_it_only_with_data() {
+        use std::io::Write as _;
+        let cfg = alcyon_config::parse_str("defaults\n mode http\nlisten l\n bind 127.0.0.1:1\n server s 127.0.0.1:1\n").expect("parse");
+        let table = crate::table::Table::new(Engine::build_shared_state(&cfg).expect("build_shared_state").into_vec());
+        let mut w = IdlePools::with(1, true).worker(0);
+        let mut fds = crate::fdtab::FdTab::with_capacity(1024);
+        let (c, mut server) = alive();
+        let fd = c.fd.as_raw_fd();
+        let slot = w.own.add(TaskRef(1), key(), c, false).expect("a slot");
+        fds.insert(fd, FdState::Closed, Interest::READ);
+        fds.set_own(fd, slot);
+        w.own_event(&table, &mut fds, slot);
+        assert_eq!(w.own.count(TaskRef(1)), 1);
+        server.write_all(b"x").expect("write");
+        w.own_event(&table, &mut fds, slot);
+        assert!(w.own.is_empty());
+        // A second event of the same pass finds nothing.
+        w.own_event(&table, &mut fds, slot);
+    }
+
     /// What the sessions hold is added to the server's counts at a publish, by kind, also when
     /// a pass sees more servers than a worker notes.
     #[test]

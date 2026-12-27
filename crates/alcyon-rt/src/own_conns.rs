@@ -85,10 +85,8 @@ impl OwnConns {
     /// is no memory for one.
     pub fn add(&mut self, owner: TaskRef, key: IdleKey, conn: IdleConn, safe: bool) -> Result<u32, IdleConn> {
         let at = owner.0 as usize;
-        if owner.is_none() || (self.heads.len() <= at && self.heads.try_reserve(at + 1 - self.heads.len()).is_err()) {
-            return Err(conn);
-        }
-        if self.free.is_empty() && !alcyon_alloc::arena::grow_for_one(&mut self.entries, &mut self.free) {
+        let listed = !owner.is_none() && (self.heads.len() > at || self.heads.try_reserve(at + 1 - self.heads.len()).is_ok());
+        if !listed || (self.free.is_empty() && !alcyon_alloc::arena::grow_for_one(&mut self.entries, &mut self.free)) {
             OWN_CONN_POOL.failed();
             return Err(conn);
         }
