@@ -278,9 +278,12 @@ pub fn memmax_maxconn(megs: u32, maxconn: Option<u32>, sides: u64, bufsize: u64,
 /// one `HAProxy` computes from the file descriptor limit; counting starts from zero when it
 /// is configured.
 pub fn configure(maxconn: Option<u32>, fd_hard_limit: Option<u32>, listeners: usize, stats_socket: bool) {
-    let hard_nofile = {
-        let l = rustix::process::getrlimit(rustix::process::Resource::Nofile);
-        l.maximum
+    let hard_nofile = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    // macOS as installed says "unlimited" and refuses more than `kern.maxfilesperproc`.
+    #[cfg(target_os = "macos")]
+    let hard_nofile = match (hard_nofile, alcyon_mmsg::process::max_files_per_process()) {
+        (Some(limit), Some(most)) => Some(limit.min(most)),
+        (limit, most) => limit.or(most),
     };
     let v = maxconn.unwrap_or_else(|| ideal_maxconn(
         hard_nofile,

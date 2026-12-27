@@ -103,7 +103,9 @@ fn a_whole_request_and_a_reset_while_waiting_is_ch() {
 
 #[test]
 fn a_whole_request_and_a_fin_while_waiting_is_ch() {
-    assert_eq!(waiting_client(REQ, Leave::Fin).as_deref(), Some("CH 400 GET / HTTP/1.1"));
+    // On macOS a connect to the loopback address is still in progress when the end is seen.
+    let want = if cfg!(target_os = "macos") { "CC -1 GET / HTTP/1.1" } else { "CH 400 GET / HTTP/1.1" };
+    assert_eq!(waiting_client(REQ, Leave::Fin).as_deref(), Some(want));
 }
 
 #[test]

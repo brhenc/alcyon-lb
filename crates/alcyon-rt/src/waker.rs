@@ -10,14 +10,14 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 /// Readable from a [`Waker::wake`] until [`Waker::drain`].
 pub(crate) struct Waker {
     fd: OwnedFd,
-    #[cfg(target_os = "openbsd")]
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
     write: OwnedFd,
 }
 
 impl Waker {
     /// # Errors
     /// The descriptors cannot be made.
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
     pub(crate) fn new() -> io::Result<Self> {
         use rustix::event::{eventfd, EventfdFlags};
         Ok(Self { fd: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)? })
@@ -25,7 +25,7 @@ impl Waker {
 
     /// # Errors
     /// The descriptors cannot be made.
-    #[cfg(target_os = "openbsd")]
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
     pub(crate) fn new() -> io::Result<Self> {
         // `std::io::pipe` opens both ends close-on-exec.
         let (read, write) = std::io::pipe()?;
@@ -37,10 +37,10 @@ impl Waker {
 
     /// Makes [`Self::as_fd`] readable. A full pipe already is.
     pub(crate) fn wake(&self) {
-        #[cfg(not(target_os = "openbsd"))]
+        #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
         let _ = rustix::io::write(&self.fd, &1u64.to_ne_bytes());
         // One byte, so that the reads of 8 the pollers make take up to 8 wake-ups.
-        #[cfg(target_os = "openbsd")]
+        #[cfg(any(target_os = "openbsd", target_os = "macos"))]
         let _ = rustix::io::write(&self.write, &[1]);
     }
 

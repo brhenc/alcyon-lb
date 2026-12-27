@@ -5,7 +5,8 @@
 //! Listening sockets, one per thread via `SO_REUSEPORT`.
 
 use rustix::io::Errno;
-use rustix::net::{self, AddressFamily, SocketFlags, SocketType};
+use rustix::net::{self, AddressFamily, SocketType};
+use crate::sock::SocketFlags;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -146,7 +147,7 @@ fn apply_tuning(fd: &OwnedFd, tuning: &alcyon_config::ast::SocketTuning) {
         warn_if_refused("the MSS", alcyon_mmsg::set_tcp_maxseg(fd.as_fd(), mss.cast_signed()));
     }
     // `cc` is refused by the parser on OpenBSD.
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
     if let Some(algo) = &tuning.congestion {
         warn_if_refused("the congestion control", net::sockopt::set_tcp_congestion(fd, algo));
     }
@@ -263,7 +264,7 @@ impl Listener {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
         };
-        let fd = net::socket_with(
+        let fd = crate::sock::socket_with(
             family,
             SocketType::STREAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -386,7 +387,7 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        let listening = net::sockopt::get_socket_acceptconn(&fd)?;
+        let listening = crate::sock::get_socket_acceptconn(&fd)?;
         if !listening {
             return Err(bad("not listening"));
         }
@@ -519,7 +520,7 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        if !crate::sock::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
         if !crate::raw::is_unix(fd.as_fd())? {
@@ -572,7 +573,7 @@ impl Listener {
         if net::sockopt::get_socket_type(&fd)? != SocketType::STREAM {
             return Err(bad("not a stream socket"));
         }
-        if !net::sockopt::get_socket_acceptconn(&fd)? {
+        if !crate::sock::get_socket_acceptconn(&fd)? {
             return Err(bad("not listening"));
         }
         if !crate::raw::is_unix(fd.as_fd())? {
@@ -728,7 +729,7 @@ impl Listener {
     /// still ready, so the caller must stop polling it for a while (`HAProxy`'s
     /// `CO_AC_PAUSE`) rather than call again at once (T237).
     pub fn accept(&self) -> io::Result<Option<(OwnedFd, SocketAddr)>> {
-        match net::acceptfrom_with(
+        match crate::sock::acceptfrom_with(
             self.fd.as_fd(),
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
@@ -798,7 +799,7 @@ impl Listener {
     /// # Errors
     /// Same pause-worthy error semantics as [`Listener::accept`].
     pub fn accept_unix(&self) -> io::Result<Option<OwnedFd>> {
-        match net::accept_with(
+        match crate::sock::accept_with(
             self.fd.as_fd(),
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
         ) {
@@ -906,14 +907,14 @@ pub fn bind_unix_listener_with_opts(
     let backname = sibling("bak");
     unlink_previous(&tempname)?;
     unlink_previous(&backname)?;
-    match std::fs::hard_link(path, &backname) {
+    match preserve_link(path, &backname) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         res => {
             unix_step(UNIX_PRESERVE_FAILED, res)?;
             unlink_previous(&backname)?;
         }
     }
-    let fd = net::socket_with(
+    let fd = crate::sock::socket_with(
         AddressFamily::UNIX,
         SocketType::STREAM,
         SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
@@ -927,6 +928,15 @@ pub fn bind_unix_listener_with_opts(
     unix_step(UNIX_SWITCH_FAILED, std::fs::rename(&tempname, path))?;
     cleanup.1 = false;
     Ok(std::os::unix::net::UnixListener::from(fd))
+}
+
+/// `link(2)`, which follows a symbolic link on macOS and not on the other systems. The standard
+/// library's call follows none, and macOS refuses to make a second name for a symbolic link.
+fn preserve_link(path: &Path, backname: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return Ok(rustix::fs::linkat(rustix::fs::CWD, path, rustix::fs::CWD, backname, rustix::fs::AtFlags::SYMLINK_FOLLOW)?);
+    #[cfg(not(target_os = "macos"))]
+    std::fs::hard_link(path, backname)
 }
 
 /// Applies the requested ownership and permissions to a UNIX socket file.
@@ -1074,7 +1084,7 @@ mod tests {
 
     #[test]
     fn adopt_refuses_a_socket_that_is_not_listening() {
-        let fd = net::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)
+        let fd = crate::sock::socket_with(AddressFamily::INET, SocketType::STREAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let err = Listener::adopt(fd, loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
         assert!(err.to_string().contains("not listening"), "{err}");
@@ -1090,7 +1100,7 @@ mod tests {
 
     #[test]
     fn adopt_refuses_a_datagram_socket() {
-        let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
+        let fd = crate::sock::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let err = Listener::adopt(fd, loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
         assert!(err.to_string().contains("not a stream socket"), "{err}");
@@ -1102,7 +1112,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_key_the_kernel_refuses_fails_the_bind() {
-        let udp = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
+        let udp = crate::sock::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
             .expect("socket");
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let err = bind_md5sig(&udp, addr, "secret").err().expect("the kernel must refuse the key");
@@ -1157,7 +1167,7 @@ mod tests {
         std::fs::write(&reg, b"keep-me").expect("write");
         let link = dir.path().join("link");
         symlink(&reg, &link).expect("symlink");
-        assert!(Listener::bind_unix(&link, 16, 0).is_ok());
+        Listener::bind_unix(&link, 16, 0).expect("a symlink is replaced");
         assert_eq!(std::fs::read(&reg).expect("read"), b"keep-me");
 
         let replaced_file = dir.path().join("replaced");
@@ -1179,7 +1189,7 @@ mod tests {
 
         // accept_unix propagates kernel errors on an unlistening descriptor.
         let unlistening = Listener {
-            fd: net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)
+            fd: crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)
                 .expect("unlistening unix"),
             addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             unix_path: Some(Box::new(sock.clone())),
@@ -1215,9 +1225,9 @@ mod tests {
         assert!(err.to_string().contains("name too long"), "{err}");
 
         // adopt_unix refuses datagram, non-listening, and inet sockets.
-        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        let dgram = crate::sock::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
         assert!(Listener::adopt_unix(dgram, &sock, 16, 0).is_err());
-        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        let idle_ux = crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
         assert!(Listener::adopt_unix(idle_ux, &sock, 16, 0).is_err());
         let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
         let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");
@@ -1275,9 +1285,9 @@ mod tests {
         drop(p);
 
         // adopt_abstract refuses datagram, non-listening, and inet sockets.
-        let dgram = net::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
+        let dgram = crate::sock::socket_with(AddressFamily::UNIX, SocketType::DGRAM, SocketFlags::CLOEXEC, None).expect("dgram");
         assert!(Listener::adopt_abstract(dgram, &name, 16, 0).is_err());
-        let idle_ux = net::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
+        let idle_ux = crate::sock::socket_with(AddressFamily::UNIX, SocketType::STREAM, SocketFlags::CLOEXEC, None).expect("ux");
         assert!(Listener::adopt_abstract(idle_ux, &name, 16, 0).is_err());
         let tcp = Listener::bind(loopback0(), 16, 0).expect("tcp");
         let tcp_dup = tcp.borrowed_fd().try_clone_to_owned().expect("dup tcp");

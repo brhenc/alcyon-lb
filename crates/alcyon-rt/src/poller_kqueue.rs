@@ -79,7 +79,8 @@ impl Poller {
         self.waits.get()
     }
 
-    /// Whether `fd` has a filter in this queue (`EV_ENABLE` answers `ENOENT` when not).
+    /// Whether `fd` has a filter in this queue (`EV_ENABLE` answers `ENOENT` when not. macOS
+    /// answers 0 for any descriptor: the tests that ask this are ignored there).
     #[cfg(test)]
     pub(crate) fn is_registered(&self, fd: BorrowedFd<'_>) -> bool {
         let raw = fd.as_raw_fd();

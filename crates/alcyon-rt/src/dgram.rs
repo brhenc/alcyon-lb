@@ -4,7 +4,8 @@
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd, AsFd};
-use rustix::net::{AddressFamily, SocketType, SocketFlags, bind_any};
+use rustix::net::{AddressFamily, SocketType, bind_any};
+use crate::sock::SocketFlags;
 
 use crate::raw::to_any;
 
@@ -21,7 +22,7 @@ impl DgramSocket {
             SocketAddr::V4(_) => AddressFamily::INET,
             SocketAddr::V6(_) => AddressFamily::INET6,
         };
-        let fd = rustix::net::socket_with(
+        let fd = crate::sock::socket_with(
             family,
             SocketType::DGRAM,
             SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,

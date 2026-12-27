@@ -125,7 +125,11 @@ fn read_head(s: &mut TcpStream) -> String {
 /// What comes until the peer closes.
 fn rest(s: &mut TcpStream) -> Vec<u8> {
     let mut out = Vec::new();
-    s.read_to_end(&mut out).expect("the end of the connection");
+    match s.read_to_end(&mut out) {
+        // The proxy ends its side and resets: Linux tells the reader of the end alone.
+        Err(e) if cfg!(not(target_os = "linux")) && e.kind() == std::io::ErrorKind::ConnectionReset => {}
+        end => drop(end.expect("the end of the connection")),
+    }
     out
 }
 

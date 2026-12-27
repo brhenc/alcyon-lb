@@ -14,13 +14,13 @@ use std::net::{SocketAddr, Ipv4Addr, Ipv6Addr, IpAddr};
 mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 mod bsd;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 pub use bsd::*;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 pub mod kqueue;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 pub mod process;
 
 pub struct RecvMsg<'a> {

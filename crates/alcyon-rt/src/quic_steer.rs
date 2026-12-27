@@ -45,10 +45,10 @@ type Lane = Arc<Mutex<VecDeque<Steered>>>;
 pub struct Steering {
     key: Arc<CidKey>,
     /// Picks the worker of a new connection by its client's address ([`Self::first_worker`]).
-    #[cfg(any(target_os = "openbsd", test))]
+    #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
     by_src: std::hash::RandomState,
     /// The workers that joined, whom new connections are spread over.
-    #[cfg(any(target_os = "openbsd", test))]
+    #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
     joined: RwLock<Vec<u16>>,
     lanes: RwLock<Vec<Lane>>,
 }
@@ -68,9 +68,9 @@ impl Steering {
         } else {
             let s = Arc::new(Self {
                 key: Arc::new(new_key()?),
-                #[cfg(any(target_os = "openbsd", test))]
+                #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
                 by_src: std::hash::RandomState::new(),
-                #[cfg(any(target_os = "openbsd", test))]
+                #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
                 joined: RwLock::default(),
                 lanes: RwLock::default(),
             });
@@ -82,7 +82,7 @@ impl Steering {
             lanes.resize_with(worker + 1, Lane::default);
         }
         drop(lanes);
-        #[cfg(any(target_os = "openbsd", test))]
+        #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
         if let Ok(w) = u16::try_from(worker) {
             let mut joined = s.joined.write().unwrap_or_else(PoisonError::into_inner);
             if !joined.contains(&w) {
@@ -102,7 +102,7 @@ impl Steering {
     /// what `SO_REUSEPORT` does elsewhere is done here: the same worker for the same client
     /// address, by a hash nobody outside can steer. `None` for a short header (its ID names the
     /// worker) and for an ID of ours.
-    #[cfg(any(target_os = "openbsd", test))]
+    #[cfg(any(target_os = "openbsd", target_os = "macos", test))]
     pub fn first_worker(&self, src: SocketAddr, datagram: &[u8]) -> Option<u16> {
         use std::hash::BuildHasher;
         if datagram.first()? & 0x80 == 0 {

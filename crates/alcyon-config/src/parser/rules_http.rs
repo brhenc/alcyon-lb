@@ -1153,6 +1153,7 @@ fn parse_http_req_rule_at(
             cond,
         });
     } else if act_str == "set-fc-mark" || act_str == "set-mark" {
+        super::platform::mark_action(act_token)?;
         // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
         return Ok(HttpReqRule {
@@ -1160,6 +1161,7 @@ fn parse_http_req_rule_at(
             cond,
         });
     } else if act_str == "set-bc-mark" {
+        super::platform::mark_action(act_token)?;
         let (expr, cond) = parse_tos_mark_arg("http-request", tokens, act_token, false)?;
         return Ok(HttpReqRule {
             action: HttpReqAction::SetBcMark { expr },
@@ -1799,6 +1801,7 @@ fn parse_http_res_rule_at(
             cond,
         });
     } else if act_str == "set-fc-mark" || act_str == "set-mark" {
+        super::platform::mark_action(act_token)?;
         // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
         let (expr, cond) = parse_tos_mark_arg("http-response", tokens, act_token, false)?;
         return Ok(HttpResRule {

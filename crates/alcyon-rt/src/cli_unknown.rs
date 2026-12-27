@@ -22,12 +22,13 @@ struct Kw {
     words: Vec<&'static str>,
 }
 
+/// The commands of `cli_usage.txt`, in the order they register.
 fn table() -> Vec<Kw> {
     include_str!("cli_usage.txt")
         .lines()
         .map(|usage| {
-            // The name is the words before the first argument (`[..]`, `<..>`, `{..}`, `(..)`) or the
-            // `:` that starts the description.
+            // The name is the words before the first argument (`[..]`, `<..>`,
+            // `{..}`, `(..)`) or the `:` that starts the description.
             let words = usage
                 .split_whitespace()
                 .take_while(|w| *w != ":" && !w.starts_with(['[', '<', '{', '(', '@']))
@@ -36,6 +37,20 @@ fn table() -> Vec<Kw> {
             Kw { usage, words }
         })
         .collect()
+}
+
+/// What the socket answers although the usage list has no line for it.
+const UNLISTED: [&str; 9] = [
+    "_getsocks", "expert-mode", "experimental-mode", "mcli-debug-mode", "set var", "debug dev", "shutdown session backend",
+    "set ssl crypto-provider", "show ssl crypto-provider",
+];
+
+/// Whether `cmd` names a command: what a level that may not run it is told, `Permission
+/// denied` or the list of commands. Never asked for a command the level may run.
+pub fn is_recognized(cmd: &str) -> bool {
+    let args: Vec<&str> = cmd.split_whitespace().collect();
+    UNLISTED.iter().any(|c| c.split(' ').eq(args.iter().copied().take(c.split(' ').count())))
+        || table().iter().any(|kw| !kw.words.is_empty() && args.starts_with(&kw.words))
 }
 
 /// The heading `help` prints (`cli_gen_usage_msg` with `ishelp` set).

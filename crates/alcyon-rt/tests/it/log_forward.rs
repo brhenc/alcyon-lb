@@ -554,7 +554,7 @@ fn a_ring_whose_server_is_not_up_yet_delivers_when_it_is() {
     use rustix::net::{AddressFamily, SocketAddrAny, SocketType};
     // CLOEXEC: an alcyon another test spawns while this is open would inherit it, and a high inherited
     // descriptor raises the ceiling `maxsock_limit` measures.
-    let sock = rustix::net::socket_with(AddressFamily::INET, SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None).expect("socket");
+    let sock = crate::common::socket(AddressFamily::INET, SocketType::STREAM).expect("socket");
     rustix::net::bind_v4(&sock, &std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind");
     let Ok(SocketAddrAny::V4(addr)) = rustix::net::getsockname(&sock) else { panic!("an IPv4 address") };
     let port = addr.port();
@@ -661,7 +661,8 @@ fn a_tcp_line_or_frame_longer_than_the_buffer_closes_the_connection() {
     let tcp = start_on("t", |p| format!("log-forward fwd_cap\n  bind 127.0.0.1:{}\n  log 127.0.0.1:{cp} local0\n", p[0]))[0];
     // Closed means the read ends at once with 0 bytes or a reset, not by our timeout.
     let closed = |c: &mut TcpStream| {
-        c.set_read_timeout(Some(Duration::from_secs(15))).expect("timeout");
+        // Refused on macOS when the proxy has closed already: the read then ends at once.
+        let _ = c.set_read_timeout(Some(Duration::from_secs(15)));
         let mut b = [0u8; 16];
         match c.read(&mut b) {
             Ok(n) => n == 0,

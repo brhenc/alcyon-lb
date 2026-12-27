@@ -325,23 +325,33 @@ fn backend(resp: &'static [u8], got: Arc<Mutex<Vec<String>>>) -> SocketAddr {
     backend_counted(resp, got, Arc::new(AtomicUsize::new(0)))
 }
 
-/// [`backend`], counting in `conns` the connections it accepts.
+/// [`backend`], counting in `conns` the connections that bring a byte: another test's proxy or
+/// probe can still try a port this server was given.
 fn backend_counted(resp: &'static [u8], got: Arc<Mutex<Vec<String>>>, conns: Arc<AtomicUsize>) -> SocketAddr {
     let ls = TcpListener::bind("127.0.0.1:0").expect("bind backend");
     let addr = ls.local_addr().expect("backend addr");
     thread::spawn(move || {
         for c in ls.incoming() {
             let Ok(mut c) = c else { return };
-            conns.fetch_add(1, Ordering::SeqCst);
-            let got = Arc::clone(&got);
+            let (got, conns) = (Arc::clone(&got), Arc::clone(&conns));
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 16384];
+                let mut counted = false;
                 loop {
                     let n = match c.read(&mut chunk) {
-                        Ok(0) | Err(_) => return,
+                        Ok(0) | Err(_) => {
+                            if !counted {
+                                eprintln!("a connection from {:?} brought no request", c.peer_addr());
+                            }
+                            return;
+                        }
                         Ok(n) => n,
                     };
+                    if !counted {
+                        counted = true;
+                        conns.fetch_add(1, Ordering::SeqCst);
+                    }
                     buf.extend_from_slice(&chunk[..n]);
                     while let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let head = String::from_utf8_lossy(&buf[..at]).into_owned();

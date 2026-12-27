@@ -8360,6 +8360,7 @@ mod tests {
 
     /// `TrackedSc` is a single cold pointer (8 bytes on 64-bit, E3-2); `TrackedScInner` is
     /// three inline slots wide, and the mask of the slots the current request took.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn tracked_sc_is_cold_pointer_wide() {
         assert_eq!(std::mem::size_of::<super::TrackedSc>(), std::mem::size_of::<usize>());

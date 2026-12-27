@@ -105,7 +105,8 @@ fn show_info_maxconn_reached() {
 
     for _ in 0..3 {
         let mut s = connect(r);
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        // Refused on macOS when the proxy has closed already.
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = s.read(&mut [0u8; 16]);
     }
     std::thread::sleep(Duration::from_millis(200));

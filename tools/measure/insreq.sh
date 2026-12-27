@@ -92,22 +92,29 @@ taskset -c "$CPU_P,$CPU_C,$CPU_B" true 2>/dev/null || {
   exit 1
 }
 port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
-FE=$(port); BE=$(port); TP=$(port)
 CFG=$OUT/$LABEL.cfg
 CRT=${ALCYON_MEASURE_CRT:-$OUT/insreq-cert.pem}
 if grep -q @CRT@ "$BODY" && [ ! -s "$CRT" ]; then
   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$CRT.key" -out "$CRT.crt" \
     -subj /CN=localhost -days 30 >/dev/null 2>&1 && cat "$CRT.crt" "$CRT.key" > "$CRT" || exit 1
 fi
-sed -e "s/@FE@/$FE/g; s/@BE@/$BE/g; s/@TP@/$TP/g; s#@CRT@#$CRT#g" "$BODY" > "$CFG" || exit 1
-taskset -c "$CPU_B" "$BENCH" backend "$BE" >/dev/null 2>&1 & BEPID=$!
-# T639: wait for the backend's port the way the proxy's is waited for below, so a backend
-# that never listens fails here, not after the warm-up ab has waited forever.
-BEUP=0
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$BE") 2>/dev/null && { BEUP=1; break; }; kill -0 "$BEPID" 2>/dev/null || break; sleep 0.1; done
-[ "$BEUP" = 1 ] || { echo "insreq.sh: backend did not start: $BENCH" >&2; kill "$BEPID" 2>/dev/null; exit 1; }
-taskset -c "$CPU_P" "$BIN" -f "$CFG" > "$OUT/$LABEL.proxy.log" 2>&1 & P=$!
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/"$FE") 2>/dev/null && break; kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
+# Whether process $1 listens on port $2. A connect alone is not enough: the port may be another program's.
+listens() { ss -Hltnp "sport = :$2" | grep -q "pid=$1,"; }
+wait_listens() { for _ in $(seq 1 50); do listens "$1" "$2" && return 0; kill -0 "$1" 2>/dev/null || return 1; sleep 0.1; done; return 1; }
+# Starts the backend and the proxy on free ports. `port` closes the port it found, so another
+# program (a test suite) may take it before the bind: 1 = something did not start.
+start() {
+  FE=$(port); BE=$(port); TP=$(port)
+  sed -e "s/@FE@/$FE/g; s/@BE@/$BE/g; s/@TP@/$TP/g; s#@CRT@#$CRT#g" "$BODY" > "$CFG" || exit 1
+  taskset -c "$CPU_B" "$BENCH" backend "$BE" >/dev/null 2>&1 & BEPID=$!
+  # T639: a backend that never listens fails here, not after the warm-up ab has waited forever.
+  wait_listens "$BEPID" "$BE" || { WHY="backend did not start: $BENCH"; kill "$BEPID" 2>/dev/null; return 1; }
+  taskset -c "$CPU_P" "$BIN" -f "$CFG" > "$OUT/$LABEL.proxy.log" 2>&1 & P=$!
+  wait_listens "$P" "$FE" && return 0
+  WHY="the proxy did not start: $BIN: $(tail -n 3 "$OUT/$LABEL.proxy.log")"
+  kill "$P" "$BEPID" 2>/dev/null; return 1
+}
+start || start || start || { echo "insreq.sh: $WHY" >&2; exit 1; }
 client() {
   case $CL in
     mb50) taskset -c "$CPU_C" "$BENCH" fixed 127.0.0.1:"$FE" 50 "$1" ;;

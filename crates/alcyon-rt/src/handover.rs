@@ -266,7 +266,7 @@ pub fn fetch(sock: &Path) -> io::Result<Fetched> {
             &stream,
             &mut [IoSliceMut::new(&mut buf)],
             &mut control,
-            RecvFlags::CMSG_CLOEXEC,
+            crate::sock::CMSG_CLOEXEC,
         )?;
         for msg in control.drain() {
             if let RecvAncillaryMessage::ScmRights(rights) = msg {
