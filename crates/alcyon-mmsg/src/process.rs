@@ -2,13 +2,45 @@
 // Derived from HAProxy src/clock.c.
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! What Linux reads from `/proc`, on the BSDs: a thread's CPU clock, read from any thread, and
+//! What Linux reads from `/proc`, on the BSDs and macOS: a thread's CPU clock, read from any thread, and
 //! the open descriptors, the host's name.
 
 /// The CPU time one thread of this process has used. Reading it once the thread is gone fails
 /// or reads another thread's clock; it is never unsound.
+#[cfg(not(target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadClock(libc::clockid_t);
+
+/// The CPU time one thread of this process has used, asked for by its Mach port. The port
+/// belongs to the thread; once that is gone the read fails.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadClock(libc::mach_port_t);
+
+#[cfg(target_os = "macos")]
+impl ThreadClock {
+    /// The calling thread's clock.
+    #[must_use]
+    pub fn of_this_thread() -> Option<Self> {
+        // SAFETY: `pthread_self` is a live thread; no reference is taken on the port.
+        Some(Self(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }))
+    }
+
+    /// Nanoseconds of CPU used so far, user and system.
+    #[must_use]
+    pub fn cpu_ns(&self) -> Option<u64> {
+        // SAFETY: `thread_basic_info` is a C struct of integers, all zero is valid.
+        let mut info: libc::thread_basic_info = unsafe { std::mem::zeroed() };
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` is as long as `count` says; a port that names no thread is an error.
+        let ret = unsafe { libc::thread_info(self.0, libc::THREAD_BASIC_INFO as libc::thread_flavor_t, (&raw mut info).cast(), &raw mut count) };
+        if ret != libc::KERN_SUCCESS {
+            return None;
+        }
+        let us = |t: libc::time_value_t| Some(u64::try_from(t.seconds).ok()? * 1_000_000 + u64::try_from(t.microseconds).ok()?);
+        Some((us(info.user_time)? + us(info.system_time)?) * 1000)
+    }
+}
 
 #[cfg(target_os = "openbsd")]
 extern "C" {
@@ -18,6 +50,7 @@ extern "C" {
 #[cfg(target_os = "freebsd")]
 use libc::pthread_getcpuclockid;
 
+#[cfg(not(target_os = "macos"))]
 impl ThreadClock {
     /// The calling thread's clock.
     #[must_use]
@@ -51,6 +84,35 @@ pub fn hostname() -> Option<String> {
     }
     let name = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?;
     name.to_str().ok().map(str::to_string)
+}
+
+/// `kern.maxfilesperproc`: the most open files the kernel lets one process ask for, whatever
+/// its hard limit says.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn max_files_per_process() -> Option<u64> {
+    let mut most: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is a C string, and `most` is live and writable for the `len` bytes given.
+    let ret = unsafe { libc::sysctlbyname(c"kern.maxfilesperproc".as_ptr(), (&raw mut most).cast(), &raw mut len, std::ptr::null_mut(), 0) };
+    if ret != 0 {
+        return None;
+    }
+    u64::try_from(most).ok()
+}
+
+/// `setgroups(0, NULL)`, when the process has supplementary groups.
+///
+/// # Errors
+/// The kernel's refusal.
+#[cfg(target_os = "macos")]
+pub fn drop_supplementary_groups() -> std::io::Result<()> {
+    // SAFETY: with a count of 0 `getgroups` only counts, and `setgroups` reads nothing.
+    let refused = unsafe { libc::getgroups(0, std::ptr::null_mut()) > 0 && libc::setgroups(0, std::ptr::null()) != 0 };
+    if refused {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Closed descriptors in a row after which [`open_fds`] stops.

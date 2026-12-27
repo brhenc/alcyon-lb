@@ -209,7 +209,8 @@ fn bind_maxconn_counts_the_listener_of_a_thread_group() {
     send(&mut c1, "GET /1 ");
     thread::sleep(Duration::from_millis(300));
 
-    let mut others: Vec<TcpStream> = (0..2)
+    // macOS takes one waiting connection with a backlog of 1.
+    let mut others: Vec<TcpStream> = (0..if cfg!(target_os = "macos") { 1 } else { 2 })
         .map(|_| {
             let mut c = connect(p1);
             send(&mut c, "GET /2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
@@ -225,7 +226,7 @@ fn bind_maxconn_counts_the_listener_of_a_thread_group() {
             answered += 1;
         }
     }
-    assert_eq!(answered, 0, "{answered} of 2 connections were served while c1 held the only slot");
+    assert_eq!(answered, 0, "{answered} of the waiting connections were served while c1 held the only slot");
 
     // c1 closes: the pending connections are then served one at a time.
     drop(c1);

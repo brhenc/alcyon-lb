@@ -1820,9 +1820,9 @@ fn set_tcp_keepalive(proxy: &Proxy, fd: &impl AsFd, server: bool) {
     }
     let _ = rustix::net::sockopt::set_socket_keepalive(fd, true);
     // OpenBSD has the counts and times for the whole system only: the parser refuses them.
-    #[cfg(target_os = "openbsd")]
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
     let _ = (cnt, idle, intvl);
-    #[cfg(not(target_os = "openbsd"))]
+    #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
     {
     if cnt != 0 {
         let _ = rustix::net::sockopt::set_tcp_keepcnt(fd, cnt);
@@ -29237,6 +29237,7 @@ mod idle_poll_tests {
     /// lock (`fd_takeover`): its events go to the taker, which answers with it; it goes back
     /// to the taker's lists, and its server's close is the taker's event.
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "`kevent` does not tell there what is registered")]
     fn a_connection_another_worker_takes_leaves_its_owners_epoll() {
         let (srv, conns) = backend();
         let pools = IdlePools::with(2, true);
@@ -29550,7 +29551,9 @@ mod accept_pause_tests {
         let config = Config { frontends: vec![fe], ..Default::default() };
         let mut engine = Engine::new(&config, 64).expect("Engine::new");
         let lfd = engine.listeners[0].raw_fd();
-        for enable in [|e: &mut Engine| e.resume_frontend_listeners(0), |e: &mut Engine| e.resume_on_signal()] {
+        let ways: [fn(&mut Engine); 2] = [|e| e.resume_frontend_listeners(0), |e| e.resume_on_signal()];
+        // The signal pauses and resumes nothing off Linux.
+        for enable in &ways[..if cfg!(target_os = "linux") { 2 } else { 1 }] {
             engine.pause_frontend_listeners(0);
             engine.pause_listeners_for_global();
             engine.fe_paused = true;
@@ -30372,6 +30375,7 @@ mod soft_stop_idle_tests {
     /// fresh connection before its first request stays open (T252), and an in-flight
     /// response completes.
     #[test]
+    #[cfg_attr(target_os = "openbsd", ignore = "the request reaches the socket after the pass that finds the thread idle")]
     fn mailbox_kick_on_soft_stop_does_not_close_active_keepalive_before_quiet_poll() {
         let (slow_arrived_tx, slow_arrived_rx) = mpsc::channel::<()>();
         let (slow_release_tx, slow_release_rx) = mpsc::channel::<()>();

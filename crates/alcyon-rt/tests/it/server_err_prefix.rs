@@ -101,7 +101,9 @@ fn a_server_line_is_refused_in_haproxys_words() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("cfg.txt").display().to_string();
     let mut wrong = String::new();
-    for (lines, want) in ROWS {
+    // `tcp-ut`, `tfo` and `cc` are refused as words where the system has no such option.
+    let rows = ROWS.iter().filter(|(lines, _)| cfg!(target_os = "linux") || ![":1 tcp-ut", ":1 tfo", ":1 cc"].iter().any(|w| lines.contains(w)));
+    for (lines, want) in rows {
         let (code, err) = check(dir.path(), &format!("backend b\n timeout connect 1s\n timeout server 1s\n {}\n", lines.replace('|', "\n ")));
         let alerts: Vec<&str> = err.lines().filter(|l| l.contains("[ALERT]")).filter_map(|l| l.split_once(") : ").map(|(_, t)| t)).collect();
         let (line, text) = want.split_once(' ').unwrap();

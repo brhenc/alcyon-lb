@@ -109,12 +109,13 @@ impl CliListener {
     /// # Errors
     /// Socket creation, bind or listen failure.
     pub fn bind_tcp(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
-        use rustix::net::{AddressFamily, SocketFlags, SocketType};
+        use rustix::net::{AddressFamily, SocketType};
+        use crate::sock::SocketFlags;
         let fd: OwnedFd = if let Some(fd) = crate::handover::take_inherited(0, addr).pop() {
             fd
         } else {
             let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-            let fd = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
+            let fd = crate::sock::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC | SocketFlags::NONBLOCK, None)?;
             rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
             rustix::net::sockopt::set_socket_reuseport(&fd, true)?;
             #[cfg(not(target_os = "linux"))]

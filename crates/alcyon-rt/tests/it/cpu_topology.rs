@@ -263,6 +263,7 @@ fn one_thread_per_core_is_spread_over_the_caches() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the affinity from /proc")]
 fn a_thread_is_bound_and_stays_when_there_is_nothing_to_do() {
     let on = || common_allowed(Path::new("/proc/thread-self/status"));
     let (boot, _) = started_on();
@@ -369,6 +370,7 @@ fn sets(pid: u32) -> BTreeSet<String> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the affinity from /proc")]
 fn cpu_map_binds_the_running_threads() {
     let Some((a, b)) = two_cpus() else { return };
     running(&format!("nbthread 2;cpu-map 1/1 {a};cpu-map 1/2 {b}"), |pid, sock| {
@@ -387,6 +389,7 @@ fn seventy_threads_in_three_groups_serve() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "runs the proxy under `taskset`")]
 fn a_check_shows_the_plan_and_its_messages() {
     let Some((a, b)) = two_cpus() else { return };
     let (out, err) = check("nbthread 2;cpu-policy performance");
@@ -410,6 +413,7 @@ fn a_check_shows_the_plan_and_its_messages() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "runs the proxy under `taskset`")]
 fn a_no_that_global_refuses_ends_like_every_error() {
     let (out, err) = check("no cpu-policy");
     assert_eq!(out.status.code(), Some(1));

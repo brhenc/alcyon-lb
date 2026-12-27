@@ -453,6 +453,7 @@ fn buffers_another_thread_gave_back_serve_this_thread() {
 /// and B's gets one of the three left. Before, those stayed in A's cache, which A had not been
 /// asked for while it had a waiter itself, until a stream of A's gave another one back (T751).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "looks in /proc whether every thread stands still")]
 fn buffers_left_by_the_waiters_of_one_thread_serve_the_other() {
     let p = start_two_threads();
     let (mut a, b) = split_threads_n(&p, 9);
@@ -476,6 +477,7 @@ fn buffers_left_by_the_waiters_of_one_thread_serve_the_other() {
 /// One of A's holders leaves, and A's waiter with it, reset, before it can take the buffer it is
 /// woken for: B's waiter gets it (T751).
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "looks in /proc whether every thread stands still")]
 fn a_buffer_offered_to_a_stream_that_ends_serves_the_other_thread() {
     let p = start_two_threads();
     let (mut a, b) = split_threads_n(&p, 9);

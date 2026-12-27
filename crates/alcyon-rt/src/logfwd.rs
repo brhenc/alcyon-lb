@@ -186,11 +186,12 @@ fn accept_failed(e: &io::Error) {
 /// without `-x` (`-sf` alone) can bind beside the old one. Each is exposed for the next
 /// reload.
 pub(crate) fn sockets(kind: Kind, addr: SocketAddr, backlog: i32) -> io::Result<Vec<OwnedFd>> {
-    use rustix::net::{self as net, sockopt, AddressFamily, SocketFlags, SocketType};
+    use rustix::net::{self as net, sockopt, AddressFamily, SocketType};
+    use crate::sock::SocketFlags;
     let want = if kind == Kind::Udp { SocketType::DGRAM } else { SocketType::STREAM };
     sockets_or(kind, addr, || {
         let family = if addr.is_ipv4() { AddressFamily::INET } else { AddressFamily::INET6 };
-        let fd = net::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
+        let fd = crate::sock::socket_with(family, want, SocketFlags::CLOEXEC, None)?;
         sockopt::set_socket_reuseaddr(&fd, true)?;
         sockopt::set_socket_reuseport(&fd, true)?;
         #[cfg(not(target_os = "linux"))]
@@ -211,7 +212,7 @@ pub(crate) fn sockets_or(kind: Kind, addr: SocketAddr, bind: impl FnOnce() -> io
         .into_iter()
         .filter(|fd| {
             sockopt::get_socket_type(fd).is_ok_and(|t| t == want)
-                && (kind == Kind::Udp || sockopt::get_socket_acceptconn(fd).unwrap_or(false))
+                && (kind == Kind::Udp || crate::sock::get_socket_acceptconn(fd).unwrap_or(false))
                 && local_addr(fd) == Some(addr)
         })
         .collect();

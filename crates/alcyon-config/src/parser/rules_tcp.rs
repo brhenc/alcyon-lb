@@ -109,6 +109,7 @@ fn parse_tcp_req_connection_at(
             return Ok(TcpReqConnRule { action: TcpReqConnAction::SetFcTos { expr }, cond });
         }
         "set-fc-mark" | "set-mark" => {
+            super::platform::mark_action(act_tok)?;
             // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
             let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
             if expr.is_empty() {
@@ -334,6 +335,7 @@ fn parse_tcp_req_session_at(
                 return Ok(TcpReqSessionRule { action: TcpReqSessionAction::SetFcTos { expr }, cond });
             }
             "set-fc-mark" | "set-mark" => {
+                super::platform::mark_action(act_tok)?;
                 // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
@@ -665,6 +667,7 @@ fn parse_tcp_req_content_at(
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetFcTos { expr }, cond });
             }
             "set-fc-mark" | "set-mark" => {
+                super::platform::mark_action(act_tok)?;
                 // `set-mark` is the deprecated name of `set-fc-mark` (see HAProxy tcp_act.c).
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
@@ -686,6 +689,7 @@ fn parse_tcp_req_content_at(
                 return Ok(TcpReqContentRule { action: TcpReqContentAction::SetBcTos { expr }, cond });
             }
             "set-bc-mark" => {
+                super::platform::mark_action(act_tok)?;
                 let (expr, cond) = tcp_arg_and_cond(tokens, 3)?;
                 if expr.is_empty() {
                     return Err(ConfigError::new(act_tok.line, act_tok.col, "expects an argument"));

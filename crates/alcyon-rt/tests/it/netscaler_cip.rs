@@ -419,7 +419,8 @@ fn cip_https(mut raw: TcpStream, cert: &rustls::pki_types::CertificateDer<'stati
     let cfg = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
     let mut conn = rustls::ClientConnection::new(std::sync::Arc::new(cfg), name).expect("client");
-    raw.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    // Refused on macOS when the proxy has closed already.
+    let _ = raw.set_read_timeout(Some(Duration::from_secs(3)));
     let mut tls = rustls::Stream::new(&mut conn, &mut raw);
     tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
     let mut out = Vec::new();

@@ -1735,26 +1735,30 @@ challenge, a server connection serves its client only, as in HAProxy: the client
 or more for every server it has used, `max-session-srv-conns` idle ones at most (default 5), and they
 end with it. HTTP/2 and HTTP/3 clients too.
 
-## FreeBSD and OpenBSD (T737)
+## FreeBSD, OpenBSD and macOS (T737, T767)
 
 A keyword the system has nothing behind is refused at load, where HAProxy ignores or refuses it
 (`parser/platform.rs`):
 
-- Both: `abns@`, `abnsz@`, `tcp-ut`, `tcp-md5sig`, `tcp-ss`, `interface`, server `tfo`,
+- All three: `abns@`, `abnsz@`, `tcp-ut`, `tcp-md5sig`, `tcp-ss`, `interface`, server `tfo`,
   `tune.notsent-lowat.*`.
 - OpenBSD also: bind `tfo`, `defer-accept`, `cc`, `v4v6` (no IPv6 socket there takes IPv4
   connections; HAProxy accepts the word and listens on IPv6 only), server `cc`, and the counts and
   times of `clitcpka-*` and `srvtcpka-*`.
+- macOS also: bind `tfo`, `defer-accept`, `cc`, `transparent`, server `cc`, and the actions
+  `set-fc-mark`, `set-bc-mark`, `set-mark` (as HAProxy, which has no socket mark there).
 
 As HAProxy there: a UNIX socket path has 93 bytes at most (97 on Linux); `silent-drop` lowers the
 TTL; `is_local` is 0; a client that resets its connection before it is accepted leaves no log line.
 
 Alcyon only:
 
-- OpenBSD spreads the TCP connections by one shared listener that every thread polls, as HAProxy
+- OpenBSD and macOS spread the TCP connections by one shared listener that every thread polls, as HAProxy
   does. FreeBSD gives each thread its own socket in an `SO_REUSEPORT_LB` group.
-- OpenBSD does not spread datagrams over sockets: Alcyon hands a QUIC connection to a thread by a
+- OpenBSD and macOS do not spread datagrams over sockets: Alcyon hands a QUIC connection to a thread by a
   keyed hash. The quinn mode of QUIC runs on one worker there.
+- macOS: a hard limit on open files above `kern.maxfilesperproc` counts as that value when
+  `maxconn` is computed.
 - No `MSG_MORE`: `filter bwlim-*` and split heads may leave in more, smaller segments.
 - Under a data limit (`ulimit -d`) too low for the configuration the start aborts; on Linux it is
   refused with a message.

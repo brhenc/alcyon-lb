@@ -39,6 +39,7 @@ fn default_server_line(rest: &str) -> Result<Config, ConfigError> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn cc_and_tcp_ut_server_keyword_validation() {
     // Row 9: `cc` with no argument is refused (the argument is not the next keyword).
     let err = server_line("cc").unwrap_err();
@@ -112,6 +113,7 @@ fn cc_and_tcp_ut_server_keyword_validation() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn tcp_ut_delay_units_are_accepted() {
     // No suffix: milliseconds.
     let cfg = server_line("tcp-ut 1500").expect("tcp-ut 1500 must load");
@@ -131,6 +133,7 @@ fn tcp_ut_delay_units_are_accepted() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn default_server_cc_and_tcp_ut() {
     // `default-server cc` with no argument is refused (empty prefix).
     let err = default_server_line("cc").unwrap_err();

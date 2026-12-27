@@ -49,6 +49,7 @@ fn global_timers_refuse_an_overflow() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn server_delays_refuse_an_overflow() {
     for (kw, what) in [("inter", "timer overflow"), ("fastinter", "timer overflow"), ("downinter", "timer overflow"),
                        ("idle-ping", "timer overflow"), ("agent-inter", "timer overflow"), ("slowstart", "overflow")] {
@@ -83,6 +84,7 @@ fn inspect_delays_refuse_an_overflow() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn other_timers_refuse_an_overflow() {
     assert_eq!(
         refusal("backend b\n stick-table type ip size 1k expire 25d\n"),

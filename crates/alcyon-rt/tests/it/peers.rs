@@ -1630,6 +1630,8 @@ fn t714_crossing_backlog(binary: &Path) {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            // A BSD socket takes the listener's mode over.
+            let _ = from_b.set_nonblocking(false);
             let m = mode_r.load(Ordering::Acquire);
             if m == BLOCK {
                 drop(from_b);

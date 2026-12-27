@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
-//! What differs on FreeBSD and OpenBSD: keywords refused at load, listeners that cannot be
+//! What differs on FreeBSD, OpenBSD and macOS: keywords refused at load, listeners that cannot be
 //! paused, one listening socket for all threads (OpenBSD), the accept filter (FreeBSD), and
 //! what Linux reads from `/proc`. Expected values measured on the systems' own `HAProxy`
 //! packages (3.4.4 on FreeBSD 15.2, 3.2.31 on OpenBSD 8.0) on 2026-12-26. Not compiled on Linux.
@@ -196,16 +196,17 @@ fn check(global: &str, bind: &str, server: &str, defaults: &str) -> (bool, Strin
 #[test]
 fn keywords_without_a_system_call_behind_them_are_refused() {
     let openbsd = cfg!(target_os = "openbsd");
+    let macos = cfg!(target_os = "macos");
     let refused = |what: &str, r: (bool, String), want: bool| {
         assert_eq!(!r.0, want, "{what}: {}", r.1);
         assert_eq!(r.1.contains(&format!("'{}' is not supported on this system.", what.split(' ').next().unwrap())), want, "{what}: {}", r.1);
     };
     let (yes, no) = (true, false);
     refused("nothing", check("", "", "", ""), no);
-    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tcp-ss 1", yes), ("interface lo0", yes), ("tfo", openbsd), ("defer-accept", openbsd), ("cc cubic", openbsd), ("v4v6", openbsd), ("mss 1400", no), ("transparent", no)] {
+    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tcp-ss 1", yes), ("interface lo0", yes), ("tfo", openbsd || macos), ("defer-accept", openbsd || macos), ("cc cubic", openbsd || macos), ("v4v6", openbsd), ("mss 1400", no), ("transparent", macos)] {
         refused(w, check("", w, "", ""), want);
     }
-    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tfo", yes), ("cc cubic", openbsd)] {
+    for (w, want) in [("tcp-ut 5s", yes), ("tcp-md5sig k", yes), ("tfo", yes), ("cc cubic", openbsd || macos)] {
         refused(w, check("", "", w, ""), want);
     }
     for w in ["tune.notsent-lowat.client 1000", "tune.notsent-lowat.server 1000"] {
@@ -213,6 +214,19 @@ fn keywords_without_a_system_call_behind_them_are_refused() {
     }
     for w in ["clitcpka-cnt 3", "clitcpka-idle 5s", "clitcpka-intvl 5s", "srvtcpka-cnt 3", "srvtcpka-idle 5s", "srvtcpka-intvl 5s"] {
         refused(w, check("", "", "", w), openbsd);
+    }
+}
+
+/// The rules that mark a connection: the BSDs have something to set, macOS has nothing.
+#[test]
+fn marks_are_refused_where_there_are_none() {
+    let macos = cfg!(target_os = "macos");
+    for rule in ["http-request set-fc-mark 1", "http-request set-bc-mark 1", "http-response set-fc-mark 1", "tcp-request connection set-fc-mark 1",
+        "tcp-request session set-fc-mark 1", "tcp-request content set-mark 1", "tcp-request content set-bc-mark 1"]
+    {
+        let (ok, err) = check("", "", &format!("\nfrontend g\n  bind 127.0.0.1:3\n  {rule}"), "");
+        assert_eq!(err.contains("not supported on this platform (SO_MARK|SO_USER_COOKIE|SO_RTABLE undefined)"), macos, "{rule}: {err}");
+        assert!(!macos || !ok, "{rule}: {err}");
     }
 }
 

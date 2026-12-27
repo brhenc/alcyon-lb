@@ -142,6 +142,7 @@ fn unimplemented_security_keywords_are_refused_in_both_sections() {
 /// The four socket-option `bind` keywords parse into `SocketTuning` (T281). `interface` takes a
 /// device name; without one it is refused, as in HAProxy.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn bind_socket_options_keywords_are_parsed() {
     let cfg = in_frontend("bind 127.0.0.1:8080 defer-accept tfo transparent").unwrap();
     let sock = &cfg.frontends[0].binds[0].sock.as_ref().unwrap();
@@ -528,6 +529,7 @@ fn accept_netscaler_cip_is_read_with_its_magic() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn tuning_keywords_are_read_and_their_argument_is_skipped() {
     // `name` and `backlog` take an argument: `ssl` after it must still be read.
     for f in [in_listen, in_frontend] {
@@ -597,6 +599,7 @@ fn bind_mss_takes_an_absolute_value_between_1_and_65535() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn bind_tcp_ss_parses_the_save_mode() {
     // 0 = off, 1 = save the SYN, 2 = save with the MAC header (`bind_parse_tcp_ss`).
     for f in [in_listen, in_frontend] {

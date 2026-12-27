@@ -74,6 +74,10 @@ fn at_most_one_handshake_runs_per_pass_and_plain_requests_go_between() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while answered.iter().any(|a| !a) && Instant::now() < deadline {
         let _ = engine.run_once();
+        // Linux has put what the pass sent into the clients' sockets by now.
+        if cfg!(not(target_os = "linux")) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let mut new = 0;
         for (i, s) in tls.iter().enumerate() {
             if !answered[i] && has_bytes(s) {

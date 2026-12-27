@@ -67,8 +67,8 @@ fn ip_addr(v6: bool) -> IpAddr {
 }
 
 fn bindable6(port: u16) -> bool {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
-    let Ok(fd) = rustix::net::socket_with(AddressFamily::INET6, SocketType::STREAM, SocketFlags::CLOEXEC, None)
+    use rustix::net::{AddressFamily, SocketType};
+    let Ok(fd) = crate::common::socket(AddressFamily::INET6, SocketType::STREAM)
     else {
         return false;
     };

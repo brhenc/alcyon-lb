@@ -79,7 +79,7 @@ pub fn prebind(addr: SocketAddr, workers: &[usize]) -> io::Result<()> {
         socks.push((addr, worker, sock));
     }
     // The lanes of all workers, before the first datagram is hashed over them.
-    #[cfg(target_os = "openbsd")]
+    #[cfg(any(target_os = "openbsd", target_os = "macos"))]
     for &worker in workers.iter().filter(|&&w| w < alcyon_quic::fused::path::CidKey::MAX_WORKERS) {
         crate::quic_steer::Steering::join(addr, worker, FusedEndpoint::new_cid_key).map_err(|e| io::Error::other(e.to_string()))?;
     }
@@ -703,7 +703,7 @@ impl QuicListener {
         let mut ql = Self::from_socket(addr, socket, endpoint);
         ql.steering = steering;
         // The first clients may have been left here before this worker was up.
-        #[cfg(target_os = "openbsd")]
+        #[cfg(any(target_os = "openbsd", target_os = "macos"))]
         ql.mark_steered();
         Ok(ql)
     }
@@ -1414,7 +1414,7 @@ impl QuicListener {
                 if crate::privileged_ports::refused(&src, crate::privileged_ports::QUIC) {
                     continue;
                 }
-                #[cfg(target_os = "openbsd")]
+                #[cfg(any(target_os = "openbsd", target_os = "macos"))]
                 if let Some((s, me)) = &self.steering {
                     let data = &self.recv_raw_bufs[i][..meta.len];
                     if let Some(w) = s.first_worker(src, data).filter(|w| usize::from(*w) != *me) {
@@ -2235,9 +2235,9 @@ impl QuicListener {
                 return;
             }
         };
-        let flags = rustix::net::SocketFlags::NONBLOCK | rustix::net::SocketFlags::CLOEXEC;
+        let flags = crate::sock::SocketFlags::NONBLOCK | crate::sock::SocketFlags::CLOEXEC;
         let Ok((ours, theirs)) =
-            rustix::net::socketpair(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, flags, None)
+            crate::sock::socketpair(rustix::net::AddressFamily::UNIX, rustix::net::SocketType::STREAM, flags, None)
         else {
             self.respond(conn_id, stream_id, &mux_h3::encode_response(503, &[], b""));
             return;
@@ -2398,6 +2398,12 @@ mod fused_backend_tests {
     use super::*;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
+    /// Linux has put a loopback datagram into the socket when `sendto` returns; others do it later.
+    fn delivered() {
+        #[cfg(not(target_os = "linux"))]
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     /// T672: the first read of a pass asks for `FIRST_READ` datagrams and goes on with
     /// `BATCH_SIZE` when that many came, so a burst still arrives whole, in order, in one pass;
     /// the pass after a burst asks for `BATCH_SIZE` at once, the one after a short read does not.
@@ -2413,6 +2419,7 @@ mod fused_backend_tests {
             for i in 0..count {
                 client.send_to(&[u8::try_from(i).expect("small"); 5], to).expect("send");
             }
+            delivered();
             assert_eq!(ql.fill_ring().expect("read"), count);
             assert_eq!((ql.rx_len, ql.rx_burst), (count, burst_after), "{count} datagrams");
             for i in 0..count {
@@ -2434,7 +2441,10 @@ mod fused_backend_tests {
         let client = std::net::UdpSocket::bind("127.0.0.1:0").expect("client");
         client.set_nonblocking(true).expect("nonblocking");
         let good = client.local_addr().expect("addr");
-        let bad = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        // Linux and OpenBSD refuse port 0; the others a broadcast the socket did not ask for.
+        const TO_PORT_0: bool = cfg!(any(target_os = "macos", target_os = "freebsd"));
+        const REFUSED: (Ipv4Addr, u16) = if TO_PORT_0 { (Ipv4Addr::BROADCAST, 9) } else { (Ipv4Addr::LOCALHOST, 0) };
+        let bad = SocketAddr::V4(SocketAddrV4::new(REFUSED.0, REFUSED.1));
         // A packet of an unknown version is answered at once, by a Version Negotiation.
         let mut hello = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
         hello.extend([7; 8]);
@@ -2451,6 +2461,7 @@ mod fused_backend_tests {
                 }
                 let want = round.matches('o').count();
                 assert_eq!(ql.send_batch(now).expect("the socket is fine"), want, "{round}: sent");
+                delivered();
                 let got = std::iter::from_fn(|| client.recv(&mut [0u8; 1500]).ok()).count();
                 assert_eq!(got, want, "{round}: received");
             }

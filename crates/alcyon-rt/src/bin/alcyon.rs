@@ -114,10 +114,43 @@ fn print_version_line() {
     println!(" - https://github.com/brhenc/alcyon-lb");
 }
 
+/// The system `-v` and `-vv` name.
+const SYSTEM: &str = if cfg!(target_os = "macos") {
+    "macOS"
+} else if cfg!(target_os = "freebsd") {
+    "FreeBSD"
+} else if cfg!(target_os = "openbsd") {
+    "OpenBSD"
+} else {
+    "Linux"
+};
+
+/// The end of the build target's name.
+const VENDOR: &str = if cfg!(target_os = "macos") {
+    "apple-darwin"
+} else if cfg!(target_os = "freebsd") {
+    "unknown-freebsd"
+} else if cfg!(target_os = "openbsd") {
+    "unknown-openbsd"
+} else {
+    "unknown-linux-gnu"
+};
+
+/// Whether threads can be bound to CPUs (`USE_CPU_AFFINITY`). Without it `HAProxy` does not
+/// compare the threads with the CPUs.
+const CPU_AFFINITY: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+
+/// Whether the poller is `kqueue` (`src/poller.rs`), not `epoll`.
+const KQUEUE: bool = !cfg!(target_os = "linux");
+
+fn print_running_on() {
+    println!("Running on: {SYSTEM} {}", std::env::consts::ARCH);
+}
+
 fn print_version() {
     print_version_line();
     println!("HAProxy 3.5 Compatibility Layer (Memory-Safe Soft-Realtime Engine)");
-    println!("Running on: Linux x86_64");
+    print_running_on();
 }
 
 fn print_plain_version(arg: &str) {
@@ -130,22 +163,23 @@ fn print_plain_version(arg: &str) {
 fn print_extended_version() {
     print_version_line();
     println!("HAProxy 3.5 Compatibility Layer (Memory-Safe Soft-Realtime Engine)");
-    println!("Running on: Linux x86_64");
+    print_running_on();
     println!();
     println!("Build options :");
-    println!("  TARGET  = x86_64-unknown-linux-gnu");
+    println!("  TARGET  = {}-{VENDOR}", std::env::consts::ARCH);
     println!("  CC      = rustc (cargo)");
-    println!("  OPTIONS = STRICT_FORBID_UNSAFE=1 USE_EPOLL=1 USE_POLL=1 USE_RUSTLS=1 USE_HTX=1");
+    println!("  OPTIONS = STRICT_FORBID_UNSAFE=1 {} USE_POLL=1 USE_RUSTLS=1 USE_HTX=1", if KQUEUE { "USE_KQUEUE=1" } else { "USE_EPOLL=1" });
     println!();
-    println!("Feature list : +EPOLL +POLL -KQUEUE -EVPORTS +H1 +H2 +HTX +PROXY_V1 +PROXY_V2 +STICK_TABLES +CRDT +APPLET +CLI +HEALTH_CHECKS +CONTENT_SWITCHING +FORBID_UNSAFE_CODE");
+    println!("Feature list : {} -EVPORTS +H1 +H2 +HTX +PROXY_V1 +PROXY_V2 +STICK_TABLES +CRDT +APPLET +CLI +HEALTH_CHECKS +CONTENT_SWITCHING +FORBID_UNSAFE_CODE", if KQUEUE { "-EPOLL +POLL +KQUEUE" } else { "+EPOLL +POLL -KQUEUE" });
     println!();
     println!("Default settings :");
     println!("  bufsize = 16384, maxconn = 65536, maxpollevents = 200");
     println!();
     println!("Available polling systems :");
-    println!("      epoll : pref=300,  test result OK");
+    let poller = if KQUEUE { "kqueue" } else { "epoll" };
+    println!(" {poller:>10} : pref=300,  test result OK");
     println!("       poll : pref=200,  test result OK");
-    println!("Total: 2 (2 usable), will use epoll.");
+    println!("Total: 2 (2 usable), will use {poller}.");
     println!();
     println!("Available multiplexer protocols :");
     println!("         h2 : mode=HTTP  side=FE|BE  mux=H2    flags=");
@@ -928,7 +962,7 @@ fn main() {
             process::exit(1);
         }
     };
-    for text in &threads_plan.warnings {
+    for text in threads_plan.warnings.iter().filter(|_| CPU_AFFINITY) {
         alcyon_rt::startup_line!(quiet, "[WARNING]  ({}) : {text}", process::id());
         warned = true;
     }
@@ -937,7 +971,7 @@ fn main() {
     for t in &threads_plan.threads {
         sizes[t.group] += 1;
     }
-    match alcyon_config::threads::place_binds(&mut config, &sizes, !cfg!(target_os = "openbsd")) {
+    match alcyon_config::threads::place_binds(&mut config, &sizes, !cfg!(any(target_os = "openbsd", target_os = "macos"))) {
         Ok(warnings) => {
             for w in warnings {
                 let (file, line) = locate(&config_starts, w.line);

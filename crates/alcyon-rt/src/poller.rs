@@ -10,7 +10,7 @@ use std::os::fd::RawFd;
 #[cfg(target_os = "linux")]
 #[path = "poller_epoll.rs"]
 mod sys;
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos"))]
 #[path = "poller_kqueue.rs"]
 mod sys;
 pub use sys::Poller;

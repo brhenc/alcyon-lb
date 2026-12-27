@@ -6226,11 +6226,9 @@ mod tests {
         let payload = vec![b'x'; 1 << 20];
         {
             let sock = s.sock.as_ref().unwrap();
-            loop {
-                match s.xprt.send(sock.as_fd(), &payload) {
-                    Ok(Io::Done(_)) => continue,
-                    _ => break,
-                }
+            // (macOS refuses a large write while a small one still goes in.)
+            for len in [payload.len(), 1] {
+                while let Ok(Io::Done(_)) = s.xprt.send(sock.as_fd(), &payload[..len]) {}
             }
         }
         let step = progress_tcp_check(&mut s, &mut fdtab, &mut poller, Tick(1), 0, &crate::table::Table::new(Vec::new())).unwrap();

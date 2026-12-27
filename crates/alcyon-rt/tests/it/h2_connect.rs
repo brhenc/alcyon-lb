@@ -147,7 +147,8 @@ fn read_for(s: &mut TcpStream, wait: Duration) -> (Vec<u8>, bool) {
         match s.read(&mut b) {
             Ok(0) => return (got, true),
             Ok(n) => got.extend_from_slice(&b[..n]),
-            Err(_) => return (got, false),
+            // The proxy ends its side and resets: Linux tells the reader of the end alone.
+            Err(e) => return (got, cfg!(not(target_os = "linux")) && e.kind() == std::io::ErrorKind::ConnectionReset),
         }
     }
 }

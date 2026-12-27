@@ -207,6 +207,7 @@ fn what_haproxy_refuses_of_a_table() {
 const PAIR: &str = " bind 127.0.0.1:21001\n server A\n server B 127.0.0.1:21002";
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn the_options_of_the_lines_reach_the_section() {
     let one = |text: &str| {
         let c = config(&format!("peers p\n{text}\n{TABLE}"));
@@ -247,6 +248,7 @@ fn the_options_of_the_lines_reach_the_section() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn an_option_without_effect_is_said() {
     let said = |text: &str| {
         let c = config(&format!("peers p\n{text}\n{TABLE}"));
@@ -459,6 +461,7 @@ fn what_is_refused_of_a_name_to_follow() {
 
 /// Alcyon only (T684): the section of all pods of a service, each of which leaves itself out.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "keywords or limits only Linux has")]
 fn a_template_has_dns_name_the_peers() {
     let load = |lines: &str| config(&format!("{DNS}peers p\n{lines}\n{TABLE}"));
     let open = "'peer-template _p._tcp.test' : without 'ssl' and 'verify required' whoever can change the answers of the nameserver is sent the tables.";
