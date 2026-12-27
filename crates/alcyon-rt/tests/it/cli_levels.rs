@@ -172,3 +172,105 @@ fn prompt_step(stream: &mut UnixStream, buf: &mut String, send: &str, want: &str
         buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
     }
 }
+fn start_at_level(level: &str) -> Daemon {
+    let tmp = std::env::temp_dir().join(format!(
+        "alcyon-cli-levels-{}-{}",
+        std::process::id(),
+        TMP_GEN.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let sock = tmp.join("cli.sock");
+    let bind = common::reserve_addr();
+    let cfg = tmp.join("cfg");
+    let conf = format!(
+        "global\n    stats socket {} level {}\n\n         defaults\n    mode http\n    timeout connect 5s\n    timeout client  5s\n    timeout server  5s\n\n         frontend fe\n    bind {bind}\n    http-request return status 200\n\n         backend be\n    server s1 127.0.0.1:1 disabled\n",
+        sock.display(),
+        level,
+    );
+    std::fs::write(&cfg, conf).unwrap();
+    let bin = std::env::var("T281_ORACLE")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string());
+    let mut child = common::alcyon_command(&bin)
+        .args(["-f", &cfg.to_string_lossy(), "-db"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if UnixStream::connect(&sock).is_ok() {
+            return Daemon { child, sock };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        if child.try_wait().unwrap().is_some() {
+            panic!("proxy exited before the stats socket appeared");
+        }
+    }
+    panic!("stats socket never appeared");
+}
+
+/// T281_ORACLE: unknown commands on a `level user` or `level operator` socket answer the
+/// usage list (`Unknown command: ...`), not `Permission denied`, like the oracle. Expected
+/// bytes were measured on the oracle (`HAProxy` 3.6-dev1, 2026-01-17).
+#[test]
+fn unknown_commands_at_lower_levels() {
+    let mut d = start_at_level("user");
+    let sock = d.sock.as_path();
+
+    // L1: a bogus command on a `level user` socket answers the usage list.
+    let response = cli(sock, "boguscmd");
+    assert!(
+        response.starts_with("Unknown command: 'boguscmd', but maybe one of the following ones is a better match:"),
+        "{response:?}"
+    );
+
+    // L3: a two-word unknown command also answers the usage list.
+    let response = cli(sock, "show boguscmd");
+    assert!(
+        response.starts_with("Unknown command: 'show', but maybe one of the following ones is a better match:"),
+        "{response:?}"
+    );
+    let response = cli(sock, "set boguscmd");
+    assert!(
+        response.starts_with("Unknown command: 'set', but maybe one of the following ones is a better match:"),
+        "{response:?}"
+    );
+
+    // L4: real admin-only commands still answer `Permission denied`.
+    assert_eq!(cli(sock, "set maxconn global 100"), "Permission denied\n\n");
+    assert_eq!(cli(sock, "add server s1 127.0.0.1:1"), "Permission denied\n\n");
+    assert_eq!(cli(sock, "shutdown frontend fe"), "Permission denied\n\n");
+
+    // L4: real operator-level commands are refused at `level user`.
+    assert_eq!(cli(sock, "disable server be/s1"), "Permission denied\n\n");
+
+    // L4: real admin-only commands at `level user` (measured on the oracle).
+    assert_eq!(cli(sock, "show activity"), "Permission denied\n\n");
+    assert_eq!(cli(sock, "set profiling tasks on"), "Permission denied\n\n");
+
+    common::stop(&mut d.child);
+}
+
+/// T281_ORACLE: unknown commands on a `level operator` socket answer the usage list.
+#[test]
+fn unknown_commands_at_operator_level() {
+    let mut d = start_at_level("operator");
+    let sock = d.sock.as_path();
+
+    // L2: a bogus command on a `level operator` socket answers the usage list.
+    let response = cli(sock, "boguscmd");
+    assert!(
+        response.starts_with("Unknown command: 'boguscmd', but maybe one of the following ones is a better match:"),
+        "{response:?}"
+    );
+
+    // L4: real admin-only commands still answer `Permission denied`.
+    assert_eq!(cli(sock, "set maxconn global 100"), "Permission denied\n\n");
+    assert_eq!(cli(sock, "add server s1 127.0.0.1:1"), "Permission denied\n\n");
+    assert_eq!(cli(sock, "shutdown frontend fe"), "Permission denied\n\n");
+
+    // L4: real operator commands are refused at `level user` and `level operator`.
+    assert_eq!(cli(sock, "disable server be/s1"), "Permission denied\n\n");
+
+    common::stop(&mut d.child);
+}
+

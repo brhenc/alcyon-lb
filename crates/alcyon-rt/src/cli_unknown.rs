@@ -22,20 +22,47 @@ struct Kw {
     words: Vec<&'static str>,
 }
 
+/// The keyword table (`cli_usage.txt`, admin level): the words of each command name
+/// (up to `PREFIX_WORDS`), in the order the commands register.
+/// Used by `CliLevel::required_for` to decide whether a command is recognized at all.
+/// The words are the prefix of the usage line, not the full command name.
 fn table() -> Vec<Kw> {
     include_str!("cli_usage.txt")
         .lines()
         .map(|usage| {
-            // The name is the words before the first argument (`[..]`, `<..>`, `{..}`, `(..)`) or the
-            // `:` that starts the description.
+            // The name is the words before the first argument (`[..]`, `<..>`,
+            // `{..}`, `(..)`) or the `:` that starts the description.
             let words = usage
                 .split_whitespace()
-                .take_while(|w| *w != ":" && !w.starts_with(['[', '<', '{', '(', '@']))
+                .take_while(|w| *w != ":" && !w.starts_with(['[', '<', '{', '(', '@', '{']))
                 .take(PREFIX_WORDS)
                 .collect();
             Kw { usage, words }
         })
         .collect()
+}
+
+/// Whether `cmd` is recognized at all by Alcyon' stats socket dispatch: either
+/// matched by one of the explicit operator/user lists in `required_for` (which
+/// short-circuit before this check) or present in the usage list keyword table
+/// (`cli_usage.txt`, admin level). The builtins handled by `applet.rs`''
+/// own dispatch branches (`user`, `operator`, `prompt`, `quit`, `help'
+/// `_getsocks`, `debug dev ...`, `set var ...`, `show events`,'
+/// `set anon`, `set severity-output`, `set timeout`) are already covered by'
+/// those lists; this check covers everything else that appears in the usage list.`
+pub fn is_recognized(cmd: &str) -> bool {
+    let kws = table();
+    let args: Vec<&str> = cmd.split_whitespace().collect();
+    for kw in kws {
+        if args.len() < kw.words.len() {
+            continue;
+        }
+        let matched = kw.words.iter().enumerate().all(|(i, w)| args[i] == *w);
+        if matched {
+            return true;
+        }
+    }
+    false
 }
 
 /// The heading `help` prints (`cli_gen_usage_msg` with `ishelp` set).

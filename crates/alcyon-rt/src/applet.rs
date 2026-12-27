@@ -517,12 +517,12 @@ impl CliLevel {
     /// The level a command needs, measured on `HAProxy` 3.5-dev8 by running each at every
     /// level. Commands not listed here are admin-only, as most of HAProxy's are.
     #[must_use]
-    pub fn required_for(cmd: &str) -> Self {
+    pub fn required_for(cmd: &str) -> Option<Self> {
         let is = |p: &str| cmd == p || cmd.starts_with(&format!("{p} "));
         // One entry of a table, and what a ring holds: more than their names and sizes.
         let word = |n| cmd.split_whitespace().nth(n);
         if (is("show table") && matches!(word(3), Some("key" | "ptr"))) || (is("show events") && word(2).is_some()) {
-            return Self::Operator;
+            return Some(Self::Operator);
         }
         for p in [
             "show info", "show stat", "dump stats-file", "show servers state", "show table", "show peers", "show pools", "show version",
@@ -535,7 +535,7 @@ impl CliLevel {
             "debug dev loop", "debug dev write", "debug dev delay", "debug dev log",
         ] {
             if is(p) {
-                return Self::User;
+                return Some(Self::User);
             }
         }
         for p in [
@@ -543,13 +543,35 @@ impl CliLevel {
             "show errors", "operator", "set table", "clear table", "show ssl ca-file", "show ssl crl-file",
         ] {
             if is(p) {
-                return Self::Operator;
+                return Some(Self::Operator);
             }
         }
         if cmd == "clear counters" {
-            return Self::Operator;
+            return Some(Self::Operator);
         }
-        Self::Admin
+        // Anything else is admin-only unless it is one of the known operator/user
+        // commands above; but an unrecognized command must get `None` so that the
+        // dispatch can answer with the usage list instead of `Permission denied`.
+        // HAProxy finds unknown commands via cli_find_kw before checking access level.
+        // The usage list is the source of truth for "recognized"; the builtins
+        // handled by `applet.rs`'s own dispatch branches (`user`, `operator`,
+        // `prompt`, `quit`, `help`, `_getsocks`, `debug dev ...`, `set var ...`,
+        // `show events`, `set anon`, `set severity-output`, `set timeout`) are
+        // already covered by the explicit lists above.
+        // The builtins handled by `applet.rs`'s own dispatch branches that are not in either explicit list:
+        if cmd == "_getsocks" || cmd == "expert-mode" || cmd.starts_with("expert-mode ")
+            || cmd == "experimental-mode on" || cmd == "experimental-mode off"
+            || cmd.starts_with("set var ") || cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")
+            || cmd.starts_with("shutdown sessions backend ") || cmd.starts_with("shutdown session backend ")
+            || cmd == "set ssl crypto-provider" || cmd.starts_with("set ssl crypto-provider ")
+            || cmd == "show ssl crypto-provider"
+            || cmd == "set maxconn backend" || cmd.starts_with("set maxconn backend ") {
+            return Some(Self::Admin);
+        }
+        if crate::cli_unknown::is_recognized(cmd) {
+            return Some(Self::Admin);
+        }
+        None
     }
 }
 
@@ -1167,10 +1189,26 @@ impl CliApplet {
             normalized = cli_words(cmd).join(" ");
             &normalized
         };
+        // HAProxy refuses a line whose only word is a payload start marker
+        // (`<<`) before any command lookup, whatever the level.
+        if Self::payload_without_command(cmd) {
+            self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
+            self.is_done = true;
+            return;
+        }
+        // Command lookup happens before the access-level check (src/cli.c
+        // `cli_parse_request`): a command that is not recognized answers with the
+        // usage list, whatever the level. `required_for` returns `None` for those.
+        let lvl = CliLevel::required_for(cmd);
+        if lvl.is_none() {
+            self.unknown_command(cmd);
+            return;
+        }
+        let lvl = lvl.unwrap();
         if (cmd == "debug dev exit" || cmd.starts_with("debug dev exit ")) && !self.expert {
             // The expert check comes before the level check (src/cli.c:907), whatever the level.
             self.finish_err("This command is restricted to expert mode only.");
-        } else if self.level < CliLevel::required_for(cmd) {
+        } else if self.level < lvl {
             // `cli_parse_show_cafile` and its CRL twin fail without a word of their own.
             let shows = ["show ssl ca-file", "show ssl crl-file"].iter().any(|c| cmd.starts_with(c));
             self.finish_err(if shows { "Can't allocate memory!" } else { "Permission denied" });
@@ -1718,11 +1756,6 @@ impl CliApplet {
             } else {
                 self.run_patref(cmd, None);
             }
-        } else if Self::payload_without_command(cmd) {
-            // The marker line has no command before it. `HAProxy` prints the error and
-            // closes without the trailing empty line, interactive mode or not (measured, T281).
-            self.out_buf.extend_from_slice(b"The payload cannot be passed without command.\n");
-            self.is_done = true;
         } else {
             self.unknown_command(cmd);
         }
