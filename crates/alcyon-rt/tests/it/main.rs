@@ -170,6 +170,8 @@ mod server_from;
 mod persist_rdp_cookie;
 mod server_non_stick;
 mod server_name_from_errors;
+mod queue_no_server_left;
+mod server_same_address;
 mod server_socks4;
 mod socks4_host;
 #[cfg(target_os = "linux")]

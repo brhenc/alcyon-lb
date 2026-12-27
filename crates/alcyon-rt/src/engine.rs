@@ -2994,7 +2994,13 @@ impl Proxy {
     /// How many queued requests the servers can take now (`usize::MAX`: no limit).
     #[must_use]
     pub fn queue_headroom(&self) -> usize {
-        self.eligible_server_indices().into_iter().fold(0usize, |free, i| {
+        let servers = self.eligible_server_indices();
+        // Not one is left, not even a full one: nobody waits any longer, each is told `503`
+        // (`pendconn_redistribute` with no weight left in the backend).
+        if servers.is_empty() && self.dispatch.is_none() && !crate::lb::any_full(self) {
+            return usize::MAX;
+        }
+        servers.into_iter().fold(0usize, |free, i| {
             free.saturating_add(self.server_headroom(i))
         })
     }
@@ -17782,6 +17788,7 @@ impl EngineDispatcher<'_> {
         }
         // Connection-only: a child stream returned above, so this is a session.
         if let Some(entry) = s.as_session_entry_mut() {
+            debug_assert!(!entry.sess.queue.is_some(), "a transaction that is over still waits in the queue");
             entry.sess.reset_for_next_request();
             settle_request_sc(proxies, &mut entry.sess);
             // The wait for the next request starts with the response's end
@@ -23212,6 +23219,10 @@ impl EngineDispatcher<'_> {
         }
         let Ok(target) = Self::take_slot_or_queue(entry, proxies, now, be_idx, cookie_server, None, false, lb_snap, step_emit) else { return None };
         let Some(((picked_idx, target_addr), counted)) = target else {
+            // One that waited waits no more: still in the queue at the end of its transaction, it
+            // made the connection's next request a waiting one, given a server before its rules
+            // ran and once more after them.
+            entry.sess.queue.leave();
             proxies[be_idx].counters().failed_conn.fetch_add(1, Ordering::Relaxed);
             // No server to connect to: `SC`, whatever the stream's progress.
             entry.sess.strm.log.term = Some(*b"SC");
@@ -23260,7 +23271,10 @@ impl EngineDispatcher<'_> {
         if entry.sess.srv.is_some() {
             // A server that maps the destination may have been reached at another
             // address than this request's destination names; it is not kept.
+            // Two servers may have one address: the server itself must be the one picked (as in
+            // the pool's key), or its place is taken on one and given back on the other.
             let same = entry.route.srv_backend_idx == be_idx
+                && entry.route.target_server_idx == picked_idx
                 && entry.sess.target_addr == Some(target_addr)
                 && !maps_destination(target_addr)
                 // A TLS connection carries the name it was opened with; a request whose
