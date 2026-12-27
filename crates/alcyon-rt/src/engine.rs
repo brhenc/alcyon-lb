@@ -25,7 +25,7 @@ use crate::syslog::SyslogTarget;
 use crate::srv_set::{ServerArrays, ServerIdArrays};
 use alcyon_config::LogLevel;
 use crate::txn::{ClientMethod, MsgState};
-use crate::proxy::{sess_flags, ClientProto, FIN_SRV, NOLINGER_SRV, RESET_SRV, TcpSession, Timeouts};
+use crate::proxy::{sess_flags, ClientProto, FIN_SRV, NOLINGER_SRV, PRIVATE_SRV, RESET_SRV, TcpSession, Timeouts};
 use crate::raw;
 use alcyon_config::{BalanceAlgorithm, Config, Mode, StickRule, UseBackendRule};
 use alcyon_proto::endpoint::ScState;
@@ -90,6 +90,9 @@ pub struct IdleKey {
     /// The `pool-conn-name` sample's hash for this request (0: the server has no
     /// `pool-conn-name`); a pooled connection is only reused for a request with the same key.
     pub pool_key: u64,
+    /// The PROXY header the connection opened with, or a new one would open with (empty:
+    /// none). It names a client, so the bytes are compared, not a hash of them.
+    pub proxy_hdr: Vec<u8>,
 }
 
 /// An idle server connection: its socket and, for TLS, its session.
@@ -147,6 +150,8 @@ struct Pooled {
     /// The `pool-conn-name` sample's hash for the request that kept this connection (0: the
     /// server has no `pool-conn-name`); reused only for a request with the same key.
     pool_key: u64,
+    /// The PROXY header it opened with ([`IdleKey::proxy_hdr`]).
+    proxy_hdr: Vec<u8>,
     conn: IdleConn,
 }
 
@@ -399,7 +404,7 @@ impl WorkerPool {
         if s.conns.try_reserve(1).is_err() {
             return Err((conn, key));
         }
-        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, pool_key: key.pool_key, conn });
+        s.conns.push_back(Pooled { addr: key.addr, name: key.name, safe: is_safe, pool_key: key.pool_key, proxy_hdr: key.proxy_hdr, conn });
         s.safe += usize::from(is_safe);
         let mut armed = None;
         if s.purge_at.is_none() {
@@ -432,7 +437,7 @@ impl WorkerPool {
             (true, Always) => &[true, false],
         };
         for &safe in order {
-            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name && p.pool_key == key.pool_key) {
+            if let Some(pos) = s.conns.iter().position(|p| p.safe == safe && p.addr == key.addr && p.name == key.name && p.pool_key == key.pool_key && p.proxy_hdr == key.proxy_hdr) {
                 let p = s.conns.remove(pos)?;
                 s.safe -= usize::from(safe);
                 self.conns -= 1;
@@ -1297,7 +1302,7 @@ mod shared_pool_tests {
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0, proxy_hdr: Vec::new() }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1, ws_h2: false, ws_apart: false };
@@ -1677,7 +1682,7 @@ mod pool_tests {
     }
 
     fn key() -> IdleKey {
-        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0 }
+        IdleKey { srv: (0, 0), addr: "127.0.0.1:1".parse().unwrap(), name: None, pool_key: 0, proxy_hdr: Vec::new() }
     }
 
     const CFG: SrvPoolCfg = SrvPoolCfg { max_conn: -1, low_conn: 0, purge_delay_ms: 500, h2: false, max_reuse: -1, ws_h2: false, ws_apart: false };
@@ -1947,8 +1952,8 @@ fn with_server_sni<R>(
 /// with `sni` (a plaintext connection has none) and the `pool-conn-name` sample's hash for
 /// `pool_key` (0: no `pool-conn-name`); none without a server. A `pool-conn-name` stands in
 /// for the SNI (`server_parse_exprs`): connections of one name are shared whatever theirs.
-fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64) -> Option<IdleKey> {
-    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni.filter(|_| pool_key == 0), pool_key })
+fn idle_key(addr: SocketAddr, be_idx: usize, s_idx: Option<usize>, sni: Option<String>, pool_key: u64, proxy_hdr: Vec<u8>) -> Option<IdleKey> {
+    Some(IdleKey { srv: (be_idx, s_idx?), addr, name: sni.filter(|_| pool_key == 0), pool_key, proxy_hdr })
 }
 
 /// Whether the request is a WebSocket whose connection to server `s_idx` must be a new one
@@ -3237,8 +3242,6 @@ pub(crate) trait StreamSlot {
     fn set_stats_done(&mut self, v: bool);
     /// Whether the session speaks HTTP/2 to its client (owner or child).
     fn is_h2(&self) -> bool;
-    /// Whether the last server was preferred after a 401.
-    fn prefer_last_401(&self) -> bool;
     /// Whether the stream is a child of an HTTP/2/3 connection.
     fn is_h2_child(&self) -> bool;
     /// Whether the stream's server connection is kept (not counted).
@@ -3361,10 +3364,6 @@ impl StreamSlot for SessionEntry {
     #[inline(always)]
     fn is_h2(&self) -> bool {
         self.sess.is_h2()
-    }
-    #[inline(always)]
-    fn prefer_last_401(&self) -> bool {
-        self.sess.prefer_last_401()
     }
     #[inline(always)]
     fn is_h2_child(&self) -> bool {
@@ -14159,14 +14158,10 @@ fn set_target<S: StreamSlot>(s: &mut S, target: SocketAddr) {
 /// first meant for: that one goes, also when the server is the same (a TLS transport has
 /// taken it along).
 fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::Table, sess: &mut TcpSession, srv: Option<usize>) {
-    if sess.flags.take(sess_flags::SEND_PROXY_PREPENDED) {
-        let old = std::mem::take(&mut sess.send_proxy_header);
-        if !old.is_empty() && sess.req.readable().starts_with(&old) {
-            sess.req.consume(old.len());
-            if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
-                *left = left.saturating_sub(old.len());
-            }
-        }
+    if sess.flags.has(sess_flags::SEND_PROXY_PREPENDED) {
+        take_proxy_header_off(sess);
+        sess.flags.clear(sess_flags::SEND_PROXY_PREPENDED);
+        sess.send_proxy_header.clear();
     }
     let before = sess.req.len();
     prepend_send_proxy(fe, proxy, proxies, sess, srv);
@@ -14180,6 +14175,18 @@ fn maybe_prepend_send_proxy(fe: &Proxy, proxy: &Proxy, proxies: &crate::table::T
                 *left = crate::proxy::find_eoh(&sess.core.req.readable()[added..]).map_or(0, |(h, e)| h + e);
             }
             *left += added;
+        }
+    }
+}
+
+/// The stream's PROXY header ([`prepend_send_proxy`]) comes off the front of its request, where
+/// it still is there.
+fn take_proxy_header_off(sess: &mut TcpSession) {
+    let n = sess.send_proxy_header.len();
+    if n > 0 && sess.req.readable().starts_with(&sess.core.send_proxy_header) {
+        sess.req.consume(n);
+        if let Some(MsgState::Head { left, .. }) = sess.core.strm.txn.as_mut().map(|t| &mut t.req) {
+            *left = left.saturating_sub(n);
         }
     }
 }
@@ -15143,17 +15150,17 @@ fn release_server<S: StreamSlot>(
             && matches!(s.core().srv_state, ScState::Ready | ScState::Established)
             // A tunnel whose SOCKS4 handshake has not finished cannot be pooled.
             && !s.core().socks4_active()
-            // A connection that opened with a PROXY header speaks for this client only.
-            && !s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
+            // A connection the server authenticated speaks for this client only.
+            && s.core().bc_flags & PRIVATE_SRV == 0
             // A TLS session goes to the pool with its socket, once it is established.
             && s.core().srv_xprt.is_ready()
             // An h2 connection with no stream open and no GOAWAY (T540).
             && s.core().srv_xprt.reusable()
-            && proxies.get(s.route().srv_backend_idx).is_some_and(|p| {
-                p.http_reuse != alcyon_config::HttpReuse::Never
-                    // An h2 connection is its session's under `safe` (T540, `session_add_conn`).
-                    && !(p.http_reuse == alcyon_config::HttpReuse::Safe && s.core().srv_xprt.is_h2())
-            });
+            // (An h2 one too, also under `safe`: `HAProxy` keeps it to the session only while a
+            // stream is open on it, `h2_may_idle_conn`.)
+            && proxies.get(s.route().srv_backend_idx).is_some_and(|p| p.http_reuse != alcyon_config::HttpReuse::Never);
+        // One that opened with a PROXY header is pooled under that header.
+        let proxy_hdr = if s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED) { std::mem::take(&mut s.core_mut().send_proxy_header) } else { Vec::new() };
         // Whether the server closes it later is an event on it while it is idle
         // (`IdlePool::idle_event`): nothing is probed, here or when it is taken (T434).
         // The pool is keyed by server and address. A server that maps the destination is
@@ -15173,7 +15180,7 @@ fn release_server<S: StreamSlot>(
                 let direct = socks4_proxy_of(proxies, srv_backend_idx, target_server_idx).is_none();
                 raw::sock_addr(std::os::fd::AsFd::as_fd(&srv_fd), true).ok().flatten().filter(|_| direct)
             })
-            .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key));
+            .and_then(|addr| idle_key(addr, srv_backend_idx, target_server_idx, xprt.sni().map(str::to_string), pool_key, proxy_hdr));
         if let (Some(key), Some(be)) = (key, proxies.get(s.route().srv_backend_idx)) {
             let cfg = be.ids.server_pool(key.srv.1);
             let used = be.srv_set().actconn_at(key.srv.1) + u32::from(parked);
@@ -15239,7 +15246,7 @@ fn release_server<S: StreamSlot>(
     s.route_mut().target_server_idx = None;
     s.core_mut().target_addr = None;
     s.core_mut().bc_src = None;
-    s.core_mut().bc_flags &= !(FIN_SRV | RESET_SRV);
+    s.core_mut().bc_flags &= !(FIN_SRV | RESET_SRV | PRIVATE_SRV);
     s.core_mut().bc_err = None;
     s.route_mut().srv_served = 0;
     s.core_mut().srv_state = ScState::Init;
@@ -15276,6 +15283,13 @@ fn move_server(from: &mut SessionEntry, to: &mut SessionEntry, fdtab: &mut FdTab
     t.srv_exp = std::mem::replace(&mut f.srv_exp, Tick::ETERNITY);
     t.conn_exp = std::mem::replace(&mut f.conn_exp, Tick::ETERNITY);
     t.srv_cant_recv = f.srv_cant_recv;
+    // Whose connection it is goes with it; that the session prefers its last server
+    // (`SESS_FL_PREFER_LAST`) stays the session's.
+    t.bc_flags = t.bc_flags & !PRIVATE_SRV | f.bc_flags & PRIVATE_SRV;
+    f.bc_flags &= !PRIVATE_SRV;
+    if f.prefer_last_401() {
+        t.set_prefer_last_401(true);
+    }
     t.flags.set_to(sess_flags::SEND_PROXY_PREPENDED, f.flags.take(sess_flags::SEND_PROXY_PREPENDED));
     t.send_proxy_header = std::mem::take(&mut f.send_proxy_header);
     t.target_addr = f.target_addr.take();
@@ -17771,16 +17785,9 @@ impl EngineDispatcher<'_> {
         // peek per request before T434: -25% requests/s at 50 clients), and one that idles has given
         // it back before another request could tell.
         // Under `http-reuse never` the connection is the session's own (`session_add_conn`)
-        // and stays on it; so does one opened with a PROXY header, whose reuse key is the
-        // header (it names this client's addresses), which the pool does not key by.
-        // So is an h2 server connection under `safe` (`MX_FL_HOL_RISK` -> `session_add_conn`,
-        // `backend.c`: measured, 26 server connections for 26 client sessions, T533).
+        // and stays on it, as does one the server authenticated.
         let be = proxies.get(s.route().srv_backend_idx);
-        let private = s.core().flags.has(sess_flags::SEND_PROXY_PREPENDED)
-            || s.prefer_last_401()
-            || be.is_some_and(|p| {
-                p.http_reuse == alcyon_config::HttpReuse::Never || (p.http_reuse == alcyon_config::HttpReuse::Safe && s.core().srv_xprt.is_h2())
-            });
+        let private = s.core().bc_flags & PRIVATE_SRV != 0 || be.is_some_and(|p| p.http_reuse == alcyon_config::HttpReuse::Never);
         // The connection carried this request: the next one that takes it (or the next
         // request on this session) sees the count incremented.
         s.route_mut().bs_id = s.route().bs_id.saturating_add(1);
@@ -17815,7 +17822,7 @@ impl EngineDispatcher<'_> {
             }
         }
         // A connection still on the session is kept for its next request (`http-reuse
-        // never`, a PROXY header, h2 under `safe`, the next request already read): the
+        // never`, one that logged its client in, the next request already read): the
         // stream that used it is over, and so is its slot on the server (`served` counts
         // streams, `sess_change_server(s, NULL)` in `stream_free`). Counted in use until the
         // session ended, a `maxconn 1` server queued that client's next request behind its
@@ -19463,6 +19470,7 @@ impl EngineDispatcher<'_> {
             let name: &[u8] = if status == 401 { b"www-authenticate" } else { b"proxy-authenticate" };
             if Self::authenticate_is_ntlm(&entry.sess.rep.readable()[..total_hdr_len], name) {
                 entry.sess.set_prefer_last_401(true);
+                entry.sess.bc_flags |= PRIVATE_SRV;
             }
         }
         // The head counts what its HTX holds (T265): the data, 40 bytes and 8 per block, not the
@@ -23243,10 +23251,7 @@ impl EngineDispatcher<'_> {
             && entry.sess.srv.is_some()
             && entry.route.srv_backend_idx == be_idx
             && !matches!(be.balance, BalanceAlgorithm::Source | BalanceAlgorithm::Uri)
-            && (entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED)
-                || entry.sess.prefer_last_401()
-                || be.http_reuse == alcyon_config::HttpReuse::Never
-                || (be.http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2()))
+            && (entry.sess.prefer_last_401() || be.http_reuse == alcyon_config::HttpReuse::Never)
         {
             if let Some(idx) = entry.route.target_server_idx {
                 if be.srv_set().status_at(idx) == Some(ServerStatus::Up as u8) {
@@ -23346,9 +23351,8 @@ impl EngineDispatcher<'_> {
             // lists after each response and the next request takes one by the mode's rules;
             // while the lists hold nothing else, and the server keeps idle connections at
             // all (`pool-max-conn`, `pool-purge-delay`), that is this one, and the round trip is skipped.
-            // An h2 connection under `safe` is the session's own, as under `never` (T540).
             let alone = proxies[be_idx].http_reuse == alcyon_config::HttpReuse::Never
-                || (proxies[be_idx].http_reuse == alcyon_config::HttpReuse::Safe && entry.sess.srv_xprt.is_h2())
+                || entry.sess.bc_flags & PRIVATE_SRV != 0
                 || (idle_pool.is_empty()
                     && cookie_server
                         .or(entry.route.target_server_idx)
@@ -23429,7 +23433,9 @@ impl EngineDispatcher<'_> {
             let sni = server_sni(&entry.sess, proxies, entry.route.proxy_idx, be_idx, s_idx);
             // (`real` and not the server's address: the two differ for a mapped destination.)
             let at = if maps_destination(target_addr) { real } else { target_addr };
-            let key = idle_key(at, be_idx, s_idx, sni, pkey);
+            // (The header a new connection would open with is ahead of the request already.)
+            let hdr = if entry.sess.flags.has(sess_flags::SEND_PROXY_PREPENDED) { std::mem::take(&mut entry.sess.send_proxy_header) } else { Vec::new() };
+            let key = idle_key(at, be_idx, s_idx, sni, pkey, hdr);
             // `conn_backend_get` takes none of another thread's while the server keeps fewer
             // idle connections than its `pool-low-conn` and few fds are in use.
             let low = s_idx.map_or(0, |i| proxies[be_idx].ids.server_pool(i).low_conn);
@@ -23440,10 +23446,17 @@ impl EngineDispatcher<'_> {
             // server connection per HTTP/3 request overflowed a small server's accept queue
             // under a burst of 200 (T523).
             let first_req = entry.sess.core.is_first_req && !entry.sess.is_h2_child() && entry.sess.facts.client_proto != ClientProto::H3;
-            if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
+            if let Some((conn, safe, registered)) = key.as_ref().and_then(|k| idle_pool.take(Some(proxies), k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.route.srv_served = if safe { 2 } else { 1 };
                 entry.route.bs_id = conn.req_count;
                 reused = Some((conn, registered));
+            }
+            if let Some(k) = key {
+                entry.sess.send_proxy_header = k.proxy_hdr;
+            }
+            if reused.is_some() {
+                // The connection opened with this header: it is not sent again.
+                take_proxy_header_off(&mut entry.sess);
             }
             // `connect_server`: past `pool_high_count` fds, one of the server's idle
             // connections is closed, whether or not one was reused.
@@ -29630,7 +29643,7 @@ mod unpublished_tests {
         {
             let slot = engine.idle_backend_pool.slot();
             let mut pool = IdlePools::lock(slot);
-            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, pool_key: 0, conn });
+            pool.srv_entry((0, 0)).expect("entry").conns.push_back(Pooled { addr, name: None, safe: false, pool_key: 0, proxy_hdr: Vec::new(), conn });
             pool.conns = 1;
         }
         let gather = crate::mailbox::Gather::new(&engine.mailboxes, engine.mailbox_wid, TaskRef::NONE);

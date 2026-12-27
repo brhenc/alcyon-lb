@@ -207,9 +207,7 @@ impl Client {
 /// One server through its life: a request, a second one, three at once, one of them aborted,
 /// the others done, the clients gone. `h2`: the server speaks HTTP/2.
 fn life(p: &Proxy, be: &str, h2: bool) {
-    let never = be.starts_with("never");
-    // An HTTP/2 connection under `safe` is the session's own in Alcyon, the lists' in HAProxy.
-    let own = never || (h2 && be.starts_with("safe") && oracle().is_none());
+    let own = be.starts_with("never");
     assert_eq!(p.row(be), [0; 6], "{be}: before any request");
 
     let mut a = p.client(be);
@@ -218,14 +216,14 @@ fn life(p: &Proxy, be: &str, h2: bool) {
     let r = p.until(be, "one idle connection", |r| if own { r[OWN] == 1 } else { r[ICUR] == 1 });
     assert_eq!(r[..4], if own { [0, 0, 0, 0] } else { [1, 1 - safe, safe, 0] }, "{be}: after a request");
     assert_eq!(r[OWN], i64::from(own), "{be}: private after a request");
-    assert!(never || own || r[NEED] == 1, "{be}: need after a request: {r:?}");
+    assert!(own || r[NEED] == 1, "{be}: need after a request: {r:?}");
     a.get("/");
     let r = p.until(be, "still one", |r| if own { r[OWN] == 1 } else { r[SAFE] == 1 });
     assert_eq!(r[..4], if own { [0, 0, 0, 0] } else { [1, 0, 1, 0] }, "{be}: after two requests");
 
     let mut held: Vec<Client> = (0..3).map(|_| p.client(be)).collect();
     held.iter_mut().for_each(|c| c.send("/slow"));
-    if never {
+    if own {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(p.row(be)[..4], [0; 4], "{be}: what no other stream may take is not counted");
     } else if h2 {
@@ -237,7 +235,7 @@ fn life(p: &Proxy, be: &str, h2: bool) {
     }
     // A client that aborts takes its connection along.
     drop(held.pop());
-    if !never && !h2 {
+    if !own && !h2 {
         p.until(be, "two in use after an abort", |r| r[USED] == 2);
     }
     held.iter_mut().for_each(Client::recv);

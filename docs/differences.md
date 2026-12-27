@@ -378,8 +378,8 @@ the data dropped after any other. Measured on 3.6-dev1; what differs:
 `server ... proto h2` (h2c, and h2 over `ssl` whatever ALPN selects) and `ssl alpn h2` /
 `alpn h2,http/1.1` (h2 when the server selects it) speak HTTP/2 through
 `alcyon_proto::h2_srv::H2SrvCodec`, one stream at a time per server connection, which is
-HAProxy's behaviour under the default `http-reuse safe` (an h2 server connection private to its
-client session: 26 connections for 26 client sessions, T533 A.3 row 6). Measured on HAProxy
+HAProxy's behaviour under the default `http-reuse safe` (a client's first request opens a
+connection: 26 connections for 26 client sessions, T533 A.3 row 6). Measured on HAProxy
 3.5-dev8-885761-29; pinned in `crates/alcyon-rt/tests/it/server_h2.rs`. Where it differs:
 
 - Under `aggressive` / `always` HAProxy multiplexes concurrent requests as streams of one
@@ -1689,14 +1689,21 @@ count, measured on 3.6-dev1. They differ where Alcyon keeps its connections in a
   goes to the pool, is counted as idle (safe or not), as HAProxy has it in its list by then.
 - An HTTP/2 server connection carries one stream at a time in Alcyon: three concurrent requests
   are 3 in `used_conn_cur`, 1 in HAProxy under `http-reuse aggressive` or `always`.
-- Under `http-reuse safe` an HTTP/2 server connection stays its client's own: it is in
-  `priv_idle_cur`. HAProxy 3.6 has it in `safe_conn_cur`.
 - `used_conn_cur` is 0 for a TCP backend and under `http-reuse never`, as in HAProxy;
   `need_conn_est` is then 0 too, where HAProxy says 1 after the first connection.
 - A request that waits to retry a refused connection is in `used_conn_cur`; not in HAProxy.
 - The peak in use is noted when a connection is released, not when it is taken: after one of
   three clients aborts, `need_conn_est` may say 2 where HAProxy says 3. Health checks are not in it.
 - Connections held by sessions are published every 10 ms, so a gauge may be some 20 ms old.
+
+## Server connections that belong to one client (T763, T764)
+
+Under `http-reuse never`, and once a server has answered 401 or 407 with an NTLM or Negotiate
+challenge, a server connection serves its client only, as in HAProxy. HAProxy's session keeps one
+or more such connections for every server it has used (`max-session-srv-conns`, which Alcyon does not
+know); Alcyon's keeps the last one. So a client whose requests go to several servers in turn
+opens a connection per request under `never`, and logs in again when it comes back to a server.
+An HTTP/3 client's session keeps none: NTLM through HTTP/3 does not complete.
 
 ## FreeBSD and OpenBSD (T737)
 

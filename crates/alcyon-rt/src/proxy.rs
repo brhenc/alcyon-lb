@@ -1690,6 +1690,9 @@ pub const FIN_SRV: u8 = 16;
 /// Bit 5 of `TcpSession::bc_flags`: the server connection is reset with no FIN before it. A TLS
 /// one still says `close_notify`, which `option nolinger` leaves out.
 pub const RESET_SRV: u8 = 32;
+/// Bit 6 of `TcpSession::bc_flags`: the server authenticated the connection (`401` with `NTLM` or
+/// `Negotiate`, `conn_set_private`): it speaks for this client and never carries another's request.
+pub const PRIVATE_SRV: u8 = 64;
 
 /// Rare per-stream state, behind one pointer in [`StreamCore`] (C0383 feedback): a
 /// websocket upgrade request or a bandwidth limiter, held together so `StreamCore`
