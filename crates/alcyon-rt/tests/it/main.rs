@@ -344,6 +344,7 @@ mod fd_hygiene;
 mod fetch_points;
 mod fd_limits;
 mod fetch_arg_refusals;
+mod fixed_replies;
 mod fetch_availability_by_rule;
 mod fetch_be_conn;
 mod fetch_scope;

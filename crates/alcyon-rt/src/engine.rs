@@ -22014,6 +22014,16 @@ impl EngineDispatcher<'_> {
                         // The flags are set before the reply is formatted: a `hdr` of it that
                         // reads `txn.sess_term_state` sees `LR`.
                         entry.sess.strm.log.term.get_or_insert(*b"LR");
+                        if let Some(f) = fixed_as_is(rc, &entry.sess, &proxies[proxy_idx], &proxies[pages_idx]) {
+                            entry.sess.write_reply_facts(&f.wire, &f.facts, true);
+                            // The rule's status, not an `errorfile`'s: see below.
+                            if let Some(t) = entry.sess.strm.txn.as_mut() {
+                                t.status = *status;
+                            }
+                            entry.sess.strm.log.status = Some(*status);
+                            note_last_rule(&mut entry.sess, rule.line.get());
+                            return Ok(RuleFlow::Replied);
+                        }
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], *status, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
                         // The status line of an `errorfile` reply's own head (0 for a reply
                         // built from a template), to keep the log at the rule's status after
@@ -22119,7 +22129,9 @@ impl EngineDispatcher<'_> {
                         // reply is formatted, for a `hdr` that reads `txn.sess_term_state`.
                         entry.sess.strm.log.term = Some(*b"PR");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status_code, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
+                        let fixed = fixed_as_is(rc, &entry.sess, &proxies[proxy_idx], &proxies[pages_idx]);
                         let resp: Vec<u8> = match body {
+                            _ if fixed.is_some() => Vec::new(),
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
                                 let ctx = make_ctx!(&entry.sess);
@@ -22140,7 +22152,10 @@ impl EngineDispatcher<'_> {
                             proxies[pages_idx].li_counters(entry.sess.so_id_opt()).map(|li| li.denied_req.fetch_add(1, Ordering::Relaxed));
                         }
                         for_tracked(proxies, &entry.sess, |data| data.count_err());
-                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
+                        match fixed {
+                            Some(f) => entry.sess.write_reply_facts(&f.wire, &f.facts, true),
+                            None => send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit),
+                        }
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::Tarpit { deny_status, content_type, lf_string: _, error_page } => {
@@ -22173,7 +22188,9 @@ impl EngineDispatcher<'_> {
                         let status_code = deny_status.unwrap_or(500);
                         entry.sess.strm.log.term = Some(*b"PT");
                         let body = resolve_error_body(&proxies[pages_idx], &proxies[proxy_idx], status_code, error_page.as_ref(), content_type.as_ref(), rc.reply.as_deref(), rc.page.as_deref());
+                        let fixed = fixed_as_is(rc, &entry.sess, &proxies[proxy_idx], &proxies[pages_idx]);
                         let resp: Vec<u8> = match body {
+                            _ if fixed.is_some() => Vec::new(),
                             ResolvedErrorBody::Raw(bytes) => bytes.to_vec(),
                             ResolvedErrorBody::Custom { content_type, reply } => {
                                 let ctx = make_ctx!(&entry.sess);
@@ -22185,7 +22202,10 @@ impl EngineDispatcher<'_> {
                             }
                         };
                         for_tracked(proxies, &entry.sess, |data| data.count_err());
-                        send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit);
+                        match fixed {
+                            Some(f) => entry.sess.write_reply_facts(&f.wire, &f.facts, true),
+                            None => send_proxy_reply(&mut entry.sess, &*proxies, proxy_idx, pages_idx, &resp, step_emit),
+                        }
                         return Ok(RuleFlow::Replied);
                     }
                     alcyon_config::HttpReqAction::SendSpoeGroup { engine, group } => {
@@ -28198,7 +28218,7 @@ fn builtin_page_htx_form(buf: &mut Vec<u8>) {
 /// Written into `out` (empty), which the caller reuses.
 fn htx_reply_into(raw: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(raw);
-    let status = crate::txn::status_of(&String::from_utf8_lossy(&raw[..crate::proxy::find_eoh(raw).map_or(raw.len(), |(h, _)| h)]));
+    let status = reply_head_status(raw);
     if matches!(status, 400 | 408) && builtin_error_page(status) == Some(raw) {
         builtin_page_htx_form(out);
     }
@@ -28536,7 +28556,7 @@ fn copy_page(page: &[u8]) -> Vec<u8> {
     v
 }
 
-fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
+pub(crate) fn builtin_error_page(status: u16) -> Option<&'static [u8]> {
     BUILTIN_ERROR_PAGES
         .iter()
         .find(|(code, _)| *code == status)
@@ -28619,7 +28639,12 @@ fn resolve_error_body<'a>(
 /// `HAProxy` 3.5-dev8-885761-29: at bufsize 16384, `status 200 content-type text/plain` fits
 /// 16229 bytes). What does not fit is a 500 there ([`fit_or_500`]).
 fn templated_reply_fits(raw: &[u8], bufsize: usize) -> bool {
-    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return true };
+    templated_reply_need(raw) <= (bufsize + 15) & !15
+}
+
+/// The room [`templated_reply_fits`] asks for.
+fn templated_reply_need(raw: &[u8]) -> usize {
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return 0 };
     let (head, body) = (&raw[..end], raw.len() - end - 4);
     let mut lines = head.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l));
     let reason = lines.next().map_or(0, |l| l.splitn(3, |&b| b == b' ').nth(2).map_or(0, <[u8]>::len));
@@ -28628,7 +28653,7 @@ fn templated_reply_fits(raw: &[u8], bufsize: usize) -> bool {
         let Some(colon) = l.iter().position(|&b| b == b':') else { continue };
         need += colon + l[colon + 1..].trim_ascii().len() + 8;
     }
-    need <= (bufsize + 15) & !15
+    need
 }
 
 /// Replaces `resp`, a reply built from a `string`/`lf-string`, by the proxy's 500 when it does
@@ -28637,6 +28662,39 @@ fn fit_or_500(sess: &TcpSession, proxies: &crate::table::Table, fe_idx: usize, b
     if !templated_reply_fits(resp, sess.facts.bufsize) {
         *resp = proxy_error_response(sess, &proxies[be_idx], &proxies[fe_idx], proxies, 500);
     }
+}
+
+/// The answer of a rule whose template (`reply`, [`crate::rule_compiled::Reply::is_fixed`]) reads
+/// nothing of the request, made as [`send_proxy_reply`] makes it for a client without
+/// `h1-case-adjust` and rules without `http-after-response`.
+pub(crate) fn fixed_reply(status: u16, content_type: Option<&str>, reply: Option<&crate::rule_compiled::Reply>) -> crate::rule_compiled::FixedReply {
+    let raw = build_templated_error_response(status, content_type, reply, None, &SampleContext::default(), sample_registry());
+    crate::rule_compiled::FixedReply { need: templated_reply_need(&raw), ..fixed_page(&raw, None) }
+}
+
+/// [`fixed_reply`] of a whole page: an `errorfile`, or the one built in for the status `built_in`.
+pub(crate) fn fixed_page(raw: &[u8], built_in: Option<u16>) -> crate::rule_compiled::FixedReply {
+    let mut wire = Vec::with_capacity(raw.len());
+    htx_reply_into(raw, &mut wire);
+    crate::rule_compiled::FixedReply { facts: crate::txn::ReplyFacts::scan(&wire), need: 0, built_in, wire }
+}
+
+/// The answer of a rule made at load, when it goes to this client as it is: no
+/// `http-after-response` rule to run on it, no `h1-case-adjust` table for its names, room for it
+/// in the buffer, and no page of the proxies' own in place of a built-in one. Otherwise the reply is built for the request, as one with a format is.
+fn fixed_as_is<'r>(
+    rule: &'r crate::rule_compiled::Rule,
+    sess: &TcpSession,
+    fe: &Proxy,
+    be: &Proxy,
+) -> Option<&'r crate::rule_compiled::FixedReply> {
+    rule.fixed.as_deref().filter(|f| {
+        be.http_after_res_rules.is_empty()
+            && fe.http_after_res_rules.is_empty()
+            && client_case_table(fe).is_none()
+            && f.need <= (sess.facts.bufsize + 15) & !15
+            && f.built_in.is_none_or(|status| [be, fe].iter().all(|p| !p.error_replies.contains_key(&status) && !p.error_files.contains_key(&status)))
+    })
 }
 
 /// Builds a full raw HTTP response from `http-request return`/`deny`'s templated body

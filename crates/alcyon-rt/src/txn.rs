@@ -1878,6 +1878,42 @@ pub struct HeadFacts {
     pub framing: Option<Framing>,
 }
 
+/// What [`crate::proxy::TcpSession::write_reply_with`] reads of a reply the proxy made: found
+/// once when the configuration is loaded for a reply that never changes
+/// ([`crate::rule_compiled::FixedReply`]), in one walk over the head for any other (T769).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplyFacts {
+    /// The head's length, its blank line included; the whole reply's when no head ends in it.
+    pub head_len: usize,
+    /// Where a header added last in the head goes; 0 when no head ends in the reply.
+    pub last_at: usize,
+    /// [`status_of`].
+    pub status: u16,
+    /// [`head_wants_close`].
+    pub wants_close: bool,
+    /// The head has a `Connection` header.
+    pub has_connection: bool,
+    /// [`HeadFacts::size`], when the head has facts.
+    pub size: Option<u64>,
+}
+
+impl ReplyFacts {
+    /// The facts of `raw`, a whole reply.
+    #[must_use]
+    pub fn scan(raw: &[u8]) -> Self {
+        let (head_len, last_at) = crate::proxy::find_eoh(raw).map_or((raw.len(), 0), |(h, e)| (h + e, h + e / 2));
+        let head = &raw[..head_len];
+        if let Some(f) = HeadFacts::scan(head, false) {
+            let line = head.split(|&b| b == b'\n').next().unwrap_or_default();
+            return Self { head_len, last_at, status: status_of_line(line), wants_close: f.wants_close(), has_connection: f.conn.count > 0, size: Some(f.size) };
+        }
+        // An `errorfile` with bytes that are not ASCII in its head, or the empty one.
+        let text = String::from_utf8_lossy(head);
+        let has_connection = text.split('\n').skip(1).any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("connection")));
+        Self { head_len, last_at, status: status_of(&text), wants_close: head_wants_close(&text), has_connection, size: None }
+    }
+}
+
 /// [`HeadFacts`] as they are read, a field line at a time.
 struct FactsScan<'h> {
     f: HeadFacts,

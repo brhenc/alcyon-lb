@@ -4658,6 +4658,11 @@ impl TcpSession {
     /// connection says so (`Connection: close`) when the page does not. HAProxy's 431 for
     /// an oversized request head does not (measured on 3.5-dev8, `tasks/T87`).
     pub fn write_reply_with(&mut self, raw: &[u8], announce_close: bool) {
+        self.write_reply_facts(raw, &txn::ReplyFacts::scan(raw), announce_close);
+    }
+
+    /// [`Self::write_reply_with`] of a reply whose `facts` ([`txn::ReplyFacts::scan`]) are known.
+    pub fn write_reply_facts(&mut self, raw: &[u8], facts: &txn::ReplyFacts, announce_close: bool) {
         // The request is read past its head below: an HTTP/2 one still in its HTX goes in first.
         if self.req_head_pending {
             let (core, _, h2_child) = self.split_core_conn_h2();
@@ -4670,16 +4675,15 @@ impl TcpSession {
         txn.request_consumed(data, n);
         self.core.req.consume(n);
         txn.refuse_early_data(!self.core.req.is_empty());
-        let head_len = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
-        let head = String::from_utf8_lossy(&raw[..head_len]);
+        let head_len = facts.head_len;
         txn.local = true;
         txn.srv_reusable = false;
         // On HTTP/2, 103s an `early-hint` rule queued before this reply stay ahead of it in
         // `rep` (`h2_bridge::queued_hint` sends them first); HTTP/1 sent its own already.
         let keep_hints = h2 && txn.rsp_interim && self.core.rep.readable().starts_with(b"HTTP/1.1 103 Early Hints\r\n") && find_eoh(self.core.rep.readable()).is_some();
         txn.rsp_interim = false;
-        txn.status = txn::status_of(&head);
-        if raw.is_empty() || txn::head_wants_close(&head) {
+        txn.status = facts.status;
+        if raw.is_empty() || facts.wants_close {
             txn.close_after = true;
         }
         // On an HTTP/2 connection the reply is a response like a server's: its head
@@ -4687,30 +4691,21 @@ impl TcpSession {
         // (`h2_forward_response`), so it is queued as a head with its framing, not as
         // an opaque run of bytes, and says nothing about `Connection`.
         // The answer to a HEAD is the head alone, on either protocol (T296).
-        let raw = if txn.client_head { &raw[..head_len.min(raw.len())] } else { raw };
+        let raw = if txn.client_head { &raw[..head_len] } else { raw };
         // The token is the one a server's response gets (`h1_update_res_conn_value`): `close` for
         // a page that says HTTP/1.1, `keep-alive` on an open connection when the page or the
         // request is not HTTP/1.1 -- the HTTP/1.0 client of `ab -k` waits for it (T563).
-        let token = if announce_close && !h2 && !raw.is_empty() && !has_header(&head, "connection") && txn.status >= 200 {
-            txn::response_connection_token(txn.close_after, head.starts_with("HTTP/1.1"), txn.req_http11, false)
+        let token = if announce_close && !h2 && !raw.is_empty() && !facts.has_connection && txn.status >= 200 {
+            txn::response_connection_token(txn.close_after, raw.starts_with(b"HTTP/1.1"), txn.req_http11, false)
         } else {
             None
         };
-        let mut out;
-        let raw = if let Some(token) = token {
-            // The client is told, as for a server's response: last in the head, as
-            // `inject_connection_close_header_zero_alloc` places it.
-            let at = find_eoh(raw).map_or(0, |(h, e)| h + e / 2);
-            out = Vec::with_capacity(raw.len() + 24);
-            out.extend_from_slice(&raw[..at]);
-            out.extend_from_slice(b"connection: ");
-            out.extend_from_slice(token.as_bytes());
-            out.extend_from_slice(b"\r\n");
-            out.extend_from_slice(&raw[at..]);
-            out.as_slice()
-        } else {
-            raw
-        };
+        // The client is told, as for a server's response: last in the head, as
+        // `inject_connection_close_header_zero_alloc` places it.
+        let line: [&[u8]; 3] = token.map_or([b"", b"", b""], |t| [b"connection: ", t.as_bytes(), b"\r\n"]);
+        let (before, after) = raw.split_at(if token.is_some() { facts.last_at } else { 0 });
+        let parts = [before, line[0], line[1], line[2], after];
+        let len: usize = parts.iter().map(|p| p.len()).sum();
         txn.rsp = if raw.is_empty() {
             txn::MsgState::Done
         } else if h2 {
@@ -4721,10 +4716,10 @@ impl TcpSession {
             // The body is not sent: the head, and the message is over, with the length the
             // head announced for a body that is not there. Held as a body, a HEAD's reply
             // was dropped whole (`skip_head_body`) and the client got nothing.
-            // `raw` is the head alone by now, with `connection: close` in it when that was added.
-            txn::MsgState::Head { left: raw.len(), body: txn::Framing::None }
+            // `raw` is the head alone by now, and `len` its length with the `connection` line added.
+            txn::MsgState::Head { left: len, body: txn::Framing::None }
         } else {
-            txn::MsgState::Body(txn::Body::Length(raw.len() as u64))
+            txn::MsgState::Body(txn::Body::Length(len as u64))
         };
         // `res.bytes_out` of a reply the proxy made in place of the server's is the reply's
         // own size once (3.5.0 reverted the double counting of haproxy-generated
@@ -4732,16 +4727,14 @@ impl TcpSession {
         // it carries. `%B` itself stays the server's message when one was counted already
         // (an `http-response` rule that replaces it); the reply's own size is then
         // `rsp_htx`'s only when nothing was.
-        if !raw.is_empty() {
-            let hl = find_eoh(raw).map_or(raw.len(), |(h, e)| h + e);
-            if let Some(f) = crate::txn::HeadFacts::scan(&raw[..hl], false) {
-                let size = f.size + (raw.len() - hl) as u64;
-                if txn.rsp_htx == crate::txn::HTX_NONE {
-                    txn.rsp_htx = size;
-                }
-                // `res_out` is `rsp_htx + res_adj`: the adjustment makes it the reply.
-                txn.res_adj = size as i64 - txn.rsp_htx as i64;
+        // The `connection` line has no part in it: it is not in HTX (`HeadFacts::size`).
+        if let Some(head) = facts.size {
+            let size = head + (raw.len() - head_len) as u64;
+            if txn.rsp_htx == crate::txn::HTX_NONE {
+                txn.rsp_htx = size;
             }
+            // `res_out` is `rsp_htx + res_adj`: the adjustment makes it the reply.
+            txn.res_adj = size as i64 - txn.rsp_htx as i64;
         }
         if !keep_hints {
             self.rep.clear();
@@ -4750,7 +4743,7 @@ impl TcpSession {
             // At `tune.buffers.limit` the reply waits for a buffer (S6b, `DB_MUX_TX`, the most
             // critical queue), kept whole until then (`process_cli_io` copies it in).
             if self.wait_for_buffer(crate::buf_wait::Class::MuxTx).is_ok() {
-                self.pending_resp = Some(Box::new(PendingOut::Raw(raw.to_vec(), 0)));
+                self.pending_resp = Some(Box::new(PendingOut::Raw(parts.concat(), 0)));
                 return;
             }
             // No buffer for the answer either (S5): the connection is closed without one, as
@@ -4761,10 +4754,22 @@ impl TcpSession {
             return;
         }
         let w = self.rep.writable();
-        let n = raw.len().min(w.len());
-        w[..n].copy_from_slice(&raw[..n]);
+        if len <= w.len() {
+            let mut at = 0;
+            for p in parts {
+                w[at..at + p.len()].copy_from_slice(p);
+                at += p.len();
+            }
+            self.rep.commit(len);
+            self.pending_resp = None;
+            return;
+        }
+        // Longer than the buffer: what fits now, the rest as the client takes it.
+        let whole = parts.concat();
+        let n = w.len();
+        w.copy_from_slice(&whole[..n]);
         self.rep.commit(n);
-        self.pending_resp = (n < raw.len()).then(|| Box::new(PendingOut::Raw(raw.to_vec(), n)));
+        self.pending_resp = Some(Box::new(PendingOut::Raw(whole, n)));
     }
 
     /// The scrape being produced, if any.
@@ -7306,12 +7311,6 @@ impl TcpSession {
             _ => Want::default(),
         }
     }
-}
-
-fn has_header(head: &str, name: &str) -> bool {
-    head.split('\n')
-        .skip(1)
-        .any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name)))
 }
 
 #[must_use]
