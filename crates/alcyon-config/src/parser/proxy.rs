@@ -150,7 +150,7 @@ pub(crate) fn parse_listen_header(
         return Err(ConfigError::new(
             tokens[rest_idx].line,
             tokens[rest_idx].col,
-            "please use the 'bind' keyword for listening addresses",
+            "please use the 'bind' keyword for listening addresses.",
         ));
     }
     let addr = SocketAddr::from(([0, 0, 0, 0], 0));
@@ -325,7 +325,7 @@ pub(crate) fn parse_frontend_header(
     };
 
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
-        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "please use the 'bind' keyword for listening addresses".to_string()));
+        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "please use the 'bind' keyword for listening addresses.".to_string()));
     }
 
     let mode = defaults.and_then(|d| d.mode).unwrap_or(Mode::Tcp);
@@ -441,7 +441,7 @@ pub(crate) fn parse_backend_header(
     };
 
     if tokens.len() > rest_idx && !tokens[rest_idx].text.is_empty() {
-        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, "unexpected extra argument in backend header".to_string()));
+        return Err(ConfigError::new(tokens[rest_idx].line, tokens[rest_idx].col, format!("'backend' cannot handle unexpected argument '{}'.", tokens[rest_idx].text)));
     }
     let mut backend = backend_from_parts(id, defaults, None, None);
     backend.email_alert = email_alert;
