@@ -3274,7 +3274,7 @@ impl StreamSlot for SessionEntry {
             accept_unsafe_request: self.sess.facts.accept_unsafe_request,
             http_hardening_profile: self.sess.facts.http_hardening_profile,
             use_proxy_header: self.sess.use_proxy_header,
-            is_first_req: self.sess.local.is_first_req,
+            is_first_req: self.sess.core.is_first_req,
             req_index: self.sess.req_index,
             bytes_in: self.sess.bytes_in,
             bytes_out: self.sess.bytes_out,
@@ -4642,10 +4642,19 @@ fn init_stick_table(ast: &alcyon_config::StickTableConfigAst, name: &str) -> Sti
 fn hostname() -> String {
     // uname(2), as HAProxy's gethostname(): a file under /proc is not there in a chroot,
     // and this is first read when the first line is logged, after the chroot (T240).
-    Some(rustix::system::uname().nodename().to_string_lossy().into_owned())
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty() && !h.contains(' '))
-        .unwrap_or_else(|| "-".to_string())
+    loggable_host(&rustix::system::uname().nodename().to_string_lossy())
+}
+
+/// `name` as a log line's host field: a name that would break the line is `-`.
+fn loggable_host(name: &str) -> String {
+    let h = name.trim();
+    if h.is_empty() || h.contains(' ') { "-" } else { h }.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn a_host_name_that_breaks_the_log_line_is_a_dash() {
+    assert_eq!(["a.b.example", " a\n", "", "a b"].map(loggable_host), ["a.b.example", "a", "-", "-"]);
 }
 
 /// A syslog tag as sent: `tag[pid]`. Built once per proxy, after `-D` has re-executed,
@@ -5030,7 +5039,7 @@ fn stream_sample_ctx_of<'a>(
         server_addr: local.server_addr,
         fc_src: facts.fc_src,
         fc_dst: facts.fc_dst,
-        is_first_req: local.is_first_req,
+        is_first_req: s.is_first_req,
         proxy_tlvs: cc.proxy_tlvs(),
         saved_syn: cc.saved_syn(),
         ssl_fc: cc.ssl_fc(),
@@ -12077,7 +12086,7 @@ pub fn new(config: &Config, capacity: usize) -> io::Result<Self> {
             // (`H1C_F_WAIT_NEXT_REQ`, `src/mux_h1.c`) and serves the first one with
             // `connection: close`; closing it lost requests on every reload under
             // load (T252). An HTTP/2 connection is told with a GOAWAY either way.
-            && (!e.sess.local.is_first_req || e.sess.h2_ctx.is_some())
+            && (!e.sess.core.is_first_req || e.sess.h2_ctx.is_some())
             // An HTTP/2 connection serving a stream is not idle (the stream is its child,
             // T280).
             && e.sess.h2_owner().is_none_or(|o| o.children.is_empty())
@@ -12807,7 +12816,7 @@ fn eval_tcp_req_content(
         cur_max_retries: Some(sess.core.max_retries),
         fc: fc.as_ref().map(|c| c as &dyn alcyon_sample::FrontConnState),
         sid: sess.h2_child().map(|c| i64::from(c.stream.id)).or(Some(i64::from(sess.req_index))),
-        is_first_req: sess.local.is_first_req,
+        is_first_req: sess.core.is_first_req,
         stick: Some(&stick),
         client_addr: sess.local.client_addr,
         server_addr: sess.local.server_addr,
@@ -16302,7 +16311,7 @@ impl EngineDispatcher<'_> {
             so_name: facts.so_name.as_deref(),
             so_id: facts.so_id_opt(),
             fc_dst: facts.fc_dst,
-            is_first_req: local.is_first_req,
+            is_first_req: core.is_first_req,
             proxy_tlvs: cc.proxy_tlvs(),
             saved_syn: cc.saved_syn(),
             ssl_fc: cc.ssl_fc(),
@@ -16608,7 +16617,7 @@ impl EngineDispatcher<'_> {
                 // `option http-ignore-probes` (`PR_O_IGNORE_PRB`): a new connection that sent
                 // nothing and closes or times out is a probe, sent nothing, not logged and
                 // not counted (`h1_process`, `h1_handle_req_tout`, T272).
-                if proxies[entry.route.proxy_idx].ignore_probes && entry.sess.local.is_first_req && entry.sess.req.is_empty() {
+                if proxies[entry.route.proxy_idx].ignore_probes && entry.sess.core.is_first_req && entry.sess.req.is_empty() {
                     close_http_session(entry, proxies, fdtab, poller, idle_pool, true);
                     return None;
                 }
@@ -16638,7 +16647,7 @@ impl EngineDispatcher<'_> {
                 // kill, no page (measured: the oracle closes a silent client on an
                 // `accept-proxy` and an `accept-netscaler-cip` bind with no bytes).
                 if entry.sess.ending == Some(crate::proxy::Ending::Timeout(crate::proxy::Which::Client))
-                    && (!entry.sess.req.is_empty() || entry.sess.local.is_first_req)
+                    && (!entry.sess.req.is_empty() || entry.sess.core.is_first_req)
                     && !entry.sess.handshake_pending()
                     && entry.sess.cli_xprt.is_ready()
                 {
@@ -16658,7 +16667,7 @@ impl EngineDispatcher<'_> {
                     // logs `Timeout during SSL handshake`, no page (measured).
                     entry.sess.cli_xprt.set_handshake_timeout();
                 } else if !entry.sess.req.is_empty()
-                    || (entry.sess.local.is_first_req && matches!(entry.sess.ending, None | Some(crate::proxy::Ending::ClientAbort)))
+                    || (entry.sess.core.is_first_req && matches!(entry.sess.ending, None | Some(crate::proxy::Ending::ClientAbort)))
                 {
                     // Part of a request, or a new connection closed before its first byte,
                     // then the client left: `HAProxy` logs it as a 400 the client aborted
@@ -16869,7 +16878,7 @@ impl EngineDispatcher<'_> {
             // HTTP multiplexers apply `client-fin`/`server-fin`, which Alcyon refuses at load
             // in `mode http` (`validate_config`), so both are unset here: no proxy chase.
             advance_entry(entry, proxies, now);
-            if entry.sess.local.passes_ran_out {
+            if entry.sess.core.passes_ran_out {
                 // It moved its share of this turn; the rest waits for the next one.
                 break;
             }
@@ -16879,7 +16888,7 @@ impl EngineDispatcher<'_> {
             }
         }
         if ran_out {
-            entry.sess.local.passes_ran_out = true;
+            entry.sess.core.passes_ran_out = true;
         }
 
         if entry.sess.upload_has_no_server() {
@@ -18509,7 +18518,7 @@ impl EngineDispatcher<'_> {
             // Step 4: Update interests. Not when the turn ended with more to move: the session
             // runs again after this pass whatever the poller says, and what it wants by then
             // is mostly what is registered already (an `epoll_ctl` each way per response).
-            if !entry.sess.local.passes_ran_out || entry.sess.is_done() {
+            if !entry.sess.core.passes_ran_out || entry.sess.is_done() {
                 update_interests(entry, self.fdtab, self.poller);
             }
             // A direction with nothing in transit holds no buffer between two runs
@@ -19855,7 +19864,7 @@ impl EngineDispatcher<'_> {
             so_name: entry.sess.facts.so_name.as_deref(),
             so_id: entry.sess.so_id_opt(),
             fc_dst: entry.sess.fc_dst(),
-            is_first_req: entry.sess.local.is_first_req,
+            is_first_req: entry.sess.core.is_first_req,
             proxy_tlvs: entry.sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
             saved_syn: entry.sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
             ssl_fc: crate::proxy::ssl_fc(&entry.sess.cli_xprt, entry.sess.h2_role.as_deref()),
@@ -20629,7 +20638,7 @@ impl EngineDispatcher<'_> {
             fc_src: facts.fc_src,
             saved_syn: cc.saved_syn(),
             fc_dst: facts.fc_dst,
-            is_first_req: local.is_first_req,
+            is_first_req: sess.is_first_req,
             ssl_fc: cc.ssl_fc(),
             quic_acks: cc.quic_facts(),
             fc_http_major: cc.fc_http_major(),
@@ -21382,7 +21391,7 @@ impl EngineDispatcher<'_> {
                         if proxies[proxy_idx].step_log_flags & STEP_LOG_REQUEST != 0 {
                             emit_step_log_entry(entry, proxies, *emit, alcyon_config::ast::logging::LogProfileStepKind::Request);
                         }
-                    } else if proxies[proxy_idx].mode == Mode::Http || !entry.sess.local.is_first_req {
+                    } else if proxies[proxy_idx].mode == Mode::Http || !entry.sess.core.is_first_req {
                         // (The first request of a TCP stream that became HTTP is in the line of
                         // its connect.)
                         emit_connect_line(entry, &proxies[proxy_idx], *emit);
@@ -21479,7 +21488,7 @@ impl EngineDispatcher<'_> {
                 fc_src: entry.sess.fc_src(),
                 so_id: entry.sess.so_id_opt(),
                 fc_dst: entry.sess.fc_dst(),
-                is_first_req: entry.sess.local.is_first_req,
+                is_first_req: entry.sess.core.is_first_req,
                 fc_tcp_fd: fc_fd,
                 bc_tcp_fd: bc_fd,
                 tcp_info: tcp_info_reader,
@@ -23206,7 +23215,7 @@ impl EngineDispatcher<'_> {
             // and so is every HTTP/3 request, the relay's included (`qcs_new`, `mux_quic.c`): one
             // server connection per HTTP/3 request overflowed a small server's accept queue
             // under a burst of 200 (T523).
-            let first_req = entry.sess.local.is_first_req && !entry.sess.is_h2_child() && entry.sess.facts.client_proto != ClientProto::H3;
+            let first_req = entry.sess.core.is_first_req && !entry.sess.is_h2_child() && entry.sess.facts.client_proto != ClientProto::H3;
             if let Some((conn, safe, registered)) = key.and_then(|k| idle_pool.take(Some(proxies), &k, first_req, proxies[be_idx].http_reuse, steal)) {
                 entry.route.srv_served = if safe { 2 } else { 1 };
                 entry.route.bs_id = conn.req_count;
@@ -25557,7 +25566,7 @@ fn reject_req_hdr_names(
                 so_name: sess.facts.so_name.as_deref(),
                 so_id: sess.so_id_opt(),
                 fc_dst: sess.fc_dst(),
-                is_first_req: sess.local.is_first_req,
+                is_first_req: sess.core.is_first_req,
                 ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
                 quic_acks: sess.quic_facts(),
                 fc_http_major: sess.fc_http_major(),
@@ -27869,7 +27878,7 @@ fn after_res_on_reply<'r>(
             so_name: sess.facts.so_name.as_deref(),
             so_id: sess.so_id_opt(),
             fc_dst: sess.fc_dst(),
-            is_first_req: sess.local.is_first_req,
+            is_first_req: sess.core.is_first_req,
             proxy_tlvs: sess.proxy_info.as_ref().map(|p| p.tlv_data.as_slice()),
             saved_syn: sess.sess_addr.as_deref().and_then(|a| a.saved_syn.as_deref()),
             ssl_fc: crate::proxy::ssl_fc(&sess.cli_xprt, sess.h2_role.as_deref()),
@@ -27991,7 +28000,7 @@ fn proxy_error_response_of(
                     so_name: facts.so_name.as_deref(),
                     so_id: facts.so_id_opt(),
                     fc_dst: facts.fc_dst,
-                    is_first_req: local.is_first_req,
+                    is_first_req: sess.is_first_req,
                     ssl_fc: cc.ssl_fc(),
                     quic_acks: cc.quic_facts(),
                     fc_http_major: cc.fc_http_major(),

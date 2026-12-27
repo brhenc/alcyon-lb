@@ -167,14 +167,8 @@ pub fn recvmmsg(fd: BorrowedFd<'_>, msgs: &mut [RecvMsg]) -> io::Result<usize> {
         };
 
         if ret < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN) {
-                return Ok(0);
-            }
-            return Err(err);
+            let Some(r) = failed(io::Error::last_os_error()) else { continue };
+            return r;
         }
 
         let ret = usize::try_from(ret).unwrap_or(0);
@@ -299,14 +293,8 @@ pub fn sendmmsg(fd: BorrowedFd<'_>, msgs: &[SendMsg]) -> io::Result<usize> {
         };
 
         if ret < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.kind() == io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EAGAIN) {
-                return Ok(0);
-            }
-            return Err(err);
+            let Some(r) = failed(io::Error::last_os_error()) else { continue };
+            return r;
         }
 
         return Ok(usize::try_from(ret).unwrap_or(0));
@@ -677,6 +665,36 @@ pub fn set_bindtodevice(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
 /// None.
 pub fn set_reuseport_lb(_fd: BorrowedFd<'_>) -> io::Result<()> {
     Ok(())
+}
+
+/// What a failed `recvmmsg` or `sendmmsg` returns: nothing moved when the socket is not ready,
+/// and `None` (call again) after a signal.
+fn failed(err: io::Error) -> Option<io::Result<usize>> {
+    match err.kind() {
+        io::ErrorKind::Interrupted => None,
+        io::ErrorKind::WouldBlock => Some(Ok(0)),
+        _ => Some(Err(err)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_call_is_made_again_only_after_a_signal() {
+    assert!(failed(io::Error::from_raw_os_error(libc::EINTR)).is_none());
+    assert_eq!(failed(io::Error::from_raw_os_error(libc::EAGAIN)).expect("over").expect("no error"), 0);
+    let e = failed(io::Error::from_raw_os_error(libc::EBADF)).expect("over").expect_err("an error");
+    assert_eq!(e.raw_os_error(), Some(libc::EBADF));
+}
+
+#[cfg(test)]
+#[test]
+fn options_and_messages_on_what_is_no_socket_are_errors() {
+    use std::os::fd::AsFd;
+    let f = std::fs::File::open("/dev/null").expect("/dev/null");
+    let no_socket = |r: io::Result<()>| assert_eq!(r.expect_err("no socket").raw_os_error(), Some(libc::ENOTSOCK));
+    no_socket(set_ip_pktinfo(f.as_fd(), true));
+    no_socket(set_ipv6_recvpktinfo(f.as_fd(), true));
+    assert!(set_reuseport_lb(f.as_fd()).is_ok(), "nothing to do on Linux");
 }
 
 #[cfg(test)]

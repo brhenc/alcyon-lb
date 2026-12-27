@@ -1072,6 +1072,14 @@ mod tests {
     }
 
     #[test]
+    fn adopt_refuses_a_unix_listener_for_an_inet_address() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let l = std::os::unix::net::UnixListener::bind(dir.path().join("s")).expect("bind");
+        let err = Listener::adopt(l.into(), loopback0(), 0, &alcyon_config::ast::SocketTuning::default()).err().expect("must refuse");
+        assert!(err.to_string().contains("not an inet socket"), "{err}");
+    }
+
+    #[test]
     fn adopt_refuses_a_datagram_socket() {
         let fd = net::socket_with(AddressFamily::INET, SocketType::DGRAM, SocketFlags::CLOEXEC, None)
             .expect("socket");

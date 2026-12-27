@@ -3146,7 +3146,8 @@ fn stats_socket_addr(
         fam = Fam::Unix;
     }
     let not_acceptable = || err(format!("dgram-type address not acceptable in '{arg}'"));
-    if matches!(fam, Fam::Abns(_)) && !cfg!(target_os = "linux") {
+    #[cfg(not(target_os = "linux"))]
+    if matches!(fam, Fam::Abns(_)) {
         return Err(err(format!("'{arg}' is not supported on this system")));
     }
     match fam {

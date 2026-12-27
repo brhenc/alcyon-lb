@@ -45,3 +45,12 @@ fn refuse(tok: &Token, refused: bool) -> Result<(), ConfigError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn a_refused_word_is_named() {
+    let tok = Token { text: "tcp-ut".to_string(), line: 3, col: 7 };
+    assert!(refuse(&tok, false).is_ok());
+    let e = refuse(&tok, true).expect_err("refused").to_string();
+    assert!(e.contains("'tcp-ut' is not supported on this system."), "{e}");
+}

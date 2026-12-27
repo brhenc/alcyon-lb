@@ -1810,6 +1810,10 @@ pub struct StreamCore {
     pub req_head_pending: bool,
     /// Server socket is drained (`fd_cant_recv`).
     pub srv_cant_recv: bool,
+    /// Last `advance` stopped at its pass bound while still making progress.
+    pub passes_ran_out: bool,
+    /// First request on this connection.
+    pub is_first_req: bool,
     /// `option http-drop-request-trailers` of the chosen backend.
     pub drop_req_trailers: bool,
     /// Kept server connection: bit 0 is idle between transactions, bit 1 means the last
@@ -1903,10 +1907,6 @@ pub struct StreamLocal {
     /// When a byte last went through a tunnel: what the timers of its two sides count from once
     /// one of them is half-closed ([`TcpSession::io_since`]). Any pass moves it before that.
     pub last_io: Tick,
-    /// Last `advance` stopped at its pass bound while still making progress.
-    pub passes_ran_out: bool,
-    /// First request on this connection.
-    pub is_first_req: bool,
 }
 
 impl ConnFacts {
@@ -1964,8 +1964,7 @@ impl StreamLocal {
     /// stream's to credit (with its request) and the connection's accounting moves past them
     /// (`owner_bytes_in_at_start`: the owner's log's), so a stream served beside it does not
     /// credit them again; the `tcp-request content` deadline the owner armed for its next
-    /// request is the stream's; the first-request mark is copied. The addresses are
-    /// [`Self::reset_addrs`]'s.
+    /// request is the stream's. The addresses are [`Self::reset_addrs`]'s.
     #[inline]
     pub fn take_from_owner(&mut self, owner: &mut StreamLocal, owner_bytes_in_at_start: u64) {
         self.stick_acct_in = owner.stick_acct_in;
@@ -1973,7 +1972,6 @@ impl StreamLocal {
         owner.stick_acct_in = owner.stick_acct_in.max(owner_bytes_in_at_start);
         self.created_at = crate::txnlog::created_at_ns();
         self.inspect_exp = std::mem::replace(&mut owner.inspect_exp, Tick::ETERNITY);
-        self.is_first_req = owner.is_first_req;
     }
 
     /// The client's deadline for the pre-request handshake that is about to run (see
@@ -2143,7 +2141,7 @@ macro_rules! conn_ref_of {
             accept_unsafe_request: $s.facts.accept_unsafe_request,
             http_hardening_profile: $s.facts.http_hardening_profile,
             use_proxy_header: $s.use_proxy_header,
-            is_first_req: $s.local.is_first_req,
+            is_first_req: $s.core.is_first_req,
             req_index: $s.req_index,
             bytes_in: $s.bytes_in,
             bytes_out: $s.bytes_out,
@@ -3428,6 +3426,7 @@ impl TcpSession {
         // credit them again.
         let at_start = owner.strm.log.bytes_in_at_start;
         c.local.take_from_owner(&mut owner.local, at_start);
+        c.core.is_first_req = owner.core.is_first_req;
         // The `tcp-request content` rules the owner armed for the next request run on this
         // one (`end_txn` armed them for the next request of the connection).
         let tcp_done = owner.flags.replace(sess_flags::TCP_INSPECT_DONE, true);
@@ -3558,6 +3557,8 @@ impl TcpSession {
                     htx_modified,
                     req_head_pending,
                     srv_cant_recv,
+                    passes_ran_out,
+                    is_first_req: _,
                     drop_req_trailers,
                     bc_flags,
                     send_proxy_header,
@@ -3591,8 +3592,6 @@ impl TcpSession {
                     cli_exp,
                     stick_acct_in: _,
                     stick_out_pending,
-                    passes_ran_out,
-                    is_first_req: _,
                     created_at: _,
                     client_addr: _,
                     server_addr: _,
@@ -3731,7 +3730,7 @@ impl TcpSession {
             }
             sp.role = child.h2_role.take();
         }
-        self.local.is_first_req = false;
+        self.core.is_first_req = false;
         self.ending = None;
         if let Some(exp) = inspect {
             self.flags.clear(sess_flags::TCP_INSPECT_DONE);
@@ -3948,6 +3947,8 @@ impl TcpSession {
                 htx_modified: false,
                 req_head_pending: false,
                 srv_cant_recv: false,
+                passes_ran_out: false,
+                is_first_req: true,
                 drop_req_trailers: false,
                 bc_flags: 0,
                 send_proxy_header: Vec::new(),
@@ -3981,8 +3982,6 @@ impl TcpSession {
                 cli_exp: Tick::ETERNITY,
                 inspect_exp: Tick::ETERNITY,
                 last_io: now,
-                passes_ran_out: false,
-                is_first_req: true,
             },
             cli,
             cli_xprt: ClientXprt::Plain,
@@ -4055,7 +4054,7 @@ impl TcpSession {
     /// `timeout connect`.
     #[must_use]
     pub fn wants_rerun(&self) -> bool {
-        self.local.passes_ran_out
+        self.core.passes_ran_out
             || self.has_undispatched_h2_streams()
             || (self.srv_state == ScState::Error && (self.srv_xprt.handshake_failed() || self.socks4_failed()))
             || self.h2_ctx.as_ref().is_some_and(|h| h.rst_yielded() || h.frames_yielded())
@@ -4197,7 +4196,7 @@ impl TcpSession {
     fn head_pending(&self) -> bool {
         self.facts.mode == Mode::Http
             && self.strm.txn.is_none()
-            && (self.local.is_first_req || !self.req.is_empty())
+            && (self.core.is_first_req || !self.req.is_empty())
             // An HTTP/2 connection serving a stream has its request head (T280).
             && self.h2_owner().is_none_or(|o| o.children.is_empty())
     }
@@ -4205,7 +4204,7 @@ impl TcpSession {
     /// Whether the connection waits for the first byte of its next request: a response has
     /// gone, nothing has come.
     fn idle_wait(&self) -> bool {
-        self.facts.mode == Mode::Http && !self.is_h2() && self.strm.txn.is_none() && !self.local.is_first_req && self.req.is_empty()
+        self.facts.mode == Mode::Http && !self.is_h2() && self.strm.txn.is_none() && !self.core.is_first_req && self.req.is_empty()
     }
 
     /// Starts `timeout http-request` when a request head starts, and ends it when the head
@@ -4850,7 +4849,7 @@ impl TcpSession {
         // The stream is running, so its variables are in the thread's map
         // (`engine::with_stream_vars`): the transaction's go from there too.
         alcyon_sample::vars::with_current_mut(alcyon_sample::VarStore::clear_txn);
-        self.local.is_first_req = false;
+        self.core.is_first_req = false;
         self.req_index += 1;
         // How the last transaction ended is not how the next one will: a 503 after refused
         // connects left `ConnectFailed`, and the next request's client leaving was then
@@ -6863,7 +6862,7 @@ impl TcpSession {
         if self.core.rare.is_some() {
             self.core.bwlim_stamp(now);
         }
-        self.local.passes_ran_out = false;
+        self.core.passes_ran_out = false;
         // The turn ends once two buffers have moved, and the session runs again after the
         // others that are ready: they wait for the whole turn, and 16 passes of a large
         // response held every small request next to it (p99 2.2 ms, 0.8 ms with this limit;
@@ -6886,7 +6885,7 @@ impl TcpSession {
             if !a && !b {
                 break;
             }
-            self.local.passes_ran_out = pass == 15 || self.bytes_in + self.bytes_out - moved_at_start >= turn_bytes;
+            self.core.passes_ran_out = pass == 15 || self.bytes_in + self.bytes_out - moved_at_start >= turn_bytes;
             // A stream of an HTTP/2 connection waits on its client alone: what its owner
             // moves for it re-arms its timer (`h2_bridge_moves`), its server's bytes do not
             // (`HAProxy` times out a stream whose response the client's window holds while
@@ -6911,7 +6910,7 @@ impl TcpSession {
             ) {
                 self.arm_server(since);
             }
-            if self.local.passes_ran_out {
+            if self.core.passes_ran_out {
                 break;
             }
         }
@@ -8554,7 +8553,7 @@ mod tests {
         let mut f = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY).facts.clone();
         f.fc_src = a(1);
         f.fc_dst = a(2);
-        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), last_io: alcyon_sched::Tick(9), passes_ran_out: false, is_first_req: true };
+        let mut l = super::StreamLocal { stick_acct_in: 5, stick_out_pending: 7, created_at: 0, client_addr: None, server_addr: None, timeouts: super::Timeouts::default(), cli_exp: alcyon_sched::Tick::ETERNITY, inspect_exp: alcyon_sched::Tick(9), last_io: alcyon_sched::Tick(9) };
         l.reset_addrs(&f, None);
         assert_eq!((l.client_addr, l.server_addr), (a(1), a(2)));
         let sa = super::SessAddr { src: a(3), dst: None, ..Default::default() };
@@ -8562,9 +8561,8 @@ mod tests {
         assert_eq!((l.client_addr, l.server_addr), (a(3), a(2)));
         let mut cs = super::TcpSession::new_with_mode(super::ClientSide::H2Child, alcyon_config::Mode::Http, Vec::new(), Vec::new(), super::Timeouts::default(), 0, alcyon_sched::Tick::ETERNITY);
         let c = &mut cs.local;
-        c.is_first_req = false;
         c.take_from_owner(&mut l, 50);
-        assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp, c.is_first_req), (5, 7, alcyon_sched::Tick(9), true));
+        assert_eq!((c.stick_acct_in, c.stick_out_pending, c.inspect_exp), (5, 7, alcyon_sched::Tick(9)));
         assert_eq!((l.stick_acct_in, l.stick_out_pending, l.inspect_exp), (50, 0, alcyon_sched::Tick::ETERNITY));
     }
 

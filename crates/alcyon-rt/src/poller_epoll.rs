@@ -252,3 +252,11 @@ mod tests {
         Poller::forget_in(epfd.as_fd(), a.as_fd()).expect("not in the set is fine");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_wait_the_kernel_refuses_is_an_error() {
+    // No room for a single event: EINVAL.
+    let mut p = Poller::new(0).expect("epoll");
+    assert_eq!(p.poll(Some(Duration::ZERO), |_| {}).expect_err("refused").kind(), io::ErrorKind::InvalidInput);
+}
