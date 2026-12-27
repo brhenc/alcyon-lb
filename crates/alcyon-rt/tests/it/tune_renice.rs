@@ -122,7 +122,7 @@ fn simulate(start: i32, ops: &[(&str, i32)]) -> (i32, Vec<String>) {
 fn wait_up(child: &mut Child, addr: SocketAddr) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        if crate::common::accepts(addr, Duration::from_millis(200)) {
             return true;
         }
         if matches!(child.try_wait(), Ok(Some(_))) {
@@ -197,51 +197,61 @@ fn check_row(name: &str, global: &str, ops: &[(&str, i32)]) {
 /// binary warns "couldn't set the startup nice value to -1: Permission denied" (HAProxy
 /// 3.4.8 prints the same line) and runs at the nice it read back.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n9() {
     check_row("N9", "  tune.renice.startup -1\n", &[("startup", -1)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n0() {
     check_row("N0", "", &[]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n1() {
     check_row("N1", "  tune.renice.runtime 5\n", &[("runtime", 5)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n2() {
     check_row("N2", "  tune.renice.startup 7\n", &[("startup", 7)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n3() {
     check_row("N3", "  tune.renice.startup 7\n  tune.renice.runtime 9\n", &[("startup", 7), ("runtime", 9)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n4() {
     check_row("N4", "  tune.renice.startup 7\n  tune.renice.runtime 3\n", &[("startup", 7), ("runtime", 3)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n5() {
     check_row("N5", "  tune.renice.runtime -1\n", &[("runtime", -1)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n6() {
     check_row("N6", "  tune.renice.runtime 0\n", &[("runtime", 0)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n7() {
     check_row("N7", "  tune.renice.runtime 4\n  tune.renice.runtime 6\n", &[("runtime", 4), ("runtime", 6)]);
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "reads the priority of each thread in /proc")]
 fn n8() {
     check_row("N8", "  tune.renice.runtime\n", &[("runtime", 0)]);
 }

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 #![no_main]
 //! Fuzz QUIC v1 frame decoding and feed decoded frames into `StreamTable` and `AckTracker`.
 

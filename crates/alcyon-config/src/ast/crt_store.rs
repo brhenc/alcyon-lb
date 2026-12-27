@@ -23,6 +23,8 @@ pub struct CrtStoreEntry {
     pub jwt: bool,
     /// The line the `load` line is on.
     pub line: usize,
+    /// The directory relative paths start from, when `default-path` moves it.
+    pub dir: Option<String>,
     /// The store key this entry is registered under (`final_name` in `HAProxy`): the
     /// reference a `bind ... crt` uses. Computed at parse time, used to reject duplicate
     /// keys and to look the entry up at bind load.

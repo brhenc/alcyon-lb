@@ -399,7 +399,34 @@ fn ascii_words3_bytes(raw: &[u8]) -> [Option<&[u8]>; 3] {
 }
 
 /// Where the first three words of ASCII bytes are, as [`words3`] splits them.
+#[inline]
 fn ascii_word_spans(b: &[u8]) -> [Option<(usize, usize)>; 3] {
+    match usual_line_spans(b) {
+        Some(spans) => spans.map(Some),
+        None => any_word_spans(b),
+    }
+}
+
+/// [`any_word_spans`] of the usual request line, `method SP target SP HTTP/x.y`, without going
+/// over the target byte by byte; `None` for any other, and for one in doubt.
+#[inline]
+fn usual_line_spans(b: &[u8]) -> Option<[(usize, usize); 3]> {
+    let sp = b.len().checked_sub(9)?;
+    let (line, version) = b.split_at(sp);
+    let blank = |bytes: &[u8]| bytes.iter().fold(false, |any, &c| any | (c <= b' '));
+    if !version.starts_with(b" HTTP/") || blank(&version[6..]) {
+        return None;
+    }
+    let method = line.iter().position(|&c| c <= b' ')?;
+    let target = &line[method + 1..];
+    if method == 0 || line[method] != b' ' || target.is_empty() || blank(target) {
+        return None;
+    }
+    Some([(0, method), (method + 1, sp), (sp + 1, b.len())])
+}
+
+/// Where the first three words of any ASCII bytes are.
+fn any_word_spans(b: &[u8]) -> [Option<(usize, usize)>; 3] {
     // What `char::is_whitespace` is true of in ASCII.
     let ws = |b: u8| matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ');
     let mut out = [None; 3];
@@ -3452,6 +3479,23 @@ mod tests {
     fn ascii_words_split_as_split_whitespace() {
         for raw in ["GET / HTTP/1.1", "  GET\t/x \u{b}HTTP/1.0\u{c} ", "GET", "", "   ", "GET /", "a b c d", "GET\r\n/ x"] {
             assert_eq!(ascii_words3(raw), words3(raw), "{raw:?}");
+        }
+        // The usual line has a way of its own: every byte of one, replaced by each blank, by a
+        // control character that is none and by a letter, and every line cut short.
+        for line in ["GET / HTTP/1.1", "OPTIONS * HTTP/1.0", "POST /a/long/path?with=a&query=string HTTP/1.1", "M  HTTP/1.1", " HTTP/1.1", "GET HTTP/1.1"] {
+            for at in 0..=line.len() {
+                assert_eq!(ascii_words3(&line[..at]), words3(&line[..at]), "{:?}", &line[..at]);
+                assert_eq!(ascii_words3(&line[at..]), words3(&line[at..]), "{:?}", &line[at..]);
+                for c in ['\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{1}', '\u{1f}', '\u{7f}', 'x'] {
+                    let mut other = line.to_string();
+                    other.insert(at, c);
+                    assert_eq!(ascii_words3(&other), words3(&other), "{other:?}");
+                    if at < line.len() {
+                        other.remove(at + 1);
+                        assert_eq!(ascii_words3(&other), words3(&other), "{other:?}");
+                    }
+                }
+            }
         }
     }
 

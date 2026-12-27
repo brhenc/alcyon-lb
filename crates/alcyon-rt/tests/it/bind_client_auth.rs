@@ -578,9 +578,9 @@ fn bind_client_auth_config_checks_match_oracle() {
             assert!(text.contains("not supported"), "unimplemented TLS keyword refusal must explain why ({kw}):\n{text}");
         }
         // `ciphers` is implemented now; an unknown name is refused with the oracle's text.
-        let (code, text, _) = run_check("ciphers_unknown", &format!("ssl crt {} ciphers HIGH", srv_crt.display()));
+        let (code, text, _) = run_check("ciphers_unknown", &format!("ssl crt {} ciphers NOT-A-CIPHER", srv_crt.display()));
         assert_eq!(code, 1, "unknown cipher must stay refused:\n{text}");
-        assert!(text.contains("unable to set SSL cipher list to 'HIGH'"), "{text}");
+        assert!(text.contains("unable to set SSL cipher list to 'NOT-A-CIPHER'"), "{text}");
     }
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+
 //! The in-memory log of the messages printed while the process is starting (alerts,
 //! warnings, notices). `show startup-logs` returns this log, exactly as the messages were
 //! written to stderr, with the trailing blank line HAProxy adds.

@@ -46,7 +46,7 @@ fn waiting_client(sent: &[u8], how: Leave) -> Option<String> {
     );
     let path = std::env::temp_dir().join(format!("alcyon-t231-{}-{}.cfg", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&path, cfg).expect("write cfg");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alcyon")).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn alcyon");
+    let mut child = Command::new(std::env::var("T281_ORACLE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_alcyon").to_string())).arg("-f").arg(&path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(common::Alcyon).expect("spawn alcyon");
     assert!(common::wait_listening(fe), "alcyon never listened");
     let _ = std::fs::remove_file(&path);
     // `wait_listening` connected and left: that connection has a line of its own.
@@ -96,6 +96,7 @@ fn waiting_client(sent: &[u8], how: Leave) -> Option<String> {
 const REQ: &[u8] = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD drops a reset connection from the accept queue, so HAProxy has no log line there either")]
 fn a_whole_request_and_a_reset_while_waiting_is_ch() {
     assert_eq!(waiting_client(REQ, Leave::Rst).as_deref(), Some("CH 400 GET / HTTP/1.1"));
 }
@@ -106,12 +107,14 @@ fn a_whole_request_and_a_fin_while_waiting_is_ch() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD drops a reset connection from the accept queue, so HAProxy has no log line there either")]
 fn part_of_a_request_while_waiting_is_cr() {
     assert_eq!(waiting_client(b"GET / HT", Leave::Fin).as_deref(), Some("CR 400 <BADREQ>"));
     assert_eq!(waiting_client(b"GET / HT", Leave::Rst).as_deref(), Some("CR 400 <BADREQ>"));
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD drops a reset connection from the accept queue, so HAProxy has no log line there either")]
 fn nothing_sent_while_waiting_is_cr() {
     assert_eq!(waiting_client(b"", Leave::Fin).as_deref(), Some("CR 400 <BADREQ>"));
     assert_eq!(waiting_client(b"", Leave::Rst).as_deref(), Some("CR 400 <BADREQ>"));

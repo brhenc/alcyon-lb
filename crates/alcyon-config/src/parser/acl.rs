@@ -16,20 +16,19 @@ pub(crate) fn parse_acl(acls: &mut Vec<AclRule>, tokens: &[Token], kw: &Token) -
     validate_acl_regexes(&tokens[2..])?;
     let expr = acl_expr_parts(&tokens[2..]).join(" ");
     acl_scope::declare(&name, &expr);
-    acls.push(AclRule { name, expr });
+    acls.push(AclRule { name, expr, origin: acl_scope::origin(kw.line) });
     Ok(())
 }
 
-/// Build the expression text from the given tokens, resolving any `-f <path>` file path against
-/// the current `default-path` base. The resolved path is stored in the expression so that the
-/// engine can load the file without re-resolving it (Alcyon never `chdir()`s).
+/// Build the expression text from the given tokens. The file of a `-f` keeps its name as written,
+/// the one the CLI knows it by; `default_path::note_files` noted where it is.
 fn acl_expr_parts(tokens: &[Token]) -> Vec<String> {
     let mut parts = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].text == "-f" && i + 1 < tokens.len() {
             parts.push("-f".to_string());
-            parts.push(crate::default_path::resolve_path(&tokens[i + 1].text, tokens[i + 1].line));
+            parts.push(tokens[i + 1].text.clone());
             i += 2;
         } else {
             parts.push(expr_word(&tokens[i].text).into_owned());
@@ -61,8 +60,11 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
     let mut i = 1;
     while i < tokens.len() {
         let tok = &tokens[i];
-        if tok.text == "!" {
-            negate_next = !negate_next;
+        // Any number of `!` before a term, each negating it; alone, they are for the next one.
+        let text = tok.text.trim_start_matches('!');
+        let bang = (tok.text.len() - text.len()) % 2 == 1;
+        if text.is_empty() {
+            negate_next ^= bang;
             i += 1;
             continue;
         }
@@ -73,11 +75,6 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
             continue;
         }
         let before = terms.len();
-        // `!` attached to a term negates it, a brace included (`!is_n`, `!{ path /a }`).
-        let (bang, text) = match tok.text.strip_prefix('!') {
-            Some(rest) => (true, rest),
-            None => (false, tok.text.as_str()),
-        };
         if text == "{" {
             let open = &tokens[i];
             i += 1;
@@ -113,7 +110,7 @@ pub(crate) fn parse_acl_condition_from_tokens(tokens: &[Token]) -> Result<Option
         }
     }
 
-    Ok(Some(AclCondition { is_if, terms }))
+    Ok(Some(AclCondition { is_if, terms, origin: acl_scope::origin(tokens[0].line) }))
 }
 
 /// Refuses at load an ACL whose `-m reg` (or `*_reg`) pattern does not compile, as

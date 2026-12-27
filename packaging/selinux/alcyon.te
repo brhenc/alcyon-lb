@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
+#
+# Alcyon's own domain. Every rule says what needs it; docs/selinux.md is for operators and
+# packaging/selinux/check.sh exercises it on a VM.
+
+policy_module(alcyon, 1.0.0)
+
+########################################
+# Booleans
+
+## <desc>
+##	<p>
+##	Let Alcyon connect to and listen on any TCP port, and listen on any UDP port.
+##	Off: the ports labelled http_port_t and http_cache_port_t only.
+##	</p>
+## </desc>
+gen_tunable(alcyon_connect_any, false)
+
+## <desc>
+##	<p>
+##	Give Alcyon CAP_NET_ADMIN and CAP_NET_RAW, for `transparent` binds, `set-fc-mark`,
+##	`set-bc-mark` and a `silent-drop` that sends nothing.
+##	</p>
+## </desc>
+gen_tunable(alcyon_net_admin, false)
+
+########################################
+# Types
+
+type alcyon_t;
+type alcyon_exec_t;
+# systemd starts /usr/bin/alcyon as alcyon_t; also lets it report to systemd (sd_notify)
+# and write stdout and stderr to the journal.
+init_daemon_domain(alcyon_t, alcyon_exec_t)
+
+# /etc/alcyon: may hold private keys, so other services' rules for etc_t do not reach it.
+type alcyon_conf_t;
+files_config_file(alcyon_conf_t)
+
+# /var/lib/alcyon: the chroot directory and the server-state file.
+type alcyon_var_lib_t;
+files_type(alcyon_var_lib_t)
+
+# /run/alcyon*: PID file and UNIX sockets.
+type alcyon_var_run_t;
+files_pid_file(alcyon_var_run_t)
+
+# The master's and a reload's directory in /tmp.
+type alcyon_tmp_t;
+files_tmp_file(alcyon_tmp_t)
+
+########################################
+# Process
+
+# setuid, setgid: `user`/`group`. sys_chroot: `chroot`. kill: the root master signals
+# workers that run as `user`. sys_resource: raising the file-descriptor limit for
+# `maxconn`. net_bind_service: ports below 1024. chown, fowner: `user`, `group` and `mode` on
+# a UNIX socket (the mode is set after the socket was given away).
+allow alcyon_t self:capability { chown fowner kill net_bind_service setgid setuid sys_chroot sys_resource };
+
+# The chmod of a UNIX socket given to another group makes the kernel ask for CAP_FSETID, only
+# to decide whether to keep a set-group-ID bit, which no socket mode has. Refused, not logged.
+dontaudit alcyon_t self:capability fsetid;
+
+# setrlimit: the descriptor and memory limits. setsched: sched_setaffinity on its own
+# threads, for CPU pinning.
+allow alcyon_t self:process { setrlimit setsched };
+
+# The master runs /usr/bin/alcyon again for a reload, staying in this domain.
+can_exec(alcyon_t, alcyon_exec_t)
+
+########################################
+# Its own files
+
+# Configuration, certificates, maps, ACL files and errorfiles: read only. Certificates are often
+# symbolic links.
+list_dirs_pattern(alcyon_t, alcyon_conf_t, alcyon_conf_t)
+read_files_pattern(alcyon_t, alcyon_conf_t, alcyon_conf_t)
+read_lnk_files_pattern(alcyon_t, alcyon_conf_t, alcyon_conf_t)
+
+# State files are only read. Sockets can be bound here, for use under `chroot`.
+list_dirs_pattern(alcyon_t, alcyon_var_lib_t, alcyon_var_lib_t)
+read_files_pattern(alcyon_t, alcyon_var_lib_t, alcyon_var_lib_t)
+manage_sock_files_pattern(alcyon_t, alcyon_var_lib_t, alcyon_var_lib_t)
+
+# The PID file and UNIX sockets, in /run/alcyon or (as the packaged unit and configuration
+# have them) directly in /run.
+manage_files_pattern(alcyon_t, alcyon_var_run_t, alcyon_var_run_t)
+manage_sock_files_pattern(alcyon_t, alcyon_var_run_t, alcyon_var_run_t)
+files_pid_filetrans(alcyon_t, alcyon_var_run_t, { file sock_file })
+
+# The private directory and hand-over socket of the master and of a reload.
+manage_dirs_pattern(alcyon_t, alcyon_tmp_t, alcyon_tmp_t)
+manage_sock_files_pattern(alcyon_t, alcyon_tmp_t, alcyon_tmp_t)
+files_tmp_filetrans(alcyon_t, alcyon_tmp_t, { dir sock_file })
+
+########################################
+# What it reads of the system
+
+# Certificates and CA bundles under /etc/pki and /etc/ssl.
+miscfiles_read_generic_certs(alcyon_t)
+# The CPU and memory limits of its control group.
+fs_read_cgroup_files(alcyon_t)
+# `user`/`group` and server names: passwd, userdb, resolv.conf, DNS, netlink for
+# getaddrinfo().
+auth_use_nsswitch(alcyon_t)
+# `log /dev/log`.
+logging_send_syslog_msg(alcyon_t)
+# /proc, /sys/devices/system/cpu and the time zone files need nothing: every domain may read
+# what Alcyon reads of them.
+
+########################################
+# Network
+
+allow alcyon_t self:tcp_socket create_stream_socket_perms;
+allow alcyon_t self:udp_socket create_socket_perms;
+# The reload hand-over socket is connected to from the same domain.
+allow alcyon_t self:unix_stream_socket { create_stream_socket_perms connectto };
+allow alcyon_t self:unix_dgram_socket create_socket_perms;
+
+# `bind` on any local address.
+corenet_tcp_bind_generic_node(alcyon_t)
+corenet_udp_bind_generic_node(alcyon_t)
+
+# The ports a proxy for HTTP normally uses: listening and connecting.
+corenet_tcp_bind_http_port(alcyon_t)
+corenet_tcp_connect_http_port(alcyon_t)
+corenet_tcp_bind_http_cache_port(alcyon_t)
+corenet_tcp_connect_http_cache_port(alcyon_t)
+# QUIC (HTTP/3).
+corenet_udp_bind_http_port(alcyon_t)
+
+tunable_policy(`alcyon_connect_any',`
+	corenet_tcp_connect_all_ports(alcyon_t)
+	corenet_tcp_bind_all_ports(alcyon_t)
+	corenet_udp_bind_all_ports(alcyon_t)
+')
+
+tunable_policy(`alcyon_net_admin',`
+	allow alcyon_t self:capability { net_admin net_raw };
+')

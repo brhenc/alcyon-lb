@@ -123,6 +123,13 @@ pub fn past_maxsock(fd: std::os::fd::RawFd) -> bool {
 /// The descriptors open when the process started: whatever launched it left them.
 static INHERITED_FDS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
 
+/// Alcyon's own are opened from the bottom, so the list may end where a long gap starts.
+#[cfg(not(target_os = "linux"))]
+fn open_fds() -> Vec<u64> {
+    alcyon_mmsg::process::open_fds()
+}
+
+#[cfg(target_os = "linux")]
 fn open_fds() -> Vec<u64> {
     std::fs::read_dir("/proc/self/fd")
         .map(|d| d.flatten().filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok()).collect())

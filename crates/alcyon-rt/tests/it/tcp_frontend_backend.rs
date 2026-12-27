@@ -159,6 +159,15 @@ fn a_server_reset_behind_a_full_buffer_delivers_what_the_proxy_holds() {
         thread::sleep(Duration::from_millis(100));
         s.write_all(b"again")
     });
+    // A write that arrives between the proxy's shutdown() and its close() gets no reset on a BSD.
+    let late = if cfg!(target_os = "linux") {
+        late
+    } else {
+        late.and_then(|()| {
+            thread::sleep(Duration::from_millis(100));
+            s.write_all(b"more")
+        })
+    };
     common::stop(&mut child);
     let log = log.join().expect("log");
     let line = log.lines().rev().find(|l| l.contains(" be/s1 ")).unwrap_or_else(|| panic!("no log line: {log}"));

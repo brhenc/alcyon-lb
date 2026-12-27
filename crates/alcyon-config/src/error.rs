@@ -23,6 +23,9 @@ pub struct ConfigError {
     /// The line of the `defaults` section an inheritance error is about, when it is one.
     /// The printer turns it into `<file>:<line>` in the message.
     pub defaults_line: Option<usize>,
+    /// The place is printed as `[file:line] : `, without the word `parsing`, as `HAProxy` does
+    /// for a `server` line.
+    pub placed: bool,
 }
 
 impl ConfigError {
@@ -35,6 +38,7 @@ impl ConfigError {
             message: message.into(),
             alerts: Vec::new(),
             defaults_line: None,
+            placed: false,
         }
     }
 
@@ -49,11 +53,25 @@ impl ConfigError {
     #[must_use]
     pub fn alerts(alerts: Vec<(usize, String)>) -> Self {
         let (line, message) = alerts.first().cloned().unwrap_or_default();
-        Self { line, col: 1, message, alerts, defaults_line: None }
+        Self { line, col: 1, message, alerts, defaults_line: None, placed: false }
     }
 }
 
 impl ConfigError {
+    /// The error with only `[file:line] : ` in front (see the field).
+    #[must_use]
+    pub fn placed(mut self) -> Self {
+        self.placed = true;
+        self
+    }
+
+    /// The error with `prefix` in front of its message.
+    #[must_use]
+    pub fn prefixed(mut self, prefix: &str) -> Self {
+        self.message.insert_str(0, prefix);
+        self
+    }
+
     /// The error with its defaults-section line set.
     pub fn with_defaults_line(mut self, line: usize) -> Self {
         self.defaults_line = Some(line);

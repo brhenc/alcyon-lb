@@ -919,10 +919,12 @@ pub struct StickTable {
 
 impl StickTable {
     /// Whether a panic unwound through a change of the table: its lock is poisoned and its
-    /// tree may be half-updated (T447).
+    /// tree may be half-updated (T447), or the order of the changes for peers is (T622).
     #[must_use]
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned.load(Ordering::Acquire) || self.shards.iter().any(|s| s.lock.is_poisoned())
+        self.poisoned.load(Ordering::Acquire)
+            || self.shards.iter().any(|s| s.lock.is_poisoned())
+            || self.sync.as_ref().is_some_and(|s| s.is_poisoned())
     }
 
     /// Creates a new stick table with configuration.

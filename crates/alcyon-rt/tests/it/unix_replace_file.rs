@@ -129,6 +129,7 @@ fn a_file_at_the_temporary_name_is_removed() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "a BSD reports another error for unlink() of a directory")]
 fn a_directory_in_the_way_is_refused_and_the_path_kept() {
     for kind in KINDS {
         let dir = tmpdir();

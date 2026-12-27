@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2-0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! Address prefixes (`tcp@`, `tcp4@`, `tcp6@`, `ip@`, `ipv4@`, `ipv6@`) on `bind`, a

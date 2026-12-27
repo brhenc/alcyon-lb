@@ -60,13 +60,6 @@ fn backend() -> SocketAddr {
     addr
 }
 
-fn alive(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| s.rsplit_once(')').map(|(_, r)| !r.trim_start().starts_with('Z')))
-        .unwrap_or(false)
-}
-
 fn read_pid(p: &Path) -> Option<u32> {
     std::fs::read_to_string(p).ok()?.trim().parse().ok()
 }
@@ -89,10 +82,10 @@ impl Drop for Chain {
             signal(p, Signal::Usr1);
         }
         let t = Instant::now();
-        while self.0.iter().any(|&p| alive(p)) && t.elapsed() < Duration::from_secs(7) {
+        while self.0.iter().any(|&p| common::alive(p)) && t.elapsed() < Duration::from_secs(7) {
             thread::sleep(Duration::from_millis(20));
         }
-        for &p in self.0.iter().filter(|&&p| alive(p)) {
+        for &p in self.0.iter().filter(|&&p| common::alive(p)) {
             signal(p, Signal::Kill);
         }
     }
@@ -249,7 +242,7 @@ fn across_reloads(wildcard: bool) {
         let old = serving;
         signal(serving, Signal::Usr2);
         while Instant::now() < t0 + Duration::from_millis(400) || (serving == old && t0.elapsed() < Duration::from_secs(20)) {
-            if let Some(p) = read_pid(&pidfile).filter(|&p| p != old && alive(p)) {
+            if let Some(p) = read_pid(&pidfile).filter(|&p| p != old && common::alive(p)) {
                 serving = p;
             }
             thread::sleep(Duration::from_millis(10));

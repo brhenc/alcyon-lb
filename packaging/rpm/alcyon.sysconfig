@@ -1,0 +1,4 @@
+# Options for alcyon.service. The unit starts:
+#   alcyon -Ws -f $CONFIG -p $PIDFILE $EXTRAOPTS
+#CONFIG=/etc/alcyon/alcyon.cfg
+#EXTRAOPTS=-S /run/alcyon-master.sock

@@ -103,7 +103,7 @@ fn get(addr: SocketAddr) -> Option<String> {
 }
 
 fn connect_ok(addr: SocketAddr) -> bool {
-    TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
+    crate::common::accepts(addr, Duration::from_secs(2))
 }
 
 /// Waits for the process to exit with status 0 within three seconds.

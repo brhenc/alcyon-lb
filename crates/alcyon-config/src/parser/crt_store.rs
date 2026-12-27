@@ -170,6 +170,7 @@ fn parse_load(section: &mut CrtStoreSection, tokens: &[Token], kw: &Token) -> Re
         alias: alias.map(|a| a.to_string()),
         jwt,
         line: kw.line,
+        dir: crate::default_path::base_dir(kw.line),
         store_key,
     });
     section.loaded = true;

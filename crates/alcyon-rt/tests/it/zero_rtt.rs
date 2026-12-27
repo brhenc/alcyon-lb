@@ -366,10 +366,10 @@ fn an_early_request_that_is_refused_is_answered_after_the_handshake() {
         }
         // Without it the connection ends with `timeout client`.
         let mut never = early(&p, &p_client_again(&p), req);
-        let (t, before) = (Instant::now(), cpu(p.child.id()));
+        let (t, before) = (Instant::now(), common::cpu_ticks(p.child.id()));
         never.tcp.read_to_end(&mut Vec::new()).unwrap();
         assert!((800..3000).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
-        let used = cpu(p.child.id()) - before;
+        let used = common::cpu_ticks(p.child.id()) - before;
         assert!(used < 20, "{used} ticks of CPU while waiting");
     }
     p.stop();
@@ -603,13 +603,6 @@ fn without_allow_0rtt_the_tickets_allow_no_early_data() {
     p.stop();
 }
 
-/// The CPU time of `pid` in clock ticks (100 a second).
-fn cpu(pid: u32) -> u64 {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let f: Vec<&str> = s.rsplit(") ").next().unwrap().split(' ').collect();
-    f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
-}
-
 /// A client that never sends its Finished: `timeout client` ends the connection, and the
 /// response held for it does not keep the thread busy.
 #[test]
@@ -620,11 +613,11 @@ fn a_client_that_never_finishes_is_timed_out() {
     warm(&p, &cfg);
     let mut c = early(&p, &cfg, &get("never", ""));
     o.nth(1);
-    let (t, before) = (Instant::now(), cpu(p.child.id()));
+    let (t, before) = (Instant::now(), common::cpu_ticks(p.child.id()));
     let mut b = Vec::new();
     c.tcp.read_to_end(&mut b).unwrap();
     assert!((800..3000).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
-    let used = cpu(p.child.id()) - before;
+    let used = common::cpu_ticks(p.child.id()) - before;
     assert!(used < 20, "{used} ticks of CPU while waiting");
     // What came is the server's flight; no response is in it.
     let _ = c.tls.read_tls(&mut &b[..]);
@@ -671,11 +664,11 @@ fn wait_for_handshake_holds_the_request() {
 
     // No Finished: the client's time runs out and the server never hears of the request.
     let mut never = early(&p, &p_client_again(&p), &get("never", ""));
-    let (t, before) = (Instant::now(), cpu(p.child.id()));
+    let (t, before) = (Instant::now(), common::cpu_ticks(p.child.id()));
     never.tcp.read_to_end(&mut Vec::new()).unwrap();
     assert!((800..3000).contains(&t.elapsed().as_millis()), "{:?}", t.elapsed());
     // Nor does it spin on a socket that is always writable (a tick is 10 ms).
-    let spent = cpu(p.child.id()) - before;
+    let spent = common::cpu_ticks(p.child.id()) - before;
     assert!(spent < 30, "{spent} ticks");
     assert!(!o.seen.lock().unwrap().iter().any(|r| r.contains("/never")));
     // A client that leaves instead.

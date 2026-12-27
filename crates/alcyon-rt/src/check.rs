@@ -317,6 +317,9 @@ pub struct ServerCheckState {
     /// A failure decrements it and a success increments it, and it saturates at both
     /// ends: at `0` the server is DOWN, at `rise + fall - 1` it is fully UP.
     pub health: u32,
+    /// `CHK_ST_FASTINTER`: observed errors asked for `fastinter` whatever the health is, until
+    /// the next check is planned.
+    pub fastinter_due: bool,
     pub in_progress: bool,
     pub sock: Option<OwnedFd>,
     /// The transport over `sock`: plaintext, or the TLS of `tls` (T113).
@@ -349,7 +352,7 @@ pub struct ServerCheckState {
     pub check_duration_ms: u32,
     pub total_checks: u64,
     pub failed_checks: u64,
-    pub down_transitions: u64,
+    pub down_transitions: u32,
     pub task: TaskRef,
 }
 
@@ -575,6 +578,13 @@ pub(crate) fn spread_ms(base: u32, pct: u8) -> u32 {
 }
 
 impl ServerCheckState {
+    /// The server closed the check's connection first: nothing to reset.
+    fn server_left(&self) {
+        if let Some(sock) = self.sock.as_ref() {
+            raw::close_with_fin(sock.as_fd());
+        }
+    }
+
     /// Creates a new health check state for a server.
     #[must_use]
     pub fn new(
@@ -630,6 +640,7 @@ impl ServerCheckState {
             // `None` runs with the counter at zero, as `HAProxy` allocates it: the first
             // successes climb to `rise` and a failure before that takes it down.
             health: init_health,
+            fastinter_due: false,
             in_progress: false,
             sock: None,
             xprt: ServerXprt::Plain,
@@ -922,7 +933,7 @@ impl ServerCheckState {
             last_status_info: self.last_status_info.as_deref().map(std::borrow::Cow::Borrowed),
             check_duration_ms: self.check_duration_ms,
             failed_checks: self.failed_checks,
-            down_transitions: self.down_transitions,
+            down_transitions: u64::from(self.down_transitions),
             rise: self.config.rise,
             fall: self.config.fall,
         }
@@ -978,17 +989,35 @@ impl ServerCheckState {
 
     /// `srv_getinter()` (`src/check.c`): `inter` while fully healthy, `downinter` once the
     /// counter is at zero and the server is down, `fastinter` in between (UP but failing,
-    /// or DOWN but succeeding). An unset `fastinter` or `downinter` is `inter`.
+    /// or DOWN but succeeding) or when observed errors asked for it. An unset `fastinter` or
+    /// `downinter` is `inter`.
     #[must_use]
     pub fn interval(&self) -> Duration {
         let inter = self.config.inter;
-        if self.health >= self.full_health() {
+        if self.health >= self.full_health() && !self.fastinter_due {
             inter
         } else if self.health == 0 && self.status == ServerStatus::Down {
             if self.config.downinter_ms == 0 { inter } else { Duration::from_millis(u64::from(self.config.downinter_ms)) }
         } else {
             if self.config.fastinter_ms == 0 { inter } else { Duration::from_millis(u64::from(self.config.fastinter_ms)) }
         }
+    }
+
+    /// When the check that waits is to run instead, after observed errors: with `fastinter` set
+    /// `HAProxy` wakes the check's task, which plans it anew if that makes it earlier
+    /// (`process_chk_conn`, "health-check was advanced"). A check in progress is left alone:
+    /// the interval after it is the short one.
+    pub fn bring_forward(&mut self, now: Tick) -> Option<Tick> {
+        if !self.fastinter_due || self.in_progress || self.config.fastinter_ms == 0 {
+            return None;
+        }
+        let next = self.schedule_next(now);
+        if !next.is_before(self.next_check) {
+            return None;
+        }
+        self.fastinter_due = false;
+        self.next_check = next;
+        Some(next)
     }
 
     /// Applies an observed-traffic `on-error` event (`__health_adjust` in `src/check.c`).
@@ -998,6 +1027,8 @@ impl ServerCheckState {
         status: HanaStatus,
         consecutive: u32,
     ) -> Option<CheckEvent> {
+        // Every mode asks for it (`s->check.state |= CHK_ST_FASTINTER`).
+        self.fastinter_due = true;
         if on_error == alcyon_config::OnErrorMode::FastInter {
             return None;
         }
@@ -1020,8 +1051,10 @@ impl ServerCheckState {
         self.notify_hana_failure()
     }
 
-    /// `check_notify_failure` for `HANA` without touching check counters (`total_checks`/`failed_checks`).
+    /// `set_server_check_status` and `check_notify_failure` for `HANA`: a failed check that costs
+    /// health is counted, though none ran.
     fn notify_hana_failure(&mut self) -> Option<CheckEvent> {
+        self.failed_checks += u64::from(self.health > 0);
         if self.health == 0 || self.health - 1 < self.config.rise {
             self.health = 0;
             if matches!(self.status, ServerStatus::Up | ServerStatus::Drain) {
@@ -1429,7 +1462,7 @@ pub fn check_result_of(code: &str) -> u8 {
         "UNK" | "INI" | "START" => 0,
         "CHECKED" => 1,
         "L7OKC" | "L7OKCD" => 4,
-        "L4OK" | "L6OK" | "L7OK" | "L7OKD" | "PROCOK" => 3,
+        "L4OK" | "L6OK" | "L7OK" | "PROCOK" => 3,
         _ => 2,
     }
 }
@@ -1465,7 +1498,6 @@ const CHECK_STATUSES: [(&str, &str); 21] = [
 #[must_use]
 pub fn check_status_number(code: &str) -> u8 {
     let code = match code {
-        "L7OKD" => "L7OK",
         "L7OKCD" => "L7OKC",
         c => c,
     };
@@ -1772,9 +1804,9 @@ pub(crate) struct HttpResp {
     /// The message is complete: its length is reached, its last chunk is in, or it has
     /// no body.
     ended: bool,
-    /// A `Transfer-Encoding` other than a lone `chunked`: `HAProxy`'s HTTP/1 parser marks
-    /// such a reply a parsing error (`HTX_FL_PARSING_ERROR`) and the first `expect` fails
-    /// on it whatever it asks.
+    /// A `Transfer-Encoding` other than a lone `chunked`, or a chunk that breaks the framing:
+    /// `HAProxy`'s HTTP/1 parser marks such a reply a parsing error (`HTX_FL_PARSING_ERROR`) and
+    /// the first `expect` fails on it whatever it asks.
     parse_error: bool,
 }
 
@@ -1825,13 +1857,15 @@ pub(crate) fn parse_http_response(buf: &[u8]) -> Result<Option<HttpResp>, ()> {
     if te.invalid {
         return Err(());
     }
-    let parse_error = te.present && (te.other || !te.chunked_last);
+    let mut parse_error = te.present && (te.other || !te.chunked_last);
     let content_length = if te.present { None } else { reply_content_length(&headers)? };
     let raw_body = &buf[head_end..];
     let (body, ended) = if status < 200 || status == 204 || status == 304 {
         (Vec::new(), true)
     } else if te.present {
-        decode_chunked(raw_body)
+        let (body, end) = decode_chunked(raw_body);
+        parse_error |= end.is_err();
+        (body, end == Ok(true))
     } else if let Some(cl) = content_length {
         let cl = usize::try_from(cl).unwrap_or(usize::MAX);
         let n = raw_body.len().min(cl);
@@ -1879,30 +1913,13 @@ fn unparsed_reply_failure(rule: &ResolvedHttpExpectRule, resp: &HttpResp, render
     fail_expect(("L7RSP", "Layer7 invalid response"), resp, &format!("TCPCHK did not match content{kind} at step {}", rule.step), rule, render)
 }
 
-/// The data of the chunks in `raw` and whether the last one is there.
-fn decode_chunked(raw: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let Some(eol) = raw[pos..].windows(2).position(|w| w == b"\r\n") else { return (out, false) };
-        let size_text = String::from_utf8_lossy(&raw[pos..pos + eol]);
-        let Ok(size) = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16) else {
-            return (out, false);
-        };
-        pos += eol + 2;
-        if size == 0 {
-            return (out, true);
-        }
-        let avail = raw.len().saturating_sub(pos).min(size);
-        out.extend_from_slice(&raw[pos..pos + avail]);
-        if avail < size {
-            return (out, false);
-        }
-        pos += size + 2;
-        if pos > raw.len() {
-            return (out, false);
-        }
-    }
+/// The data of the chunks in `raw`, as far as they go, and whether the last one is there; `Err` when
+/// one breaks the framing.
+fn decode_chunked(raw: &[u8]) -> (Vec<u8>, Result<bool, ()>) {
+    let mut out = raw.to_vec();
+    let (n, end) = crate::txn::dechunk(&mut crate::txn::Chunk::START, &mut out);
+    out.truncate(n);
+    (out, end.map(|at| at.is_some()))
 }
 
 /// What the rules say of a response so far.
@@ -2306,7 +2323,11 @@ pub fn step_check(
 
         if timed_out {
             let handshaking = check.xprt.is_tls() && !check.xprt.is_ready();
+            // The proxy took the SOCKS4 request and its answer is not whole: the connection is
+            // up (`CO_FL_WAIT_L4_CONN` is cleared), so it is the check that timed out.
+            let tunnelling = check.run.socks4.as_ref().is_some_and(|c| !c.hs.sending() && !c.hs.done());
             let (code, desc, info) = match &check.run.sub_state {
+                _ if tunnelling => ("L7TOUT", "Layer7 timeout", None),
                 _ if handshaking => ("L6TOUT", "Layer6 timeout", None),
                 CheckSubState::TcpConnecting
                 | CheckSubState::HttpRunning { phase: HttpStepPhase::Connecting, .. }
@@ -2761,7 +2782,7 @@ fn progress_http_check(
 
     while step_idx < chk.steps.len() {
         match &chk.steps[step_idx] {
-            ResolvedHttpStep::Connect { addr, port, send_proxy } => {
+            ResolvedHttpStep::Connect { addr, port, send_proxy, linger } => {
                 if phase == HttpStepPhase::Connecting {
                     let (Some(raw_fd), Some(sock)) = (check.run.check_fd, check.sock.as_ref()) else {
                         cleanup_check_socket(check, fdtab, poller);
@@ -2823,6 +2844,9 @@ fn progress_http_check(
 
                 match connect_check(proxies, check, Some(target_addr), true) {
                     Ok((sock, _)) => {
+                        if *linger {
+                            raw::close_with_fin(sock.as_fd());
+                        }
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         fdtab.insert(raw_fd, FdState::Conn { task: check.task, conn: 0 }, Interest::WRITE);
@@ -2881,6 +2905,7 @@ fn progress_http_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            check.server_left();
                             return Ok(fail_http_step(check, fdtab, poller, now, duration, "L7RSP", "Connection closed by server", None, None));
                         }
                     }
@@ -2909,7 +2934,7 @@ fn progress_http_check(
                     match check.xprt.recv(sock.as_fd(), &mut buf[..room]) {
                         Ok(Io::Done(n)) => recv_buf.extend_from_slice(&buf[..n]),
                         Ok(Io::WouldBlock) => break,
-                        Ok(Io::Eof) => { eof = true; break; }
+                        Ok(Io::Eof) => { check.server_left(); eof = true; break; }
                         Ok(Io::Closed) | Err(_) => { broken = true; break; }
                     }
                 }
@@ -3258,7 +3283,7 @@ fn progress_tcp_check(
 
     while step_idx < steps.len() {
         match &steps[step_idx] {
-            ResolvedTcpStep::Connect { port, implicit, send_proxy, .. } => {
+            ResolvedTcpStep::Connect { port, implicit, send_proxy, linger, .. } => {
                 let allow_socks4 = *implicit;
                 // `tcpcheck_eval_connect`: the `addr` address if there is one, else the
                 // server's; the port is the rule's, then `port`, then the one the `addr`
@@ -3333,6 +3358,9 @@ fn progress_tcp_check(
 
                 let connected = connect_check(proxies, check, Some(target_addr), allow_socks4);
                 if let Ok((sock, _)) = connected {
+                        if *linger {
+                            raw::close_with_fin(sock.as_fd());
+                        }
                         let raw_fd = sock.as_raw_fd();
                         check.run.check_fd = Some(raw_fd);
                         check.run.tcp_connect_step = Some(step_idx);
@@ -3503,6 +3531,7 @@ fn progress_tcp_check(
                             return Ok(CheckStep::pending(Some(check.exp)));
                         }
                         Ok(Io::Closed | Io::Eof) | Err(_) => {
+                            check.server_left();
                             cleanup_check_socket(check, fdtab, poller);
                             let event = check.on_failure_full(
                                 "L7RSP",
@@ -3550,6 +3579,7 @@ fn progress_tcp_check(
                             break;
                         }
                         Ok(Io::Eof | Io::Closed) | Err(_) => {
+                            check.server_left();
                             eof = true;
                             break;
                         }
@@ -3850,18 +3880,36 @@ fn check_target(check: &ServerCheckState) -> SocketAddr {
 /// every connect (not once per check), because the check's run is pooled: a mid-check
 /// reconnect runs [`cleanup_check_socket`], which returns the run to the pool and would
 /// drop state armed at the check's start.
-fn socks4_for_check(proxies: &crate::table::Table, check: &ServerCheckState) -> Option<crate::socks4::CheckState> {
-    let px = proxies.get(check.proxy())?;
-    let srv = px.srv_set();
-    if !srv.check_via_socks4_at(check.server()) {
+pub(crate) fn socks4_for_check(proxies: &crate::table::Table, proxy: usize, server: usize, target: SocketAddr) -> Option<crate::socks4::CheckState> {
+    let srv = proxies.get(proxy)?.srv_set();
+    if !srv.check_via_socks4_at(server) {
         return None;
     }
-    let proxy_addr = srv.socks4_at(check.server())?;
-    Some(crate::socks4::CheckState {
-        proxy_addr,
-        target: check_target(check),
-        hs: crate::socks4::Hs::new(),
-    })
+    Some(crate::socks4::CheckState { proxy_addr: srv.socks4_at(server)?, target, hs: crate::socks4::Hs::new() })
+}
+
+/// Opens the connection of a health or agent check of server `server` to `addr`, or to the
+/// SOCKS4 `proxy`, with what the server line says of its connections (`tcp_connect_server`):
+/// the source address, the MD5 key, the congestion control, the user timeout.
+pub(crate) fn open_check_socket(
+    proxies: &crate::table::Table,
+    (px, server): (usize, usize),
+    addr: SocketAddr,
+    proxy: Option<SocketAddr>,
+    unix: bool,
+) -> io::Result<(OwnedFd, bool)> {
+    let srv = proxies.get(px).map(|p| p.srv_set());
+    let srv = srv.as_ref();
+    crate::socks4::connect_opts(
+        addr,
+        proxy,
+        false,
+        srv.and_then(|s| s.md5sig_at(server)).map(str::as_bytes),
+        srv.and_then(|s| s.source_addr_at(server)),
+        srv.and_then(|s| s.cc_at(server)),
+        srv.and_then(|s| s.tcp_ut_at(server)),
+        srv.filter(|_| unix).and_then(|s| s.unix_path_at(server)),
+    )
 }
 
 /// Connects a check to `addr` (the server's unless given) and, when the server line asks
@@ -3872,25 +3920,10 @@ fn socks4_for_check(proxies: &crate::table::Table, check: &ServerCheckState) -> 
 /// release can never drop it); the handshake runs from [`drive_check_handshake`].
 fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, addr: Option<SocketAddr>, allow_socks4: bool) -> io::Result<(OwnedFd, bool)> {
     let addr = addr.unwrap_or_else(|| check_target(check));
-    check.run.socks4 = if allow_socks4 { socks4_for_check(proxies, check) } else { None };
-    let proxy = check.run.socks4.as_mut().map(|c| {
-        c.target = addr;
-        c.proxy_addr
-    });
-    // The source applies to health checks too (`doc/configuration.txt`): the check binds to
-    // the server's source address before connecting.
-    let source = proxies.get(check.proxy()).and_then(|px| px.srv_set().source_addr_at(check.server()));
-    let srv = proxies.get(check.proxy()).map(|p| p.srv_set());
-    let (sock, mut immediate) = crate::socks4::connect_opts(
-        addr,
-        proxy,
-        false,
-        None,
-        source,
-        srv.as_ref().and_then(|s| s.cc_at(check.server())),
-        srv.as_ref().and_then(|s| s.tcp_ut_at(check.server())),
-        srv.as_ref().and_then(|s| s.unix_path_at(check.server())),
-    )?;
+    let at = (check.proxy(), check.server());
+    check.run.socks4 = if allow_socks4 { socks4_for_check(proxies, at.0, at.1, addr) } else { None };
+    let proxy = check.run.socks4.as_ref().map(|c| c.proxy_addr);
+    let (sock, mut immediate) = open_check_socket(proxies, at, addr, proxy, true)?;
     if check.run.socks4.is_some() {
         immediate = false;
     }
@@ -3912,11 +3945,7 @@ fn connect_check(proxies: &crate::table::Table, check: &mut ServerCheckState, ad
 /// as the destination, `TCP4` or `TCP6` by family, and `UNKNOWN` when the two differ or the
 /// local address cannot be read. Built on the stack, appended to `out`.
 fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
-    let local = match sock.map(rustix::net::getsockname) {
-        Some(Ok(rustix::net::SocketAddrAny::V4(v4))) => Some(SocketAddr::V4(std::net::SocketAddrV4::new(*v4.ip(), v4.port()))),
-        Some(Ok(rustix::net::SocketAddrAny::V6(v6))) => Some(SocketAddr::V6(std::net::SocketAddrV6::new(*v6.ip(), v6.port(), 0, 0))),
-        _ => None,
-    };
+    let local = sock.and_then(|s| crate::raw::local_addr(s.as_fd()));
     let hdr = match (local, dst) {
         (Some(SocketAddr::V4(s)), SocketAddr::V4(d)) => {
             alcyon_proto::proxy_protocol::ProxyHeader::new_v1_ipv4(*s.ip(), *d.ip(), s.port(), d.port())
@@ -3938,7 +3967,7 @@ fn write_check_proxy_v1(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAd
 /// check connection's addresses. Built with the shared v2 encoder, appended to `out`.
 fn write_check_proxy_v2(out: &mut Vec<u8>, sock: Option<&OwnedFd>, dst: SocketAddr) {
     if pp2_never_send_local() {
-        let src = sock.and_then(|s| rustix::net::getsockname(s).ok().and_then(|any| raw::from_any(&any)));
+        let src = sock.and_then(|s| raw::sock_addr(s.as_fd(), false).ok().flatten());
         out.extend_from_slice(&alcyon_proto::proxy_protocol::encode_proxy_v2(
             alcyon_proto::proxy_protocol::ProxyCommand::Proxy,
             src,
@@ -5230,14 +5259,14 @@ mod tests {
     /// `unreachable)`.
     #[test]
     fn l4_connect_errors_read_like_strerror_not_like_rust() {
-        let unreachable = io::Error::from_raw_os_error(101);
+        let unreachable = io::Error::from_raw_os_error(nix::libc::ENETUNREACH);
         assert_eq!(
             format_l4_connect_error(&unreachable),
             "General socket error (Network is unreachable)"
         );
 
         // ECONNREFUSED keeps its own wording, which HAProxy special-cases too.
-        let refused = io::Error::from_raw_os_error(111);
+        let refused = io::Error::from_raw_os_error(nix::libc::ECONNREFUSED);
         assert_eq!(format_l4_connect_error(&refused), "ECONNREFUSED returned by OS (Connection refused)");
     }
 
@@ -5275,7 +5304,7 @@ mod tests {
         assert_eq!([r("UNK"), r("INI"), r("CHECKED")], [0, 0, 1]);
         assert_eq!([r("HANA"), r("SOCKERR"), r("L4TOUT"), r("L4CON"), r("L6TOUT"), r("L6RSP")], [2; 6]);
         assert_eq!([r("L7TOUT"), r("L7RSP"), r("L7STS"), r("PROCERR"), r("PROCTOUT")], [2; 5]);
-        assert_eq!([r("L4OK"), r("L6OK"), r("L7OK"), r("L7OKD"), r("PROCOK")], [3; 5]);
+        assert_eq!([r("L4OK"), r("L6OK"), r("L7OK"), r("PROCOK")], [3; 4]);
         assert_eq!([r("L7OKC"), r("L7OKCD")], [4; 2]);
     }
 
@@ -5386,7 +5415,7 @@ mod tests {
         assert_eq!(word(&s), "no check");
     }
     fn connect(implicit: bool, rule_port: Option<u16>, comment: Option<&str>) -> ResolvedTcpStep {
-        ResolvedTcpStep::Connect { port: rule_port, send_proxy: CheckSendProxy::None, implicit, rule_port, comment: comment.map(String::from) }
+        ResolvedTcpStep::Connect { port: rule_port, send_proxy: CheckSendProxy::None, linger: false, implicit, rule_port, comment: comment.map(String::from) }
     }
 
     fn expect(pattern: ResolvedTcpExpectPattern, negate: bool, comment: Option<&str>) -> ResolvedTcpStep {
@@ -5453,12 +5482,12 @@ mod tests {
     #[test]
     fn tcp_connect_failures_are_worded_as_haproxy_words_them() {
         let steps = vec![connect(false, None, None)];
-        let refused = io::Error::from_raw_os_error(111);
+        let refused = io::Error::from_raw_os_error(nix::libc::ECONNREFUSED);
         assert_eq!(
             tcp_connect_failure_info(&steps, 0, Some(&refused)),
             "ECONNREFUSED returned by OS (Connection refused) at step 1 of tcp-check (connect)"
         );
-        let unreachable = io::Error::from_raw_os_error(101);
+        let unreachable = io::Error::from_raw_os_error(nix::libc::ENETUNREACH);
         assert!(tcp_connect_failure_info(&steps, 0, Some(&unreachable)).starts_with("General socket error (Network is unreachable)"));
         assert!(tcp_connect_failure_info(&steps, 0, None).starts_with("General socket error at step 1"));
     }
@@ -5481,13 +5510,13 @@ mod tests {
 
     #[test]
     fn chunked_bodies_are_decoded_as_far_as_they_go() {
-        assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"), (b"abc".to_vec(), true));
-        assert_eq!(decode_chunked(b"3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), (b"abcde".to_vec(), true));
-        assert_eq!(decode_chunked(b"3\r\nab"), (b"ab".to_vec(), false));
-        assert_eq!(decode_chunked(b"3\r\nabc"), (b"abc".to_vec(), false));
-        assert_eq!(decode_chunked(b"3\r\nabc\r\n"), (b"abc".to_vec(), false));
-        assert_eq!(decode_chunked(b"zz\r\n"), (Vec::new(), false));
-        assert_eq!(decode_chunked(b"3"), (Vec::new(), false));
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n0\r\n\r\n"), (b"abc".to_vec(), Ok(true)));
+        assert_eq!(decode_chunked(b"3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"), (b"abcde".to_vec(), Ok(true)));
+        assert_eq!(decode_chunked(b"3\r\nab"), (b"ab".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"3\r\nabc"), (b"abc".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n"), (b"abc".to_vec(), Ok(false)));
+        assert_eq!(decode_chunked(b"zz\r\n"), (Vec::new(), Err(())));
+        assert_eq!(decode_chunked(b"3"), (Vec::new(), Ok(false)));
     }
 
     #[test]
@@ -5835,7 +5864,7 @@ mod tests {
         let chk = ResolvedHttpCheck {
             send_state: false,
             steps: vec![
-                ResolvedHttpStep::Connect { addr: None, port: None, send_proxy: CheckSendProxy::V1 },
+                ResolvedHttpStep::Connect { addr: None, port: None, send_proxy: CheckSendProxy::V1, linger: false },
                 ResolvedHttpStep::Send(send.clone()),
                 ResolvedHttpStep::Expect(ResolvedHttpExpectRule {
                     pattern: HttpCheckExpectPattern::Status(vec![(200, 299)]),
@@ -5951,6 +5980,7 @@ mod tests {
         let config = ServerCheckConfig::default();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), config, Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::None,
             implicit: true,
@@ -6151,6 +6181,7 @@ mod tests {
         let (_listener, fd) = stalled_socket();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::V1,
             implicit: true,
@@ -6180,6 +6211,7 @@ mod tests {
         let (_listener, fd) = stalled_socket();
         let mut s = ServerCheckState::new(0, 0, "127.0.0.1:1".parse().unwrap(), ServerCheckConfig::default(), Tick(0));
         s.resolved_config = Some(Arc::new(ResolvedCheckConfig::TcpSteps(vec![ResolvedTcpStep::Connect {
+            linger: false,
             port: None,
             send_proxy: CheckSendProxy::V1,
             implicit: true,
@@ -6323,7 +6355,7 @@ pub struct CheckView<'a> {
 
 /// [`ServerCheckState::carries_code`] for a status code.
 fn code_carries(code: &str) -> bool {
-    matches!(code, "L57DATA" | "L7OK" | "L7OKD" | "L7OKC" | "L7OKCD" | "L7STS" | "PROCERR" | "PROCTOUT" | "PROCOK")
+    matches!(code, "L57DATA" | "L7OK" | "L7OKC" | "L7OKCD" | "L7STS" | "PROCERR" | "PROCTOUT" | "PROCOK")
 }
 
 impl CheckView<'_> {
@@ -6345,7 +6377,7 @@ impl CheckView<'_> {
     /// The same view with its text owned. (Only the scalar fields are meant to be used before
     /// [`Self::refresh`] sets the text.)
     pub fn into_owned(self) -> CheckView<'static> {
-        CheckView { last_status_info: None, status: self.status, enabled: self.enabled, rise_count: self.rise_count, fall_count: self.fall_count, health: self.health, in_progress: self.in_progress, last_status_code: self.last_status_code, last_status_desc: self.last_status_desc, http_code: self.http_code, check_duration_ms: self.check_duration_ms, failed_checks: self.failed_checks, down_transitions: self.down_transitions, rise: self.rise, fall: self.fall }
+        CheckView { last_status_info: None, status: self.status, enabled: self.enabled, rise_count: self.rise_count, fall_count: self.fall_count, health: self.health, in_progress: self.in_progress, last_status_code: self.last_status_code, last_status_desc: self.last_status_desc, http_code: self.http_code, check_duration_ms: self.check_duration_ms, failed_checks: self.failed_checks, down_transitions: u64::from(self.down_transitions), rise: self.rise, fall: self.fall }
     }
 
     fn full_health(&self) -> u32 {

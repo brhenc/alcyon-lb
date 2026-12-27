@@ -169,11 +169,7 @@ impl Alcyon {
     }
 
     fn cpu_ticks(&self) -> u64 {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", self.child.id())).expect("stat");
-        let after = &stat[stat.rfind(')').expect("comm") + 2..];
-        let f: Vec<&str> = after.split(' ').collect();
-        // utime and stime: fields 14 and 15 of stat(5), 12 and 13 after the comm.
-        f[11].parse::<u64>().expect("utime") + f[12].parse::<u64>().expect("stime")
+        common::cpu_ticks(self.child.id())
     }
 }
 

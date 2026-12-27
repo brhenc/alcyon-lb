@@ -33,8 +33,8 @@
 //! the worker is watched on the monotonic clock, and a warning says so.
 
 use std::cell::Cell;
-use std::fs::File;
-use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::{fs::File, os::unix::fs::FileExt};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -61,9 +61,15 @@ struct Slot {
     /// The worker's live sessions (`stream_cnt` in the warning).
     streams: AtomicU32,
     /// How the monitor reads this worker's CPU time; set when it registers.
-    /// `/proc/thread-self/schedstat` of the worker, opened by it.
-    clock: OnceLock<File>,
+    clock: OnceLock<Clock>,
 }
+
+/// `/proc/thread-self/schedstat` of the worker, opened by it.
+#[cfg(target_os = "linux")]
+type Clock = File;
+/// The CPU clock of the worker's thread, as `HAProxy`'s `now_cpu_time_thread` reads it.
+#[cfg(not(target_os = "linux"))]
+type Clock = alcyon_mmsg::process::ThreadClock;
 
 struct Watchdog {
     slots: Box<[Slot]>,
@@ -103,8 +109,8 @@ pub fn init(nbthread: usize) {
 /// Opens the CPU clock of the calling thread. Without one the thread is not watched
 /// (wall-clock detection is T361 slice 4); `HAProxy` says the same when its timer cannot be
 /// set up (src/wdt.c:260).
-fn open_clock(path: &str, id: usize) -> Option<File> {
-    File::open(path).ok().filter(|f| read_sched(f).is_some()).or_else(|| {
+fn open_clock(clock: Option<Clock>, id: usize) -> Option<Clock> {
+    clock.filter(|f| read_sched(f).is_some()).or_else(|| {
         crate::stderr_line!(
             "[WARNING]  ({}) : Failed to setup watchdog timer for thread {}, disabling lockup detection.",
             std::process::id(),
@@ -117,7 +123,11 @@ fn open_clock(path: &str, id: usize) -> Option<File> {
 /// Makes the calling thread worker `id`. Called by the worker itself, before the chroot.
 pub fn register(id: usize) {
     let Some(slot) = WATCHDOG.get().and_then(|w| w.slots.get(id)) else { return };
-    let _ = open_clock("/proc/thread-self/schedstat", id).map(|f| slot.clock.set(f));
+    #[cfg(target_os = "linux")]
+    let clock = File::open("/proc/thread-self/schedstat").ok();
+    #[cfg(not(target_os = "linux"))]
+    let clock = Clock::of_this_thread();
+    let _ = open_clock(clock, id).map(|f| slot.clock.set(f));
     MINE.with(|m| m.set(Some(slot)));
 }
 
@@ -249,7 +259,14 @@ fn monitor(wd: &'static Watchdog, tick: Duration, warn_only: bool) -> ! {
     }
 }
 
+/// Nanoseconds on a CPU.
+#[cfg(not(target_os = "linux"))]
+fn read_sched(c: &Clock) -> Option<u64> {
+    c.cpu_ns()
+}
+
 /// The first field of a `schedstat`: nanoseconds on a CPU.
+#[cfg(target_os = "linux")]
 fn read_sched(f: &File) -> Option<u64> {
     let mut buf = [0u8; 64];
     let len = f.read_at(&mut buf, 0).ok()?;
@@ -299,10 +316,32 @@ mod tests {
 
     #[test]
     fn a_missing_clock_is_no_clock() {
-        assert!(open_clock("/proc/thread-self/no-such-file", 0).is_none());
-        assert!(open_clock("/proc/thread-self/schedstat", 0).is_some());
+        assert!(open_clock(None, 0).is_none());
+        #[cfg(target_os = "linux")]
+        assert!(open_clock(File::open("/proc/thread-self/schedstat").ok(), 0).is_some());
     }
 
+    /// The monitor reads a worker's clock from its own thread.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn another_threads_cpu_time_is_read() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let t = std::thread::spawn(move || {
+            tx.send(Clock::of_this_thread().expect("a clock")).expect("send");
+            let end = Instant::now() + Duration::from_millis(60);
+            while Instant::now() < end {}
+            tx.send(Clock::of_this_thread().expect("a clock")).expect("send");
+            let _ = wait.recv();
+        });
+        let c = open_clock(rx.recv().ok(), 0).expect("readable");
+        rx.recv().expect("the spin is over");
+        assert!(read_sched(&c).expect("a number") > 10_000_000);
+        drop(done);
+        t.join().expect("join");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn schedstat_first_field_is_read() {
         let f = File::open("/proc/thread-self/schedstat").expect("schedstat");

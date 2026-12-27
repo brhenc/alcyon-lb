@@ -1,11 +1,5 @@
-/*
- * SPDX-License-Identifier: Apache-2.0
- * Copyright (c) 2000-2025 Willy Tarreau and HAProxy contributors
- *
- * This file is part of Alcyon, an independent reimplementation of the
- * HAProxy load balancer. It is not affiliated with or endorsed by the
- * HAProxy project.
- */
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright (C) 2000-2026 Willy Tarreau and HAProxy contributors. See LICENSE.
 
 //! SPOP client: speaks the SPOE protocol to a SPOA agent over a raw TCP
 //! connection. Only the `on-frontend-http-request` event is driven from

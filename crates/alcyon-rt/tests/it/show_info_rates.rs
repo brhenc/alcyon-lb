@@ -36,7 +36,8 @@ impl Drop for Daemon {
 fn get_status(port: u16, path: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(8))).ok();
-    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").expect("write");
+    // In one write: a request in pieces waits 40 ms for the acknowledgement on FreeBSD.
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).expect("write");
     let mut out = Vec::<u8>::new();
     let _ = s.read_to_end(&mut out);
     String::from_utf8_lossy(&out).split(' ').nth(1).unwrap_or("").to_string()

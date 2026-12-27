@@ -154,6 +154,9 @@ pub struct Config {
     /// Every ACL and log-format sample expression in the proxy and defaults sections, in
     /// the order written. Empty for a configuration not built by the parser.
     pub sample_refs: Vec<SampleRef>,
+    /// The first line that reads a map with a converter (`map(<file>)`, `map_beg(<file>)`,
+    /// ...): an ACL's `-u -1` written after it is refused.
+    pub first_map_line: Option<usize>,
     /// The `userlist` sections, in the order written.
     pub userlists: Vec<Userlist>,
     /// The proxy sections in the order they were written, as `(kind, index in its list)`.
@@ -426,25 +429,25 @@ impl Config {
 
 /// The ids of the `count` servers of one backend, in order, as `server_get_next_id` gives
 /// them (`src/server.c`): the explicit ones (`explicit`, as `(index, id)`) are kept, and each
-/// other server takes the first id not in use after the one the previous such server took,
-/// from 1.
+/// other server takes the first id not in use from a counter on, which starts at 1 and moves one
+/// on at every server, those with an explicit id too (`a id 4`, `b`, `c`: 4, 2, 3).
 #[must_use]
 pub fn server_puids(count: usize, explicit: &[(u32, u32)]) -> Vec<u32> {
     let used: std::collections::HashSet<u32> = explicit.iter().map(|e| e.1).collect();
-    let mut first_unused = 1u32;
+    let mut next = 1u32;
     (0..count)
         .map(|i| {
             if let Some(e) = explicit.iter().find(|e| e.0 as usize == i) {
+                next += 1;
                 return e.1;
             }
             // What it takes is past every id it took before: only the explicit ones are in
             // the way, so the ones given are not kept (a backend can have 60,000 servers).
-            while used.contains(&first_unused) {
-                first_unused += 1;
+            while used.contains(&next) {
+                next += 1;
             }
-            let id = first_unused;
-            first_unused += 1;
-            id
+            next += 1;
+            next - 1
         })
         .collect()
 }

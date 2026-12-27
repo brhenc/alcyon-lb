@@ -93,7 +93,7 @@ fn haproxy_localpeer_is_exported() {
     common::stop(&mut child);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(ok, "alcyon did not listen");
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let host = common::hostname();
     let host = host.trim();
     assert!(resp.contains(&format!("x-env: {host}\r\n")), "{resp:?}");
 }

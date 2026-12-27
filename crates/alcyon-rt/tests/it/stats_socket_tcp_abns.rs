@@ -63,6 +63,7 @@ fn haproxy_texts_for_bad_tcp_addresses() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn tcp_and_abstract_forms_haproxy_accepts_are_accepted() {
     for a in [
         "127.0.0.1:19999",
@@ -132,6 +133,7 @@ fn tcp(addr: SocketAddr) -> TcpStream {
     wait(&addr.to_string(), || TcpStream::connect(addr).ok())
 }
 
+#[cfg(target_os = "linux")]
 fn abstract_stream(name: &str, padded: bool) -> Option<UnixStream> {
     use std::os::linux::net::SocketAddrExt;
     let mut bytes = name.as_bytes().to_vec();
@@ -142,6 +144,7 @@ fn abstract_stream(name: &str, padded: bool) -> Option<UnixStream> {
     UnixStream::connect_addr(&addr).ok()
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_cli_answers_on_tcp_and_abstract_sockets_with_each_level() {
     let p4 = common::reserve_port();
@@ -225,6 +228,7 @@ fn a_tcp_stats_socket_survives_an_sf_reload() {
 
 /// The rest of `str2sa_range`'s branches that a stats socket can reach.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn prefixes_and_host_forms() {
     for (a, ok, text) in [
         ("stream+127.0.0.1:19999", true, ""),
@@ -255,6 +259,7 @@ fn prefixes_and_host_forms() {
 
 /// A TCP or abstract address that cannot be bound stops the start, as a unix path does.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "its table has abns@ addresses, which are of Linux and refused elsewhere")]
 fn an_unbindable_tcp_or_abstract_address_stops_the_start() {
     let abns = format!("alcyon-t246-busy-{}", std::process::id());
     for (lines, text) in [
@@ -307,6 +312,7 @@ fn x_hands_the_tcp_stats_socket_over() {
     assert!(err.contains("took over 1 listening socket(s)"), "the TCP CLI was not handed over: {err}");
 }
 
+#[cfg(target_os = "linux")]
 /// T354. `HAProxy` 3.5-dev8-885761-29 (`stats socket` on a unix path at admin, another at
 /// operator, a TCP one at user, abnsz@ prints as abns@; asked on each, and after `user;`): every socket is listed,
 /// in configuration order, each with the level it was bound at -- not the level the
@@ -335,6 +341,7 @@ fn show_cli_sockets_lists_every_socket_with_its_own_level() {
     common::stop(&mut child);
 }
 
+#[cfg(target_os = "linux")]
 /// T354. An `abns@` stats socket across a plain `-sf` reload. `HAProxy` 3.5-dev8-885761-29
 /// (`haproxy -f c.cfg`, then `haproxy -f c.cfg -sf <pid>`): the new process takes the name
 /// (the old one is told to pause with SIGTTOU when the bind finds it in use), answers on it,
@@ -378,6 +385,7 @@ fn an_abns_stats_socket_survives_a_sf_reload() {
     assert_eq!(answer, Some(format!("Pid: {}", new.id())), "the CLI is now the new process's");
 }
 
+#[cfg(target_os = "linux")]
 /// T354. When the successor then fails to start, the old process takes its abstract name
 /// back (HAProxy: SIGTTIN) and keeps serving the CLI.
 #[test]
@@ -406,6 +414,7 @@ fn a_failed_sf_successor_gives_the_abns_name_back() {
     let _ = old.wait();
 }
 
+#[cfg(target_os = "linux")]
 /// A stand-in for the process being replaced, so the handover can be observed from its
 /// side: it holds `name` (zero-padded, as `abns@`), lets go of it on SIGTTOU, and on SIGTTIN
 /// tries to bind it back exactly once, at once, as HAProxy's `protocol_resume_all` does, and
@@ -440,6 +449,7 @@ while True:
         .expect("python3")
 }
 
+#[cfg(target_os = "linux")]
 /// T370. A `-sf` successor that fails to start closes its abstract stats socket before it
 /// sends SIGTTIN, so the old process takes the name back at its first try. `HAProxy` sends
 /// SIGTTIN first and unbinds after (src/haproxy.c:2115-2116) and still took the name back
@@ -468,6 +478,7 @@ fn a_failed_sf_successor_frees_its_abns_name_before_it_signals() {
     assert_eq!(line.trim(), "bound", "the name must be free when SIGTTIN arrives");
 }
 
+#[cfg(target_os = "linux")]
 /// T370. The name is held by something else when SIGTTIN arrives: as `HAProxy`
 /// 3.5-dev8-885761-29 (measured: `kill -TTOU`, bind the name from outside, `kill -TTIN`),
 /// the one bind fails and is reported, the name is not polled for, and the next SIGTTIN
@@ -522,6 +533,7 @@ fn an_abns_name_still_held_when_sigttin_arrives_is_reported_and_taken_back_on_th
     common::stop(&mut p);
 }
 
+#[cfg(target_os = "linux")]
 /// T354. SIGTTOU and SIGTTIN sent straight to a process with several stats sockets: every
 /// abns@ one (the first and an extra) lets go of its name and takes it back, as HAProxy
 /// 3.5-dev8-885761-29 does (measured: `kill -TTOU` frees both abstract names, `kill -TTIN`

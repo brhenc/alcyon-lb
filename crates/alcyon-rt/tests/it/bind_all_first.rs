@@ -81,7 +81,7 @@ fn stderr_of(proxy: &Proxy) -> String {
 fn refused_ports(first: SocketAddr, ports: &[SocketAddr]) -> Vec<SocketAddr> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        if TcpStream::connect_timeout(&first, Duration::from_millis(50)).is_ok() {
+        if crate::common::accepts(first, Duration::from_millis(50)) {
             break;
         }
         if Instant::now() >= deadline {
@@ -91,7 +91,7 @@ fn refused_ports(first: SocketAddr, ports: &[SocketAddr]) -> Vec<SocketAddr> {
     }
     let mut refused = Vec::new();
     for &p in ports.iter() {
-        if TcpStream::connect_timeout(&p, Duration::from_millis(50)).is_err() {
+        if !common::accepts(p, Duration::from_millis(50)) {
             refused.push(p);
         }
     }
