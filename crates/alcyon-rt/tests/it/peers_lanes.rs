@@ -45,8 +45,9 @@ fn pair(a: (&std::path::Path, &dyn Fn(&Node)), b: (&std::path::Path, &dyn Fn(&No
         if i > 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        // (The kernel's table is not read in one step: a connection can be missed.)
-        (0..3).any(|_| connections(&addrs) == wanted)
+        // (The kernel's table is not read in one step: with many other sockets coming and going,
+        // a connection is often missed. One too few or too many for good is so in each try.)
+        (0..20).any(|_| connections(&addrs) == wanted)
     });
     assert!(until(stay), "{} connections, not {wanted}\n{}", connections(&addrs), a.cli("show peers"));
     a.count("a1");

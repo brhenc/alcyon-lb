@@ -396,7 +396,7 @@ fn print_size_map() {
             field!(HttpTxn, srv_reused),
             field!(HttpTxn, keepalive_lost),
             field!(HttpTxn, error),
-            field!(HttpTxn, quiet),
+            field!(HttpTxn, mark),
             field!(HttpTxn, aborted),
             field!(HttpTxn, ck),
             field!(HttpTxn, req_htx),
